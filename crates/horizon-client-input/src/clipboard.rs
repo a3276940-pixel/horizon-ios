@@ -106,6 +106,27 @@ pub trait Clipboard {
     fn set(&mut self, text: &str);
 }
 
+/// arboard has no iOS backend: there the game keeps its own clipboard.
+#[cfg(target_os = "ios")]
+mod arboard {
+    pub enum Error {
+        ContentNotAvailable,
+        Unsupported,
+    }
+    pub struct Clipboard;
+    impl Clipboard {
+        pub fn new() -> Result<Clipboard, Error> {
+            Err(Error::Unsupported)
+        }
+        pub fn get_text(&mut self) -> Result<String, Error> {
+            Err(Error::ContentNotAvailable)
+        }
+        pub fn set_text(&mut self, _: String) -> Result<(), Error> {
+            Err(Error::Unsupported)
+        }
+    }
+}
+
 /// The system clipboard (`ClipboardManager`). On Wayland, arboard uses the
 /// data-control protocol and falls back to X11 (XWayland) on compositors
 /// without it. When no system clipboard can be reached, text copied in the
