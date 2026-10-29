@@ -48,8 +48,8 @@ fn start(launch: Launch) -> Result<Box<dyn Engine>, String> {
             home.join("resources").display()
         )
     })?;
+    // The client reads its options without a program name first.
     let mut args = vec![
-        "horizon".to_owned(),
         "--resources".to_owned(),
         resources.to_string_lossy().into_owned(),
     ];

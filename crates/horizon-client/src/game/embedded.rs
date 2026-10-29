@@ -25,13 +25,17 @@ pub(crate) fn start(
     window: Arc<EmbeddedWindow>,
 ) -> Result<Box<dyn Engine>, String> {
     // The app moved into the game folder before Play: log there, as the desktop game does.
-    let home = horizon_client::logging::game_home();
-    horizon_client::logging::init(&home, "Render thread");
-    log::info!(
-        "Horizon {} in the Amethyst app",
-        horizon_client::crash::version()
-    );
-    horizon_client::crash::install(home, "client");
+    // Once per process: Play again after a failed start keeps the same log.
+    static LOGGING: std::sync::Once = std::sync::Once::new();
+    LOGGING.call_once(|| {
+        let home = horizon_client::logging::game_home();
+        horizon_client::logging::init(&home, "Render thread");
+        log::info!(
+            "Horizon {} in the Amethyst app",
+            horizon_client::crash::version()
+        );
+        horizon_client::crash::install(home, "client");
+    });
     let host = EmbeddedHost::new(window);
     let mut app = launch(args).map_err(|e| e.to_string())?;
     App::resumed(&mut app, &host);
