@@ -357,8 +357,14 @@ impl Options {
             resources: if sibling.join("horizon-resources.json").exists() {
                 sibling
             } else if cfg!(target_os = "ios") {
-                // Copied into the app's Documents (the working folder) from a PC.
-                std::path::PathBuf::from("resources")
+                // Copied from a PC into the game folder (the working folder), or into the
+                // app's own folder when the game folder is one picked elsewhere.
+                let here = std::path::PathBuf::from("resources");
+                if here.join("horizon-resources.json").exists() {
+                    here
+                } else {
+                    horizon_ios::documents().join("resources")
+                }
             } else {
                 std::path::Path::new(".local/horizon-client").join(horizon_core::VANILLA_VERSION)
             },

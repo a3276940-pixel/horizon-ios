@@ -6,7 +6,55 @@
 //! instance's random.
 use horizon_core::random::RandomSource;
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// A launcher's asset store (`assets/objects/<2>/<hash>`) holding the sounds the prepared
+/// resources leave out: the game folder a player shares with their launcher (the iOS app
+/// opens one in place), or `HORIZON_ASSET_STORE`. Hashes come from the resources' copy of the
+/// version's asset index, so the store needn't hold that version's index itself.
+#[derive(Clone, Debug, Default)]
+pub struct ObjectStore {
+    objects: PathBuf,
+    hashes: HashMap<String, String>,
+}
+
+impl ObjectStore {
+    /// The store for `resources`, if one is there and the resources have an index.
+    pub fn find(resources: &Path) -> Option<ObjectStore> {
+        let store = std::env::var_os("HORIZON_ASSET_STORE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("assets"));
+        Self::at(&store, resources)
+    }
+
+    /// The store at `store` (holding `objects/`), with the hashes of `resources`' index.
+    pub fn at(store: &Path, resources: &Path) -> Option<ObjectStore> {
+        let objects = store.join("objects");
+        if !objects.is_dir() {
+            return None;
+        }
+        let text = fs::read(resources.join("asset-index.json")).ok()?;
+        let index: Value = serde_json::from_slice(&text).ok()?;
+        let hashes = index
+            .get("objects")?
+            .as_object()?
+            .iter()
+            .filter_map(|(name, o)| Some((name.clone(), o.get("hash")?.as_str()?.to_owned())))
+            .collect();
+        Some(ObjectStore { objects, hashes })
+    }
+
+    /// `namespace/path` (as `minecraft/sounds/x.ogg`) in the store, if it is there.
+    pub fn file(&self, namespace: &str, path: &str) -> Option<PathBuf> {
+        let hash = self.hashes.get(&format!("{namespace}/{path}"))?;
+        let file = self.objects.join(hash.get(..2)?).join(hash);
+        file.is_file().then_some(file)
+    }
+}
 
 /// `SoundManager.EMPTY_SOUND_LOCATION`.
 pub const EMPTY: &str = "minecraft:empty";
@@ -228,6 +276,30 @@ impl SoundRegistry {
     /// Every `assets/<namespace>/sounds.json` under a resource root, files
     /// validated against `assets/<namespace>/sounds/`.
     pub fn load(root: &Path) -> Self {
+        let registry = Self::load_resources(root);
+        if !registry.is_empty() {
+            return registry;
+        }
+        // No sounds in the resources: a launcher's store beside them, as is.
+        match ObjectStore::find(root) {
+            Some(store) => Self::load_store(&store),
+            None => registry,
+        }
+    }
+    /// `sounds.json` and the sounds from a launcher's store.
+    pub fn load_store(store: &ObjectStore) -> Self {
+        let mut registry = Self::default();
+        if let Some(text) = store
+            .file("minecraft", "sounds.json")
+            .and_then(|f| fs::read(f).ok())
+        {
+            registry.add_file("minecraft", &text, &|ns, path| {
+                store.file(ns, path).is_some()
+            });
+        }
+        registry
+    }
+    fn load_resources(root: &Path) -> Self {
         let assets = root.join("assets");
         let mut namespaces: Vec<String> = fs::read_dir(&assets)
             .into_iter()
@@ -404,5 +476,38 @@ mod tests {
         let mut random = LegacyRandom::new(1);
         assert_eq!(r.sound("minecraft:a", &mut random).unwrap(), Sound::empty());
         assert!(r.sound("minecraft:b", &mut random).is_none());
+    }
+
+    #[test]
+    fn sounds_from_a_launcher_store() {
+        let dir = std::env::temp_dir().join(format!("horizon-store-{}", std::process::id()));
+        let (res, store) = (dir.join("resources"), dir.join("assets"));
+        let put = |hash: &str, data: &[u8]| {
+            let d = store.join("objects").join(&hash[..2]);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(hash), data).unwrap();
+        };
+        put("aa11", br#"{"x.y":{"sounds":["a/b","a/missing"]}}"#);
+        put("bb22", b"ogg");
+        fs::create_dir_all(&res).unwrap();
+        fs::write(
+            res.join("asset-index.json"),
+            r#"{"objects":{"minecraft/sounds.json":{"hash":"aa11"},
+              "minecraft/sounds/a/b.ogg":{"hash":"bb22"},
+              "minecraft/sounds/a/missing.ogg":{"hash":"cc33"}}}"#,
+        )
+        .unwrap();
+        let s = ObjectStore::at(&store, &res).unwrap();
+        assert!(s.file("minecraft", "sounds/a/b.ogg").is_some());
+        assert!(s.file("minecraft", "sounds/a/missing.ogg").is_none());
+        let r = SoundRegistry::load_store(&s);
+        let mut random = LegacyRandom::new(1);
+        let sound = r.sound("minecraft:x.y", &mut random).unwrap();
+        assert_eq!(
+            sound.path().1,
+            "sounds/a/b.ogg",
+            "the missing file is dropped"
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 }

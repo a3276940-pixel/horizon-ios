@@ -1,0 +1,17 @@
+[package]
+name = "horizon-ios"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version = "1.85"
+description = "iOS glue the game's safe crates can't do themselves: the game folder the player picks, kept across launches, and haptics"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6.5"
+block2 = "0.6.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL", "NSObject"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-uniform-type-identifiers", "UIApplication", "UIResponder", "UIWindow", "UIView", "UIViewController", "UIDocumentPickerViewController", "UIAlertController", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "block2"] }
+objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType", "UTCoreTypes"] }
+
+[lints]
+workspace = true

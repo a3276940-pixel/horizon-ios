@@ -186,13 +186,16 @@ impl Game<'_> {
                         self.keyboard_shown = false;
                     }
                 }
+                Virtual::RuntimeMenu if cfg!(target_os = "ios") => {
+                    // Pojav's menu: the game folder, and quitting.
+                    horizon_ios::show_menu();
+                }
                 Virtual::RuntimeMenu => {
-                    // Pojav's menu: here, the pause menu's key.
                     let esc = winit::keyboard::KeyCode::Escape;
                     self.game_event(event_loop, Event::key(esc, true));
                     self.game_event(event_loop, Event::key(esc, false));
                 }
-                Virtual::Haptic { .. } => {}
+                Virtual::Haptic { medium } => horizon_ios::haptic(medium),
             }
         }
     }

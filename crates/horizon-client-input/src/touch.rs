@@ -1261,12 +1261,17 @@ impl PojavControls {
                     down: true,
                 });
             }
-            if !self.two_finger_fired
+            // Held with three fingers: the runtime menu (layouts without its button can still
+            // reach it); with two: the keyboard.
+            let held = |o: &(u64, (f32, f32), f64)| t - o.2.max(s.t0) >= TWO_FINGER_PRESS_SECONDS;
+            if !self.two_finger_fired && !s.long_began && self.others.len() >= 2 {
+                if self.others.iter().take(2).all(held) {
+                    self.two_finger_fired = true;
+                    self.emit(Virtual::RuntimeMenu);
+                }
+            } else if !self.two_finger_fired
                 && !s.long_began
-                && self
-                    .others
-                    .first()
-                    .is_some_and(|o| t - o.2.max(s.t0) >= TWO_FINGER_PRESS_SECONDS)
+                && self.others.first().is_some_and(held)
             {
                 self.two_finger_fired = true;
                 self.emit(Virtual::ToggleKeyboard);
@@ -1852,6 +1857,25 @@ mod tests {
         c.down(4, hx, hy, 3.0);
         c.up(4, hx, hy, 3.1);
         assert!(c.visible(hide) && !c.visible(sprint) && !c.joystick_visible(0));
+    }
+
+    #[test]
+    fn two_and_three_finger_holds() {
+        let mut c = ipad();
+        c.down(1, 400.0, 300.0, 0.0);
+        c.down(2, 900.0, 300.0, 0.0);
+        c.update(0.6);
+        assert!(c.take().contains(&Virtual::ToggleKeyboard));
+        for id in [1, 2] {
+            c.up(id, 0.0, 0.0, 0.7);
+        }
+        c.take();
+        c.down(1, 400.0, 300.0, 1.0);
+        c.down(2, 900.0, 300.0, 1.0);
+        c.down(3, 1400.0, 300.0, 1.0);
+        c.update(1.6);
+        let v = c.take();
+        assert!(v.contains(&Virtual::RuntimeMenu) && !v.contains(&Virtual::ToggleKeyboard));
     }
 
     #[test]

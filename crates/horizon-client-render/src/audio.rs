@@ -64,6 +64,8 @@ pub struct Heard {
 pub struct MixerBackend {
     mixer: Arc<Mutex<Mixer>>,
     root: PathBuf,
+    /// Sounds the resources leave out, from a launcher's store (`ObjectStore`).
+    store: Option<crate::sound_events::ObjectStore>,
     cache: Arc<Mutex<SoundCache>>,
     /// The decoder thread for static sounds, started with the first one.
     decoder: Option<std::sync::mpsc::Sender<Decode>>,
@@ -268,7 +270,12 @@ impl Backend for MixerBackend {
             return;
         }
         let (namespace, path) = sound.path();
-        let file = self.root.join("assets").join(namespace).join(&path);
+        let mut file = self.root.join("assets").join(namespace).join(&path);
+        if !file.is_file()
+            && let Some(f) = self.store.as_ref().and_then(|s| s.file(namespace, &path))
+        {
+            file = f;
+        }
         if sound.stream {
             // A streamed sound loops by restarting its stream.
             let mixer = self.mixer.clone();
@@ -585,6 +592,7 @@ impl Audio {
             backend: MixerBackend {
                 mixer,
                 root: root.to_owned(),
+                store: crate::sound_events::ObjectStore::find(root),
                 cache: Arc::default(),
                 decoder: None,
                 next: 0,

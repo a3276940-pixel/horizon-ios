@@ -11,6 +11,8 @@ static MOD_API_LEVEL: [u8; 27] = horizon_mods::api_level::MARK;
 
 fn main() {
     std::hint::black_box(&MOD_API_LEVEL);
+    // iOS: a Minecraft folder picked in the runtime menu is played from in place.
+    let picked = horizon_ios::restore_game_folder();
     horizon_client::telemetry::mark_start();
     // An iOS app starts in `/`, which it can't write: options, saves and the prepared
     // resources go in its Documents folder.
@@ -31,6 +33,9 @@ fn main() {
     };
     if !help {
         logging::init(&home, thread);
+        if let Some(folder) = &picked {
+            log::info!("Horizon: playing from {}", folder.display());
+        }
         // The log's first line names the build, so a bug report that carries the log says which one it was.
         log::info!("Horizon {}", crash::version());
         crash::install(home.clone(), side);
