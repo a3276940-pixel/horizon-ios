@@ -456,3 +456,25 @@ fn outline(
         ring_arc(batch, atlas, x + r, y + h - r, r, width, FRAC_PI_2, PI, c);
     }
 }
+
+impl Game<'_> {
+    /// iOS ignores the requested window size and doesn't always report the view's real one
+    /// (Stage Manager windows, rotation): follow the view, as a `Resized` event would.
+    pub(super) fn follow_view_size(&mut self, event_loop: &ActiveEventLoop) {
+        if !cfg!(target_os = "ios") {
+            return;
+        }
+        let (Some(window), Some(r)) = (&self.window, &self.renderer) else {
+            return;
+        };
+        // The whole view, as `layoutSubviews` reports it in `Resized` (`inner_size` is only
+        // the safe area). The first report can come before the renderer exists.
+        let size = window.outer_size();
+        if size.width > 0
+            && size.height > 0
+            && [size.width, size.height] != [r.config.width, r.config.height]
+        {
+            self.game_event(event_loop, Event::Resized(size));
+        }
+    }
+}
