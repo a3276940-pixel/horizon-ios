@@ -12,11 +12,26 @@ device**.
    `horizon-prepare --prepare --server-jar server.jar`. This needs Java 25 and Minecraft 26.3
    played once in the official launcher. Nothing from Mojang ships with the app.
 4. Copy the prepared folder (`.local/horizon-client/26.3`, about 280 MB) onto the device as
-   **Files › On My iPad › Horizon › resources**.
-5. Optional: copy a PojavLauncher / Amethyst control layout to **Horizon › controlmap ›
-   default.json**.
+   **resources** in Horizon's own folder (Files › On My iPad › Horizon) or in the game folder.
 
-Saves, `options.txt`, logs and crash reports live in the same Horizon folder.
+## The launcher
+
+Horizon starts in a launcher (native UIKit, `crates/horizon-ios`), as PojavLauncher /
+ Amethyst do:
+
+- **Account**: the offline player name.
+- **Game folder**: Horizon's own, or any Minecraft folder picked in Files, used in place
+  (an Amethyst home plays its `instances/default`). Saves, options and logs stay there; sounds
+  come from its `assets/objects`, so nothing is copied. It shows what the folder holds.
+- **Version**: 26.3, the only one Horizon is.
+- **Renderer**: Metal; render distance, frame rate limit and GUI scale (written to the folder's
+  `options.txt` at Play).
+- **Controls**: a Pojav layout from the folder's `controlmap`, its launcher's, or one
+  imported; button size; hold time; haptics.
+- **Quick play**: open a world or join a server at start.
+
+Play starts the game in the same process with a command line, as the desktop launcher does.
+The choices are kept in Horizon's own folder (`horizon-launcher.txt`, `game-folder.bookmark`).
 
 ## Controls
 

@@ -9,9 +9,9 @@ description = "iOS glue the game's safe crates can't do themselves: the game fol
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6.5"
 block2 = "0.6.2"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL", "NSObject"] }
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-uniform-type-identifiers", "UIApplication", "UIResponder", "UIWindow", "UIView", "UIViewController", "UIDocumentPickerViewController", "UIAlertController", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "block2"] }
-objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType", "UTCoreTypes"] }
+objc2-foundation = "0.3.2"
+objc2-ui-kit = { version = "0.3.2", features = ["objc2-uniform-type-identifiers"] }
+objc2-uniform-type-identifiers = "0.3.2"
 
 [lints]
 workspace = true

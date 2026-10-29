@@ -193,8 +193,23 @@ pub const TINT: u32 = 0x00_7AFF;
 
 /// `control.press_duration`.
 pub const PRESS_SECONDS: f64 = 0.4;
-/// `control.button_scale`.
-const BUTTON_SCALE: f32 = 100.0;
+/// Pojav's control settings (`control.button_scale`, `control.press_duration`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tuning {
+    /// Button size in percent.
+    pub button_scale: f32,
+    /// Hold this long to break or drop.
+    pub press_seconds: f64,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            button_scale: 100.0,
+            press_seconds: PRESS_SECONDS,
+        }
+    }
+}
 /// UILongPressGestureRecognizer's default for the two-finger keyboard gesture.
 const TWO_FINGER_PRESS_SECONDS: f64 = 0.5;
 /// UILongPressGestureRecognizer.allowableMovement.
@@ -632,7 +647,13 @@ impl LayoutData {
 
 /// `ControlButton.calculateDynamicPos`: substitute the variables (in pixels), evaluate the
 /// arithmetic, return points.
-pub fn dynamic_pos(expr: &str, screen: (f32, f32), size: (f32, f32), scale: f32) -> f32 {
+pub fn dynamic_pos(
+    expr: &str,
+    screen: (f32, f32),
+    size: (f32, f32),
+    scale: f32,
+    button_scale: f32,
+) -> f32 {
     let (sw, sh) = (screen.0 * scale, screen.1 * scale);
     let vars = [
         ("top", 0.0),
@@ -644,7 +665,7 @@ pub fn dynamic_pos(expr: &str, screen: (f32, f32), size: (f32, f32), scale: f32)
         ("screen_width", sw),
         ("screen_height", sh),
         ("margin", 2.0 * scale),
-        ("preferred_scale", BUTTON_SCALE),
+        ("preferred_scale", button_scale),
     ];
     let mut s = expr.to_owned();
     for (k, v) in vars {
@@ -855,6 +876,7 @@ pub struct PojavControls {
     out: Vec<Virtual>,
     /// The layout changed and must be positioned again.
     dirty: bool,
+    pub tuning: Tuning,
 }
 
 impl PojavControls {
@@ -864,6 +886,12 @@ impl PojavControls {
             dirty: true,
             ..Default::default()
         }
+    }
+
+    /// Button size and hold time.
+    pub fn set_tuning(&mut self, tuning: Tuning) {
+        self.tuning = tuning;
+        self.dirty = true;
     }
 
     /// Use another layout (the user imported one).
@@ -888,12 +916,13 @@ impl PojavControls {
         self.h = h;
         self.ui_scale = ui_scale;
         // preProcessProperties: sizes saved at another button scale are rescaled.
-        let k = BUTTON_SCALE / self.layout.scaled_at.max(1.0);
+        let bs = self.tuning.button_scale;
+        let k = bs / self.layout.scaled_at.max(1.0);
         let place = |d: &ControlData| {
             let size = (d.width * k, d.height * k);
             Rect {
-                x: dynamic_pos(&d.dynamic_x, (w, h), size, ui_scale),
-                y: dynamic_pos(&d.dynamic_y, (w, h), size, ui_scale),
+                x: dynamic_pos(&d.dynamic_x, (w, h), size, ui_scale, bs),
+                y: dynamic_pos(&d.dynamic_y, (w, h), size, ui_scale, bs),
                 w: size.0,
                 h: size.1,
             }
@@ -1238,7 +1267,7 @@ impl PojavControls {
         if let Some(mut s) = self.hotbar_touch
             && !s.long_began
             && !s.long_failed
-            && t - s.t0 >= PRESS_SECONDS
+            && t - s.t0 >= self.tuning.press_seconds
         {
             s.long_began = true;
             s.click = false;
@@ -1250,7 +1279,7 @@ impl PojavControls {
             if !s.long_began
                 && !s.long_failed
                 && self.others.is_empty()
-                && t - s.t0 >= PRESS_SECONDS
+                && t - s.t0 >= self.tuning.press_seconds
             {
                 s.long_began = true;
                 s.click = false;
@@ -1714,13 +1743,20 @@ mod tests {
         assert_eq!(eval("1 + 2 * 3"), Some(7.0));
         assert_eq!(eval("(1 + 2) * -3 / 2"), Some(-4.5));
         assert_eq!(eval("0.5  * (100)"), Some(50.0));
-        let x = dynamic_pos("${right} - ${margin}", (1000.0, 800.0), (50.0, 50.0), 2.0);
+        let x = dynamic_pos(
+            "${right} - ${margin}",
+            (1000.0, 800.0),
+            (50.0, 50.0),
+            2.0,
+            100.0,
+        );
         assert!((x - 948.0).abs() < 1e-3, "{x}");
         let y = dynamic_pos(
             "0.5 * ${screen_height} - (px(50.0) / 100.0 * ${preferred_scale})",
             (1000.0, 800.0),
             (50.0, 50.0),
             2.0,
+            100.0,
         );
         assert!((y - 350.0).abs() < 1e-3, "{y}");
     }

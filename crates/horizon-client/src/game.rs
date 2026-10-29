@@ -349,6 +349,11 @@ impl Options {
         })
     }
     fn read() -> Result<Option<Self>> {
+        Self::read_args(std::env::args().skip(1).collect())
+    }
+    /// The options from a command line (the iOS launcher builds one, as the desktop launcher
+    /// does for the program it starts).
+    fn read_args(args: Vec<String>) -> Result<Option<Self>> {
         let sibling = std::env::current_exe()?
             .parent()
             .ok_or("missing executable directory")?
@@ -401,7 +406,7 @@ impl Options {
             execution_role: execution_role::ExecutionRole::Client,
         };
         let mut session_file = std::env::var("HORIZON_SESSION_FILE").ok();
-        let mut args = std::env::args().skip(1);
+        let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--help" | "-h" => {
@@ -15507,18 +15512,39 @@ impl Loading {
 /// The application: the loading screen until the resources are ready, then
 /// the game itself, on the same event loop and window.
 enum App {
+    /// iOS: the launcher over an empty window, until Play.
+    Launcher(Option<Arc<Window>>),
     Loading(Box<Loading>),
     Ready(Box<Game<'static>>),
 }
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         match self {
+            App::Launcher(window @ None) => {
+                // A window to present the launcher on; the game makes its own at Play.
+                match event_loop.create_window(Window::default_attributes().with_title("Horizon")) {
+                    Ok(w) => {
+                        *window = Some(Arc::new(w));
+                        horizon_ios::show_launcher();
+                    }
+                    Err(e) => {
+                        log::error!("Horizon: no window for the launcher: {e}");
+                        event_loop.exit();
+                    }
+                }
+            }
+            App::Launcher(Some(_)) => {}
             App::Loading(loading) => loading.resumed(event_loop),
             App::Ready(game) => game.resumed(event_loop),
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match self {
+            App::Launcher(_) => {
+                if matches!(event, WindowEvent::CloseRequested) {
+                    event_loop.exit();
+                }
+            }
             App::Loading(loading) => loading.window_event(event_loop, id, event),
             App::Ready(game) => game.window_event(event_loop, id, event),
         }
@@ -15536,6 +15562,31 @@ impl ApplicationHandler for App {
             Failed(Box<dyn std::error::Error>),
         }
         let step = match self {
+            App::Launcher(_) => {
+                // The launcher is UIKit's: look for its Play now and then.
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(50),
+                ));
+                if horizon_ios::quit_requested() {
+                    event_loop.exit();
+                    return;
+                }
+                let Some(args) = horizon_ios::take_launch() else {
+                    return;
+                };
+                event_loop.set_control_flow(ControlFlow::Wait);
+                match launch(args) {
+                    Ok(app) => {
+                        *self = app;
+                        self.resumed(event_loop);
+                    }
+                    Err(e) => {
+                        log::error!("Horizon: {e}");
+                        horizon_ios::launch_failed(&e.to_string());
+                    }
+                }
+                return;
+            }
             App::Ready(game) => {
                 game.about_to_wait(event_loop);
                 return;
@@ -15589,6 +15640,19 @@ fn run_loading(
     pack_error: Option<String>,
     started: Instant,
 ) -> Result<()> {
+    let mut app = loading_app(options, settings, vanilla_root, pack_error, started)?;
+    let result = EventLoop::new()?.run_app(&mut app);
+    finish(app, result)
+}
+
+/// The loading stage: resources load behind the startup menu.
+fn loading_app(
+    options: Options,
+    settings: Settings,
+    vanilla_root: PathBuf,
+    pack_error: Option<String>,
+    started: Instant,
+) -> Result<App> {
     let progress = Progress::new();
     let (receiver, loader) =
         startup_menu::spawn_loader(&options, &settings, &vanilla_root, started, &progress)?;
@@ -15612,11 +15676,30 @@ fn run_loading(
         menu,
         error: None,
     };
-    let mut app = App::Loading(Box::new(loading));
+    Ok(App::Loading(Box::new(loading)))
+}
+
+/// iOS: the event loop starts with the launcher; Play goes on to the loading stage.
+fn run_launcher() -> Result<()> {
+    let mut app = App::Launcher(None);
     let result = EventLoop::new()?.run_app(&mut app);
+    finish(app, result)
+}
+
+/// The launcher's Play: its folder is the working folder now; its command line goes on as a
+/// desktop launcher's would.
+fn launch(args: Vec<String>) -> Result<App> {
+    let options = Options::read_args(args)?.ok_or("the launcher's options asked for no game")?;
+    let (options, settings, vanilla_root, started) =
+        prepare(options)?.ok_or("the launcher's options asked for no game")?;
+    loading_app(options, settings, vanilla_root, None, started)
+}
+
+fn finish(mut app: App, result: std::result::Result<(), EventLoopError>) -> Result<()> {
     match &mut app {
         App::Ready(game) => leave_fullscreen_after(&result, &mut game.settings),
         App::Loading(loading) => leave_fullscreen_after(&result, &mut loading.settings),
+        App::Launcher(_) => {}
     }
     result?;
     horizon_client::discord_presence::stop();
@@ -15632,18 +15715,32 @@ fn run_loading(
                 return Err(e);
             }
         }
+        App::Launcher(_) => {}
     }
     Ok(())
 }
 
 pub fn run() -> Result<()> {
-    let Some(mut options) = Options::read()? else {
+    // iOS: the launcher chooses the folder and options, then the game starts in-process.
+    if horizon_ios::LAUNCHER {
+        return run_launcher();
+    }
+    let Some(options) = Options::read()? else {
         return Ok(());
     };
+    let Some((options, early_settings, vanilla_root, started)) = prepare(options)? else {
+        return Ok(());
+    };
+    run_options(options, early_settings, vanilla_root, started)
+}
+
+/// What every start does before resources load: threads, the heartbeat, Discord, the cache.
+/// `None` when a dedicated server's preflight stops the start.
+fn prepare(mut options: Options) -> Result<Option<(Options, Settings, PathBuf, Instant)>> {
     if options.execution_role == execution_role::ExecutionRole::DedicatedServer
         && !dedicated::preflight(&mut options)?
     {
-        return Ok(());
+        return Ok(None);
     }
     // Before any worker starts: on Linux they go behind the server thread
     // and the render thread.
@@ -15684,6 +15781,15 @@ pub fn run() -> Result<()> {
     // Snapshots of derived tables live in the game folder, never beside the
     // shared resources.
     Behaviours::set_cache_dir(std::env::current_dir()?.join(".horizon-cache"));
+    Ok(Some((options, early_settings, vanilla_root, started)))
+}
+
+fn run_options(
+    mut options: Options,
+    early_settings: Settings,
+    vanilla_root: PathBuf,
+    started: Instant,
+) -> Result<()> {
     if !synchronous_startup(&options) {
         return run_loading(options, early_settings, vanilla_root, None, started);
     }

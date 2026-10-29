@@ -6,7 +6,7 @@
 use super::{Event, Game, Screen};
 use horizon_client::hud::{HudAtlas, HudBatch};
 use horizon_client_input::events::glfw_key;
-use horizon_client_input::touch::{LayoutData, MouseButton, PojavControls, Virtual};
+use horizon_client_input::touch::{LayoutData, MouseButton, PojavControls, Tuning, Virtual};
 use std::time::Instant;
 use winit::event::{ElementState, MouseScrollDelta, Touch, TouchPhase};
 use winit::event_loop::ActiveEventLoop;
@@ -20,19 +20,39 @@ pub(super) fn enabled() -> bool {
     })
 }
 
-/// The layout from `controlmap/default.json` beside the game, else the default.
+/// The launcher's layout (a Pojav `controlmap` file beside the game, its launcher's, or the
+/// app's; `default.json` when none is chosen), else Pojav's default, with its button size and
+/// hold time.
 pub(super) fn load() -> PojavControls {
-    let layout = std::fs::read_to_string("controlmap/default.json")
-        .ok()
-        .and_then(|text| match LayoutData::parse(&text, (1194.0, 834.0)) {
-            Ok(l) => Some(l),
-            Err(e) => {
-                log::warn!("controlmap/default.json: {e}");
-                None
+    let s = horizon_ios::launcher_settings();
+    let game = std::env::current_dir().unwrap_or_default();
+    let path = (s.layout != "-")
+        .then(|| horizon_ios::settings::layout_path(&s, &game, &horizon_ios::documents()))
+        .flatten();
+    let layout = path
+        .and_then(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            match LayoutData::parse(&text, (1194.0, 834.0)) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    log::warn!("{}: {e}", path.display());
+                    None
+                }
             }
         })
         .unwrap_or_else(LayoutData::default_layout);
-    PojavControls::new(layout)
+    let mut controls = PojavControls::new(layout);
+    controls.set_tuning(Tuning {
+        button_scale: s.button_scale as f32,
+        press_seconds: f64::from(s.press_ms) / 1000.0,
+    });
+    controls
+}
+
+/// The launcher's haptics switch.
+fn haptics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| horizon_ios::launcher_settings().haptics)
 }
 
 impl Game<'_> {
@@ -195,7 +215,8 @@ impl Game<'_> {
                     self.game_event(event_loop, Event::key(esc, true));
                     self.game_event(event_loop, Event::key(esc, false));
                 }
-                Virtual::Haptic { medium } => horizon_ios::haptic(medium),
+                Virtual::Haptic { medium } if haptics() => horizon_ios::haptic(medium),
+                Virtual::Haptic { .. } => {}
             }
         }
     }
