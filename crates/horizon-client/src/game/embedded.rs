@@ -6,13 +6,17 @@ use super::{App, Event, Game, launch};
 use horizon_client_input::events::{KeyInput, glfw_key};
 use horizon_ios::embed::Engine;
 use horizon_ios::host::{EmbeddedHost, EmbeddedWindow};
+use std::collections::HashSet;
 use std::sync::Arc;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta};
+use winit::keyboard::PhysicalKey;
 
 struct Embedded {
     app: App,
     host: EmbeddedHost,
+    /// Keys the app holds down (`key`): a hardware key sends its character after them.
+    held: HashSet<PhysicalKey>,
 }
 
 /// `horizon_ios::embed::Starter`: the loading stage, in the app's view.
@@ -23,12 +27,19 @@ pub(crate) fn start(
     // The app moved into the game folder before Play: log there, as the desktop game does.
     let home = horizon_client::logging::game_home();
     horizon_client::logging::init(&home, "Render thread");
-    log::info!("Horizon {} in the Amethyst app", horizon_client::crash::version());
+    log::info!(
+        "Horizon {} in the Amethyst app",
+        horizon_client::crash::version()
+    );
     horizon_client::crash::install(home, "client");
     let host = EmbeddedHost::new(window);
     let mut app = launch(args).map_err(|e| e.to_string())?;
     App::resumed(&mut app, &host);
-    let mut engine = Embedded { app, host };
+    let mut engine = Embedded {
+        app,
+        host,
+        held: HashSet::new(),
+    };
     engine.event(Event::Focused(true));
     Ok(Box::new(engine))
 }
@@ -54,18 +65,30 @@ fn state(pressed: bool) -> ElementState {
 impl Engine for Embedded {
     fn key(&mut self, code: i32, pressed: bool) {
         if let Some(key) = glfw_key(code) {
+            if pressed {
+                self.held.insert(PhysicalKey::Code(key));
+            } else {
+                self.held.remove(&PhysicalKey::Code(key));
+            }
             self.event(Event::key(key, pressed));
         }
     }
 
     fn text(&mut self, c: char) {
-        // A typed character: the key that types it, with the text, then its release.
+        // A typed character: the key that types it, with the text, then its release. A
+        // hardware key already pressed its key: only the text, as a repeat, so a held W
+        // keeps walking.
         let text = c.to_string();
-        for pressed in [true, false] {
-            self.event(Event::KeyboardInput {
-                event: KeyInput::typed(&text, pressed),
-            });
+        let mut press = KeyInput::typed(&text, true);
+        if self.held.contains(&press.physical_key) {
+            press.repeat = true;
+            self.event(Event::KeyboardInput { event: press });
+            return;
         }
+        self.event(Event::KeyboardInput { event: press });
+        self.event(Event::KeyboardInput {
+            event: KeyInput::typed(&text, false),
+        });
     }
 
     fn mouse_button(&mut self, button: i32, pressed: bool) {
@@ -117,4 +140,3 @@ impl Engine for Embedded {
         !self.host.exiting()
     }
 }
-

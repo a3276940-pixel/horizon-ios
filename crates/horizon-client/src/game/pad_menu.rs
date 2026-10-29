@@ -15,7 +15,6 @@
 //! behaviour (drags, sliders, scrollbars, hover highlights) with no pad code
 //! of its own. A screen with nothing registered falls back to the pointer,
 //! and a right stick click swaps modes for the open screen.
-use horizon_ios::host::Host;
 use super::{Game, Screen};
 use horizon_client::{
     Result,
@@ -26,12 +25,11 @@ use horizon_client::{
     osk::{self, Keyboard},
     widgets::{self, Kind, Target},
 };
+use horizon_ios::host::Host;
 use std::time::Instant;
 use winit::{
-
     dpi::PhysicalPosition,
     event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
-
     keyboard::KeyCode,
 };
 

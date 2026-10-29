@@ -1,0 +1,13 @@
+[package]
+name = "amethyst-shell"
+version = "0.1.0"
+edition = "2024"
+# The Objective-C in native/ is Amethyst's (PojavLauncher iOS), GPL-3.0: an iOS build that
+# links it is GPL-3.0 as a whole.
+license = "GPL-3.0-only"
+rust-version = "1.85"
+description = "Amethyst (PojavLauncher iOS) cut down to a launcher and in-game controls for a native game: profiles, accounts, game folders, settings and Pojav's control layouts, with the game in its surface"
+build = "build.rs"
+
+[build-dependencies]
+cc = "1.2"

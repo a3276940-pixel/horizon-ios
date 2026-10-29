@@ -3,14 +3,13 @@
 //! over everything like Pojav's buttons. The layout is Pojav's `controlmap/default.json` in
 //! the game folder when there is one, else Pojav's built-in default.
 
-use horizon_ios::host::Host;
 use super::{Event, Game, Screen};
 use horizon_client::hud::{HudAtlas, HudBatch};
 use horizon_client_input::events::glfw_key;
 use horizon_client_input::touch::{LayoutData, MouseButton, PojavControls, Tuning, Virtual};
+use horizon_ios::host::Host;
 use std::time::Instant;
 use winit::event::{ElementState, MouseScrollDelta, Touch, TouchPhase};
-
 
 /// Touch screens only: iOS, or the desktop with `HORIZON_TOUCH=1`, where the left mouse
 /// button acts as one finger (for trying layouts).

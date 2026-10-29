@@ -3,7 +3,6 @@
 //! the vanilla key mappings they are bound to, the left stick as an analog
 //! move vector and the right stick turning the view. `horizon-ctl pad`
 //! injects a virtual pad on top of the real one.
-use horizon_ios::host::Host;
 use super::{Game, Screen};
 use horizon_client::{
     Result,
@@ -11,9 +10,10 @@ use horizon_client::{
     keybinds::{KeyBinds, key_code, mouse_button},
     mouse::Rotation,
 };
+use horizon_ios::host::Host;
 use serde_json::{Value, json};
 use std::time::Instant;
-use winit::{keyboard::KeyCode};
+use winit::keyboard::KeyCode;
 
 pub(super) const HELP: &[&str] = &[
     "pad BUTTON down|up|tap         a virtual controller button (south east west north lb rb lt rt select start ls rs up down left right)",
@@ -171,12 +171,7 @@ impl Game<'_> {
         self.focused || self.pad.virtual_input
     }
 
-    fn pad_button(
-        &mut self,
-        event_loop: &dyn Host,
-        button: Button,
-        down: bool,
-    ) -> Result<()> {
+    fn pad_button(&mut self, event_loop: &dyn Host, button: Button, down: bool) -> Result<()> {
         if down && !self.pad_focused() {
             return Ok(());
         }

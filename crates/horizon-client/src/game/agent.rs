@@ -3,7 +3,6 @@
 //! like a player (walk, look, break, place, use, click buttons). Actions that
 //! take time run as a task advanced every frame and reply when they finish or
 //! time out, so `horizon-ctl break 10 64 3` returns what the block dropped.
-use horizon_ios::host::Host;
 use super::{Game, Screen};
 use horizon_client::{
     Result,
@@ -17,6 +16,7 @@ use horizon_client::{
     widgets,
 };
 use horizon_core::geometry::Vec3;
+use horizon_ios::host::Host;
 use horizon_world::registry::BlockStateId;
 use serde_json::{Value, json};
 use std::{
@@ -25,10 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 use winit::{
-
     dpi::PhysicalPosition,
     event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
-
     keyboard::KeyCode,
 };
 

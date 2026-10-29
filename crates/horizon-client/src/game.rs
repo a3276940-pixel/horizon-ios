@@ -52,10 +52,10 @@ mod dispense_fixture;
 mod dispenser;
 mod dragon;
 mod dynamic_lights;
+mod embedded;
 mod enchant_effects;
 mod end;
 mod entity_culling;
-mod embedded;
 pub(crate) use embedded::start as embedded_start;
 mod events;
 mod execution_role;
@@ -256,6 +256,7 @@ use horizon_core::{
     position::BlockPos,
 };
 use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_ios::host::{Host, Window};
 use horizon_world::{
     block_collision::BlockCollisionRegistry,
     collision_context::{CollisionContext, CollisionEntity, CollisionItem},
@@ -288,7 +289,6 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, WindowId},
 };
-use horizon_ios::host::{Host, Window};
 
 #[derive(Clone)]
 struct Options {

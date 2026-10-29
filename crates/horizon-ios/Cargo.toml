@@ -7,6 +7,8 @@ rust-version = "1.85"
 description = "iOS glue the game's safe crates can't do themselves: the game folder the player picks, kept across launches, and haptics"
 
 [dependencies]
+# The Amethyst app the game runs in on iOS (`embed`).
+amethyst-shell = { path = "../amethyst-shell" }
 # The event loop and windows the game runs in (`host`).
 winit = "0.30.13"
 

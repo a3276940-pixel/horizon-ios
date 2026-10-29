@@ -1,12 +1,12 @@
 //! The interactive title before world resources exist. Uses only the menu
 //! atlas/panorama; transfers the actual screen and queued entry to Game.
-use horizon_ios::host::Host;
 use super::*;
 use horizon_client::{
     clipboard::{self, AppendSelection, SystemClipboard},
     options_ui::{Event, OptionsUi, Page},
 };
 use horizon_client_input::events::{Event as WinEvent, KeyInput};
+use horizon_ios::host::Host;
 use winit::keyboard::ModifiersState;
 
 #[derive(Default)]
@@ -436,11 +436,7 @@ impl Loading {
         self.save_menu_address();
     }
 
-    pub(super) fn menu_event(
-        &mut self,
-        event_loop: &dyn Host,
-        event: WinEvent,
-    ) -> Result<()> {
+    pub(super) fn menu_event(&mut self, event_loop: &dyn Host, event: WinEvent) -> Result<()> {
         if let WinEvent::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {
@@ -586,7 +582,7 @@ impl Loading {
                     self.apply_menu_settings();
                     self.save_menu_settings();
                 } else if self.menu.options_open {
-                    let shortcut = self.menu.shortcut(&&event);
+                    let shortcut = self.menu.shortcut(&event);
                     let atlas = &self.gui.as_ref().unwrap().atlas;
                     let handled = shortcut.is_some_and(|s| {
                         self.menu
@@ -603,7 +599,7 @@ impl Loading {
                         self.menu_option_events(events);
                     }
                 } else {
-                    self.menu.title_key(&&event);
+                    self.menu.title_key(&event);
                     self.save_menu_address();
                 }
             }

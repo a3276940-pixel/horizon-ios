@@ -1,8 +1,8 @@
 //! Commands from the control socket (`horizon-ctl`), run on the game thread.
-use horizon_ios::host::Host;
 use super::{Game, Screen};
 use horizon_client::{Result, items::ItemStack};
 use horizon_core::geometry::Vec3;
+use horizon_ios::host::Host;
 use serde_json::{Value, json};
 use std::{
     sync::mpsc::Sender,

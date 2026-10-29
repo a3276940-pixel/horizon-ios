@@ -1,7 +1,6 @@
 //! The widget tree of the open screen for agents (`ui`, `click ID`, `set ID
 //! VALUE`; docs/agent-control.md): what the last frame drew, with ids, and
 //! clicks that go through the same window events as the mouse.
-use horizon_ios::host::Host;
 use super::{Game, Screen, agent::Handled};
 use horizon_client::{
     Result,
@@ -9,12 +8,13 @@ use horizon_client::{
     creative::Creative,
     widgets::{self, Kind, Node},
 };
+use horizon_ios::host::Host;
 use serde_json::{Value, json};
 use std::{
     sync::mpsc::Sender,
     time::{Duration, Instant},
 };
-use winit::{event::MouseButton};
+use winit::event::MouseButton;
 
 pub(super) const HELP: &[&str] = &[
     "ui                             every widget of the open screen: id, kind, label, bounds, value",
