@@ -614,6 +614,8 @@ impl LayoutData {
             width: 204.8,
             height: 204.8,
             stroke_color: 0x4D00_0000,
+            // displayInGame YES, displayInMenu NO.
+            in_menu: false,
             ..ControlData::default()
         };
         LayoutData {
@@ -1008,10 +1010,10 @@ impl PojavControls {
         if self.hidden && b.can_hide() {
             return false;
         }
-        if let Some(p) = b.parent {
-            if !self.buttons[p].open {
-                return false;
-            }
+        if let Some(p) = b.parent
+            && !self.buttons[p].open
+        {
+            return false;
         }
         self.shown_here(&b.data)
     }
@@ -1233,14 +1235,16 @@ impl PojavControls {
 
     /// Fire long presses and timed releases due by `t`.
     pub fn update(&mut self, t: f64) {
-        if let Some(mut s) = self.hotbar_touch {
-            if !s.long_began && !s.long_failed && t - s.t0 >= PRESS_SECONDS {
-                s.long_began = true;
-                s.click = false;
-                self.hotbar_touch = Some(s);
-                self.emit(Virtual::Haptic { medium: true });
-                self.key(glfw::Q, true);
-            }
+        if let Some(mut s) = self.hotbar_touch
+            && !s.long_began
+            && !s.long_failed
+            && t - s.t0 >= PRESS_SECONDS
+        {
+            s.long_began = true;
+            s.click = false;
+            self.hotbar_touch = Some(s);
+            self.emit(Virtual::Haptic { medium: true });
+            self.key(glfw::Q, true);
         }
         if let Some(mut s) = self.primary {
             if !s.long_began
@@ -1652,20 +1656,20 @@ impl Gamepad {
     /// tilt, with a squared response.
     pub fn tick(&mut self, c: &mut PojavControls, t: f64) {
         let (x, y) = self.stick;
-        if let Some(last) = self.last_t {
-            if x != 0.0 || y != 0.0 {
-                let accel = x.hypot(y).powi(2).min(1.0);
-                let k = ((t - last) / (1.0 / 60.0)) as f32;
-                let (dx, dy) = (x * accel * 18.0 * k, -y * accel * 18.0 * k);
-                // sendTouchPoint: points times the screen scale.
-                if c.grabbing {
-                    c.emit(Virtual::Look {
-                        dx: dx * c.ui_scale,
-                        dy: dy * c.ui_scale,
-                    });
-                } else {
-                    c.nudge_cursor(dx * c.ui_scale, dy * c.ui_scale);
-                }
+        if let Some(last) = self.last_t
+            && (x != 0.0 || y != 0.0)
+        {
+            let accel = x.hypot(y).powi(2).min(1.0);
+            let k = ((t - last) / (1.0 / 60.0)) as f32;
+            let (dx, dy) = (x * accel * 18.0 * k, -y * accel * 18.0 * k);
+            // sendTouchPoint: points times the screen scale.
+            if c.grabbing {
+                c.emit(Virtual::Look {
+                    dx: dx * c.ui_scale,
+                    dy: dy * c.ui_scale,
+                });
+            } else {
+                c.nudge_cursor(dx * c.ui_scale, dy * c.ui_scale);
             }
         }
         self.last_t = Some(t);
