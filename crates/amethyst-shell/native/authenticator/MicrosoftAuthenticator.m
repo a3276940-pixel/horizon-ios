@@ -253,7 +253,25 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
     return dict;
 }
 
+/// Where tokens go when the keychain refuses them (sideloaded and LiveContainer apps often
+/// lack keychain access): the app's Library, which Files doesn't show, encrypted while the
+/// device is locked.
++ (NSString *)tokenFileOfProfile:(NSString *)profile {
+    NSString *dir = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
+        stringByAppendingPathComponent:@"AccountTokens"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir stringByAppendingPathComponent:[profile stringByAppendingPathExtension:@"plist"]];
+}
+
 + (NSDictionary *)tokenDataOfProfile:(NSString *)profile {
+    NSDictionary *keychain = [MicrosoftAuthenticator keychainTokenDataOfProfile:profile];
+    if (keychain) {
+        return keychain;
+    }
+    return [NSDictionary dictionaryWithContentsOfFile:[MicrosoftAuthenticator tokenFileOfProfile:profile]];
+}
+
++ (NSDictionary *)keychainTokenDataOfProfile:(NSString *)profile {
     NSDictionary *dict = [MicrosoftAuthenticator keychainQueryForKey:profile extraInfo:@{
         (id)kSecMatchLimit: (id)kSecMatchLimitOne,
         (id)kSecReturnData: (id)kCFBooleanTrue
@@ -275,6 +293,7 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
 + (void)clearTokenDataOfProfile:(NSString *)profile {
     NSDictionary *dict = [MicrosoftAuthenticator keychainQueryForKey:profile extraInfo:nil];
     SecItemDelete((__bridge CFDictionaryRef)dict);
+    [NSFileManager.defaultManager removeItemAtPath:[MicrosoftAuthenticator tokenFileOfProfile:profile] error:nil];
 }
 
 - (BOOL)setAccessToken:(NSString *)accessToken refreshToken:(NSString *)refreshToken {
@@ -292,7 +311,19 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
     }];
     SecItemDelete((__bridge CFDictionaryRef)dict);
     OSStatus status = SecItemAdd((__bridge CFDictionaryRef)dict, NULL);
-    return status == errSecSuccess;
+    NSString *file = [MicrosoftAuthenticator tokenFileOfProfile:self.authData[@"xuid"]];
+    if (status == errSecSuccess) {
+        [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+        return YES;
+    }
+    NSLog(@"[MicrosoftAuthenticator] Keychain refused the tokens (%d): keeping them in the app's Library", (int)status);
+    NSDictionary *tokens = @{@"accessToken": accessToken, @"refreshToken": refreshToken};
+    if (![tokens writeToURL:[NSURL fileURLWithPath:file] error:nil]) {
+        return NO;
+    }
+    [NSFileManager.defaultManager setAttributes:@{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication}
+        ofItemAtPath:file error:nil];
+    return YES;
 }
 
 - (NSDictionary *)tokenData {

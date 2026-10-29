@@ -5870,12 +5870,13 @@ impl Game<'_> {
             // so everywhere else warp after grabbing.
             #[cfg(target_os = "macos")]
             warp(window);
-            // iOS has no pointer to lock: the touch controls stand in for it.
-            self.captured = cfg!(target_os = "ios")
-                || window
-                    .set_cursor_grab(CursorGrabMode::Locked)
-                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
-                    .is_ok();
+            let grabbed = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            // iOS has no pointer to lock: the touch controls stand in for it. The grab is
+            // still asked for, so the Amethyst app switches to its in-game controls.
+            self.captured = cfg!(target_os = "ios") || grabbed;
             #[cfg(not(target_os = "macos"))]
             if self.captured && self.focused {
                 warp(window);
