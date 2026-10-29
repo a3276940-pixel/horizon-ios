@@ -87,8 +87,6 @@
 	<array>
 		<string>iPhoneOS</string>
 	</array>
-		</dict>
-	</array>
 	<key>CFBundleVersion</key>
 	<string>@BUILD@</string>
 	<key>GCSupportedGameControllers</key>
