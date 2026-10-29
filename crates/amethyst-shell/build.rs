@@ -72,7 +72,22 @@ fn main() {
     for dir in INCLUDES {
         build.include(native.join(dir));
     }
+    let compiler = build.get_compiler();
     build.compile("amethyst_shell");
+
+    // `@available` calls `__isPlatformVersionAtLeast` in clang's runtime library, which
+    // clang links into apps itself but rustc's link line (-nodefaultlibs) leaves out.
+    let resource_dir = compiler
+        .to_command()
+        .arg("--print-resource-dir")
+        .output()
+        .expect("clang --print-resource-dir");
+    let resource_dir = String::from_utf8(resource_dir.stdout).unwrap();
+    println!(
+        "cargo::rustc-link-search=native={}/lib/darwin",
+        resource_dir.trim()
+    );
+    println!("cargo::rustc-link-lib=static:-bundle=clang_rt.ios");
 
     println!("cargo::rustc-link-search=native={}", out.display());
     // Whole: nothing names the classes UIKit looks up by name (SceneDelegate, from
