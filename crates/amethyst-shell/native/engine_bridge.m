@@ -6,6 +6,7 @@
  */
 
 #import <UIKit/UIKit.h>
+#import "PLLogOutputView.h"
 #import "MinecraftOptionUtils.h"
 #import "SurfaceViewController.h"
 
@@ -29,6 +30,23 @@ void amethyst_set_grabbing(bool grabbing) {
             [(SurfaceViewController *)vc updateGrabState];
         }
     });
+}
+
+// From Amethyst's main_hook.m: a thread that crashes shows the log and waits for the player.
+void handle_fatal_exit(int code) {
+    if (NSThread.isMainThread) {
+        return;
+    }
+    if (![PLLogOutputView handleExitCode:code]) {
+        return;
+    }
+    if (fatalExitGroup != nil) {
+        // Likely other threads are crashing, put them to sleep
+        sleep(INT_MAX);
+    }
+    fatalExitGroup = dispatch_group_create();
+    dispatch_group_enter(fatalExitGroup);
+    dispatch_group_wait(fatalExitGroup, DISPATCH_TIME_FOREVER);
 }
 
 void closeGLFWWindow() {
