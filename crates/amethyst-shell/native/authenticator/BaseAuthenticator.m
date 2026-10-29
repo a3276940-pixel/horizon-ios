@@ -9,8 +9,12 @@
 static BaseAuthenticator *current = nil;
 
 + (id)current {
-    if (current == nil) {
-        [self loadSavedName:getPrefObject(@"internal.selected_account")];
+    // Look for the selected account once per selection, not on every access.
+    static NSString *triedName;
+    NSString *name = getPrefObject(@"internal.selected_account");
+    if (current == nil && ![name isEqual:triedName]) {
+        triedName = name;
+        [self loadSavedName:name];
     }
     return current;
 }

@@ -217,7 +217,9 @@ typedef void(^XSTSCallback)(NSString *xsts, NSString *uhs);
 - (void)refreshTokenWithCallback:(Callback)callback {
     // Move tokens to keychain if we haven't
     if (!self.tokenData) {
-        showDialog(localize(@"Error", nil), @"Failed to load account tokens from keychain");
+        // No saved tokens (another launcher's account, or no keychain): play offline under
+        // the saved name rather than stopping on an error.
+        NSLog(@"[MicrosoftAuthenticator] No tokens for %@: playing offline", self.authData[@"username"]);
         callback(nil, YES);
         return;
     }

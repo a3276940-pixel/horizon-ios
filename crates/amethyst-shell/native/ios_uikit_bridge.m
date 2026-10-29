@@ -40,7 +40,10 @@ void showDialog(NSString* title, NSString* message) {
 void UIKit_launchMinecraftSurfaceVC(UIWindow* window, NSDictionary* metadata) {
     // Leave this pref, might be useful later for launching with Quick Actions/Shortcuts/URL Scheme
     //setPreference(@"internal_launch_on_boot", getPreference(@"restart_before_launch"));
-    setPrefObject(@"internal.selected_account", BaseAuthenticator.current.authData[@"username"]);
+    NSString *username = BaseAuthenticator.current.authData[@"username"];
+    if (username) {
+        setPrefObject(@"internal.selected_account", username);
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         tmpRootVC = window.rootViewController;
         [UIView animateWithDuration:0.2 animations:^{

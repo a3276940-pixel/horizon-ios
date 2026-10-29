@@ -273,15 +273,8 @@ static void *ProgressObserverContext = &ProgressObserverContext;
         return;
     }
 
-    if (BaseAuthenticator.current == nil) {
-        // Present the account selector if none selected
-        UIViewController *view = [(UINavigationController *)self.splitViewController.viewControllers[0]
-        viewControllers][0];
-        [view performSelector:@selector(selectAccount:) withObject:sender];
-        return;
-    }
-
-    // A native game: nothing to download and no JIT to wait for; it starts in this app.
+    // A native game: no account needed (it plays offline, under the account's name when
+    // there is one), nothing to download and no JIT to wait for; it starts in this app.
     NSDictionary *profile = PLProfiles.current.profiles[self.versionTextField.text] ?: @{};
     UIKit_launchMinecraftSurfaceVC(self.view.window, @{
         @"id": profile[@"lastVersionId"] ?: @"",
