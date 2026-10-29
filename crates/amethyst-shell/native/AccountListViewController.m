@@ -108,7 +108,7 @@
 
         NSString *str = self.accountList[indexPath.row][@"username"];
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *path = [NSString stringWithFormat:@"%s/accounts/%@.json", getenv("AME_HOME"), str];
+        NSString *path = [BaseAuthenticator savedPathForName:str];
         if (self.whenDelete != nil) {
             self.whenDelete(str);
         }
@@ -116,7 +116,9 @@
         if (xuid) {
             [MicrosoftAuthenticator clearTokenDataOfProfile:xuid];
         }
-        [fm removeItemAtPath:path error:nil];
+        if (path) {
+            [fm removeItemAtPath:path error:nil];
+        }
         [self.accountList removeObjectAtIndex:indexPath.row];
         [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationFade];
     }

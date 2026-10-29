@@ -19,8 +19,35 @@ static BaseAuthenticator *current = nil;
     current = auth;
 }
 
++ (NSString *)savedPathForName:(NSString *)name {
+    if (name.length == 0) {
+        return nil;
+    }
+    NSString *dir = [NSString stringWithFormat:@"%s/accounts", getenv("AME_HOME")];
+    NSString *path = [dir stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"json"]];
+    if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
+        return path;
+    }
+    for (NSString *file in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+        if (![file.pathExtension isEqualToString:@"json"]) {
+            continue;
+        }
+        NSString *candidate = [dir stringByAppendingPathComponent:file];
+        NSDictionary *data = parseJSONFromFile(candidate);
+        if (data[@"NSErrorObject"] == nil &&
+            ([data[@"username"] isEqual:name] || [[data[@"xuid"] description] isEqual:name])) {
+            return candidate;
+        }
+    }
+    return nil;
+}
+
 + (id)loadSavedName:(NSString *)name {
-    NSMutableDictionary *authData = parseJSONFromFile([NSString stringWithFormat:@"%s/accounts/%@.json", getenv("AME_HOME"), name]);
+    NSString *path = [self savedPathForName:name];
+    if (path == nil) {
+        return nil;
+    }
+    NSMutableDictionary *authData = parseJSONFromFile(path);
     if (authData[@"NSErrorObject"] != nil) {
         NSError *error = ((NSError *)authData[@"NSErrorObject"]);
         if (error.code != NSFileReadNoSuchFileError) {
@@ -29,11 +56,14 @@ static BaseAuthenticator *current = nil;
         return nil;
     }
 
+    BaseAuthenticator *auth;
     if ([authData[@"expiresAt"] longValue] == 0) {
-        return [[LocalAuthenticator alloc] initWithData:authData];
+        auth = [[LocalAuthenticator alloc] initWithData:authData];
     } else { 
-        return [[MicrosoftAuthenticator alloc] initWithData:authData];
+        auth = [[MicrosoftAuthenticator alloc] initWithData:authData];
     }
+    auth.savedPath = path;
+    return auth;
 }
 
 - (id)initWithData:(NSMutableDictionary *)data {
@@ -60,7 +90,10 @@ static BaseAuthenticator *current = nil;
     [self.authData removeObjectForKey:@"input"];
 
     NSString *newPath = [NSString stringWithFormat:@"%s/accounts/%@.json", getenv("AME_HOME"), self.authData[@"username"]];
-    if (self.authData[@"oldusername"] != nil && ![self.authData[@"username"] isEqualToString:self.authData[@"oldusername"]]) {
+    if (self.savedPath != nil && ![self.savedPath isEqualToString:newPath]) {
+        // Loaded from a file named otherwise (by xuid): keep that file, no duplicate.
+        newPath = self.savedPath;
+    } else if (self.authData[@"oldusername"] != nil && ![self.authData[@"username"] isEqualToString:self.authData[@"oldusername"]]) {
         NSString *oldPath = [NSString stringWithFormat:@"%s/accounts/%@.json", getenv("AME_HOME"), self.authData[@"oldusername"]];
         [NSFileManager.defaultManager moveItemAtPath:oldPath toPath:newPath error:&error];
         // handle error?
@@ -69,6 +102,9 @@ static BaseAuthenticator *current = nil;
     [self.authData removeObjectForKey:@"oldusername"];
 
     error = saveJSONToFile(self.authData, newPath);
+    if (error == nil) {
+        self.savedPath = newPath;
+    }
 
     if (error != nil) {
         showDialog(@"Error while saving file", error.localizedDescription);
