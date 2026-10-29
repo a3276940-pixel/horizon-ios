@@ -1,11 +1,12 @@
 //! The interactive title before world resources exist. Uses only the menu
 //! atlas/panorama; transfers the actual screen and queued entry to Game.
+use horizon_ios::host::Host;
 use super::*;
 use horizon_client::{
     clipboard::{self, AppendSelection, SystemClipboard},
     options_ui::{Event, OptionsUi, Page},
 };
-use horizon_client_input::events::KeyInput;
+use horizon_client_input::events::{Event as WinEvent, KeyInput};
 use winit::keyboard::ModifiersState;
 
 #[derive(Default)]
@@ -418,7 +419,7 @@ impl Loading {
         self.menu_option_events(events);
     }
 
-    fn menu_action(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+    fn menu_action(&mut self, event_loop: &dyn Host, action: Action) {
         match action {
             Action::Quit => event_loop.exit(),
             Action::Options => self.open_menu_options(Page::Main),
@@ -437,10 +438,10 @@ impl Loading {
 
     pub(super) fn menu_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
-        event: WindowEvent,
+        event_loop: &dyn Host,
+        event: WinEvent,
     ) -> Result<()> {
-        if let WindowEvent::KeyboardInput { event, .. } = &event
+        if let WinEvent::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {
             if event.state == ElementState::Pressed {
@@ -450,19 +451,19 @@ impl Loading {
             }
         }
         match event {
-            WindowEvent::CloseRequested => {
+            WinEvent::CloseRequested => {
                 self.save_menu_settings();
                 event_loop.exit();
             }
-            WindowEvent::Resized(size) => {
+            WinEvent::Resized(size) => {
                 if let Some(r) = &mut self.renderer {
                     r.resize(size.width, size.height);
                 }
                 self.apply_menu_settings();
             }
-            WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::ModifiersChanged(modifiers) => self.menu.modifiers = modifiers.state(),
-            WindowEvent::Focused(false) => {
+            WinEvent::RedrawRequested => self.draw(),
+            WinEvent::ModifiersChanged(modifiers) => self.menu.modifiers = modifiers.state(),
+            WinEvent::Focused(false) => {
                 self.menu.modifiers = ModifiersState::empty();
                 self.menu.physical_keys.clear();
                 self.menu.dragging = false;
@@ -473,7 +474,7 @@ impl Loading {
                 let events = self.menu.options.release();
                 self.menu_option_events(events);
             }
-            WindowEvent::KeyboardInput { event, .. }
+            WinEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && self.menu.pending.is_some() =>
             {
                 if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
@@ -482,7 +483,7 @@ impl Loading {
                 }
             }
             _ if self.gui.is_none() || self.menu.pending.is_some() => {}
-            WindowEvent::KeyboardInput { event, .. } if self.menu.win.is_some() => {
+            WinEvent::KeyboardInput { event, .. } if self.menu.win.is_some() => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
                     if code == KeyCode::Escape && pressed {
@@ -494,9 +495,9 @@ impl Loading {
                     }
                 }
             }
-            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+            WinEvent::MouseInput { .. } | WinEvent::MouseWheel { .. }
                 if self.menu.win.is_some() => {}
-            WindowEvent::CursorMoved { position, .. } => {
+            WinEvent::CursorMoved { position, .. } => {
                 self.menu.pointer = (position.x, position.y);
                 self.update_menu_cursor();
                 if self.menu.options_open && self.menu.dragging {
@@ -511,7 +512,7 @@ impl Loading {
                     title.drag_field(&self.gui.as_ref().unwrap().atlas, self.menu.cursor.0);
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } if self.menu.options_open => {
+            WinEvent::MouseInput { state, button, .. } if self.menu.options_open => {
                 if state == ElementState::Pressed && self.menu.options.selected_key.is_some() {
                     let events = self.menu.options.bind_mouse(&mut self.settings, button);
                     self.menu_option_events(events);
@@ -526,7 +527,7 @@ impl Loading {
                     }
                 }
             }
-            WindowEvent::MouseInput {
+            WinEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
@@ -557,7 +558,7 @@ impl Loading {
                     }
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WinEvent::MouseWheel { delta, .. } => {
                 let raw = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 30.0) as f32,
@@ -579,13 +580,13 @@ impl Loading {
                     title.scroll_worlds(amount, self.menu.cursor, (batch.width, batch.height));
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WinEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if event.physical_key == PhysicalKey::Code(KeyCode::F11) {
                     self.settings.fullscreen = !self.settings.fullscreen;
                     self.apply_menu_settings();
                     self.save_menu_settings();
                 } else if self.menu.options_open {
-                    let shortcut = self.menu.shortcut(&KeyInput::from(&event));
+                    let shortcut = self.menu.shortcut(&&event);
                     let atlas = &self.gui.as_ref().unwrap().atlas;
                     let handled = shortcut.is_some_and(|s| {
                         self.menu
@@ -602,7 +603,7 @@ impl Loading {
                         self.menu_option_events(events);
                     }
                 } else {
-                    self.menu.title_key(&KeyInput::from(&event));
+                    self.menu.title_key(&&event);
                     self.save_menu_address();
                 }
             }

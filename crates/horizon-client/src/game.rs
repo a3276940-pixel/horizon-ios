@@ -55,6 +55,8 @@ mod dynamic_lights;
 mod enchant_effects;
 mod end;
 mod entity_culling;
+mod embedded;
+pub(crate) use embedded::start as embedded_start;
 mod events;
 mod execution_role;
 mod explosion;
@@ -284,8 +286,9 @@ use winit::{
 use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Window, WindowId},
+    window::{CursorGrabMode, WindowId},
 };
+use horizon_ios::host::{Host, Window};
 
 #[derive(Clone)]
 struct Options {
@@ -12788,8 +12791,8 @@ impl Game<'_> {
         }
     }
 }
-impl ApplicationHandler for Game<'_> {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+impl Game<'_> {
+    fn resumed(&mut self, event_loop: &dyn Host) {
         if self.window.is_some() {
             return;
         }
@@ -12833,7 +12836,7 @@ impl ApplicationHandler for Game<'_> {
         self.apply_settings();
         self.previous = Instant::now();
     }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &dyn Host, id: WindowId, event: WindowEvent) {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }
@@ -12853,7 +12856,7 @@ impl ApplicationHandler for Game<'_> {
         };
         self.game_event(event_loop, event);
     }
-    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+    fn device_event(&mut self, _: &dyn Host, _: DeviceId, event: DeviceEvent) {
         if self.pending_save.is_none()
             && self.captured
             && self.focused
@@ -12865,7 +12868,7 @@ impl ApplicationHandler for Game<'_> {
             self.last_input = Instant::now();
         }
     }
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &dyn Host) {
         self.follow_view_size(event_loop);
         self.tick_touch(event_loop);
         if horizon_threads::stop_requests() > 0
@@ -12936,7 +12939,7 @@ impl ApplicationHandler for Game<'_> {
     /// The application is ending. On macOS, Quit (Cmd+Q) ends it through
     /// applicationWillTerminate without a CloseRequested; vanilla's GLFW
     /// window turns it into a window close, so Minecraft.stop saves the world.
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+    fn exiting(&mut self, _event_loop: &dyn Host) {
         self.pad_close_output();
         if let Err(e) = self.save_for_exit() {
             log::warn!("Horizon: failed to save the world on exit: {e}");
@@ -12946,7 +12949,7 @@ impl ApplicationHandler for Game<'_> {
 }
 impl Game<'_> {
     /// A window event, or one the touch controls made.
-    fn game_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+    fn game_event(&mut self, event_loop: &dyn Host, event: Event) {
         if let Event::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {
@@ -15291,7 +15294,7 @@ struct Loading {
     error: Option<Box<dyn std::error::Error>>,
 }
 impl Loading {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    fn resumed(&mut self, event_loop: &dyn Host) {
         if self.window.is_some() {
             return;
         }
@@ -15342,10 +15345,17 @@ impl Loading {
         horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
         self.window = Some(window);
     }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &dyn Host, id: WindowId, event: WindowEvent) {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }
+        let Some(event) = Event::from_window(event) else {
+            return;
+        };
+        self.loading_event(event_loop, event);
+    }
+    /// A window event, or one an embedding app sent.
+    fn loading_event(&mut self, event_loop: &dyn Host, event: Event) {
         if let Err(error) = self.menu_event(event_loop, event) {
             self.error = Some(error);
             event_loop.exit();
@@ -15383,7 +15393,7 @@ impl Loading {
             Err(e) => self.error = Some(e),
         }
     }
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &dyn Host) {
         if horizon_threads::stop_requests() > 0 {
             // No world is open yet: nothing to save.
             event_loop.exit();
@@ -15517,8 +15527,8 @@ enum App {
     Loading(Box<Loading>),
     Ready(Box<Game<'static>>),
 }
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+impl App {
+    fn resumed(&mut self, event_loop: &dyn Host) {
         match self {
             App::Launcher(window @ None) => {
                 // A window to present the launcher on; the game makes its own at Play.
@@ -15535,10 +15545,10 @@ impl ApplicationHandler for App {
             }
             App::Launcher(Some(_)) => {}
             App::Loading(loading) => loading.resumed(event_loop),
-            App::Ready(game) => game.resumed(event_loop),
+            App::Ready(game) => Game::resumed(game, event_loop),
         }
     }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &dyn Host, id: WindowId, event: WindowEvent) {
         match self {
             App::Launcher(_) => {
                 if matches!(event, WindowEvent::CloseRequested) {
@@ -15546,15 +15556,15 @@ impl ApplicationHandler for App {
                 }
             }
             App::Loading(loading) => loading.window_event(event_loop, id, event),
-            App::Ready(game) => game.window_event(event_loop, id, event),
+            App::Ready(game) => Game::window_event(game, event_loop, id, event),
         }
     }
-    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+    fn device_event(&mut self, event_loop: &dyn Host, id: DeviceId, event: DeviceEvent) {
         if let App::Ready(game) = self {
-            game.device_event(event_loop, id, event);
+            Game::device_event(game, event_loop, id, event);
         }
     }
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &dyn Host) {
         enum Step {
             Waiting,
             Ready(Box<Game<'static>>),
@@ -15588,7 +15598,7 @@ impl ApplicationHandler for App {
                 return;
             }
             App::Ready(game) => {
-                game.about_to_wait(event_loop);
+                Game::about_to_wait(game, event_loop);
                 return;
             }
             App::Loading(loading) => {
@@ -15624,9 +15634,9 @@ impl ApplicationHandler for App {
             }
         }
     }
-    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+    fn exiting(&mut self, event_loop: &dyn Host) {
         if let App::Ready(game) = self {
-            game.exiting(event_loop);
+            Game::exiting(game, event_loop);
         }
     }
 }
@@ -16081,5 +16091,42 @@ mod tests {
                 assert_eq!(toggles.is_down(SPRINT), sprint);
             }
         }
+    }
+}
+
+/// winit drives the game on a desktop; an embedding app calls the same methods itself.
+impl ApplicationHandler for Game<'_> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        Game::resumed(self, event_loop);
+    }
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        Game::window_event(self, event_loop, id, event);
+    }
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        Game::device_event(self, event_loop, id, event);
+    }
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        Game::about_to_wait(self, event_loop);
+    }
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        Game::exiting(self, event_loop);
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        App::resumed(self, event_loop);
+    }
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        App::window_event(self, event_loop, id, event);
+    }
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        App::device_event(self, event_loop, id, event);
+    }
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        App::about_to_wait(self, event_loop);
+    }
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        App::exiting(self, event_loop);
     }
 }

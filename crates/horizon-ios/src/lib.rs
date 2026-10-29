@@ -10,6 +10,8 @@
 //!
 //! Elsewhere the UI functions do nothing and [`LAUNCHER`] is false.
 
+pub mod embed;
+pub mod host;
 pub mod settings;
 
 use settings::LauncherSettings;

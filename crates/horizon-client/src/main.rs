@@ -11,6 +11,11 @@ static MOD_API_LEVEL: [u8; 27] = horizon_mods::api_level::MARK;
 
 fn main() {
     std::hint::black_box(&MOD_API_LEVEL);
+    // iOS: the Amethyst app runs the process and starts the game when Play is pressed.
+    if horizon_ios::embed::AMETHYST {
+        horizon_ios::embed::set_starter(game::embedded_start);
+        horizon_ios::embed::run_app();
+    }
     // iOS: a Minecraft folder picked in the runtime menu is played from in place.
     let picked = horizon_ios::restore_game_folder();
     horizon_client::telemetry::mark_start();

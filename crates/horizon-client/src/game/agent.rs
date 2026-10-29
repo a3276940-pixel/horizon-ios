@@ -3,6 +3,7 @@
 //! like a player (walk, look, break, place, use, click buttons). Actions that
 //! take time run as a task advanced every frame and reply when they finish or
 //! time out, so `horizon-ctl break 10 64 3` returns what the block dropped.
+use horizon_ios::host::Host;
 use super::{Game, Screen};
 use horizon_client::{
     Result,
@@ -24,10 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 use winit::{
-    application::ApplicationHandler,
+
     dpi::PhysicalPosition,
     event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
-    event_loop::ActiveEventLoop,
+
     keyboard::KeyCode,
 };
 
@@ -924,7 +925,7 @@ impl Game<'_> {
     /// Synthesize the pointer moving to GUI pixel (x, y) and a click there.
     pub(super) fn synth_click(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn Host,
         x: f32,
         y: f32,
         button: MouseButton,
@@ -935,7 +936,7 @@ impl Game<'_> {
     /// the others and a release at the last (one point is a click).
     fn synth_drag(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn Host,
         points: &[(f32, f32)],
         button: MouseButton,
     ) -> Result<()> {
@@ -1002,7 +1003,7 @@ impl Game<'_> {
         words: &[&str],
         line: &str,
         reply: &Sender<String>,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn Host,
     ) -> Result<Handled> {
         let name = words[0];
         let a = parse_args(&words[1..]);

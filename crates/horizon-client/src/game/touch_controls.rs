@@ -3,20 +3,23 @@
 //! over everything like Pojav's buttons. The layout is Pojav's `controlmap/default.json` in
 //! the game folder when there is one, else Pojav's built-in default.
 
+use horizon_ios::host::Host;
 use super::{Event, Game, Screen};
 use horizon_client::hud::{HudAtlas, HudBatch};
 use horizon_client_input::events::glfw_key;
 use horizon_client_input::touch::{LayoutData, MouseButton, PojavControls, Tuning, Virtual};
 use std::time::Instant;
 use winit::event::{ElementState, MouseScrollDelta, Touch, TouchPhase};
-use winit::event_loop::ActiveEventLoop;
+
 
 /// Touch screens only: iOS, or the desktop with `HORIZON_TOUCH=1`, where the left mouse
 /// button acts as one finger (for trying layouts).
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(target_os = "ios") || std::env::var_os("HORIZON_TOUCH").is_some_and(|v| v == "1")
+        // Inside the Amethyst app its own controls are used.
+        (cfg!(target_os = "ios") && !horizon_ios::embed::AMETHYST)
+            || std::env::var_os("HORIZON_TOUCH").is_some_and(|v| v == "1")
     })
 }
 
@@ -75,7 +78,7 @@ impl Game<'_> {
     /// the event was taken.
     pub(super) fn mouse_as_finger(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn Host,
         event: &winit::event::WindowEvent,
     ) -> bool {
         use winit::event::WindowEvent;
@@ -117,7 +120,7 @@ impl Game<'_> {
     }
 
     /// A finger on the screen.
-    pub(super) fn touch_event(&mut self, event_loop: &ActiveEventLoop, touch: Touch) {
+    pub(super) fn touch_event(&mut self, event_loop: &dyn Host, touch: Touch) {
         self.sync_touch();
         let t = self.started.elapsed().as_secs_f64();
         let (x, y) = (touch.location.x as f32, touch.location.y as f32);
@@ -131,7 +134,7 @@ impl Game<'_> {
     }
 
     /// Long presses and timed releases, once a frame.
-    pub(super) fn tick_touch(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn tick_touch(&mut self, event_loop: &dyn Host) {
         if !enabled() {
             return;
         }
@@ -157,7 +160,7 @@ impl Game<'_> {
         }
     }
 
-    fn apply_touch(&mut self, event_loop: &ActiveEventLoop) {
+    fn apply_touch(&mut self, event_loop: &dyn Host) {
         for v in self.touch.take() {
             match v {
                 Virtual::Key { code, down } => {
@@ -484,7 +487,7 @@ fn outline(
 impl Game<'_> {
     /// iOS ignores the requested window size and doesn't always report the view's real one
     /// (Stage Manager windows, rotation): follow the view, as a `Resized` event would.
-    pub(super) fn follow_view_size(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn follow_view_size(&mut self, event_loop: &dyn Host) {
         if !cfg!(target_os = "ios") {
             return;
         }

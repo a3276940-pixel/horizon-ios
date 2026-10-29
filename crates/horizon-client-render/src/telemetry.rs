@@ -90,7 +90,7 @@ pub fn set_display(width: u32, height: u32, refresh_hz: u32, scale: f64) {
 
 /// The screen `window` is on, else the primary one, else the only one: right after the window
 /// is made, Wayland doesn't say yet which screen it is on.
-pub fn monitor(window: &winit::window::Window) -> Option<winit::monitor::MonitorHandle> {
+pub fn monitor(window: &horizon_ios::host::Window) -> Option<winit::monitor::MonitorHandle> {
     let only = || {
         let mut all = window.available_monitors();
         all.next().filter(|_| all.next().is_none())
@@ -102,7 +102,7 @@ pub fn monitor(window: &winit::window::Window) -> Option<winit::monitor::Monitor
 }
 
 /// Keeps [`monitor`]'s size, refresh rate and scale for the items' `system.display`.
-pub fn note_display(window: &winit::window::Window) {
+pub fn note_display(window: &horizon_ios::host::Window) {
     if let Some(m) = monitor(window) {
         set_display(
             m.size().width,

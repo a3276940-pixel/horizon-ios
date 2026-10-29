@@ -1459,6 +1459,7 @@ dependencies = [
  "horizon-command",
  "horizon-core",
  "horizon-hdr",
+ "horizon-ios",
  "horizon-items",
  "horizon-protocol",
  "horizon-shader-api",
@@ -1541,6 +1542,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-ui-kit 0.3.2",
  "objc2-uniform-type-identifiers 0.3.2",
+ "winit",
 ]
 
 [[package]]
