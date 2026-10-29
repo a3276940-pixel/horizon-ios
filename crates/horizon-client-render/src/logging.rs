@@ -47,9 +47,14 @@ pub fn data_dir() -> PathBuf {
 
 /// Where the launcher runs the game and keeps its saves: `HORIZON_HOME`, else `horizon` in the
 /// platform data folder (launcher/src/backend.rs `game_home`).
+/// On iOS the game lives in the app's Documents folder, which the Files app shows, so
+/// resources can be copied in and saves taken out.
 pub fn game_home() -> PathBuf {
     match std::env::var_os("HORIZON_HOME").filter(|h| !h.is_empty()) {
         Some(h) => PathBuf::from(h),
+        None if cfg!(target_os = "ios") => std::env::var_os("HOME")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join("Documents"),
         None => data_dir().join("horizon"),
     }
 }

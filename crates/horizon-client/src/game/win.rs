@@ -8,9 +8,10 @@ use horizon_client::{
     hud::{EndPortalFill, HudBatch},
     win_screen::{Key, WinScreen},
 };
+use horizon_client_input::events::KeyInput;
 use std::time::Instant;
 use winit::{
-    event::{ElementState, KeyEvent},
+    event::ElementState,
     keyboard::{KeyCode, PhysicalKey},
 };
 
@@ -102,7 +103,7 @@ impl Game<'_> {
         win.screen.draw(batch, &self.gui.atlas, delta_ticks, fill);
     }
     /// `WinScreen.keyPressed` / `keyReleased`; Escape closes it (`onClose`).
-    pub(super) fn win_key(&mut self, event: &KeyEvent) -> Result<()> {
+    pub(super) fn win_key(&mut self, event: &KeyInput) -> Result<()> {
         let PhysicalKey::Code(code) = event.physical_key else {
             return Ok(());
         };

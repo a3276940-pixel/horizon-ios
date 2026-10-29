@@ -2,13 +2,13 @@
 //! shortcuts of `EditBox`, `MultiLineEditBox` and `TextFieldHelper`.
 use super::*;
 use horizon_client::clipboard::{self, EditShortcut};
-use winit::event::KeyEvent;
+use horizon_client_input::events::KeyInput;
 
 impl Game<'_> {
     /// `InputWithModifiers.isSelectAll`/`isCopy`/`isPaste`/`isCut` of a key
     /// press (or repeat): the keyboard's modifier state, or a modifier key an
     /// agent holds.
-    pub(super) fn edit_shortcut(&self, event: &KeyEvent) -> Option<EditShortcut> {
+    pub(super) fn edit_shortcut(&self, event: &KeyInput) -> Option<EditShortcut> {
         if event.state != ElementState::Pressed {
             return None;
         }

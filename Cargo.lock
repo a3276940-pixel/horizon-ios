@@ -1437,6 +1437,7 @@ dependencies = [
  "horizon-dualsense",
  "horizon-theme",
  "png",
+ "serde_json",
  "winit",
 ]
 

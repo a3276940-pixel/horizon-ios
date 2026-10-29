@@ -14,11 +14,12 @@ use horizon_client::{
     text::Text,
     ui,
 };
+use horizon_client_input::events::KeyInput;
 use horizon_core::position::BlockPos;
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
 use horizon_world::level::flags as level_flags;
 use winit::{
-    event::{ElementState, KeyEvent},
+    event::ElementState,
     keyboard::{KeyCode, PhysicalKey},
 };
 
@@ -322,7 +323,7 @@ impl Game<'_> {
             g.write_book(p.slot as usize, p.pages, p.title)
         });
     }
-    pub(super) fn book_key(&mut self, event: &KeyEvent) {
+    pub(super) fn book_key(&mut self, event: &KeyInput) {
         if event.state != ElementState::Pressed {
             return;
         }

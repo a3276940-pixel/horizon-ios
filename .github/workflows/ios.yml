@@ -1,0 +1,21 @@
+name: iOS
+
+on:
+  push:
+    branches: [ios]
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/ios/build-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Horizon-ipa
+          path: build/ios/Horizon.ipa

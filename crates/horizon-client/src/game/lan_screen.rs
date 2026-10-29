@@ -13,8 +13,9 @@ use horizon_client::{
     text::{Text, named_color},
     ui::{self, EditBox},
 };
+use horizon_client_input::events::KeyInput;
 use horizon_protocol::packets::play::{self, Serverbound as S};
-use winit::{event::KeyEvent, keyboard::PhysicalKey};
+use winit::keyboard::PhysicalKey;
 
 pub(super) struct WorldOptions {
     remote: bool,
@@ -950,7 +951,7 @@ impl Game<'_> {
         self.close_world_options();
     }
 
-    pub(super) fn world_options_key(&mut self, event: &KeyEvent) {
+    pub(super) fn world_options_key(&mut self, event: &KeyInput) {
         if event.state != winit::event::ElementState::Pressed {
             return;
         }

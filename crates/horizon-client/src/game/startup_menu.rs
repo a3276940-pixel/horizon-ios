@@ -5,7 +5,8 @@ use horizon_client::{
     clipboard::{self, AppendSelection, SystemClipboard},
     options_ui::{Event, OptionsUi, Page},
 };
-use winit::{event::KeyEvent, keyboard::ModifiersState};
+use horizon_client_input::events::KeyInput;
+use winit::keyboard::ModifiersState;
 
 #[derive(Default)]
 pub(super) struct StartupMenu {
@@ -134,7 +135,7 @@ impl StartupMenu {
         self.perf.world_opening();
     }
 
-    fn shortcut(&mut self, event: &KeyEvent) -> Option<clipboard::EditShortcut> {
+    fn shortcut(&mut self, event: &KeyInput) -> Option<clipboard::EditShortcut> {
         let edit = if cfg!(target_os = "macos") {
             self.modifiers.super_key()
         } else {
@@ -148,7 +149,7 @@ impl StartupMenu {
         )
     }
 
-    fn title_key(&mut self, event: &KeyEvent) {
+    fn title_key(&mut self, event: &KeyInput) {
         let shortcut = self.shortcut(event);
         let Some(title) = &mut self.title else { return };
         if let Some(shortcut) = shortcut {
@@ -584,7 +585,7 @@ impl Loading {
                     self.apply_menu_settings();
                     self.save_menu_settings();
                 } else if self.menu.options_open {
-                    let shortcut = self.menu.shortcut(&event);
+                    let shortcut = self.menu.shortcut(&KeyInput::from(&event));
                     let atlas = &self.gui.as_ref().unwrap().atlas;
                     let handled = shortcut.is_some_and(|s| {
                         self.menu
@@ -601,7 +602,7 @@ impl Loading {
                         self.menu_option_events(events);
                     }
                 } else {
-                    self.menu.title_key(&event);
+                    self.menu.title_key(&KeyInput::from(&event));
                     self.save_menu_address();
                 }
             }

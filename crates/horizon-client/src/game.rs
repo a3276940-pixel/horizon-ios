@@ -194,6 +194,7 @@ mod text_displays;
 mod titles;
 mod tnt;
 mod totem;
+mod touch_controls;
 mod trading;
 mod trial_spawner;
 mod trial_visuals;
@@ -246,6 +247,7 @@ use horizon_client::{
     vanillagen::VanillaTerrain,
     world::World,
 };
+use horizon_client_input::events::Event;
 use horizon_core::{
     biome::{BiomeZoom, obfuscate_seed},
     geometry::{Aabb, Direction},
@@ -278,6 +280,8 @@ use winit::{
     application::ApplicationHandler,
     error::EventLoopError,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+};
+use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
@@ -352,6 +356,9 @@ impl Options {
         let mut o = Self {
             resources: if sibling.join("horizon-resources.json").exists() {
                 sibling
+            } else if cfg!(target_os = "ios") {
+                // Copied into the app's Documents (the working folder) from a PC.
+                std::path::PathBuf::from("resources")
             } else {
                 std::path::Path::new(".local/horizon-client").join(horizon_core::VANILLA_VERSION)
             },
@@ -1525,6 +1532,13 @@ struct Game<'a> {
     started: Instant,
     /// `SpectatorGui`: the menu a spectator opens with the hotbar keys.
     spectator_gui: horizon_client::spectator_menu::SpectatorGui,
+    /// PojavLauncher's on-screen controls, driven by touches (game/touch_controls.rs).
+    touch: horizon_client_input::touch::PojavControls,
+    /// The on-screen keyboard was asked for with the controls.
+    touch_keyboard: bool,
+    /// `HORIZON_TOUCH=1` on a desktop: the left button is down as a finger, and where.
+    mouse_finger: bool,
+    mouse_finger_at: winit::dpi::PhysicalPosition<f64>,
     previous: Instant,
     /// FramerateLimitTracker.latestInputTime.
     last_input: Instant,
@@ -5840,10 +5854,12 @@ impl Game<'_> {
             // so everywhere else warp after grabbing.
             #[cfg(target_os = "macos")]
             warp(window);
-            self.captured = window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
-                .is_ok();
+            // iOS has no pointer to lock: the touch controls stand in for it.
+            self.captured = cfg!(target_os = "ios")
+                || window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+                    .is_ok();
             #[cfg(not(target_os = "macos"))]
             if self.captured && self.focused {
                 warp(window);
@@ -6056,6 +6072,7 @@ impl Game<'_> {
         self.frame_graph
             .draw(self.settings.horizon.overlay, &mut batch, &self.gui.atlas);
         self.draw_pad_cursor(&mut batch);
+        self.draw_touch_controls(&mut batch);
         batch
     }
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
@@ -12807,7 +12824,116 @@ impl ApplicationHandler for Game<'_> {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }
-        if let WindowEvent::KeyboardInput { event, .. } = &event
+        if self.mouse_as_finger(event_loop, &event) {
+            return;
+        }
+        let event = match event {
+            // Fingers drive PojavLauncher's on-screen controls, which press keys and buttons.
+            WindowEvent::Touch(touch) => {
+                self.touch_event(event_loop, touch);
+                return;
+            }
+            event => match Event::from_window(event) {
+                Some(event) => event,
+                None => return,
+            },
+        };
+        self.game_event(event_loop, event);
+    }
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if self.pending_save.is_none()
+            && self.captured
+            && self.focused
+            && self.screen == Screen::Playing
+            && let DeviceEvent::MouseMotion { delta: (x, y) } = event
+        {
+            // MouseHandler.onMove with the pointer grabbed; applied once per frame.
+            self.mouse.on_move(0.0, 0.0, x, y, true, true);
+            self.last_input = Instant::now();
+        }
+    }
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.tick_touch(event_loop);
+        if horizon_threads::stop_requests() > 0
+            && self.pending_save.as_ref().is_none_or(|save| !save.quit)
+        {
+            // SIGTERM, SIGINT or SIGHUP: the shutdown hook's server halt, as a window close.
+            if let Err(error) = self.begin_closing_save(true) {
+                self.error = Some(error);
+                event_loop.exit();
+                return;
+            }
+        }
+        if self.pending_save.is_some() {
+            match self.poll_closing_save() {
+                Ok(true) => event_loop.exit(),
+                Ok(false) => {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                    // Yield between polls even when disk I/O is slow.
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(4),
+                    ));
+                }
+                Err(error) => {
+                    self.error = Some(error);
+                    event_loop.exit();
+                }
+            }
+            return;
+        }
+        if let Err(error) = self.resume_world_entry() {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
+        }
+        // The world a backup made before its upgrade opens (EditWorldScreen's callback).
+        if let Some(folder) = self.title.as_mut().and_then(|t| t.take_open_request())
+            && let Err(error) = self.open_world(&folder, None, None, false, None)
+        {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
+        }
+        self.tick_server_packs();
+        self.poll_control(event_loop);
+        if self.pending_save.is_some() {
+            return;
+        }
+        self.poll_pads(event_loop);
+        if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
+            self.error = Some("frame-limited run timed out".into());
+            event_loop.exit();
+            return;
+        }
+        if let Some(w) = &self.window {
+            if self.options.offscreen {
+                // Offscreen frames don't wait for the window to be drawn: an
+                // occluded window (a locked macOS session) gets no redraws.
+                let id = w.id();
+                self.window_event(event_loop, id, WindowEvent::RedrawRequested);
+            } else {
+                w.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::Poll);
+    }
+    /// The application is ending. On macOS, Quit (Cmd+Q) ends it through
+    /// applicationWillTerminate without a CloseRequested; vanilla's GLFW
+    /// window turns it into a window close, so Minecraft.stop saves the world.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.pad_close_output();
+        if let Err(e) = self.save_for_exit() {
+            log::warn!("Horizon: failed to save the world on exit: {e}");
+        }
+        self.finish_perf();
+    }
+}
+impl Game<'_> {
+    /// A window event, or one the touch controls made.
+    fn game_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        if let Event::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {
             if event.state == ElementState::Pressed {
@@ -12816,14 +12942,14 @@ impl ApplicationHandler for Game<'_> {
                 self.physical_keys.remove(&key);
             }
         }
-        if let WindowEvent::Focused(false) = &event {
+        if let Event::Focused(false) = &event {
             self.physical_keys.clear();
         }
-        if let WindowEvent::ModifiersChanged(m) = &event {
+        if let Event::ModifiersChanged(m) = &event {
             self.modifiers = m.state();
         }
         // Fullscreen is a window shortcut, before screens consume keyboard input.
-        if let WindowEvent::KeyboardInput { event, .. } = &event
+        if let Event::KeyboardInput { event, .. } = &event
             && event.state == ElementState::Pressed
             && let PhysicalKey::Code(key) = event.physical_key
             && horizon_client::keybinds::key_name(key)
@@ -12837,7 +12963,7 @@ impl ApplicationHandler for Game<'_> {
             return;
         }
         // KeyboardHandler.keyPress: the debug keys come before the game's.
-        if let WindowEvent::KeyboardInput {
+        if let Event::KeyboardInput {
             event: key_event, ..
         } = &event
             && let PhysicalKey::Code(key) = key_event.physical_key
@@ -12854,15 +12980,15 @@ impl ApplicationHandler for Game<'_> {
         }
         if matches!(
             event,
-            WindowEvent::KeyboardInput { .. }
-                | WindowEvent::MouseInput { .. }
-                | WindowEvent::MouseWheel { .. }
-                | WindowEvent::CursorMoved { .. }
+            Event::KeyboardInput { .. }
+                | Event::MouseInput { .. }
+                | Event::MouseWheel { .. }
+                | Event::CursorMoved { .. }
         ) {
             self.last_input = Instant::now();
         }
         if (self.pending_entry.is_some() || self.world_loader.is_some())
-            && matches!(&event, WindowEvent::KeyboardInput { event, .. }
+            && matches!(&event, Event::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape))
         {
@@ -12882,9 +13008,7 @@ impl ApplicationHandler for Game<'_> {
             || self.integrated_starting.is_some())
             && !matches!(
                 &event,
-                WindowEvent::CloseRequested
-                    | WindowEvent::Resized(_)
-                    | WindowEvent::RedrawRequested
+                Event::CloseRequested | Event::Resized(_) | Event::RedrawRequested
             )
         {
             return;
@@ -12894,31 +13018,31 @@ impl ApplicationHandler for Game<'_> {
         if self.server_packs.reload.is_some()
             && !matches!(
                 &event,
-                WindowEvent::CloseRequested
-                    | WindowEvent::Focused(_)
-                    | WindowEvent::Resized(_)
-                    | WindowEvent::RedrawRequested
+                Event::CloseRequested
+                    | Event::Focused(_)
+                    | Event::Resized(_)
+                    | Event::RedrawRequested
             )
         {
             return;
         }
         if self.pending_save.is_some() {
             match event {
-                WindowEvent::CloseRequested => {
+                Event::CloseRequested => {
                     self.pending_save.as_mut().unwrap().quit = true;
                 }
-                WindowEvent::Focused(focused) => {
+                Event::Focused(focused) => {
                     self.focused = focused;
                     if !focused {
                         self.capture(false);
                     }
                 }
-                WindowEvent::Resized(size) => {
+                Event::Resized(size) => {
                     if let Some(r) = &mut self.renderer {
                         r.resize(size.width, size.height);
                     }
                 }
-                WindowEvent::RedrawRequested => {
+                Event::RedrawRequested => {
                     if let Err(error) = self.render_closing_save() {
                         self.error = Some(error);
                         event_loop.exit();
@@ -12930,16 +13054,16 @@ impl ApplicationHandler for Game<'_> {
         }
         let result: Result<()> = (|| {
             match event {
-                WindowEvent::CloseRequested => {
+                Event::CloseRequested => {
                     self.begin_closing_save(true)?;
                 }
-                WindowEvent::Resized(size) => {
+                Event::Resized(size) => {
                     if let Some(r) = &mut self.renderer {
                         r.resize(size.width, size.height);
                     }
                     self.observe_fullscreen();
                 }
-                WindowEvent::Focused(focused) => {
+                Event::Focused(focused) => {
                     self.focused = focused;
                     if !focused && self.control.is_none() {
                         self.keys.clear();
@@ -12961,7 +13085,7 @@ impl ApplicationHandler for Game<'_> {
                         }
                     }
                 }
-                WindowEvent::CursorMoved { position, .. } => {
+                Event::CursorMoved { position, .. } => {
                     if let Some(r) = &self.renderer {
                         let b = HudBatch::new([r.config.width, r.config.height]);
                         self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
@@ -12994,7 +13118,7 @@ impl ApplicationHandler for Game<'_> {
                         }
                     }
                 }
-                WindowEvent::MouseWheel { delta, .. } => {
+                Event::MouseWheel { delta, .. } => {
                     let (raw_x, raw_y) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
                         MouseScrollDelta::PixelDelta(p) => (p.x / 30.0, p.y / 30.0),
@@ -13082,31 +13206,29 @@ impl ApplicationHandler for Game<'_> {
                         self.advancements_scroll(scaled(raw_x) as f32, d);
                     }
                 }
-                WindowEvent::MouseInput { state, button, .. } if self.link_prompt.is_some() => {
+                Event::MouseInput { state, button, .. } if self.link_prompt.is_some() => {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.link_prompt_click();
                     }
                 }
-                WindowEvent::MouseInput { state, button, .. }
-                    if self.server_packs.prompt.is_some() =>
-                {
+                Event::MouseInput { state, button, .. } if self.server_packs.prompt.is_some() => {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.pack_prompt_click()?;
                     }
                 }
-                WindowEvent::MouseInput { state, button, .. } if self.dialog_open() => {
+                Event::MouseInput { state, button, .. } if self.dialog_open() => {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.dialog_click()?;
                     }
                 }
                 // ConnectScreen's Cancel, under the prompts and dialogs above.
-                WindowEvent::MouseInput { state, button, .. } if self.remote_loading() => {
+                Event::MouseInput { state, button, .. } if self.remote_loading() => {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.connect_screen_click()?;
                     }
                 }
-                WindowEvent::MouseInput { .. } if self.screen == Screen::Win => {}
-                WindowEvent::MouseInput { state, button, .. } if self.screen == Screen::Options => {
+                Event::MouseInput { .. } if self.screen == Screen::Win => {}
+                Event::MouseInput { state, button, .. } if self.screen == Screen::Options => {
                     if self.options_waiting_for_key() && state == ElementState::Pressed {
                         self.options_bind_mouse(button)?;
                     } else if matches!(button, MouseButton::Left | MouseButton::Right) {
@@ -13116,7 +13238,7 @@ impl ApplicationHandler for Game<'_> {
                         )?;
                     }
                 }
-                WindowEvent::MouseInput {
+                Event::MouseInput {
                     state: ElementState::Released,
                     button: MouseButton::Left,
                     ..
@@ -13126,7 +13248,7 @@ impl ApplicationHandler for Game<'_> {
                         title.release_field();
                     }
                 }
-                WindowEvent::MouseInput {
+                Event::MouseInput {
                     state,
                     button: MouseButton::Left,
                     ..
@@ -13175,8 +13297,8 @@ impl ApplicationHandler for Game<'_> {
                         Action::None => {}
                     }
                 }
-                WindowEvent::MouseInput { .. } if self.title.is_some() => {}
-                WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
+                Event::MouseInput { .. } if self.title.is_some() => {}
+                Event::MouseInput { state, button, .. } if self.book.is_some() => {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         let size = self
                             .renderer
@@ -13186,7 +13308,7 @@ impl ApplicationHandler for Game<'_> {
                         self.book_click(size);
                     }
                 }
-                WindowEvent::MouseInput { state, button, .. } if self.sign_edit.is_some() => {
+                Event::MouseInput { state, button, .. } if self.sign_edit.is_some() => {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         let size = self
                             .renderer
@@ -13196,7 +13318,7 @@ impl ApplicationHandler for Game<'_> {
                         self.sign_edit_click(size);
                     }
                 }
-                WindowEvent::MouseInput { state, button, .. } => {
+                Event::MouseInput { state, button, .. } => {
                     let pressed = state == ElementState::Pressed;
                     if matches!(self.screen, Screen::Inventory | Screen::Creative)
                         && let Some(key) = self
@@ -13328,7 +13450,7 @@ impl ApplicationHandler for Game<'_> {
                     }
                 }
                 // ConfirmScreen.keyPressed: Escape answers no, once its delay is over.
-                WindowEvent::KeyboardInput { event, .. }
+                Event::KeyboardInput { event, .. }
                     if self.screen == Screen::Dead && self.ui.death_confirm.is_some() =>
                 {
                     if event.state == ElementState::Pressed
@@ -13342,21 +13464,21 @@ impl ApplicationHandler for Game<'_> {
                     }
                 }
                 // ConfirmScreen.keyPressed: Escape answers no.
-                WindowEvent::KeyboardInput { event, .. } if self.link_prompt.is_some() => {
+                Event::KeyboardInput { event, .. } if self.link_prompt.is_some() => {
                     if event.state == ElementState::Pressed
                         && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                     {
                         self.answer_link_prompt(false);
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.server_packs.prompt.is_some() => {
+                Event::KeyboardInput { event, .. } if self.server_packs.prompt.is_some() => {
                     if event.state == ElementState::Pressed
                         && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                     {
                         self.answer_pack_prompt(false)?;
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.dialog_open() => {
+                Event::KeyboardInput { event, .. } if self.dialog_open() => {
                     let shortcut = self.edit_shortcut(&event);
                     if event.state == ElementState::Pressed
                         && let PhysicalKey::Code(key) = event.physical_key
@@ -13364,7 +13486,7 @@ impl ApplicationHandler for Game<'_> {
                         self.dialog_key(key, shortcut, event.text.as_deref())?
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. }
+                Event::KeyboardInput { event, .. }
                     if self.screen == Screen::Chat && self.title.is_none() =>
                 {
                     if let PhysicalKey::Code(key) = event.physical_key {
@@ -13376,13 +13498,11 @@ impl ApplicationHandler for Game<'_> {
                         }
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.sign_edit.is_some() => {
+                Event::KeyboardInput { event, .. } if self.sign_edit.is_some() => {
                     self.sign_edit_key(&event)
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.book.is_some() => {
-                    self.book_key(&event)
-                }
-                WindowEvent::KeyboardInput { event, .. }
+                Event::KeyboardInput { event, .. } if self.book.is_some() => self.book_key(&event),
+                Event::KeyboardInput { event, .. }
                     if self.screen == Screen::Creative
                         && self.creative_screen.tab().search
                         && event.state == ElementState::Pressed
@@ -13409,7 +13529,7 @@ impl ApplicationHandler for Game<'_> {
                         self.creative_search_edit(event.text.as_deref());
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. }
+                Event::KeyboardInput { event, .. }
                     if self.recipe_search_focused()
                         && event.state == ElementState::Pressed
                         && !matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
@@ -13417,7 +13537,7 @@ impl ApplicationHandler for Game<'_> {
                     // The recipe book's search box takes every key but Escape.
                     self.recipe_key(&event);
                 }
-                WindowEvent::KeyboardInput { event, .. }
+                Event::KeyboardInput { event, .. }
                     if self.mod_browser_typing()
                         && event.state == ElementState::Pressed
                         && !matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
@@ -13425,7 +13545,7 @@ impl ApplicationHandler for Game<'_> {
                     // A mod's item panel's search box, as the recipe book's.
                     self.mod_browser_key(&event);
                 }
-                WindowEvent::KeyboardInput { event, .. }
+                Event::KeyboardInput { event, .. }
                     if self.station_typing()
                         && event.state == ElementState::Pressed
                         && !matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
@@ -13441,21 +13561,21 @@ impl ApplicationHandler for Game<'_> {
                         self.station_text(event.text.as_deref(), backspace);
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. }
+                Event::KeyboardInput { event, .. }
                     if self.screen == Screen::WorldOptions
                         && !matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
                 {
                     self.world_options_key(&event)
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.screen == Screen::Win => {
+                Event::KeyboardInput { event, .. } if self.screen == Screen::Win => {
                     self.win_key(&event)?
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.screen == Screen::CommandBlock => {
+                Event::KeyboardInput { event, .. } if self.screen == Screen::CommandBlock => {
                     self.command_block_key(&event)
                 }
                 // Options consumes presses; releases still reach the bound
                 // gameplay mapping below, including sneak/sprint toggles.
-                WindowEvent::KeyboardInput { event, .. }
+                Event::KeyboardInput { event, .. }
                     if self.screen == Screen::Options && event.state == ElementState::Pressed =>
                 {
                     if let Some(shortcut) = self.edit_shortcut(&event)
@@ -13467,7 +13587,7 @@ impl ApplicationHandler for Game<'_> {
                         self.options_key(key, event.text.as_deref())?;
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.title.is_some() => {
+                Event::KeyboardInput { event, .. } if self.title.is_some() => {
                     if event.state == ElementState::Pressed {
                         if let Some(shortcut) = self.edit_shortcut(&event) {
                             self.title_shortcut(shortcut);
@@ -13514,7 +13634,7 @@ impl ApplicationHandler for Game<'_> {
                         }
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } => {
+                Event::KeyboardInput { event, .. } => {
                     let PhysicalKey::Code(key) = event.physical_key else {
                         return Ok(());
                     };
@@ -13548,7 +13668,7 @@ impl ApplicationHandler for Game<'_> {
                         }
                     }
                 }
-                WindowEvent::RedrawRequested => {
+                Event::RedrawRequested => {
                     self.observe_fullscreen();
                     let now = Instant::now();
                     let frame_cpu = self
@@ -13741,94 +13861,6 @@ impl ApplicationHandler for Game<'_> {
             event_loop.exit();
         }
     }
-    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
-        if self.pending_save.is_none()
-            && self.captured
-            && self.focused
-            && self.screen == Screen::Playing
-            && let DeviceEvent::MouseMotion { delta: (x, y) } = event
-        {
-            // MouseHandler.onMove with the pointer grabbed; applied once per frame.
-            self.mouse.on_move(0.0, 0.0, x, y, true, true);
-            self.last_input = Instant::now();
-        }
-    }
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if horizon_threads::stop_requests() > 0
-            && self.pending_save.as_ref().is_none_or(|save| !save.quit)
-        {
-            // SIGTERM, SIGINT or SIGHUP: the shutdown hook's server halt, as a window close.
-            if let Err(error) = self.begin_closing_save(true) {
-                self.error = Some(error);
-                event_loop.exit();
-                return;
-            }
-        }
-        if self.pending_save.is_some() {
-            match self.poll_closing_save() {
-                Ok(true) => event_loop.exit(),
-                Ok(false) => {
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
-                    // Yield between polls even when disk I/O is slow.
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(
-                        Instant::now() + Duration::from_millis(4),
-                    ));
-                }
-                Err(error) => {
-                    self.error = Some(error);
-                    event_loop.exit();
-                }
-            }
-            return;
-        }
-        if let Err(error) = self.resume_world_entry() {
-            self.error = Some(error);
-            event_loop.exit();
-            return;
-        }
-        // The world a backup made before its upgrade opens (EditWorldScreen's callback).
-        if let Some(folder) = self.title.as_mut().and_then(|t| t.take_open_request())
-            && let Err(error) = self.open_world(&folder, None, None, false, None)
-        {
-            self.error = Some(error);
-            event_loop.exit();
-            return;
-        }
-        self.tick_server_packs();
-        self.poll_control(event_loop);
-        if self.pending_save.is_some() {
-            return;
-        }
-        self.poll_pads(event_loop);
-        if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
-            self.error = Some("frame-limited run timed out".into());
-            event_loop.exit();
-            return;
-        }
-        if let Some(w) = &self.window {
-            if self.options.offscreen {
-                // Offscreen frames don't wait for the window to be drawn: an
-                // occluded window (a locked macOS session) gets no redraws.
-                let id = w.id();
-                self.window_event(event_loop, id, WindowEvent::RedrawRequested);
-            } else {
-                w.request_redraw();
-            }
-        }
-        event_loop.set_control_flow(ControlFlow::Poll);
-    }
-    /// The application is ending. On macOS, Quit (Cmd+Q) ends it through
-    /// applicationWillTerminate without a CloseRequested; vanilla's GLFW
-    /// window turns it into a window close, so Minecraft.stop saves the world.
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.pad_close_output();
-        if let Err(e) = self.save_for_exit() {
-            log::warn!("Horizon: failed to save the world on exit: {e}");
-        }
-        self.finish_perf();
-    }
 }
 /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
 fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
@@ -13979,6 +14011,10 @@ impl<'a> Game<'a> {
             health_hud: hud_layout::HealthHud::default(),
             started: now,
             spectator_gui: Default::default(),
+            touch: touch_controls::load(),
+            touch_keyboard: false,
+            mouse_finger: false,
+            mouse_finger_at: Default::default(),
             previous: now,
             last_input: now,
             pad: Default::default(),

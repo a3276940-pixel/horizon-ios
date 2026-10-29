@@ -12,6 +12,14 @@ static MOD_API_LEVEL: [u8; 27] = horizon_mods::api_level::MARK;
 fn main() {
     std::hint::black_box(&MOD_API_LEVEL);
     horizon_client::telemetry::mark_start();
+    // An iOS app starts in `/`, which it can't write: options, saves and the prepared
+    // resources go in its Documents folder.
+    #[cfg(target_os = "ios")]
+    {
+        let home = logging::game_home();
+        let _ = std::fs::create_dir_all(&home);
+        let _ = std::env::set_current_dir(&home);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let game_args = args.iter().take_while(|a| *a != "--dedicated");
     let help = game_args.clone().any(|a| a == "--help" || a == "-h");

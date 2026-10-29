@@ -11,6 +11,7 @@ use horizon_client::{
     ui::{self, EditBox},
     world::World,
 };
+use horizon_client_input::events::KeyInput;
 use horizon_core::position::BlockPos;
 use horizon_protocol::packets::play::{self, Serverbound as S};
 use horizon_world::{
@@ -19,7 +20,7 @@ use horizon_world::{
     registry::{BlockRegistry, BlockStateId},
 };
 use winit::{
-    event::{ElementState, KeyEvent},
+    event::ElementState,
     keyboard::{KeyCode, PhysicalKey},
 };
 
@@ -554,7 +555,7 @@ impl Game<'_> {
     }
     /// `AbstractCommandBlockEditScreen.keyPressed`: Enter is Done, Escape
     /// cancels, the rest edits the command.
-    pub(super) fn command_block_key(&mut self, event: &KeyEvent) {
+    pub(super) fn command_block_key(&mut self, event: &KeyInput) {
         if event.state != ElementState::Pressed {
             return;
         }

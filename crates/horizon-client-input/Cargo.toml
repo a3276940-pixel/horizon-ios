@@ -7,6 +7,8 @@ rust-version = "1.90"
 description = "The client's input layer: key bindings and their names, mouse, controllers, clipboard and window options"
 
 [dependencies]
+# PojavLauncher control layouts (`touch`).
+serde_json = "1.0.151"
 horizon-client-core = { path = "../horizon-client-core" }
 winit = "0.30.13"
 # The window icon.

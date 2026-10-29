@@ -9,9 +9,10 @@ use horizon_client::{
     signs::{DYE_TEXT, wood_type},
     ui::EditBox,
 };
+use horizon_client_input::events::KeyInput;
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
 use winit::{
-    event::{ElementState, KeyEvent},
+    event::ElementState,
     keyboard::{KeyCode, PhysicalKey},
 };
 
@@ -293,7 +294,7 @@ impl Game<'_> {
             );
         }
     }
-    pub(super) fn sign_edit_key(&mut self, event: &KeyEvent) {
+    pub(super) fn sign_edit_key(&mut self, event: &KeyInput) {
         if event.state != ElementState::Pressed {
             return;
         }

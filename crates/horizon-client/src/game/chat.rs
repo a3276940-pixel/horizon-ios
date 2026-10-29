@@ -12,6 +12,7 @@ use horizon_client::{
     screen_draw::Measure,
     text::{ClickEvent, Style, Text},
 };
+use horizon_client_input::events::KeyInput;
 use std::collections::BTreeMap;
 
 /// The tree the chat parses and completes with: a server's, once it has
@@ -25,10 +26,7 @@ fn chat_tree<'a>(
         None => mods.dispatcher(),
     }
 }
-use winit::{
-    event::KeyEvent,
-    keyboard::{KeyCode, PhysicalKey},
-};
+use winit::keyboard::{KeyCode, PhysicalKey};
 
 /// The local player's name (offline single player).
 pub const PLAYER_NAME: &str = "Player";
@@ -555,7 +553,7 @@ impl Game<'_> {
         }
     }
     /// Keys while the chat screen is open.
-    pub(super) fn chat_key(&mut self, event: &KeyEvent) {
+    pub(super) fn chat_key(&mut self, event: &KeyInput) {
         if let Some(shortcut) = self.edit_shortcut(event) {
             let m = Measure(&self.gui.atlas.font);
             let c = Commands {
