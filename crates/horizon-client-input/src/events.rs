@@ -19,8 +19,16 @@ pub struct KeyInput {
 
 impl From<&KeyEvent> for KeyInput {
     fn from(e: &KeyEvent) -> KeyInput {
+        // iOS's on-screen keyboard types characters with no key code (`insertText:`); the
+        // game's screens act on key codes, so give each character the key that types it.
+        let physical_key = match (&e.physical_key, &e.logical_key) {
+            (PhysicalKey::Unidentified(_), Key::Character(c)) => {
+                PhysicalKey::Code(char_key(c.chars().next().unwrap_or('\0')))
+            }
+            (p, _) => *p,
+        };
         KeyInput {
-            physical_key: e.physical_key,
+            physical_key,
             logical_key: e.logical_key.clone(),
             text: e.text.clone(),
             location: e.location,
@@ -89,6 +97,40 @@ impl Event {
             },
         }
     }
+}
+
+/// The key that types `c` on a US keyboard; other characters (other scripts, emoji) get
+/// `Lang1`, which nothing binds, so they only reach text fields.
+fn char_key(c: char) -> winit::keyboard::KeyCode {
+    use winit::keyboard::KeyCode as K;
+    let code = match c.to_ascii_uppercase() {
+        '\n' | '\r' => return K::Enter,
+        '\t' => return K::Tab,
+        c @ ('A'..='Z' | '0'..='9' | ' ') => c as i32,
+        '\'' | '"' => 39,
+        ',' | '<' => 44,
+        '-' | '_' => 45,
+        '.' | '>' => 46,
+        '/' | '?' => 47,
+        ';' | ':' => 59,
+        '=' | '+' => 61,
+        '[' | '{' => 91,
+        '\\' | '|' => 92,
+        ']' | '}' => 93,
+        '`' | '~' => 96,
+        '!' => 49,
+        '@' => 50,
+        '#' => 51,
+        '$' => 52,
+        '%' => 53,
+        '^' => 54,
+        '&' => 55,
+        '*' => 56,
+        '(' => 57,
+        ')' => 48,
+        _ => return K::Lang1,
+    };
+    glfw_key(code).unwrap_or(K::Lang1)
 }
 
 /// The key a GLFW key code names (PojavLauncher layouts store GLFW codes).
@@ -241,5 +283,9 @@ mod tests {
         assert_eq!(glfw_key(294), Some(KeyCode::F5));
         assert_eq!(glfw_key(340), Some(KeyCode::ShiftLeft));
         assert_eq!(glfw_key(-3), None);
+        assert_eq!(char_key('a'), KeyCode::KeyA);
+        assert_eq!(char_key('\n'), KeyCode::Enter);
+        assert_eq!(char_key('?'), KeyCode::Slash);
+        assert_eq!(char_key('ж'), KeyCode::Lang1);
     }
 }

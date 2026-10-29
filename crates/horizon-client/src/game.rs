@@ -1536,6 +1536,8 @@ struct Game<'a> {
     touch: horizon_client_input::touch::PojavControls,
     /// The on-screen keyboard was asked for with the controls.
     touch_keyboard: bool,
+    /// The on-screen keyboard is up (`set_ime_allowed`).
+    keyboard_shown: bool,
     /// `HORIZON_TOUCH=1` on a desktop: the left button is down as a finger, and where.
     mouse_finger: bool,
     mouse_finger_at: winit::dpi::PhysicalPosition<f64>,
@@ -14013,6 +14015,7 @@ impl<'a> Game<'a> {
             spectator_gui: Default::default(),
             touch: touch_controls::load(),
             touch_keyboard: false,
+            keyboard_shown: false,
             mouse_finger: false,
             mouse_finger_at: Default::default(),
             previous: now,

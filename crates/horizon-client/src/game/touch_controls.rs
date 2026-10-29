@@ -118,6 +118,23 @@ impl Game<'_> {
         self.sync_touch();
         self.touch.update(self.started.elapsed().as_secs_f64());
         self.apply_touch(event_loop);
+        self.sync_keyboard();
+    }
+
+    /// The on-screen keyboard while something takes text (chat, a sign, a book), or when the
+    /// controls asked for it.
+    pub(super) fn sync_keyboard(&mut self) {
+        if !enabled() {
+            return;
+        }
+        let typing = self.screen == Screen::Chat || self.sign_edit.is_some() || self.book.is_some();
+        let want = typing || self.touch_keyboard;
+        if want != self.keyboard_shown {
+            if let Some(w) = &self.window {
+                w.set_ime_allowed(want);
+            }
+            self.keyboard_shown = want;
+        }
     }
 
     fn apply_touch(&mut self, event_loop: &ActiveEventLoop) {
@@ -161,9 +178,12 @@ impl Game<'_> {
                     self.game_event(event_loop, Event::MouseWheel { delta });
                 }
                 Virtual::ToggleKeyboard => {
-                    if let Some(w) = &self.window {
-                        self.touch_keyboard = !self.touch_keyboard;
-                        w.set_ime_allowed(self.touch_keyboard);
+                    self.touch_keyboard = !self.keyboard_shown;
+                    if !self.touch_keyboard && self.keyboard_shown {
+                        if let Some(w) = &self.window {
+                            w.set_ime_allowed(false);
+                        }
+                        self.keyboard_shown = false;
                     }
                 }
                 Virtual::RuntimeMenu => {
