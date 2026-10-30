@@ -76,6 +76,8 @@ open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 # Shaders compile with FXC (d3dcompiler_47.dll, part of Windows), or DXC when dxcompiler.dll is
 # on the PATH.
 wgpu = { version = "30.0.1", default-features = false, features = ["dx12"] }
+# `HORIZON_VIRTUAL_DESKTOP` (virtual_desktop.rs).
+horizon-virtual-desktop = { path = "../horizon-virtual-desktop" }
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 # OpenGL (WGL on Windows, EGL on Linux), the last fallback, for GPUs with no Vulkan or

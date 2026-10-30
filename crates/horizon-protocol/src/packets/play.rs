@@ -2189,7 +2189,8 @@ packet!(PlayerAbilitiesRequest { flags: i8 => Byte });
 packet!(SetGameRule { entries: Vec<GameRuleEntry> => List<GameRuleEntry> });
 packet!(ChunkBatchReceived { chunks_per_tick: f32 => Float });
 packet!(
-    /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules.
+    /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules
+    /// (26.x's; 1.21.5 has no such request and must not be sent it).
     ClientCommand { action: i32 => VarInt }
 );
 /// Changed slots: (slot, hashed stack) pairs.
@@ -2374,16 +2375,59 @@ packet!(
 );
 packet!(PickItemFromBlock { pos: [i32; 3] => Pos, include_data: bool => Bool });
 packet!(PickItemFromEntity { id: i32 => VarInt, include_data: bool => Bool });
+/// 26.x's PlayerAction numbers as 1.21.5's ServerboundPlayerActionPacket.Action: 26.x added
+/// "change destroy direction" (1) and STAB (8), which 1.21.5 has no use for, so nothing sends
+/// them to a 1.21.5 server.
+pub struct PlayerActionKind;
+const PLAYER_ACTIONS_1_21_5: [i32; 7] = [0, 2, 3, 4, 5, 6, 7];
+impl Codec<i32> for PlayerActionKind {
+    fn read(r: &mut Reader) -> Result<i32> {
+        let wire = r.varint()?;
+        usize::try_from(wire)
+            .ok()
+            .and_then(|i| PLAYER_ACTIONS_1_21_5.get(i).copied())
+            .ok_or_else(|| crate::Error::new(format!("player action {wire}")))
+    }
+    fn write(v: &i32, w: &mut Writer) {
+        let wire = PLAYER_ACTIONS_1_21_5.iter().position(|a| a == v);
+        debug_assert!(wire.is_some(), "player action {v} has no 1.21.5 counterpart");
+        w.varint(wire.map_or(-1, |i| i as i32));
+    }
+}
+
+/// PlayerCommand's 1.21.5 actions in 26.x's numbering: 1.21.5 has PRESS_SHIFT_KEY and
+/// RELEASE_SHIFT_KEY first, where 26.x's PlayerInput carries the shift key.
+pub mod player_command {
+    pub const PRESS_SHIFT_KEY: i32 = -2;
+    pub const RELEASE_SHIFT_KEY: i32 = -1;
+}
+/// 26.x's PlayerCommand numbers, as 1.21.5's: 2 higher.
+pub struct PlayerCommandKind;
+impl Codec<i32> for PlayerCommandKind {
+    fn read(r: &mut Reader) -> Result<i32> {
+        Ok(r.varint()? - 2)
+    }
+    fn write(v: &i32, w: &mut Writer) {
+        w.varint(v + 2);
+    }
+}
+
 packet!(
-    /// ServerboundPlayerActionPacket.Action: 0 start destroy, 1 change destroy
-    /// direction, 2 abort, 3 stop destroy, 4 drop all, 5 drop item, 6 release
-    /// use item, 7 swap offhand, 8 stab. Direction is the 3D data value.
-    PlayerAction { action: i32 => VarInt, pos: [i32; 3] => Pos, direction: u8 => UByte, sequence: i32 => VarInt }
+    /// ServerboundSwingPacket: the hand (0 main, 1 off), 26.x's Punch for the main hand.
+    Swing { hand: i32 => VarInt }
 );
 packet!(
-    /// ServerboundPlayerCommandPacket.Action: 0 stop sleeping, 1 start sprinting,
-    /// 2 stop sprinting, 3/4 riding jump, 5 open inventory, 6 start fall flying.
-    PlayerCommand { id: i32 => VarInt, action: i32 => VarInt, data: i32 => VarInt }
+    /// ServerboundPlayerActionPacket.Action, numbered as 26.x does: 0 start destroy, 1 change
+    /// destroy direction, 2 abort, 3 stop destroy, 4 drop all, 5 drop item, 6 release use
+    /// item, 7 swap offhand, 8 stab. On the wire as 1.21.5's (PlayerActionKind), which has no
+    /// 1 or 8. Direction is the 3D data value.
+    PlayerAction { action: i32 => PlayerActionKind, pos: [i32; 3] => Pos, direction: u8 => UByte, sequence: i32 => VarInt }
+);
+packet!(
+    /// ServerboundPlayerCommandPacket.Action, numbered as 26.x does: 0 stop sleeping, 1 start
+    /// sprinting, 2 stop sprinting, 3/4 riding jump, 5 open inventory, 6 start fall flying,
+    /// and 1.21.5's shift key before them (player_command). On the wire 1.21.5's, 2 higher.
+    PlayerCommand { id: i32 => VarInt, action: i32 => PlayerCommandKind, data: i32 => VarInt }
 );
 packet!(
     /// Input flags: forward 1, backward 2, left 4, right 8, jump 16, shift 32, sprint 64.
@@ -2463,7 +2507,7 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     Pong(Ping) = PONG,
     RenameItem(RenameItem) = RENAME_ITEM,
     ContainerSlotStateChanged(ContainerSlotStateChanged) = CONTAINER_SLOT_STATE_CHANGED,
-    Punch(Empty) = PUNCH,
+    Punch(Swing) = PUNCH,
     ResourcePack(ResourcePackResponse) = RESOURCE_PACK,
     SelectBundleItem(SelectBundleItem) = BUNDLE_ITEM_SELECTED,
     SelectTrade(SelectTrade) = SELECT_TRADE,
@@ -2588,11 +2632,11 @@ mod tests {
     fn packets_newer_than_1_21_5_are_dropped() {
         // Waypoints, game rules, game mode requests and dialogs are 26.x packets: negative
         // ids, which ConnWriter::send drops.
-        assert!(crate::ids::play::clientbound::WAYPOINT < 0);
-        assert!(crate::ids::play::clientbound::GAME_RULE_VALUES < 0);
-        assert!(crate::ids::play::serverbound::SET_GAME_RULE < 0);
-        assert!(crate::ids::play::serverbound::CHANGE_GAME_MODE < 0);
-        assert!(crate::ids::play::clientbound::SHOW_DIALOG < 0);
+        const { assert!(crate::ids::play::clientbound::WAYPOINT < 0) };
+        const { assert!(crate::ids::play::clientbound::GAME_RULE_VALUES < 0) };
+        const { assert!(crate::ids::play::serverbound::SET_GAME_RULE < 0) };
+        const { assert!(crate::ids::play::serverbound::CHANGE_GAME_MODE < 0) };
+        const { assert!(crate::ids::play::clientbound::SHOW_DIALOG < 0) };
     }
 
     #[test]
@@ -3053,7 +3097,7 @@ mod tests {
             }),
             Serverbound::PlayerInput(PlayerInput { flags: 0b0101_0001 }),
             Serverbound::PlayerLoaded(Empty),
-            Serverbound::Punch(Empty),
+            Serverbound::Punch(Swing { hand: 0 }),
             Serverbound::SetCarriedItem(SetCarriedItem { slot: 4 }),
             Serverbound::UseItemOn(UseItemOn {
                 hand: 0,

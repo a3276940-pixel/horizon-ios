@@ -585,6 +585,36 @@ macro_rules! packet {
     };
 }
 
+/// A field 26.x sends that 1.21.5 doesn't: nothing on the wire, the default when read.
+pub struct Absent;
+impl<T: Default> Codec<T> for Absent {
+    fn read(_: &mut Reader) -> Result<T> {
+        Ok(T::default())
+    }
+    fn write(_: &T, _: &mut Writer) {}
+}
+/// A game type as `writeByte(GameType.getId())` (1.21.5's CommonPlayerSpawnInfo).
+pub struct ByteId;
+impl Codec<i32> for ByteId {
+    fn read(r: &mut Reader) -> Result<i32> {
+        Ok(i32::from(r.i8()?))
+    }
+    fn write(v: &i32, w: &mut Writer) {
+        w.i8(*v as i8)
+    }
+}
+/// `GameType.getNullableId` as a byte: -1 for none.
+pub struct NullableByteId;
+impl Codec<Option<i32>> for NullableByteId {
+    fn read(r: &mut Reader) -> Result<Option<i32>> {
+        let v = r.i8()?;
+        Ok((v != -1).then_some(i32::from(v)))
+    }
+    fn write(v: &Option<i32>, w: &mut Writer) {
+        w.i8(v.map_or(-1, |v| v as i8))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,35 +745,5 @@ mod tests {
         assert_eq!(pack_degrees(-90.0), -64);
         assert_eq!(pack_degrees(180.0), -128);
         assert_eq!(unpack_degrees(64), 90.0);
-    }
-}
-
-/// A field 26.x sends that 1.21.5 doesn't: nothing on the wire, the default when read.
-pub struct Absent;
-impl<T: Default> Codec<T> for Absent {
-    fn read(_: &mut Reader) -> Result<T> {
-        Ok(T::default())
-    }
-    fn write(_: &T, _: &mut Writer) {}
-}
-/// A game type as `writeByte(GameType.getId())` (1.21.5's CommonPlayerSpawnInfo).
-pub struct ByteId;
-impl Codec<i32> for ByteId {
-    fn read(r: &mut Reader) -> Result<i32> {
-        Ok(i32::from(r.i8()?))
-    }
-    fn write(v: &i32, w: &mut Writer) {
-        w.i8(*v as i8)
-    }
-}
-/// `GameType.getNullableId` as a byte: -1 for none.
-pub struct NullableByteId;
-impl Codec<Option<i32>> for NullableByteId {
-    fn read(r: &mut Reader) -> Result<Option<i32>> {
-        let v = r.i8()?;
-        Ok((v != -1).then_some(i32::from(v)))
-    }
-    fn write(v: &Option<i32>, w: &mut Writer) {
-        w.i8(v.map_or(-1, |v| v as i8))
     }
 }

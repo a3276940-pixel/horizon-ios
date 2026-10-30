@@ -22,6 +22,8 @@ STATES = ["handshake", "status", "login", "configuration", "play"]
 # payload: their constant is the pinned packet's id.
 ALIASES = {
     ("play", "clientbound", "minecraft:mount_screen_open"): "minecraft:horse_screen_open",
+    # 26.x's punch is 1.21.5's swing (packets/play.rs Swing).
+    ("play", "serverbound", "minecraft:punch"): "minecraft:swing",
 }
 # Packets Horizon models that the pinned version does not have. Each gets its own negative id:
 # no packet on the wire decodes as one, and the connection drops them instead of sending them.
@@ -29,7 +31,7 @@ ABSENT = {
     ("configuration", "clientbound"): ["clear_dialog", "code_of_conduct", "post_effects", "show_dialog"],
     ("configuration", "serverbound"): ["accept_code_of_conduct", "custom_click_action"],
     ("play", "clientbound"): ["clear_dialog", "game_rule_values", "post_effects", "show_dialog", "swing_animation", "waypoint"],
-    ("play", "serverbound"): ["attack", "change_game_mode", "custom_click_action", "punch", "set_game_rule"],
+    ("play", "serverbound"): ["attack", "change_game_mode", "custom_click_action", "set_game_rule"],
 }
 DIRECTIONS = ["clientbound", "serverbound"]
 

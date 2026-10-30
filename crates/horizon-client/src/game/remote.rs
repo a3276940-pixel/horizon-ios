@@ -134,6 +134,8 @@ pub(super) struct Remote {
     sequence: i32,
     position_sender: horizon_client::player_sync::PositionSender,
     last_input: u8,
+    /// LocalPlayer.wasShiftKeyDown: 1.21.5 sends the shift key as a player command.
+    was_shift_key_down: bool,
     was_sprinting: bool,
     carried: Option<usize>,
     /// The last ClientboundPlayerAbilitiesPacket. Vanilla's LocalPlayer
@@ -474,6 +476,7 @@ impl Game<'_> {
             sequence: 0,
             position_sender: Default::default(),
             last_input: 0,
+            was_shift_key_down: false,
             was_sprinting: false,
             carried: None,
             abilities: None,
@@ -4432,6 +4435,21 @@ impl Game<'_> {
                 slot: selected as i16,
             }));
         }
+        // LocalPlayer.sendShiftKeyState (1.21.5), before the input: isShiftKeyDown is the
+        // input's shift.
+        let shift = input & 0x20 != 0;
+        if shift != r.was_shift_key_down {
+            r.was_shift_key_down = shift;
+            out.push(S::PlayerCommand(play::PlayerCommand {
+                id: r.entity_id,
+                action: if shift {
+                    play::player_command::PRESS_SHIFT_KEY
+                } else {
+                    play::player_command::RELEASE_SHIFT_KEY
+                },
+                data: 0,
+            }));
+        }
         if input != r.last_input {
             r.last_input = input;
             out.push(S::PlayerInput(play::PlayerInput { flags: input }));
@@ -4604,7 +4622,7 @@ impl Game<'_> {
             });
             return;
         }
-        let Some((pos, last_face, done)) = self.remote.as_ref().and_then(|r| r.destroying) else {
+        let Some((pos, _, done)) = self.remote.as_ref().and_then(|r| r.destroying) else {
             return;
         };
         let done = done + progress;
@@ -4624,14 +4642,8 @@ impl Game<'_> {
             }
             self.mining = None;
         } else {
-            if last_face != face {
-                self.send(S::PlayerAction(play::PlayerAction {
-                    action: 1,
-                    pos,
-                    direction: face,
-                    sequence: 0,
-                }));
-            }
+            // 1.21.5's continueDestroyBlock tells the server nothing when the face changes
+            // (26.x's "change destroy direction" action).
             if let Some(r) = self.remote.as_mut() {
                 r.destroying = Some((pos, face, done));
             }
@@ -5479,7 +5491,7 @@ impl Game<'_> {
             self.reset_attack_strength();
         }
         self.swing_arm();
-        self.send(S::Punch(Empty));
+        self.send(S::Punch(play::Swing { hand: 0 }));
         instant
     }
 
@@ -5505,7 +5517,7 @@ impl Game<'_> {
             if !self.res.facts().is_air(state) {
                 self.remote_mining(false);
                 self.swing_arm();
-                self.send(S::Punch(Empty));
+                self.send(S::Punch(play::Swing { hand: 0 }));
             } else {
                 if let Some(r) = self.remote.as_mut() {
                     r.destroying = None;

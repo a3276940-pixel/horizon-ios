@@ -480,6 +480,8 @@ pub mod play {
         pub const TEST_INSTANCE_BLOCK_ACTION: i32 = 61;
         pub const USE_ITEM_ON: i32 = 62;
         pub const USE_ITEM: i32 = 63;
+        /// `punch`: the same packet under its 1.21.5 name.
+        pub const PUNCH: i32 = SWING;
         /// Not in 1.21.5: never received, dropped when sent.
         pub const ATTACK: i32 = -1;
         /// Not in 1.21.5: never received, dropped when sent.
@@ -487,9 +489,7 @@ pub mod play {
         /// Not in 1.21.5: never received, dropped when sent.
         pub const CUSTOM_CLICK_ACTION: i32 = -3;
         /// Not in 1.21.5: never received, dropped when sent.
-        pub const PUNCH: i32 = -4;
-        /// Not in 1.21.5: never received, dropped when sent.
-        pub const SET_GAME_RULE: i32 = -5;
+        pub const SET_GAME_RULE: i32 = -4;
         /// Packet names indexed by id.
         pub const NAMES: &[&str] = &[
             "accept_teleportation",

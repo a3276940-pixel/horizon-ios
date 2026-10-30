@@ -437,7 +437,7 @@ fn a_move_behind_a_dig_and_its_swing_waits_for_the_next_tick() {
         direction: 1,
         sequence: 1,
     }));
-    inbox.push_back(S::Punch(Empty));
+    inbox.push_back(S::Punch(play::Swing { hand: 0 }));
     inbox.push_back(S::MovePlayerPos(play::MovePlayerPos {
         x: at[0],
         y: at[1] - 0.0784,

@@ -12822,12 +12822,18 @@ impl Game<'_> {
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
             attributes, "horizon", "horizon",
         );
+        let attributes = horizon_client::virtual_desktop::attributes(attributes);
         let window = match event_loop.create_window(
             attributes
                 .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
                 .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None))),
         ) {
-            Ok(w) => Arc::new(w),
+            Ok(w) => {
+                if let Window::Winit(w) = &w {
+                    horizon_client::virtual_desktop::place(w);
+                }
+                Arc::new(w)
+            }
             Err(e) => {
                 self.error = Some(e.into());
                 event_loop.exit();
@@ -15328,12 +15334,18 @@ impl Loading {
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
             attributes, "horizon", "horizon",
         );
+        let attributes = horizon_client::virtual_desktop::attributes(attributes);
         let window = match event_loop.create_window(
             attributes
                 .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
                 .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None))),
         ) {
-            Ok(w) => Arc::new(w),
+            Ok(w) => {
+                if let Window::Winit(w) = &w {
+                    horizon_client::virtual_desktop::place(w);
+                }
+                Arc::new(w)
+            }
             Err(e) => {
                 self.error = Some(e.into());
                 event_loop.exit();
