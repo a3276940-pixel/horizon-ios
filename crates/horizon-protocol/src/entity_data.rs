@@ -36,6 +36,8 @@ pub enum Value {
     Particles(Vec<Particle>),
     /// A `ResolvableProfile` (a mannequin's DATA_PROFILE).
     Profile(Profile),
+    /// COMPOUND_TAG (1.21.5): a player's shoulder entity.
+    Compound(Tag),
 }
 /// `ResolvableProfile.STREAM_CODEC`: the GameProfile a mannequin or player
 /// head resolves — either a full profile (id, name and properties on the
@@ -265,7 +267,8 @@ impl Particle {
         }
     }
 }
-/// Serializer ids in EntityDataSerializers registration order.
+/// Serializer ids in EntityDataSerializers registration order (1.21.5). The serializers 26.x
+/// added have negative ids: nothing on the wire uses them.
 pub mod serializer {
     pub const BYTE: i32 = 0;
     pub const INT: i32 = 1;
@@ -283,34 +286,36 @@ pub mod serializer {
     pub const OPTIONAL_LIVING_ENTITY_REFERENCE: i32 = 13;
     pub const BLOCK_STATE: i32 = 14;
     pub const OPTIONAL_BLOCK_STATE: i32 = 15;
-    pub const PARTICLE: i32 = 16;
-    pub const PARTICLES: i32 = 17;
-    pub const VILLAGER_DATA: i32 = 18;
-    pub const OPTIONAL_UNSIGNED_INT: i32 = 19;
-    pub const POSE: i32 = 20;
-    pub const CAT_VARIANT: i32 = 21;
-    pub const CAT_SOUND_VARIANT: i32 = 22;
+    /// A player's shoulder entities.
+    pub const COMPOUND_TAG: i32 = 16;
+    pub const PARTICLE: i32 = 17;
+    pub const PARTICLES: i32 = 18;
+    pub const VILLAGER_DATA: i32 = 19;
+    pub const OPTIONAL_UNSIGNED_INT: i32 = 20;
+    pub const POSE: i32 = 21;
+    pub const CAT_VARIANT: i32 = 22;
     pub const COW_VARIANT: i32 = 23;
-    pub const COW_SOUND_VARIANT: i32 = 24;
-    pub const WOLF_VARIANT: i32 = 25;
-    pub const WOLF_SOUND_VARIANT: i32 = 26;
-    pub const FROG_VARIANT: i32 = 27;
-    pub const PIG_VARIANT: i32 = 28;
-    pub const PIG_SOUND_VARIANT: i32 = 29;
-    pub const CHICKEN_VARIANT: i32 = 30;
-    pub const CHICKEN_SOUND_VARIANT: i32 = 31;
-    pub const ZOMBIE_NAUTILUS_VARIANT: i32 = 32;
-    pub const OPTIONAL_GLOBAL_POS: i32 = 33;
-    pub const PAINTING_VARIANT: i32 = 34;
-    pub const SNIFFER_STATE: i32 = 35;
-    pub const ARMADILLO_STATE: i32 = 36;
-    pub const COPPER_GOLEM_STATE: i32 = 37;
-    pub const WEATHERING_COPPER_STATE: i32 = 38;
-    pub const VECTOR3: i32 = 39;
-    pub const QUATERNION: i32 = 40;
-    pub const RESOLVABLE_PROFILE: i32 = 41;
-    pub const HUMANOID_ARM: i32 = 42;
-    pub const DYE_COLOR: i32 = 43;
+    pub const WOLF_VARIANT: i32 = 24;
+    pub const WOLF_SOUND_VARIANT: i32 = 25;
+    pub const FROG_VARIANT: i32 = 26;
+    pub const PIG_VARIANT: i32 = 27;
+    pub const CHICKEN_VARIANT: i32 = 28;
+    pub const OPTIONAL_GLOBAL_POS: i32 = 29;
+    pub const PAINTING_VARIANT: i32 = 30;
+    pub const SNIFFER_STATE: i32 = 31;
+    pub const ARMADILLO_STATE: i32 = 32;
+    pub const VECTOR3: i32 = 33;
+    pub const QUATERNION: i32 = 34;
+    pub const CAT_SOUND_VARIANT: i32 = -1;
+    pub const COW_SOUND_VARIANT: i32 = -2;
+    pub const PIG_SOUND_VARIANT: i32 = -3;
+    pub const CHICKEN_SOUND_VARIANT: i32 = -4;
+    pub const ZOMBIE_NAUTILUS_VARIANT: i32 = -5;
+    pub const COPPER_GOLEM_STATE: i32 = -6;
+    pub const WEATHERING_COPPER_STATE: i32 = -7;
+    pub const RESOLVABLE_PROFILE: i32 = -8;
+    pub const HUMANOID_ARM: i32 = -9;
+    pub const DYE_COLOR: i32 = -10;
 }
 fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
     use serializer::*;
@@ -345,10 +350,9 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         | OPTIONAL_BLOCK_STATE
         | OPTIONAL_UNSIGNED_INT
         | POSE
-        | CAT_VARIANT..=ZOMBIE_NAUTILUS_VARIANT
-        | PAINTING_VARIANT..=WEATHERING_COPPER_STATE
-        | HUMANOID_ARM
-        | DYE_COLOR => Value::Id(r.varint()?),
+        | CAT_VARIANT..=CHICKEN_VARIANT
+        | PAINTING_VARIANT..=ARMADILLO_STATE => Value::Id(r.varint()?),
+        COMPOUND_TAG => Value::Compound(r.nbt()?),
         PARTICLE => Value::Particle(Particle::read(r)?),
         RESOLVABLE_PROFILE => Value::Profile(read_profile(r)?),
         PARTICLES => {
@@ -370,7 +374,7 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
         Value::Long(l) => w.varlong(*l),
         Value::Float(f) => w.f32(*f),
         Value::String(s) => w.string(s),
-        Value::Text(t) => w.nbt(t),
+        Value::Text(t) | Value::Compound(t) => w.nbt(t),
         Value::OptText(t) => {
             w.bool(t.is_some());
             if let Some(t) = t {

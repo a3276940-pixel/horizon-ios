@@ -10,44 +10,46 @@ use std::sync::Arc;
 
 mod skip;
 
-/// minecraft:data_component_type registry ids (26.3).
+/// minecraft:data_component_type registry ids (1.21.5). Components 26.x added have negative
+/// ids: no stack on the wire carries them.
 pub mod component {
     pub const CUSTOM_DATA: i32 = 0;
     pub const MAX_STACK_SIZE: i32 = 1;
     pub const MAX_DAMAGE: i32 = 2;
     pub const DAMAGE: i32 = 3;
     pub const UNBREAKABLE: i32 = 4;
-    pub const CUSTOM_NAME: i32 = 6;
-    pub const ITEM_NAME: i32 = 9;
-    pub const ITEM_MODEL: i32 = 10;
-    pub const LORE: i32 = 11;
-    pub const RARITY: i32 = 12;
-    pub const ENCHANTMENTS: i32 = 13;
-    pub const CUSTOM_MODEL_DATA: i32 = 17;
-    pub const TOOLTIP_DISPLAY: i32 = 18;
-    pub const REPAIR_COST: i32 = 19;
-    pub const CREATIVE_SLOT_LOCK: i32 = 20;
-    pub const ENCHANTMENT_GLINT_OVERRIDE: i32 = 21;
-    /// `AttackRange`: six floats, in the record's field order.
-    pub const ATTACK_RANGE: i32 = 30;
-    pub const STORED_ENCHANTMENTS: i32 = 45;
-    pub const PROFILE: i32 = 72;
-    pub const BANNER_PATTERNS: i32 = 74;
-    pub const BASE_COLOR: i32 = 75;
-    pub const DYED_COLOR: i32 = 47;
-    pub const MAP_ID: i32 = 48;
-    pub const MAP_POST_PROCESSING: i32 = 50;
-    pub const CHARGED_PROJECTILES: i32 = 51;
-    pub const BUNDLE_CONTENTS: i32 = 52;
-    pub const POTION_CONTENTS: i32 = 53;
-    pub const WRITABLE_BOOK_CONTENT: i32 = 56;
-    pub const WRITTEN_BOOK_CONTENT: i32 = 57;
-    pub const TRIM: i32 = 58;
-    pub const LODESTONE_TRACKER: i32 = 69;
-    pub const FIREWORK_EXPLOSION: i32 = 70;
-    pub const FIREWORKS: i32 = 71;
-    pub const BLOCK_ENTITY_DATA: i32 = 62;
-    pub const CONTAINER: i32 = 77;
+    pub const CUSTOM_NAME: i32 = 5;
+    pub const ITEM_NAME: i32 = 6;
+    pub const ITEM_MODEL: i32 = 7;
+    pub const LORE: i32 = 8;
+    pub const RARITY: i32 = 9;
+    pub const ENCHANTMENTS: i32 = 10;
+    pub const CUSTOM_MODEL_DATA: i32 = 14;
+    pub const TOOLTIP_DISPLAY: i32 = 15;
+    pub const REPAIR_COST: i32 = 16;
+    pub const CREATIVE_SLOT_LOCK: i32 = 17;
+    pub const ENCHANTMENT_GLINT_OVERRIDE: i32 = 18;
+    /// `AttackRange` (26.x): six floats, in the record's field order.
+    pub const ATTACK_RANGE: i32 = -1;
+    pub const STORED_ENCHANTMENTS: i32 = 34;
+    pub const DYED_COLOR: i32 = 35;
+    pub const MAP_COLOR: i32 = 36;
+    pub const MAP_ID: i32 = 37;
+    pub const MAP_POST_PROCESSING: i32 = 39;
+    pub const CHARGED_PROJECTILES: i32 = 40;
+    pub const BUNDLE_CONTENTS: i32 = 41;
+    pub const POTION_CONTENTS: i32 = 42;
+    pub const WRITABLE_BOOK_CONTENT: i32 = 45;
+    pub const WRITTEN_BOOK_CONTENT: i32 = 46;
+    pub const TRIM: i32 = 47;
+    pub const BLOCK_ENTITY_DATA: i32 = 51;
+    pub const LODESTONE_TRACKER: i32 = 58;
+    pub const FIREWORK_EXPLOSION: i32 = 59;
+    pub const FIREWORKS: i32 = 60;
+    pub const PROFILE: i32 = 61;
+    pub const BANNER_PATTERNS: i32 = 63;
+    pub const BASE_COLOR: i32 = 64;
+    pub const CONTAINER: i32 = 66;
 }
 
 /// A written book's content (`WrittenBookContent.STREAM_CODEC`): the
@@ -213,7 +215,7 @@ impl Component {
                 let n = r.count(1024)?;
                 Self::Stacks((0..n).map(|_| Template::read(r)).collect::<Result<_>>()?)
             }
-            DYED_COLOR => Self::Int(r.i32()?),
+            DYED_COLOR | MAP_COLOR => Self::Int(r.i32()?),
             UNBREAKABLE | CREATIVE_SLOT_LOCK => Self::Unit,
             ENCHANTMENT_GLINT_OVERRIDE => Self::Bool(r.bool()?),
             CUSTOM_NAME | ITEM_NAME => Self::Text(r.nbt()?),
@@ -270,27 +272,11 @@ impl Component {
                     }
                     Ok(out)
                 }
-                // Either<GameProfile, Partial>: the partial form carries
-                // optional fields, the resolved one a UUID, a name and the
-                // properties.
-                let (name, id, properties) = if r.u8()? == 0 {
-                    let name = if r.bool()? { Some(r.string(64)?) } else { None };
-                    let id = if r.bool()? { Some(r.uuid()?) } else { None };
-                    (name, id, properties(r)?)
-                } else {
-                    let id = Some(r.uuid()?);
-                    let name = Some(r.string(64)?);
-                    (name, id, properties(r)?)
-                };
-                // PlayerSkin.Patch: body, cape, elytra and model, each absent
-                // in the profiles servers send for heads.
-                for _ in 0..4 {
-                    if r.bool()? {
-                        // ClientAsset.ResourceTexture: its id and its texture path.
-                        r.string(32767)?;
-                        r.string(32767)?;
-                    }
-                }
+                // ResolvableProfile.STREAM_CODEC: an optional name (16 characters), an
+                // optional UUID and the properties.
+                let name = if r.bool()? { Some(r.string(16)?) } else { None };
+                let id = if r.bool()? { Some(r.uuid()?) } else { None };
+                let properties = properties(r)?;
                 Self::Profile(Profile {
                     name,
                     id,
@@ -448,7 +434,6 @@ impl Component {
                 }
             }
             Self::Profile(p) => {
-                w.u8(0);
                 w.bool(p.name.is_some());
                 if let Some(name) = &p.name {
                     w.string(name);
@@ -465,9 +450,6 @@ impl Component {
                     if let Some(signature) = signature {
                         w.string(signature);
                     }
-                }
-                for _ in 0..4 {
-                    w.bool(false);
                 }
             }
             Self::CustomModelData {
@@ -671,12 +653,16 @@ impl Codec<Option<Stack>> for DelimitedSlot {
     }
 }
 
-/// ItemStackTemplate.STREAM_CODEC: the item, the count, then the patch.
+/// ItemStack.STREAM_CODEC (1.21.5; 26.x's ItemStackTemplate puts the item first): a
+/// non-empty stack, the count, the item, then the patch.
 pub struct Template;
 impl Codec<Stack> for Template {
     fn read(r: &mut Reader) -> Result<Stack> {
-        let item = r.varint()?;
         let count = r.varint()?;
+        if count <= 0 {
+            return Err(crate::Error::new("empty item stack where one is required"));
+        }
+        let item = r.varint()?;
         let positive = r.count(65536)?;
         let negative = r.count(65536)?;
         let mut added = Vec::with_capacity(positive.min(64));
@@ -694,8 +680,8 @@ impl Codec<Stack> for Template {
         })
     }
     fn write(s: &Stack, w: &mut Writer) {
-        w.varint(s.item);
         w.varint(s.count);
+        w.varint(s.item);
         w.varint(s.added.len() as i32);
         w.varint(s.removed.len() as i32);
         for (kind, c) in &s.added {
