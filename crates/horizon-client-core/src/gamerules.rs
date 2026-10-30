@@ -1,9 +1,10 @@
 //! Game rules (26.3 `GameRules`): the registered rules with their category,
 //! type, default and bounds, a value map, and persistence in the world's
-//! `data/minecraft/game_rules.dat` saved-data file.
+//! level.dat (1.21.5's `GameRules`, converted by `level_parts`).
 use horizon_world::{
     DATA_VERSION,
     compression::Compression,
+    datafix::level_parts,
     nbt::{self, Limits, NamedTag, Tag},
 };
 use std::{collections::BTreeMap, fs, path::Path};
@@ -231,29 +232,54 @@ impl GameRules {
         }
         rules
     }
+    /// The world's level.dat `GameRules` (1.21.5's string values), in 26.3's rules.
     pub fn load(world: &Path) -> Self {
-        let Ok(bytes) = fs::read(world.join("data/minecraft/game_rules.dat")) else {
+        let Some(level) = read_level(world) else {
             return Self::default();
         };
-        let Ok(raw) = Compression::Gzip.decode(&bytes, 16 << 20) else {
+        let Some(rules) = level
+            .get("Data")
+            .and_then(|d| level_parts::read(d, level_parts::Part::GameRules))
+        else {
             return Self::default();
         };
-        match nbt::read_named(&raw, Limits::default()) {
-            Ok((root, _)) => Self::from_nbt(&root.tag),
-            Err(_) => Self::default(),
-        }
+        Self::from_nbt(&Tag::compound([("data", rules)]))
     }
+    /// Writes the rules into the world's level.dat (keeping its other keys and
+    /// 1.21.5's rules 26.3 has no counterpart for).
     pub fn save(&self, world: &Path) -> crate::Result<()> {
-        let dir = world.join("data/minecraft");
-        fs::create_dir_all(&dir)?;
-        let bytes =
-            nbt::write_named(&self.to_nbt(), Limits::default()).map_err(|e| e.to_string())?;
-        fs::write(
-            dir.join("game_rules.dat"),
-            Compression::Gzip.encode(&bytes)?,
-        )?;
+        let mut level = read_level(world)
+            .unwrap_or_else(|| Tag::compound([("Data", Tag::Compound(Default::default()))]));
+        let rules = self
+            .to_nbt()
+            .tag
+            .get("data")
+            .cloned()
+            .unwrap_or(Tag::Compound(Default::default()));
+        if let Tag::Compound(root) = &mut level {
+            let data = root
+                .entry("Data".into())
+                .or_insert_with(|| Tag::Compound(Default::default()));
+            level_parts::write(data, level_parts::Part::GameRules, &rules);
+        }
+        fs::create_dir_all(world)?;
+        let bytes = nbt::write_named(
+            &NamedTag {
+                name: "".into(),
+                tag: level,
+            },
+            Limits::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(world.join("level.dat"), Compression::Gzip.encode(&bytes)?)?;
         Ok(())
     }
+}
+
+fn read_level(world: &Path) -> Option<Tag> {
+    let bytes = fs::read(world.join("level.dat")).ok()?;
+    let raw = Compression::Gzip.decode(&bytes, 64 << 20).ok()?;
+    Some(nbt::read_named(&raw, Limits::default()).ok()?.0.tag)
 }
 
 #[cfg(test)]

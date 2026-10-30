@@ -1026,81 +1026,31 @@ impl Game<'_> {
     pub(super) fn load_world_state(&mut self) {
         self.ui.rules = GameRules::load(&self.world_root);
         self.ui.clock = WorldClock::default();
-        // PrimaryLevelData: the difficulty comes back from level.dat's difficulty_settings.
+        // PrimaryLevelData: the difficulty comes back from level.dat's Difficulty.
         self.ui.difficulty = self.level.difficulty_id();
-        if let Ok(bytes) = std::fs::read(self.world_root.join("data/minecraft/world_clocks.dat"))
-            && let Ok(raw) = horizon_world::compression::Compression::Gzip.decode(&bytes, 1 << 20)
-            && let Ok((root, _)) =
-                horizon_world::nbt::read_named(&raw, horizon_world::nbt::Limits::default())
-            && let Some(c) = root
-                .tag
-                .get("data")
-                .and_then(|d| d.get("minecraft:overworld"))
-        {
-            use horizon_world::nbt::Tag;
-            if let Some(Tag::Float(r)) = c.get("rate") {
-                self.ui.clock.rate = f32::from_bits(*r);
-            }
-            if let Some(Tag::Float(p)) = c.get("partial_tick") {
-                self.ui.clock.partial = f32::from_bits(*p);
-            }
-            if let Some(Tag::Byte(p)) = c.get("paused") {
-                self.ui.clock.paused = *p != 0;
-            }
-        }
+        // 1.21.5 has no world clocks: its one day time is level.dat's DayTime
+        // (Level.read), with no rate or pause.
         self.ui.chat.clear();
         self.build_registries();
         self.sync_rules();
     }
-    /// Save the clock beside level.dat (Level.write saves the game rules: a
-    /// second writer of game_rules.dat could leave it with the rules loaded
-    /// when the world opened).
+    /// Save the day time into level.dat (Level.write writes the level's as last
+    /// synced; this is the world's own).
     pub(super) fn save_world_state(&mut self) {
         if self.world_root.as_os_str().is_empty() {
             return;
         }
         use horizon_world::nbt::Tag;
-        let c = self.ui.clock;
-        // The other clocks stay as saved; the overworld one keeps the fields Horizon
-        // does not model, and (like vanilla's codec) omits rate, partial tick and
-        // pause while they have their defaults.
-        let path = self.world_root.join("data/minecraft/world_clocks.dat");
-        let existing = horizon_client::save::read_dat(&path);
-        let mut data = match existing.as_ref().and_then(|r| r.get("data")) {
-            Some(d @ Tag::Compound(_)) => d.clone(),
-            _ => Tag::Compound(Default::default()),
-        };
-        let mut clock = match data.get("minecraft:overworld") {
-            Some(c @ Tag::Compound(_)) => c.clone(),
-            _ => Tag::Compound(Default::default()),
-        };
-        if let Tag::Compound(map) = &mut clock {
-            map.insert("total_ticks".into(), Tag::Long(self.world.day_time));
-            for (key, value, default) in [
-                (
-                    "partial_tick",
-                    Tag::Float(c.partial.to_bits()),
-                    c.partial == 0.0,
-                ),
-                ("rate", Tag::Float(c.rate.to_bits()), c.rate == 1.0),
-                ("paused", Tag::Byte(i8::from(c.paused)), !c.paused),
-            ] {
-                if default {
-                    map.remove(&key.into());
-                } else {
-                    map.insert(key.into(), value);
-                }
-            }
-        }
-        if let Tag::Compound(map) = &mut data {
-            map.insert("minecraft:overworld".into(), clock);
-        }
-        let root = Tag::compound([
-            ("data", data),
-            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-        ]);
-        if let Err(e) = horizon_client::save::write_dat(&path, root) {
-            log::warn!("the world clocks were not written: {e}");
+        let clocks = Tag::compound([(
+            "minecraft:overworld",
+            Tag::compound([("total_ticks", Tag::Long(self.world.day_time))]),
+        )]);
+        if let Err(e) = horizon_client::save::write_level_part(
+            &self.world_root,
+            horizon_client::save::LevelPart::WorldClocks,
+            &clocks,
+        ) {
+            log::warn!("the day time was not written: {e}");
         }
     }
     /// Death message in chat (CombatTracker.getDeathMessage, as far as the

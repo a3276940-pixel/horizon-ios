@@ -81,6 +81,8 @@ pub fn block_entity_type(name: &str) -> Option<&'static str> {
             "minecraft:hanging_sign"
         }
         n if n.ends_with("_sign") => "minecraft:sign",
+        // 1.21.5 (until 26.x's 4885): a bed half is a block entity, which its client draws.
+        n if n.ends_with("_bed") => "minecraft:bed",
         n if n.ends_with("_banner") => "minecraft:banner",
         n if n.ends_with("_head") || n.ends_with("_skull") => "minecraft:skull",
         n if n.ends_with("_shelf") => "minecraft:shelf",

@@ -120,7 +120,7 @@ impl LanHost {
 }
 
 /// The player who owns an integrated server's world: a guest whose state is
-/// the world's own player (`players/data/<singleplayer_uuid>.dat`), as in
+/// the world's own player (level.dat's `Player`), as in
 /// single player.
 pub(super) struct Owner {
     pub uuid: u128,

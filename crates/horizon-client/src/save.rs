@@ -1,18 +1,22 @@
-//! World persistence in the vanilla 26.3 layout, readable by both Horizon and
-//! the vanilla game:
-//! - `level.dat` (`Data`: name, game type, time, spawn, difficulty, version)
-//!   plus the saved-data files `data/minecraft/{weather,world_clocks,
-//!   world_gen_settings,game_rules}.dat`;
-//! - the player in `players/data/<uuid>.dat` (`singleplayer_uuid`);
-//! - per dimension `dimensions/minecraft/<name>/region/r.X.Z.mca` (chunks:
-//!   paletted sections with light, heightmaps, block entities, scheduled
-//!   block/fluid ticks) and `entities/r.X.Z.mca` (entities, `entity_nbt`).
+//! World persistence in the vanilla 1.21.5 layout (data version 4325), readable
+//! by both Horizon and the vanilla game:
+//! - `level.dat` (`Data`: name, game type, time and day time, spawn, difficulty,
+//!   weather, world border, game rules, generator settings, the dragon fight,
+//!   boss bars, scheduled events, the wandering trader, and a single-player
+//!   world's own player in `Player`);
+//! - every player in `playerdata/<uuid>.dat`, `stats/` and `advancements/`;
+//! - the Overworld in the world folder, the Nether in `DIM-1`, the End in `DIM1`
+//!   (`DimensionType.getStorageFolder`): `region/r.X.Z.mca` (chunks: paletted
+//!   sections with light, heightmaps, block entities, scheduled block/fluid
+//!   ticks), `entities/r.X.Z.mca` (entities, `entity_nbt`), `poi/`, and the
+//!   dimension's saved data in `data/<id>.dat`.
 //!
-//! Data Horizon does not simulate (structure references, unknown block
-//! entities and entities, player fields such as the ender chest or effects,
-//! game rules) is kept from the loaded files and written back unchanged.
-//! Worlds saved by older Horizon builds (`region/`, `DIM-1/`, `Player` in
-//! `level.dat`) are migrated on open.
+//! Horizon's code keeps 26.3's forms of what 26.x moved into files of their own
+//! (weather, clocks, game rules, ...): [`read_level_part`] and
+//! [`write_level_part`] convert them from and to level.dat's keys. Data Horizon
+//! does not simulate (structure references, unknown block entities and entities,
+//! player fields such as the ender chest or effects, game rules) is kept from
+//! the loaded files and written back unchanged.
 use crate::{
     Result,
     beehive::BeehiveExt,
@@ -121,12 +125,18 @@ fn compound_or_empty(tag: Option<Tag>) -> Tag {
     }
 }
 
-/// `dimensions/<namespace>/<path>` inside a world folder.
+/// `DimensionType.getStorageFolder`: the Overworld is the world folder, the
+/// Nether `DIM-1`, the End `DIM1`, any other `dimensions/<namespace>/<path>`.
 pub fn dimension_dir(world: &Path, dimension: &str) -> PathBuf {
     let (namespace, path) = dimension
         .split_once(':')
         .unwrap_or(("minecraft", dimension));
-    world.join("dimensions").join(namespace).join(path)
+    match (namespace, path) {
+        ("minecraft", "overworld") => world.to_owned(),
+        ("minecraft", "the_nether") => world.join("DIM-1"),
+        ("minecraft", "the_end") => world.join("DIM1"),
+        _ => world.join("dimensions").join(namespace).join(path),
+    }
 }
 /// `DirectoryLock`: `session.lock` holds "\u{2603}" (UTF-16BE) under an exclusive
 /// file lock for as long as the world is open, so two instances cannot share it.
@@ -156,12 +166,12 @@ impl SessionLock {
         Ok(Self(file))
     }
 }
-/// Bring a world last saved by an older game version to the current format, as
-/// 26.3 does when it opens one: the file fixes and level.dat first
-/// (`FileFixerUpper`), then the DataFixers upgrades of every chunk, entity chunk,
-/// POI chunk, player, saved data, advancements and statistics file. Vanilla runs
-/// the latter as it reads each file; Horizon runs them all on opening, which reads
-/// the same data. Worlds older than the ported fixes (1.17) are refused.
+/// Bring a world last saved by an older game version to the current format: the
+/// DataFixers upgrades of level.dat, every chunk, entity chunk, POI chunk,
+/// player, saved data, advancements and statistics file, in the layout the world
+/// has (1.21.5 has no FileFixerUpper; only 1.13's legacy structure files are
+/// folded into the chunks). Vanilla runs them as it reads each file; Horizon runs
+/// them all on opening, which reads the same data.
 pub fn upgrade_older_world(world: &Path) -> Result<()> {
     let Some(root) = read_dat(&world.join("level.dat")) else {
         return Ok(());
@@ -185,45 +195,19 @@ pub fn upgrade_older_world(world: &Path) -> Result<()> {
         .map_err(|e| format!("upgrading {}: {e}", world.display()))?;
     Ok(())
 }
-/// Whether opening the world runs file fixes, which vanilla asks for a backup
-/// first (`BackupStatus.FILE_FIXING_REQUIRED`). Saves of 1.8 and before have no
-/// DataVersion, read as -1.
-pub fn needs_file_fixes(world: &Path) -> bool {
-    let Some(root) = read_dat(&world.join("level.dat")) else {
-        return false;
-    };
-    let Some(data) = root.get("Data") else {
-        return false;
-    };
-    let version = number(data.get("DataVersion")).unwrap_or(-1);
-    i32::try_from(version).is_ok_and(horizon_world::datafix::files::requires_file_fixing)
-}
-/// Move a world saved by an older Horizon build (pre-26.3 layout with a
-/// DataVersion that keeps vanilla from upgrading it) into the 26.3 layout.
-pub fn migrate_legacy(world: &Path) -> Result<()> {
-    for (old, dimension) in [
-        ("", "minecraft:overworld"),
-        ("DIM-1", "minecraft:the_nether"),
-        ("DIM1", "minecraft:the_end"),
-    ] {
-        let from = if old.is_empty() {
-            world.to_owned()
-        } else {
-            world.join(old)
-        };
-        let to = dimension_dir(world, dimension);
-        for folder in ["region", "entities", "poi"] {
-            let (src, dst) = (from.join(folder), to.join(folder));
-            if src.is_dir() && !dst.exists() {
-                fs::create_dir_all(&to)?;
-                fs::rename(&src, &dst)?;
-            }
-        }
-        if !old.is_empty() && from.is_dir() && fs::read_dir(&from)?.next().is_none() {
-            let _ = fs::remove_dir(&from);
-        }
+/// `LevelSummary.backupStatus`: the version name of a world last played in a
+/// newer version (`DOWNGRADE`), which asks for a backup before it opens.
+pub fn downgraded_from(world: &Path) -> Option<String> {
+    let root = read_dat(&world.join("level.dat"))?;
+    let data = root.get("Data")?;
+    if number(data.get("DataVersion")).unwrap_or(-1) <= i64::from(DATA_VERSION) {
+        return None;
     }
-    Ok(())
+    Some(
+        text(data.get("Version").and_then(|v| v.get("Name")))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| crate::lang::get_or("selectWorld.versionUnknown", "unknown")),
+    )
 }
 
 /// Registry lookups shared by chunk encoding and decoding.
@@ -1925,10 +1909,17 @@ impl SaveDir {
             shape,
         }
     }
-    /// 26.3's TicketStorage: persistent tickets live in each dimension's
-    /// data/minecraft/chunk_tickets.dat, with ChunkPos.CODEC's [x, z] int array.
+    /// TicketStorage's file: each dimension's `data/chunks.dat`.
+    fn tickets_path(&self) -> PathBuf {
+        self.root.join("data").join("chunks.dat")
+    }
+    fn read_tickets(&self) -> Option<Tag> {
+        read_dat(&self.tickets_path())?.get("data").cloned()
+    }
+    /// TicketStorage: persistent tickets live in each dimension's
+    /// data/chunks.dat, with ChunkPos.CODEC's [x, z] int array.
     pub fn load_forced_chunks(&self) -> HashSet<(i32, i32)> {
-        let Some(data) = read_saved_data(&self.root, "chunk_tickets") else {
+        let Some(data) = self.read_tickets() else {
             return HashSet::new();
         };
         let Some(Tag::List(tickets)) = data.get("tickets") else {
@@ -1944,10 +1935,10 @@ impl SaveDir {
             .collect()
     }
     pub fn save_forced_chunks(&self, forced: &HashSet<(i32, i32)>) -> Result<()> {
-        if forced.is_empty() && !saved_data_path(&self.root, "chunk_tickets").exists() {
+        if forced.is_empty() && !self.tickets_path().exists() {
             return Ok(());
         }
-        let mut data = compound_or_empty(read_saved_data(&self.root, "chunk_tickets"));
+        let mut data = compound_or_empty(self.read_tickets());
         // Preserve persistent tickets Horizon does not simulate.
         let mut tickets = match data.get("tickets") {
             Some(Tag::List(tickets)) => tickets
@@ -1967,7 +1958,10 @@ impl SaveDir {
             ])
         }));
         put(&mut data, "tickets", Tag::List(tickets));
-        write_saved_data(&self.root, "chunk_tickets", data)
+        write_dat(
+            &self.tickets_path(),
+            Tag::compound([("data", data), ("DataVersion", Tag::Int(DATA_VERSION))]),
+        )
     }
     fn region_path(&self, folder: &str, rx: i32, rz: i32) -> PathBuf {
         region_path(&self.root, folder, rx, rz)
@@ -2283,6 +2277,10 @@ pub fn read_dat(path: &Path) -> Option<Tag> {
 }
 /// Write a gzip NBT file the way vanilla does (`<name>_new`, keep `_old`).
 pub fn write_dat(path: &Path, tag: Tag) -> Result<()> {
+    write_dat_with(path, tag, true)
+}
+/// [`write_dat`], keeping the previous file as `_old` or not.
+fn write_dat_with(path: &Path, tag: Tag, keep_old: bool) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -2301,7 +2299,7 @@ pub fn write_dat(path: &Path, tag: Tag) -> Result<()> {
         .unwrap_or("data.dat");
     let temporary = path.with_file_name(format!("{file}_new"));
     fs::write(&temporary, compressed)?;
-    if path.exists() {
+    if keep_old && path.exists() {
         let old = match file.strip_suffix(".dat") {
             Some(stem) => path.with_file_name(format!("{stem}.dat_old")),
             None => path.with_file_name(format!("{file}_old")),
@@ -2312,33 +2310,87 @@ pub fn write_dat(path: &Path, tag: Tag) -> Result<()> {
     fs::rename(temporary, path)?;
     Ok(())
 }
-/// `SavedDataStorage`: `{data: ..., DataVersion}` under `data/minecraft/`.
-fn saved_data_path(world: &Path, name: &str) -> PathBuf {
-    world
+/// A saved data file of 1.21.5's `DimensionDataStorage`: `{data: ...,
+/// DataVersion}` in `<dimension>/data/<id>.dat`.
+#[derive(Clone, Copy, Debug)]
+pub enum SavedFile<'a> {
+    /// A dimension's raids (`Raids.getFileId`: `raids_end` in the End).
+    Raids(&'a str),
+    /// A dimension's chunk tickets (`TicketStorage`, `chunks`).
+    ChunkTickets(&'a str),
+    Scoreboard,
+    RandomSequences,
+    /// `MapItemSavedData` of a map id.
+    Map(i32),
+    /// `MapIndex`: the last map id given out.
+    MapIndex,
+    /// `CommandStorage` of a namespace.
+    CommandStorage(&'a str),
+    /// 26.x's stopwatches, which 1.21.5 doesn't have: kept beside its files.
+    Stopwatches,
+    /// Data of Horizon's own (`horizon_<name>.dat`), which vanilla ignores.
+    Horizon(&'a str),
+}
+/// Where a saved data file of the world lives.
+pub fn saved_file(world: &Path, file: SavedFile) -> PathBuf {
+    let (dimension, id) = match file {
+        SavedFile::Raids(d)
+            if dimension_dir(world, d) == dimension_dir(world, "minecraft:the_end") =>
+        {
+            (d, "raids_end".to_owned())
+        }
+        SavedFile::Raids(d) => (d, "raids".to_owned()),
+        SavedFile::ChunkTickets(d) => (d, "chunks".to_owned()),
+        SavedFile::Scoreboard => ("minecraft:overworld", "scoreboard".to_owned()),
+        SavedFile::RandomSequences => ("minecraft:overworld", "random_sequences".to_owned()),
+        SavedFile::Map(id) => ("minecraft:overworld", format!("map_{id}")),
+        SavedFile::MapIndex => ("minecraft:overworld", "idcounts".to_owned()),
+        SavedFile::CommandStorage(ns) => ("minecraft:overworld", format!("command_storage_{ns}")),
+        SavedFile::Stopwatches => ("minecraft:overworld", "stopwatches".to_owned()),
+        SavedFile::Horizon(name) => ("minecraft:overworld", format!("horizon_{name}")),
+    };
+    dimension_dir(world, dimension)
         .join("data")
-        .join("minecraft")
-        .join(format!("{name}.dat"))
+        .join(format!("{id}.dat"))
 }
-fn read_saved_data(world: &Path, name: &str) -> Option<Tag> {
-    read_dat(&saved_data_path(world, name))?
-        .get("data")
-        .cloned()
+/// The `data` of a saved data file.
+pub fn read_saved(world: &Path, file: SavedFile) -> Option<Tag> {
+    read_dat(&saved_file(world, file))?.get("data").cloned()
 }
-/// The world's generator settings: world_gen_settings.dat (26.3) or
-/// level.dat's Data.WorldGenSettings.
-pub fn world_gen_settings(world: &Path) -> Option<Tag> {
-    read_saved_data(world, "world_gen_settings").or_else(|| {
-        read_dat(&world.join("level.dat"))?
-            .get("Data")?
-            .get("WorldGenSettings")
-            .cloned()
-    })
-}
-fn write_saved_data(world: &Path, name: &str, data: Tag) -> Result<()> {
+/// Writes a saved data file: `{data, DataVersion}`.
+pub fn write_saved(world: &Path, file: SavedFile, data: Tag) -> Result<()> {
     write_dat(
-        &saved_data_path(world, name),
+        &saved_file(world, file),
         Tag::compound([("data", data), ("DataVersion", Tag::Int(DATA_VERSION))]),
     )
+}
+
+pub use horizon_world::datafix::level_parts::Part as LevelPart;
+/// A part of level.dat (weather, clocks, game rules, ...) in the form 26.3 saves
+/// in a file of its own, which is how Horizon's code reads it.
+pub fn read_level_part(world: &Path, part: LevelPart) -> Option<Tag> {
+    let root = read_dat(&world.join("level.dat"))?;
+    horizon_world::datafix::level_parts::read(root.get("Data")?, part)
+}
+/// Writes a part (26.3's form) into level.dat's `Data`. Level.dat is written
+/// in place; [`Level::write`], the save's last step, keeps `level.dat_old`.
+pub fn write_level_part(world: &Path, part: LevelPart, value: &Tag) -> Result<()> {
+    let path = world.join("level.dat");
+    let mut root = read_dat(&path).unwrap_or_else(|| Tag::Compound(Compound::new()));
+    let mut data = compound_or_empty(root.get("Data").cloned());
+    horizon_world::datafix::level_parts::write(&mut data, part, value);
+    put(&mut root, "Data", data);
+    write_dat_with(&path, root, false)
+}
+/// Whether level.dat holds the part.
+pub fn has_level_part(world: &Path, part: LevelPart) -> bool {
+    read_dat(&world.join("level.dat"))
+        .and_then(|r| r.get("Data").cloned())
+        .is_some_and(|d| horizon_world::datafix::level_parts::has(&d, part))
+}
+/// The world's generator settings in 26.3's form (`generate_structures`).
+pub fn world_gen_settings(world: &Path) -> Option<Tag> {
+    read_level_part(world, LevelPart::WorldGenSettings)
 }
 pub use horizon_client_core::uuid::{uuid_from_text, uuid_text};
 /// A random (version 4) UUID as vanilla's four-int form.
@@ -2538,6 +2590,14 @@ pub fn write_world_gen_settings_with(
     flat_settings: Option<Tag>,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
+    write_level_part(
+        dir,
+        LevelPart::WorldGenSettings,
+        &world_gen_settings_tag(seed, options, flat_settings),
+    )
+}
+/// The generator settings (26.3's form) of a new world.
+fn world_gen_settings_tag(seed: i64, options: WorldGen, flat_settings: Option<Tag>) -> Tag {
     // worldgen/world_preset/flat.json's overworld: the classic flat layers.
     let layer = |block: &str, height: i32| {
         Tag::compound([("block", string(block)), ("height", Tag::Int(height))])
@@ -2593,51 +2653,47 @@ pub fn write_world_gen_settings_with(
             ("preset", string(p)),
         ])
     };
-    write_saved_data(
-        dir,
-        "world_gen_settings",
-        Tag::compound([
-            ("seed", Tag::Long(seed)),
-            (
-                "generate_structures",
-                Tag::Byte(i8::from(options.structures)),
-            ),
-            ("bonus_chest", Tag::Byte(i8::from(options.bonus_chest))),
-            (
-                "dimensions",
-                Tag::compound([
-                    (
-                        "minecraft:overworld",
-                        if options.flat {
-                            flat
-                        } else {
-                            dimension(
-                                "minecraft:overworld",
-                                "minecraft:overworld",
-                                preset("minecraft:overworld"),
-                            )
-                        },
-                    ),
-                    (
+    Tag::compound([
+        ("seed", Tag::Long(seed)),
+        (
+            "generate_structures",
+            Tag::Byte(i8::from(options.structures)),
+        ),
+        ("bonus_chest", Tag::Byte(i8::from(options.bonus_chest))),
+        (
+            "dimensions",
+            Tag::compound([
+                (
+                    "minecraft:overworld",
+                    if options.flat {
+                        flat
+                    } else {
+                        dimension(
+                            "minecraft:overworld",
+                            "minecraft:overworld",
+                            preset("minecraft:overworld"),
+                        )
+                    },
+                ),
+                (
+                    "minecraft:the_nether",
+                    dimension(
                         "minecraft:the_nether",
-                        dimension(
-                            "minecraft:the_nether",
-                            "minecraft:nether",
-                            preset("minecraft:nether"),
-                        ),
+                        "minecraft:nether",
+                        preset("minecraft:nether"),
                     ),
-                    (
+                ),
+                (
+                    "minecraft:the_end",
+                    dimension(
                         "minecraft:the_end",
-                        dimension(
-                            "minecraft:the_end",
-                            "minecraft:end",
-                            Tag::compound([("type", string("minecraft:the_end"))]),
-                        ),
+                        "minecraft:end",
+                        Tag::compound([("type", string("minecraft:the_end"))]),
                     ),
-                ]),
-            ),
-        ]),
-    )
+                ),
+            ]),
+        ),
+    ])
 }
 #[derive(Clone, Debug, Default)]
 pub struct Level {
@@ -2710,6 +2766,9 @@ pub struct Level {
     /// The player compound as loaded, for fields Horizon does not model
     /// (ender chest, effects, abilities, recipe book, attributes, ...).
     pub player_extra: Option<Tag>,
+    /// A dedicated server's world: level.dat holds no `Player` (a single-player
+    /// world's holds its own player's, as well as `playerdata/`).
+    pub dedicated: bool,
 }
 impl Level {
     /// `PrimaryLevelData.setDifficulty`: the level data holds the world's
@@ -2770,34 +2829,31 @@ impl Level {
             difficulty: "normal".into(),
             ..Self::default()
         };
-        // 26.3: spawn {pos: [I; x, y, z], dimension, yaw, pitch}; older: SpawnX/Y/Z.
-        level.world_spawn = match data.get("spawn").and_then(|s| s.get("pos")) {
-            Some(Tag::IntArray(p)) if p.len() == 3 => Some([p[0], p[1], p[2]]),
-            _ => data.get("SpawnX").map(|_| {
-                [
-                    n(data.get("SpawnX")) as i32,
-                    n(data.get("SpawnY")) as i32,
-                    n(data.get("SpawnZ")) as i32,
-                ]
-            }),
-        };
-        let angle = |k: &str| match data.get("spawn").and_then(|s| s.get(k)) {
-            Some(Tag::Float(b)) => f32::from_bits(*b),
-            _ => 0.0,
-        };
-        level.world_spawn_angle = [angle("yaw"), angle("pitch")];
-        if let Some(d) = data.get("difficulty_settings") {
-            level.difficulty = text(d.get("difficulty")).unwrap_or_else(|| "normal".into());
-            level.hardcore = n(d.get("hardcore")) != 0;
-            level.difficulty_locked = n(d.get("locked")) != 0;
-        }
+        // PrimaryLevelData.parse: SpawnX/Y/Z and SpawnAngle (no pitch).
+        level.world_spawn = data.get("SpawnX").map(|_| {
+            [
+                n(data.get("SpawnX")) as i32,
+                n(data.get("SpawnY")) as i32,
+                n(data.get("SpawnZ")) as i32,
+            ]
+        });
+        level.world_spawn_angle = [float(data.get("SpawnAngle")).unwrap_or(0.0) as f32, 0.0];
+        // Difficulty is a byte (Difficulty.byId: normal for anything else).
+        level.difficulty = crate::title::DIFFICULTIES
+            .get(n(data.get("Difficulty")).clamp(0, 3) as usize)
+            .filter(|_| data.get("Difficulty").is_some())
+            .map_or("normal", |d| d)
+            .to_owned();
+        level.hardcore = n(data.get("hardcore")) != 0;
+        level.difficulty_locked = n(data.get("DifficultyLocked")) != 0;
         level.allow_commands = Some(n(data.get("allowCommands")) != 0);
         let mut rules: BTreeMap<String, i32> = GAME_RULES
             .iter()
             .map(|(k, v)| ((*k).to_owned(), *v))
             .collect();
-        let saved_rules = read_saved_data(dir, "game_rules");
-        if let Some(Tag::Compound(map)) = &saved_rules {
+        if let Some(Tag::Compound(map)) =
+            &horizon_world::datafix::level_parts::read(data, LevelPart::GameRules)
+        {
             for (k, v) in map {
                 let name = k.to_string_lossy();
                 let name = name.strip_prefix("minecraft:").unwrap_or(&name).to_owned();
@@ -2807,56 +2863,34 @@ impl Level {
             }
         }
         level.game_rules = rules;
-        // Seed: world_gen_settings.dat (26.3) or Data.WorldGenSettings.
-        level.seed = read_saved_data(dir, "world_gen_settings")
-            .and_then(|w| number(w.get("seed")))
-            .or_else(|| number(data.get("WorldGenSettings").and_then(|w| w.get("seed"))))
-            .unwrap_or(0);
-        // Day time: the overworld clock (26.3) or Data.DayTime.
-        level.day_time = read_saved_data(dir, "world_clocks")
-            .and_then(|c| {
-                number(
-                    c.get("minecraft:overworld")
-                        .and_then(|o| o.get("total_ticks")),
-                )
-            })
-            .or_else(|| number(data.get("DayTime")))
-            .unwrap_or(level.time);
-        let weather = read_saved_data(dir, "weather");
-        let w = |new: &str, old: &str| {
-            number(weather.as_ref().and_then(|w| w.get(new)))
-                .or_else(|| number(data.get(old)))
-                .unwrap_or(0)
-        };
-        let raining = w("raining", "raining") != 0;
-        let thundering = w("thundering", "thundering") != 0;
+        level.seed = number(data.get("WorldGenSettings").and_then(|w| w.get("seed"))).unwrap_or(0);
+        level.day_time = number(data.get("DayTime")).unwrap_or(level.time);
+        let w = |k: &str| n(data.get(k));
+        let raining = w("raining") != 0;
+        let thundering = w("thundering") != 0;
         level.weather = crate::world::Weather {
-            clear_time: w("clear_weather_time", "clearWeatherTime") as i32,
-            rain_time: w("rain_time", "rainTime") as i32,
-            thunder_time: w("thunder_time", "thunderTime") as i32,
+            clear_time: w("clearWeatherTime") as i32,
+            rain_time: w("rainTime") as i32,
+            thunder_time: w("thunderTime") as i32,
             raining,
             thundering,
             rain_level: if raining { (1.0, 1.0) } else { (0.0, 0.0) },
             thunder_level: if thundering { (1.0, 1.0) } else { (0.0, 0.0) },
         };
-        // The player: players/data/<singleplayer_uuid>.dat, the newest player
-        // file of a server world, or the legacy Data.Player.
-        let uuid = uuid_from_tag(data.get("singleplayer_uuid"));
-        let player_dir = dir.join("players").join("data");
-        let owner = uuid.and_then(|u| read_dat(&player_dir.join(format!("{}.dat", uuid_text(u)))));
-        let player = owner
-            .or_else(|| {
-                fs::read_dir(&player_dir)
-                    .ok()
-                    .and_then(|d| {
-                        d.flatten()
-                            .filter(|e| e.path().extension().is_some_and(|x| x == "dat"))
-                            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-                    })
-                    .and_then(|e| read_dat(&e.path()))
-            })
-            .or_else(|| data.get("Player").cloned());
-        level.player_uuid = uuid_from_tag(player.as_ref().and_then(|p| p.get("UUID"))).or(uuid);
+        // The player: a single-player world's own in Data.Player, else (a
+        // server's world) the newest player file.
+        let player_dir = dir.join("playerdata");
+        let player = data.get("Player").cloned().or_else(|| {
+            fs::read_dir(&player_dir)
+                .ok()
+                .and_then(|d| {
+                    d.flatten()
+                        .filter(|e| e.path().extension().is_some_and(|x| x == "dat"))
+                        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+                })
+                .and_then(|e| read_dat(&e.path()))
+        });
+        level.player_uuid = uuid_from_tag(player.as_ref().and_then(|p| p.get("UUID")));
         let spawn = level
             .world_spawn
             .map(|s| [f64::from(s[0]), f64::from(s[1]), f64::from(s[2])]);
@@ -2921,7 +2955,8 @@ impl Level {
             if dimension == "minecraft:overworld" && forced {
                 self.spawn = Some([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])]);
             } else {
-                let yaw = match respawn.get("yaw") {
+                // 1.21.5: the respawn yaw is `angle` (26.x splits it into yaw and pitch).
+                let yaw = match respawn.get("angle") {
                     Some(Tag::Float(b)) => f32::from_bits(*b),
                     _ => 0.0,
                 };
@@ -3138,8 +3173,7 @@ impl Level {
             let mut respawn = vec![
                 ("dimension", string(dimension)),
                 ("pos", Tag::IntArray(block.to_vec())),
-                ("yaw", Tag::Float(yaw.to_bits())),
-                ("pitch", Tag::Float(0f32.to_bits())),
+                ("angle", Tag::Float(yaw.to_bits())),
             ];
             if *forced {
                 respawn.push(("forced", Tag::Byte(1)));
@@ -3159,8 +3193,7 @@ impl Level {
                     Tag::compound([
                         ("dimension", string("minecraft:overworld")),
                         ("pos", Tag::IntArray(block.to_vec())),
-                        ("yaw", Tag::Float(0f32.to_bits())),
-                        ("pitch", Tag::Float(0f32.to_bits())),
+                        ("angle", Tag::Float(0f32.to_bits())),
                         ("forced", Tag::Byte(1)),
                     ]),
                 ));
@@ -3188,49 +3221,22 @@ impl Level {
         }
         p
     }
-    /// Write every file; a world without a player UUID gets a random one.
+    /// Write level.dat (PrimaryLevelData.setTagData) and the player's file
+    /// (PlayerDataStorage.save); a world without a player UUID gets one.
     pub fn write(&mut self, dir: &Path) -> Result<()> {
+        use horizon_world::datafix::level_parts;
         fs::create_dir_all(dir)?;
         let existing = read_dat(&dir.join("level.dat")).and_then(|r| r.get("Data").cloned());
-        let legacy = existing
-            .as_ref()
-            .is_some_and(|d| d.get("Player").is_some() || d.get("WorldGenSettings").is_some());
         let mut data = compound_or_empty(existing);
         if let Tag::Compound(map) = &mut data {
-            // Pre-26.3 keys now stored elsewhere (a legacy Horizon level.dat).
+            // 26.x's keys (a world an earlier Horizon build wrote), and the player,
+            // written again below when the world has one.
             for key in [
+                "spawn",
+                "difficulty_settings",
+                "singleplayer_uuid",
+                "version_history",
                 "Player",
-                "WorldGenSettings",
-                "DayTime",
-                "SpawnX",
-                "SpawnY",
-                "SpawnZ",
-                "SpawnAngle",
-                "clearWeatherTime",
-                "rainTime",
-                "thunderTime",
-                "raining",
-                "thundering",
-                "Difficulty",
-                "hardcore",
-                "GameRules",
-                "DimensionData",
-                "WanderingTraderSpawnChance",
-                "WanderingTraderSpawnDelay",
-                "WanderingTraderId",
-                "BorderCenterX",
-                "BorderCenterZ",
-                "BorderSize",
-                "BorderSafeZone",
-                "BorderWarningBlocks",
-                "BorderWarningTime",
-                "BorderSizeLerpTime",
-                "BorderSizeLerpTarget",
-                "BorderDamagePerBlock",
-                "DifficultyLocked",
-                "ScheduledEvents",
-                "CustomBossEvents",
-                "DragonFight",
             ] {
                 map.remove(&JavaString::from(key));
             }
@@ -3247,13 +3253,6 @@ impl Level {
             });
         }
         let spawn = self.world_spawn.unwrap_or([0, 64, 0]);
-        let mut history: Vec<Tag> = match data.get("version_history") {
-            Some(Tag::List(l)) => l.clone(),
-            _ => Vec::new(),
-        };
-        if history.last() != Some(&Tag::Int(DATA_VERSION)) {
-            history.push(Tag::Int(DATA_VERSION));
-        }
         let mut brands: Vec<Tag> = match data.get("ServerBrands") {
             Some(Tag::List(l)) => l.clone(),
             _ => Vec::new(),
@@ -3261,26 +3260,6 @@ impl Level {
         if !brands.contains(&string("horizon")) {
             brands.push(string("horizon"));
         }
-        let mut difficulty = compound_or_empty(data.get("difficulty_settings").cloned());
-        put(
-            &mut difficulty,
-            "difficulty",
-            string(if self.difficulty.is_empty() {
-                "normal"
-            } else {
-                &self.difficulty
-            }),
-        );
-        put(
-            &mut difficulty,
-            "hardcore",
-            Tag::Byte(i8::from(self.hardcore)),
-        );
-        put(
-            &mut difficulty,
-            "locked",
-            Tag::Byte(i8::from(self.difficulty_locked)),
-        );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
@@ -3295,27 +3274,66 @@ impl Level {
                     ("Series", string("main")),
                 ]),
             ),
-            ("version_history", Tag::List(history)),
             ("version", Tag::Int(19133)),
             ("LevelName", string(&self.name)),
             ("GameType", Tag::Int(self.mode())),
             ("Time", Tag::Long(self.time)),
             ("LastPlayed", Tag::Long(now)),
+            ("SpawnX", Tag::Int(spawn[0])),
+            ("SpawnY", Tag::Int(spawn[1])),
+            ("SpawnZ", Tag::Int(spawn[2])),
             (
-                "spawn",
-                Tag::compound([
-                    ("pos", Tag::IntArray(spawn.to_vec())),
-                    ("dimension", string("minecraft:overworld")),
-                    ("yaw", Tag::Float(self.world_spawn_angle[0].to_bits())),
-                    ("pitch", Tag::Float(self.world_spawn_angle[1].to_bits())),
-                ]),
+                "SpawnAngle",
+                Tag::Float(self.world_spawn_angle[0].to_bits()),
             ),
-            ("difficulty_settings", difficulty),
+            ("Difficulty", Tag::Byte(self.difficulty_id() as i8)),
+            ("hardcore", Tag::Byte(i8::from(self.hardcore))),
+            (
+                "DifficultyLocked",
+                Tag::Byte(i8::from(self.difficulty_locked)),
+            ),
             ("initialized", Tag::Byte(1)),
-            ("singleplayer_uuid", uuid_tag(uuid)),
             ("ServerBrands", Tag::List(brands)),
         ] {
             put(&mut data, key, value);
+        }
+        // Weather, the day time and the game rules, from 26.3's forms Horizon keeps.
+        level_parts::write(
+            &mut data,
+            LevelPart::Weather,
+            &Tag::compound([
+                ("clear_weather_time", Tag::Int(self.weather.clear_time)),
+                ("rain_time", Tag::Int(self.weather.rain_time)),
+                ("thunder_time", Tag::Int(self.weather.thunder_time)),
+                ("raining", Tag::Byte(i8::from(self.weather.raining))),
+                ("thundering", Tag::Byte(i8::from(self.weather.thundering))),
+            ]),
+        );
+        level_parts::write(
+            &mut data,
+            LevelPart::WorldClocks,
+            &Tag::compound([(
+                "minecraft:overworld",
+                Tag::compound([("total_ticks", Tag::Long(self.day_time))]),
+            )]),
+        );
+        let mut rules = Tag::Compound(Compound::new());
+        for (name, default) in GAME_RULES {
+            let value = self.game_rules.get(name).copied().unwrap_or(default);
+            let tag = if INT_RULES.contains(&name) {
+                Tag::Int(value)
+            } else {
+                Tag::Byte(i8::from(value != 0))
+            };
+            put(&mut rules, &format!("minecraft:{name}"), tag);
+        }
+        level_parts::write(&mut data, LevelPart::GameRules, &rules);
+        if data.get("WorldGenSettings").is_none() {
+            level_parts::write(
+                &mut data,
+                LevelPart::WorldGenSettings,
+                &world_gen_settings_tag(self.seed, WorldGen::default(), None),
+            );
         }
         if let Tag::Compound(map) = &mut data {
             map.entry("allowCommands".into()).or_insert(Tag::Byte(0));
@@ -3341,51 +3359,45 @@ impl Level {
                     ),
                 ])
             });
-        }
-        // Saved data: weather, clocks, and (when missing or legacy) world
-        // generation settings and game rules.
-        write_saved_data(
-            dir,
-            "weather",
-            Tag::compound([
-                ("clear_weather_time", Tag::Int(self.weather.clear_time)),
-                ("rain_time", Tag::Int(self.weather.rain_time)),
-                ("thunder_time", Tag::Int(self.weather.thunder_time)),
-                ("raining", Tag::Byte(i8::from(self.weather.raining))),
-                ("thundering", Tag::Byte(i8::from(self.weather.thundering))),
-            ]),
-        )?;
-        let mut clocks = compound_or_empty(read_saved_data(dir, "world_clocks"));
-        let mut overworld = compound_or_empty(clocks.get("minecraft:overworld").cloned());
-        put(&mut overworld, "total_ticks", Tag::Long(self.day_time));
-        put(&mut clocks, "minecraft:overworld", overworld);
-        if let Tag::Compound(map) = &mut clocks {
-            map.entry("minecraft:the_end".into())
-                .or_insert_with(|| Tag::compound([("total_ticks", Tag::Long(self.time))]));
-        }
-        write_saved_data(dir, "world_clocks", clocks)?;
-        if legacy || !saved_data_path(dir, "world_gen_settings").exists() {
-            write_world_gen_settings(dir, self.seed, WorldGen::default())?;
-        }
-        if !saved_data_path(dir, "game_rules").exists() || !self.game_rules.is_empty() {
-            // Only rules vanilla knows: an unknown key makes it reject the file.
-            let mut rules = Tag::Compound(Compound::new());
-            for (name, default) in GAME_RULES {
-                let value = self.game_rules.get(name).copied().unwrap_or(default);
-                let tag = if INT_RULES.contains(&name) {
-                    Tag::Int(value)
-                } else {
-                    Tag::Byte(i8::from(value != 0))
-                };
-                put(&mut rules, &format!("minecraft:{name}"), tag);
+            // What setTagData writes for parts no one has saved yet: their defaults
+            // (WorldBorder.DEFAULT_SETTINGS, EndDragonFight.Data.DEFAULT, ...).
+            let defaults = [
+                ("BorderCenterX", Tag::Double(0f64.to_bits())),
+                ("BorderCenterZ", Tag::Double(0f64.to_bits())),
+                ("BorderSize", Tag::Double(5.9999968E7f64.to_bits())),
+                ("BorderSizeLerpTime", Tag::Long(0)),
+                ("BorderSizeLerpTarget", Tag::Double(0f64.to_bits())),
+                ("BorderSafeZone", Tag::Double(5f64.to_bits())),
+                ("BorderDamagePerBlock", Tag::Double(0.2f64.to_bits())),
+                ("BorderWarningBlocks", Tag::Double(5f64.to_bits())),
+                ("BorderWarningTime", Tag::Double(15f64.to_bits())),
+                (
+                    "DragonFight",
+                    Tag::compound([
+                        ("NeedsStateScanning", Tag::Byte(1)),
+                        ("DragonKilled", Tag::Byte(0)),
+                        ("PreviouslyKilled", Tag::Byte(0)),
+                    ]),
+                ),
+                ("CustomBossEvents", Tag::Compound(Compound::new())),
+                ("ScheduledEvents", Tag::List(Vec::new())),
+                ("WanderingTraderSpawnDelay", Tag::Int(0)),
+                ("WanderingTraderSpawnChance", Tag::Int(0)),
+            ];
+            for (key, value) in defaults {
+                map.entry(key.into()).or_insert(value);
             }
-            write_saved_data(dir, "game_rules", rules)?;
+        }
+        let player = self.player_tag();
+        // A single-player world holds its player in level.dat too (the
+        // integrated server's getSingleplayerData).
+        if !self.dedicated {
+            put(&mut data, "Player", player.clone());
         }
         write_dat(
-            &dir.join("players")
-                .join("data")
+            &dir.join("playerdata")
                 .join(format!("{}.dat", uuid_text(uuid))),
-            self.player_tag(),
+            player,
         )?;
         write_dat(&dir.join("level.dat"), Tag::compound([("Data", data)]))?;
         Ok(())
@@ -5064,7 +5076,8 @@ mod tests {
         );
         assert_eq!(back.dimension, "minecraft:the_nether");
         assert_eq!(back.world_spawn, Some([8, 64, 8]));
-        assert_eq!(back.world_spawn_angle, [45.0, -10.0]);
+        // 1.21.5 saves the yaw alone (SpawnAngle).
+        assert_eq!(back.world_spawn_angle, [45.0, 0.0]);
         assert_eq!(back.spawn, Some([20.0, 70.0, 20.0]));
         assert!(back.difficulty_locked);
         assert!(back.weather.raining);
@@ -5113,7 +5126,28 @@ mod tests {
         assert!(dead.inventory.is_empty());
         assert!(dead.inventory_components.is_empty());
         assert!(dead.player_extra.unwrap().get("equipment").is_none());
-        assert!(dir.join("data/minecraft/world_gen_settings.dat").exists());
+        // 1.21.5's layout: everything in level.dat, the player there and in playerdata.
+        let data = read_dat(&dir.join("level.dat"))
+            .unwrap()
+            .get("Data")
+            .cloned()
+            .unwrap();
+        for key in [
+            "WorldGenSettings",
+            "GameRules",
+            "Player",
+            "DayTime",
+            "SpawnX",
+            "BorderSize",
+        ] {
+            assert!(data.get(key).is_some(), "{key}");
+        }
+        assert_eq!(
+            data.get("GameRules").and_then(|r| r.get("keepInventory")),
+            Some(&string("true"))
+        );
+        assert!(fs::read_dir(dir.join("playerdata")).unwrap().count() > 0);
+        assert!(!dir.join("data/minecraft").exists() && !dir.join("players").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5249,7 +5283,7 @@ mod tests {
                 forced,
                 HashSet::from([(i as i32, -17), (-23, i as i32), (-1, -1)])
             );
-            let mut data = read_saved_data(&path, "chunk_tickets").unwrap();
+            let mut data = read_saved(&root, SavedFile::ChunkTickets(dim)).unwrap();
             let other = Tag::compound([
                 ("type", Tag::String("minecraft:portal".into())),
                 ("level", Tag::Int(30)),
@@ -5264,7 +5298,7 @@ mod tests {
                 );
                 tickets.push(other.clone());
             }
-            write_saved_data(&path, "chunk_tickets", data).unwrap();
+            write_saved(&root, SavedFile::ChunkTickets(dim), data).unwrap();
             forced.remove(&(-1, -1));
             save.save_forced_chunks(&forced).unwrap();
             drop(save);
@@ -5273,7 +5307,7 @@ mod tests {
             reopened.save_forced_chunks(&HashSet::new()).unwrap();
             assert!(SaveDir::new(path.clone()).load_forced_chunks().is_empty());
             assert_eq!(
-                read_saved_data(&path, "chunk_tickets")
+                read_saved(&root, SavedFile::ChunkTickets(dim))
                     .unwrap()
                     .get("tickets"),
                 Some(&Tag::List(vec![other]))

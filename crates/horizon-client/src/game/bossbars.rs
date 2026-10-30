@@ -31,19 +31,16 @@ fn num(n: impl std::fmt::Display) -> Text {
 }
 
 impl Game<'_> {
-    fn bossbar_path(&self) -> std::path::PathBuf {
-        self.world_root
-            .join("data/minecraft/custom_boss_events.dat")
-    }
     pub(super) fn load_bossbars(&mut self) {
         if self.bosses.loaded || self.remote.is_some() {
             return;
         }
         self.bosses.loaded = true;
-        if let Some(root) = save::read_dat(&self.bossbar_path())
-            && let Some(data) = root.get("data")
+        // level.dat's CustomBossEvents.
+        if let Some(data) =
+            save::read_level_part(&self.world_root, save::LevelPart::CustomBossEvents)
         {
-            self.bosses.bars = BossBars::unpack(data);
+            self.bosses.bars = BossBars::unpack(&data);
         }
         self.ui.registries.bossbars = self.bosses.bars.ids();
     }
@@ -51,15 +48,10 @@ impl Game<'_> {
         if !self.bosses.loaded || self.remote.is_some() {
             return;
         }
-        if self.bosses.bars.bars.is_empty() && !self.bossbar_path().exists() {
-            return;
-        }
-        if let Err(e) = save::write_dat(
-            &self.bossbar_path(),
-            Tag::compound([
-                ("data", self.bosses.bars.pack()),
-                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-            ]),
+        if let Err(e) = save::write_level_part(
+            &self.world_root,
+            save::LevelPart::CustomBossEvents,
+            &self.bosses.bars.pack(),
         ) {
             log::warn!("boss bars were not written: {e}");
         }

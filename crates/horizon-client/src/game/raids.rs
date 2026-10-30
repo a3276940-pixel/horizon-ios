@@ -261,11 +261,13 @@ impl Game<'_> {
     fn player_block(&self) -> Option<[i32; 3]> {
         self.player.as_ref().map(|p| block_of(p.position))
     }
-    /// `dimensions/<dimension>/data/minecraft/raids.dat`: each dimension
-    /// keeps its own raids.
+    /// `<dimension>/data/raids.dat` (`raids_end.dat` in the End): each
+    /// dimension keeps its own raids.
     fn raids_path(&self, dim: Dim) -> std::path::PathBuf {
-        horizon_client::save::dimension_dir(&self.world_root, dim.id())
-            .join("data/minecraft/raids.dat")
+        horizon_client::save::saved_file(
+            &self.world_root,
+            horizon_client::save::SavedFile::Raids(dim.id()),
+        )
     }
     /// The raids of the player's dimension (the previous one saved first).
     fn load_raids(&mut self) {

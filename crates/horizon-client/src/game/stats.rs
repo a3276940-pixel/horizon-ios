@@ -1,6 +1,6 @@
 //! Player statistics (`ServerStatsCounter`): the custom counters, blocks
 //! mined, items used/crafted/broken/picked up/dropped and mobs killed or
-//! killed by, saved to `players/stats/<uuid>.json`, plus the phantom
+//! killed by, saved to `stats/<uuid>.json`, plus the phantom
 //! spawner that reads the time since rest (`PhantomSpawner`).
 use super::{Dim, Game};
 use horizon_core::geometry::Vec3;
@@ -154,7 +154,7 @@ impl Stats {
         }
     }
 }
-/// `players/<dir>/<uuid>.json` of a world (advancements, stats).
+/// `<dir>/<uuid>.json` of a world (`advancements`, `stats`).
 pub(super) fn player_json(world: &Path, dir: &str, uuid: [i32; 4]) -> PathBuf {
     let hex: String = uuid.iter().map(|v| format!("{:08x}", *v as u32)).collect();
     let text = format!(
@@ -165,7 +165,7 @@ pub(super) fn player_json(world: &Path, dir: &str, uuid: [i32; 4]) -> PathBuf {
         &hex[16..20],
         &hex[20..32]
     );
-    world.join("players").join(dir).join(format!("{text}.json"))
+    world.join(dir).join(format!("{text}.json"))
 }
 impl Game<'_> {
     fn stats_path(&self) -> Option<PathBuf> {

@@ -522,7 +522,30 @@ impl Options {
                 Err(e) => eprintln!("Horizon: not signed in: {e}"),
             }
         }
+        check_resource_version(&o.resources)?;
         Ok(Some(o))
+    }
+}
+
+/// Resources prepared for another Minecraft version (26.3's in the 1.21.5 app)
+/// stop the game at once with what to copy, rather than partway through loading.
+fn check_resource_version(resources: &std::path::Path) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(resources.join("horizon-resources.json")) else {
+        return Ok(());
+    };
+    let version = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|m| m["minecraft"].as_str().map(str::to_owned));
+    match version {
+        Some(v) if v != horizon_core::VANILLA_VERSION => Err(format!(
+            "The resources in {} were prepared for Minecraft {v}; this Horizon plays {}. \
+             Replace that folder with the resources horizon-prepare makes for {}.",
+            resources.display(),
+            horizon_core::VANILLA_VERSION,
+            horizon_core::VANILLA_VERSION
+        )
+        .into()),
+        _ => Ok(()),
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11692,6 +11715,8 @@ impl Game<'_> {
         self.save_warden_tracker();
         self.sync_level();
         self.store_owner();
+        // A dedicated server's level.dat has no Player.
+        self.level.dedicated = self.options.dedicated.is_some();
         self.level.write(&self.world_root)?;
         self.save_world_state();
         self.message = Some(("Saved the game".into(), Instant::now()));

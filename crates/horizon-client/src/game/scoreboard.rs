@@ -47,9 +47,9 @@ fn in_range(v: i32, (lo, hi): IntRange) -> bool {
 
 impl Game<'_> {
     fn scoreboard_path(&self) -> std::path::PathBuf {
-        self.world_root.join("data/minecraft/scoreboard.dat")
+        save::saved_file(&self.world_root, save::SavedFile::Scoreboard)
     }
-    /// `ScoreboardSaveData` read from `data/minecraft/scoreboard.dat`.
+    /// `ScoreboardSaveData` read from `data/scoreboard.dat`.
     pub(super) fn load_scoreboard(&mut self) {
         if self.score.loaded || self.remote.is_some() {
             return;
@@ -62,10 +62,9 @@ impl Game<'_> {
         }
         self.score.storage =
             horizon_client::command_storage::CommandStorage::load(&self.world_root);
-        if let Some(root) = save::read_dat(&self.world_root.join("data/minecraft/world_border.dat"))
-            && let Some(data) = root.get("data")
-        {
-            self.border = horizon_client::worldborder::WorldBorder::unpack(data);
+        // level.dat's Border* keys.
+        if let Some(data) = save::read_level_part(&self.world_root, save::LevelPart::WorldBorder) {
+            self.border = horizon_client::worldborder::WorldBorder::unpack(&data);
         }
         self.score.stopwatches = horizon_client::stopwatches::Stopwatches::load(&self.world_root);
         self.sync_score_registries();
@@ -77,12 +76,10 @@ impl Game<'_> {
         self.score.storage.save(&self.world_root);
         self.score.stopwatches.save(&self.world_root);
         if self.border != horizon_client::worldborder::WorldBorder::default() {
-            let _ = save::write_dat(
-                &self.world_root.join("data/minecraft/world_border.dat"),
-                Tag::compound([
-                    ("data", self.border.pack()),
-                    ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-                ]),
+            let _ = save::write_level_part(
+                &self.world_root,
+                save::LevelPart::WorldBorder,
+                &self.border.pack(),
             );
         }
         let path = self.scoreboard_path();

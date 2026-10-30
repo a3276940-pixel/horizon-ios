@@ -634,13 +634,17 @@ pub fn fix_world_files(base: &Path) -> io::Result<i32> {
 
 // ------------------------------------------------------------------ the read-time upgrades
 
-/// Chunk generator types per dimension from `world_gen_settings.dat`.
+/// Chunk generator types per dimension from level.dat's `WorldGenSettings`.
 fn generators(base: &Path) -> io::Result<Vec<(String, String)>> {
-    let Some(tag) = read_dat(&base.join("data/minecraft/world_gen_settings.dat"))? else {
+    let Some(tag) = read_dat(&base.join("level.dat"))? else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    if let Some(Tag::Compound(dims)) = tag.get("data").and_then(|d| d.get("dimensions")) {
+    if let Some(Tag::Compound(dims)) = tag
+        .get("Data")
+        .and_then(|d| d.get("WorldGenSettings"))
+        .and_then(|w| w.get("dimensions"))
+    {
         for (id, dim) in dims {
             if let Some(ty) = dim.get("generator").and_then(|g| as_str(g.get("type"))) {
                 out.push((id.to_string_lossy(), ty));
@@ -697,42 +701,6 @@ fn upgrade_regions(folder: &Path, mut fix: impl FnMut(&mut Tag)) -> io::Result<(
     Ok(())
 }
 
-/// `SavedDataStorage.readTagFromDisk` over every known file of a data folder.
-fn upgrade_saved_data(data: &Path) -> io::Result<()> {
-    if !data.is_dir() {
-        return Ok(());
-    }
-    let mut files = Vec::new();
-    let mut stack = vec![data.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir)?.filter_map(Result::ok) {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.to_string_lossy().ends_with(".dat") {
-                files.push(p);
-            }
-        }
-    }
-    files.sort();
-    for file in files {
-        let relative = file
-            .strip_prefix(data)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let Some(ty) = super::saved_data_type(&relative) else {
-            continue;
-        };
-        if let Some(mut tag) = read_saved_dat(&file)? {
-            super::update_saved_data(ty, &mut tag);
-            set(&mut tag, "DataVersion", Tag::Int(CURRENT));
-            write_dat(&file, &tag)?;
-        }
-    }
-    Ok(())
-}
-
 /// A JSON file of the player folders as NBT for the fixes (`JsonOps` and
 /// `NbtOps` see the same structure), booleans kept apart.
 fn json_to_tag(j: &Json) -> Tag {
@@ -784,11 +752,58 @@ fn upgrade_json_to(path: &Path, ty: Ty, to: i32) -> io::Result<()> {
     fs::write(path, String::from_utf16_lossy(&out))
 }
 
-/// Everything vanilla upgrades as it reads a world, done at once: every chunk,
-/// entity chunk and POI chunk, saved data, player, advancements and
-/// statistics file. Run after [`fix_world_files`].
+/// The saved data type of a 1.21.5 file of a dimension's `data` folder
+/// (`DimensionDataStorage`), by its id.
+fn saved_data_type_1215(name: &str) -> Option<Ty> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    Some(match name {
+        "scoreboard" => Ty::SavedScoreboard,
+        "idcounts" => Ty::SavedMapIndex,
+        "raids" | "raids_end" => Ty::SavedRaids,
+        "random_sequences" => Ty::SavedRandomSequences,
+        "chunks" => Ty::SavedTickets,
+        n if n.strip_prefix("map_").is_some_and(digits) => Ty::SavedMapData,
+        n if n
+            .strip_prefix("command_storage_")
+            .is_some_and(|s| !s.is_empty()) =>
+        {
+            Ty::SavedCommandStorage
+        }
+        _ => return None,
+    })
+}
+
+/// `SavedDataStorage.readTagFromDisk` over every known file of a 1.21.5 data folder.
+fn upgrade_saved_data_1215(data: &Path) -> io::Result<()> {
+    for file in files_with_suffix(data, ".dat") {
+        let name = file
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(ty) = saved_data_type_1215(&name) else {
+            continue;
+        };
+        if let Some(mut tag) = read_saved_dat(&file)? {
+            super::update_saved_data(ty, &mut tag);
+            set(&mut tag, "DataVersion", Tag::Int(CURRENT));
+            write_dat(&file, &tag)?;
+        }
+    }
+    Ok(())
+}
+
+/// Everything vanilla upgrades as it reads a world, done at once, in 1.21.5's
+/// layout (the Overworld in the world folder, `DIM-1`, `DIM1`,
+/// `dimensions/<namespace>/<path>`; `playerdata`, `advancements`, `stats`):
+/// every chunk, entity chunk and POI chunk, saved data, player, advancements
+/// and statistics file. Run after [`fix_world_files`].
 pub fn upgrade_world_data(base: &Path) -> io::Result<()> {
     let generators = generators(base)?;
+    let mut dimensions = vec![
+        (base.to_path_buf(), "minecraft:overworld".to_owned()),
+        (base.join("DIM-1"), "minecraft:the_nether".to_owned()),
+        (base.join("DIM1"), "minecraft:the_end".to_owned()),
+    ];
     for ns in subdirectories(&base.join("dimensions")) {
         for dim in subdirectories(&ns) {
             let id = format!(
@@ -796,34 +811,36 @@ pub fn upgrade_world_data(base: &Path) -> io::Result<()> {
                 ns.file_name().unwrap_or_default().to_string_lossy(),
                 dim.file_name().unwrap_or_default().to_string_lossy()
             );
-            let generator = generators
-                .iter()
-                .find(|(d, _)| *d == id)
-                .map(|(_, g)| g.clone());
-            upgrade_regions(&dim.join("region"), |tag| {
-                super::update_chunk(tag, &id, generator.as_deref())
-            })?;
-            upgrade_regions(&dim.join("entities"), |tag| {
-                super::update_region_tag(Ty::EntityChunk, tag)
-            })?;
-            upgrade_regions(&dim.join("poi"), |tag| {
-                super::update_region_tag(Ty::PoiChunk, tag)
-            })?;
-            upgrade_saved_data(&dim.join("data"))?;
+            dimensions.push((dim, id));
         }
     }
-    upgrade_saved_data(&base.join("data"))?;
-    for file in files_with_suffix(&base.join("players/data"), ".dat") {
+    for (dim, id) in dimensions {
+        let generator = generators
+            .iter()
+            .find(|(d, _)| *d == id)
+            .map(|(_, g)| g.clone());
+        upgrade_regions(&dim.join("region"), |tag| {
+            super::update_chunk(tag, &id, generator.as_deref())
+        })?;
+        upgrade_regions(&dim.join("entities"), |tag| {
+            super::update_region_tag(Ty::EntityChunk, tag)
+        })?;
+        upgrade_regions(&dim.join("poi"), |tag| {
+            super::update_region_tag(Ty::PoiChunk, tag)
+        })?;
+        upgrade_saved_data_1215(&dim.join("data"))?;
+    }
+    for file in files_with_suffix(&base.join("playerdata"), ".dat") {
         if let Some(mut tag) = read_dat(&file)? {
             super::update_player(&mut tag);
             set(&mut tag, "DataVersion", Tag::Int(CURRENT));
             write_dat(&file, &tag)?;
         }
     }
-    for file in files_with_suffix(&base.join("players/advancements"), ".json") {
+    for file in files_with_suffix(&base.join("advancements"), ".json") {
         upgrade_json(&file, Ty::Advancements)?;
     }
-    for file in files_with_suffix(&base.join("players/stats"), ".json") {
+    for file in files_with_suffix(&base.join("stats"), ".json") {
         upgrade_json(&file, Ty::Stats)?;
     }
     Ok(())

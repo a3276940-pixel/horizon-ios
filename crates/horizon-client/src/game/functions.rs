@@ -145,14 +145,13 @@ impl Game<'_> {
 
     // ---- scheduled events ------------------------------------------------------
 
-    fn schedule_path(&self) -> std::path::PathBuf {
-        self.world_root.join("data/minecraft/scheduled_events.dat")
-    }
+    /// level.dat's ScheduledEvents, in 26.3's form.
     fn load_schedule(&mut self) {
-        let Some(root) = save::read_dat(&self.schedule_path()) else {
+        let Some(data) = save::read_level_part(&self.world_root, save::LevelPart::ScheduledEvents)
+        else {
             return;
         };
-        let Some(Tag::List(events)) = root.get("data").and_then(|d| d.get("events")) else {
+        let Some(Tag::List(events)) = data.get("events") else {
             return;
         };
         for e in events {
@@ -196,15 +195,10 @@ impl Game<'_> {
                 ])
             })
             .collect();
-        if events.is_empty() && !self.schedule_path().exists() {
-            return;
-        }
-        let _ = save::write_dat(
-            &self.schedule_path(),
-            Tag::compound([
-                ("data", Tag::compound([("events", Tag::List(list))])),
-                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-            ]),
+        let _ = save::write_level_part(
+            &self.world_root,
+            save::LevelPart::ScheduledEvents,
+            &Tag::compound([("events", Tag::List(list))]),
         );
     }
 

@@ -32,7 +32,7 @@ pub struct Stopwatches {
     dirty: bool,
 }
 fn file(root: &Path) -> PathBuf {
-    root.join("data/minecraft/stopwatches.dat")
+    save::saved_file(root, save::SavedFile::Stopwatches)
 }
 impl Stopwatches {
     pub fn load(root: &Path) -> Self {

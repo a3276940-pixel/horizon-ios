@@ -314,7 +314,7 @@ fn world_spawn_data(cx: &mut Cx) {
     });
 }
 
-const GAME_RULES: &[(&str, &str, Conv)] = &[
+pub(super) const GAME_RULES: &[(&str, &str, Conv)] = &[
     (
         "allowEnteringNetherUsingPortals",
         "minecraft:allow_entering_nether_using_portals",
@@ -525,7 +525,7 @@ const GAME_RULES: &[(&str, &str, Conv)] = &[
 ];
 
 #[derive(Clone, Copy)]
-enum Conv {
+pub(super) enum Conv {
     Bool,
     NotBool,
     Int(i32, i32),

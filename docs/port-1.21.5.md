@@ -75,6 +75,20 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
   single player.
 - **Block states** are saved as 1.21.5's `{Name, Properties}` (26.x writes `{id, properties}`);
   both are read.
+- **World layout** is 1.21.5's (`save.rs`): the Overworld in the world folder, `DIM-1`, `DIM1`;
+  `playerdata/`, `stats/`, `advancements/`; each dimension's saved data in `data/<id>.dat`
+  (`chunks`, `raids`/`raids_end`, `scoreboard`, `map_<id>`, `idcounts`,
+  `command_storage_<ns>`, `random_sequences`). What 26.x split out of level.dat (weather, day
+  time, game rules, generator settings, world border, dragon fight, boss bars, scheduled
+  events, wandering trader) is in level.dat again: Horizon's code keeps 26.3's forms and
+  `horizon_world::datafix::level_parts` converts (reading runs 26.x's own fixes, writing is
+  their inverse; the border's warning time is seconds in 1.21.5, ticks in 26.3). A
+  single-player world's player is in `Data.Player` and `playerdata/`; respawn points use
+  `angle`; chunk status `terrain` is saved as 1.21.5's `carvers` (`noise`/`surface` read as
+  `biomes`, as 26.x's 5013 does). No FileFixerUpper: an older world is upgraded to 4325 in
+  place, in its layout; the backup prompt is 1.21.5's, for a world from a newer version only.
+- **Resources of another version** stop the client at start with what to copy
+  (`check_resource_version`), instead of a crash while the title screen loads.
 - **Biomes** read 1.21.5's `spawners`, `spawn_costs`, `creature_spawn_probability` and the
   `effects` colours (group sizes always drawn, as 1.21.5 does).
 - **Sky**: 1.21.5 has no timelines; `environment.rs` computes the sky, fog, clouds, stars,
@@ -117,9 +131,12 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
 7. **World generation** on 1.21.5's data formats and algorithms (the class diff shows changes in
    density functions, aquifers, noise settings, features, structures): Singleplayer and the
    dedicated server need it.
-8. **Saves**: chunk, entity and level.dat formats of data version 4325; reading the user's
-   existing world without upgrading it. 26.x's FileFixerUpper (the new folder layout) treats
-   every 1.21.5 world as one to back up and move; 1.21.5 has no such step.
+8. **Saves**: the layout and level.dat are 1.21.5's (above). Left: a round trip of the user's
+   world through Horizon and back into vanilla 1.21.5 (chunk, entity and item formats where
+   26.x's fixes 4402..5023 changed them, e.g. 4420 area effect cloud particles, 4885 bed block
+   entities: 1.21.5 has one per bed half, which its client draws beds from, in saves and in chunk
+   packets; 4996 pot decorations, 5002 signs' `allow_op_features`), and a respawn in progress
+   (1.21.5 keeps only `IsRespawning`).
 9. **Server-side mods** of the user's Fabric server (Carpet, Lithium, Alternate Current,
    WorldEdit, Axiom, Servux, Distant Horizons, Fastback, ShulkerFix) as Horizon mods.
 10. **iPad**: the amethyst-shell IPA from this branch (CI), resources prepared from 1.21.5.

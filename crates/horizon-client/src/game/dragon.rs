@@ -25,7 +25,6 @@ use horizon_world::nbt::Tag;
 /// (`SPECIAL + 16 + crystal`), so projectiles can target them.
 pub(super) const SPECIAL: u32 = u32::MAX - 4096;
 const CRYSTAL_IDS: u32 = SPECIAL + 16;
-const FIGHT_FILE: &str = "data/minecraft/ender_dragon_fight.dat";
 const MAX_HEALTH: f32 = 200.0;
 /// `Mob.getAmbientSoundInterval`.
 const AMBIENT_INTERVAL: i32 = 80;
@@ -566,16 +565,17 @@ fn wrap64(d: f64) -> f64 {
     if r >= 180.0 { r - 360.0 } else { r }
 }
 impl Game<'_> {
-    fn fight_path(&self) -> std::path::PathBuf {
-        horizon_client::save::dimension_dir(&self.world_root, "minecraft:the_end").join(FIGHT_FILE)
-    }
     /// The saved fight, or `createDefault` with the gateways shuffled by the seed.
     fn load_fight(&mut self) {
         if self.fight.loaded {
             return;
         }
-        let tag = horizon_client::save::read_dat(&self.fight_path());
-        let data = tag.as_ref().and_then(|t| t.get("data"));
+        // level.dat's DragonFight, in 26.3's form.
+        let tag = horizon_client::save::read_level_part(
+            &self.world_root,
+            horizon_client::save::LevelPart::DragonFight,
+        );
+        let data = tag.as_ref();
         let flag = |k: &str, default: bool| match data.and_then(|d| d.get(k)) {
             Some(Tag::Byte(v)) => *v != 0,
             _ => default,
@@ -691,11 +691,13 @@ impl Game<'_> {
                 ),
             ));
         }
-        let tag = Tag::compound([
-            ("data", Tag::compound(data)),
-            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-        ]);
-        if horizon_client::save::write_dat(&self.fight_path(), tag).is_ok() {
+        if horizon_client::save::write_level_part(
+            &self.world_root,
+            horizon_client::save::LevelPart::DragonFight,
+            &Tag::compound(data),
+        )
+        .is_ok()
+        {
             self.fight.dirty = false;
         }
     }

@@ -61,14 +61,14 @@ impl WorldRequest {
         let name = name.as_deref();
         let create = create.as_ref();
         horizon_client::save::upgrade_older_world(&save_root)?;
-        horizon_client::save::migrate_legacy(&save_root)?;
         let session_lock = horizon_client::save::SessionLock::acquire(&save_root)?;
-        // RandomSequences: the world's data/minecraft/random_sequences.dat.
-        let rand_sequences =
-            horizon_client::save::read_dat(&save_root.join("data/minecraft/random_sequences.dat"))
-                .and_then(|t| t.get("data").cloned())
-                .map(|d| horizon_client::random_sequences::RandomSequences::from_nbt(&d))
-                .unwrap_or_default();
+        // RandomSequences: the world's data/random_sequences.dat.
+        let rand_sequences = horizon_client::save::read_saved(
+            &save_root,
+            horizon_client::save::SavedFile::RandomSequences,
+        )
+        .map(|d| horizon_client::random_sequences::RandomSequences::from_nbt(&d))
+        .unwrap_or_default();
         let existing = Level::read(&save_root);
         let created = existing.is_none();
         let level = existing.unwrap_or_else(|| Level {
@@ -88,6 +88,7 @@ impl WorldRequest {
             ..Level::default()
         });
         let mut level = level;
+        level.dedicated = options.dedicated.is_some();
         // CreateWorldScreen's choices, before streaming reads the generator.
         if created && let Some(o) = create {
             level.hardcore = o.hardcore;

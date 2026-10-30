@@ -123,7 +123,10 @@ impl merchant::MapMaker for GameMaps<'_> {
 
 impl Game<'_> {
     pub(super) fn random_sequences_path(&self) -> std::path::PathBuf {
-        self.world_root.join("data/minecraft/random_sequences.dat")
+        horizon_client::save::saved_file(
+            &self.world_root,
+            horizon_client::save::SavedFile::RandomSequences,
+        )
     }
     /// `RandomSequences` as `random_sequences.dat` (not on a server's guest).
     pub(super) fn save_random_sequences(&mut self) {

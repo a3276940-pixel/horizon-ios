@@ -1,4 +1,4 @@
-//! Guests' saved state: `players/data/<uuid>.dat` in the vanilla player
+//! Guests' saved state: `playerdata/<uuid>.dat` in the vanilla player
 //! compound, through the same code that saves the host.
 use super::guest::{Guest, SavedBody};
 use crate::{
@@ -13,8 +13,7 @@ use std::{
 
 pub fn path(world: &Path, uuid: u128) -> PathBuf {
     world
-        .join("players")
-        .join("data")
+        .join("playerdata")
         .join(format!("{}.dat", uuid_string(uuid)))
 }
 
