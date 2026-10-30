@@ -19,6 +19,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "crates/horizon-prepare/src/compat_tags.json"
 
+# Tags whose 1.21.5 meaning is not 26.3's list: the values 1.21.5's code amounts to, each
+# checked against its classes.
+OVERRIDES = {
+    # LivingEntity.onClimbable: 1.21.5 has no exception for an entity gliding through vines.
+    "minecraft:can_glide_through": [],
+}
+
 
 def main():
     new = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -39,7 +46,7 @@ def main():
                     values.append(v)
             elif ident in blocks:
                 values.append(v)
-        doc["values"] = values
+        doc["values"] = OVERRIDES.get(name, values)
         out[name] = json.dumps(doc, separators=(",", ":"))
     OUT.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     print(f"wrote {len(out)} tags to {OUT}")
