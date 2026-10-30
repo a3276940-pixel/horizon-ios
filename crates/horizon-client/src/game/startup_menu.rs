@@ -246,7 +246,6 @@ pub(super) fn spawn_loader(
                 loaded
             })
             .map_err(|error| error.to_string());
-            eprintln!("DEBUG loader done: {:?}", result.as_ref().err());
             let _ = sender.send(LoaderMsg::Done(result));
         })?;
     Ok((receiver, handle))

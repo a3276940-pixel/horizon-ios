@@ -241,14 +241,14 @@ impl Section {
     pub fn read(r: &mut Reader, block_bits: u8, biome_bits: u8) -> Result<Self> {
         Ok(Self {
             non_empty: r.i16()?,
-            fluids: r.i16()?,
+            // 1.21.5 sends no fluid count (26.x does).
+            fluids: 0,
             states: Paletted::read(r, Strategy::Blocks, block_bits)?,
             biomes: Paletted::read(r, Strategy::Biomes, biome_bits)?,
         })
     }
     pub fn write(&self, w: &mut Writer) {
         w.i16(self.non_empty);
-        w.i16(self.fluids);
         self.states.write(w);
         self.biomes.write(w);
     }
