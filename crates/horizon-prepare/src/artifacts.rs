@@ -653,15 +653,7 @@ pub fn import(
         "sha1",
         &files.hint(&lock.version),
     )?;
-    let downloads = manifest.get("downloads");
-    if downloads.and_then(|d| d.get("client_mappings")).is_some()
-        || downloads.and_then(|d| d.get("server_mappings")).is_some()
-    {
-        return Err(
-            "This workflow targets unobfuscated releases. Older releases need a remapping stage."
-                .into(),
-        );
-    }
+    // Obfuscated releases are renamed after the import (remap.rs).
     let id = manifest
         .get("id")
         .and_then(Value::as_str)

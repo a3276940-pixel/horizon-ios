@@ -17,6 +17,7 @@ mod inventory;
 pub mod java;
 pub mod pyjson;
 mod sounds;
+mod remap;
 mod survival;
 mod worker;
 
@@ -442,7 +443,7 @@ fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathB
     } else {
         None
     };
-    let (found, client_libraries) = match reused {
+    let (mut found, client_libraries) = match reused {
         Some(checked) => checked,
         None => {
             if options.import {
@@ -459,6 +460,8 @@ fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathB
             (found, libraries)
         }
     };
+    // 1.21.5 and older: the exporters read the jars under Mojang's names.
+    remap::named(&lock, &mut found, &homes, log)?;
     let local = root.join(".local");
     let resources = local.join("horizon-client").join(&lock.version);
     mkdir(&resources)?;
