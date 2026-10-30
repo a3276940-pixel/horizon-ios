@@ -130,7 +130,16 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
    `onClimbable` has no gliding exception, so its 1.21.5 value is empty).
 7. **World generation** on 1.21.5's data formats and algorithms (the class diff shows changes in
    density functions, aquifers, noise settings, features, structures): Singleplayer and the
-   dedicated server need it.
+   dedicated server need it, also for an existing world (the generator loads when a world
+   opens: now `invalid world generation field: probability`, the first carver). Data files
+   that differ from 26.3's: every biome, noise and noise settings, 31 of 35 density
+   functions, 143 of 258 placed features, 36 of 40 processor lists, 8 of 34 structures;
+   configured carvers and features are 26.3's carvers and features with a `config`, and
+   1.21.5 has surface rules and block state providers inline. Much of it is the codecs
+   (block states `{Name}` or a string, noises `amplitudes`/`firstOctave` or a computed
+   `base_amplitude`/`octave_count`): horizon-prepare can write 1.21.5's data in 26.3's forms
+   for those; the algorithm differences need 1.21.5's code, checked with the chunk parity
+   harnesses against a 1.21.5 oracle.
 8. **Saves**: the layout and level.dat are 1.21.5's (above). Left: a round trip of the user's
    world through Horizon and back into vanilla 1.21.5 (chunk, entity and item formats where
    26.x's fixes 4402..5023 changed them, e.g. 4420 area effect cloud particles, 4885 bed block
