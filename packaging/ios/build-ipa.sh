@@ -11,8 +11,9 @@ export IPHONEOS_DEPLOYMENT_TARGET=15.0
 OUT=build/ios
 
 cargo build --release --locked -p horizon-client --bin horizon-client --target "$TARGET"
-# The same bundle id as earlier builds, so an update keeps Documents.
+# The 1.21.5 port is its own app beside 26.3's Horizon (dev.horizon.ios), with its own
+# Documents for 1.21.5's resources; later 1.21.5 builds keep this id, so an update keeps them.
 crates/amethyst-shell/package-ipa.sh \
     --binary "${CARGO_TARGET_DIR:-target}/$TARGET/release/horizon-client" \
-    --name Horizon --bundle-id dev.horizon.ios --version 0.1.0 \
+    --name "Horizon 1.21.5" --bundle-id dev.horizon.ios1215 --version 0.1.0 \
     --build "${GITHUB_RUN_NUMBER:-1}" --out "$OUT"

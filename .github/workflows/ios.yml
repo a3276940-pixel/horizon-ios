@@ -19,5 +19,5 @@ jobs:
       - run: packaging/ios/build-ipa.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: Horizon-ipa
-          path: build/ios/Horizon.ipa
+          name: Horizon-1.21.5-ipa
+          path: build/ios/Horizon 1.21.5.ipa
