@@ -431,6 +431,29 @@ interface render {
     set-far-terrain: func(far-terrain: option<far-terrain>);
 }
 
+/// Capability `skins` (experimental): player skins from skin sites, as
+/// CustomSkinLoader and TLSkinCape load them. For a player the server gives
+/// no signed skin (any offline-mode server, single player), the game asks the
+/// mods' sources in order for that player's name and shows the first skin
+/// found, with its cape. The game does the fetching, only from the hosts the
+/// mod's manifest lists in `hosts`, which the player sees before turning it on.
+interface skins {
+    record source {
+        /// The site's name, for the game's log.
+        name: string,
+        /// The profile's address, `{name}` standing for the player's name.
+        /// It answers `{"SKIN": {"url": ..., "metadata": {"model": "slim"}},
+        /// "CAPE": {"url": ...}}`, TLauncher's and Ely.by's format; `{}` or
+        /// an error means it has no skin for that name. A texture url with no
+        /// scheme is on the profile's host.
+        profile: string,
+    }
+    /// Replaces the mod's sources; an empty list removes them. Refused when
+    /// an address isn't http or https, has no `{name}`, or is on a host the
+    /// manifest doesn't list.
+    set-sources: func(sources: list<source>) -> result<_, string>;
+}
+
 /// What the game calls. Only the hooks `init` asks for are ever called.
 interface events {
     record registration {
@@ -815,6 +838,7 @@ world horizon-ui-mod {
     import input;
     import recipes;
     import browser;
+    import skins;
     export ui-events;
 }
 
@@ -831,6 +855,9 @@ world render-host {
 }
 
 /// The game's side of capability `recipes` (imports only).
+world skins-host {
+    import skins;
+}
 world recipes-host {
     import recipes;
     import browser;

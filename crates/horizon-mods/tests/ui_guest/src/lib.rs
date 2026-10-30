@@ -14,12 +14,14 @@
 //! `/browser_recipes ID` shows the recipes making ID (`/browser_recipes`
 //! alone: the items again). `/recipe_place ID [all]` places that recipe
 //! with `recipes.place`; `/recipe_give ITEM [COUNT]` gives with
-//! `recipes.give`.
+//! `recipes.give`. `/skins URL...` names those skin sites with
+//! `skins.set-sources` and says `ok` or why not.
 use horizon_mod_sdk::{
     Mod, Registration, browser, chat, command, game,
     input::{self, Event},
     recipes,
     render::{self, FillShape, ItemShape, Point, QuadShape, Rect, Shape, SpriteShape, TextShape},
+    skins,
     ui::{self, ItemWidget, ListWidget, Screen, TextWidget, Widget},
 };
 
@@ -113,6 +115,7 @@ impl Mod for Guest {
             "zoom",
             "minimap",
             "far_terrain",
+            "skins",
             "raycast",
             "quiet",
             "quiet_many",
@@ -251,6 +254,19 @@ impl Mod for Guest {
                     reduced: words.get(1) == Some(&"1"),
                 });
                 render::set_far_terrain(far);
+            }
+            "skins" => {
+                let sources: Vec<skins::Source> = args
+                    .split_whitespace()
+                    .map(|profile| skins::Source {
+                        name: "test".into(),
+                        profile: profile.into(),
+                    })
+                    .collect();
+                match skins::set_sources(&sources) {
+                    Ok(()) => chat::show("ok"),
+                    Err(e) => chat::show(&e),
+                }
             }
             "quiet" => command::run_quiet(&args.split(';').map(str::to_owned).collect::<Vec<_>>()),
             "quiet_many" => {

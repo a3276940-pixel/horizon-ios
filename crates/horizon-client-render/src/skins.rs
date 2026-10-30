@@ -742,6 +742,145 @@ impl Downloader {
     }
 }
 
+/// A skin site a mod named (capability `skins`, docs/mods.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Site {
+    pub name: String,
+    /// The profile's address, `{name}` for the player's name.
+    pub profile: String,
+    /// The only hosts its profile and textures may be on.
+    pub hosts: Vec<String>,
+}
+
+/// Skins by player name from the skin sites mods name, as CustomSkinLoader
+/// loads them: the sites are asked in order on a background thread, and the
+/// first with a skin for the name gives it (and its cape). Each name is asked
+/// once per set of sites.
+pub struct SiteSkins {
+    sites: Vec<Site>,
+    /// By name: `None` while the sites are being asked.
+    states: std::collections::HashMap<String, Option<Option<Textures>>>,
+    done: std::sync::mpsc::Receiver<(Vec<Site>, String, Option<Textures>)>,
+    send: std::sync::mpsc::Sender<(Vec<Site>, String, Option<Textures>)>,
+}
+impl Default for SiteSkins {
+    fn default() -> Self {
+        let (send, done) = std::sync::mpsc::channel();
+        Self {
+            sites: Vec::new(),
+            states: Default::default(),
+            done,
+            send,
+        }
+    }
+}
+impl SiteSkins {
+    /// The sites to ask from now on; other sites than before forget every answer.
+    pub fn set_sites(&mut self, sites: Vec<Site>) {
+        if sites != self.sites {
+            self.sites = sites;
+            self.states.clear();
+        }
+    }
+    /// Whether any site is set.
+    pub fn active(&self) -> bool {
+        !self.sites.is_empty()
+    }
+    /// The skin the sites give `name`: `None` while they are asked or when
+    /// none has one. Asks them the first time.
+    pub fn textures(&mut self, name: &str) -> Option<Textures> {
+        while let Ok((sites, name, textures)) = self.done.try_recv() {
+            if sites == self.sites {
+                self.states.insert(name, Some(textures));
+            }
+        }
+        if self.sites.is_empty() || name.is_empty() {
+            return None;
+        }
+        if let Some(state) = self.states.get(name) {
+            return state.clone().flatten();
+        }
+        self.states.insert(name.to_owned(), None);
+        let (sites, name, send) = (self.sites.clone(), name.to_owned(), self.send.clone());
+        std::thread::spawn(move || {
+            let textures = sites.iter().find_map(|site| {
+                let url = site.profile.replace("{name}", &percent_encode(&name));
+                let body = http_get(&url)?;
+                let textures = site_textures(&body, &url, &site.hosts);
+                if textures.is_some() {
+                    log::info!("Horizon: {name}'s skin from {}", site.name);
+                }
+                textures
+            });
+            let _ = send.send((sites, name, textures));
+        });
+        None
+    }
+}
+
+/// A profile answer, `{"SKIN": {"url", "metadata": {"model"}}, "CAPE": {"url"}}`
+/// (TLauncher's and Ely.by's), as textures: `None` without a skin or with a
+/// texture off `hosts`. A url with no scheme is on the profile's host.
+pub fn site_textures(body: &[u8], profile_url: &str, hosts: &[String]) -> Option<Textures> {
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let origin_end = profile_url.find("://")? + 3;
+    let origin_end = origin_end
+        + profile_url[origin_end..]
+            .find('/')
+            .unwrap_or(profile_url.len() - origin_end);
+    let origin = &profile_url[..origin_end];
+    let url_of = |kind: &str| -> Option<String> {
+        let url = json.get(kind)?.get("url")?.as_str()?;
+        let url = if url.contains("://") {
+            url.to_owned()
+        } else {
+            format!("{origin}/{}", url.trim_start_matches('/'))
+        };
+        let host = site_host(&url)?;
+        hosts.iter().any(|h| h == host).then_some(url)
+    };
+    let skin = url_of("SKIN")?;
+    let slim = json
+        .get("SKIN")
+        .and_then(|s| s.get("metadata"))
+        .and_then(|m| m.get("model"))
+        .and_then(|m| m.as_str())
+        == Some("slim");
+    Some(Textures {
+        skin: Some(skin),
+        slim,
+        cape: url_of("CAPE"),
+        elytra: None,
+        signed: false,
+    })
+}
+
+/// The host of an http or https url.
+fn site_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if authority.contains('@') {
+        return None;
+    }
+    authority.split(':').next().filter(|h| !h.is_empty())
+}
+
+/// A name for a url's path: letters, digits, `-`, `.`, `_` and `~` as they
+/// are, every other byte `%XX`.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// A GET over HTTP or HTTPS (textures.minecraft.net serves both; vanilla
 /// uses https): the body of a 2xx answer, 16 MiB at most, after redirects.
 fn http_get(url: &str) -> Option<Vec<u8>> {
@@ -818,6 +957,31 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn site_profiles_give_skins_on_their_hosts() {
+        let hosts = vec!["auth.tlauncher.org".to_owned()];
+        let profile = "https://auth.tlauncher.org/skin/v1/profile/texture/login/PROtect2345";
+        let tlauncher = br#"{"SKIN":{"url":"skin/fileservice/skins/skin_protect2345.png"}}"#;
+        let t = super::site_textures(tlauncher, profile, &hosts).unwrap();
+        assert_eq!(
+            t.skin.as_deref(),
+            Some("https://auth.tlauncher.org/skin/fileservice/skins/skin_protect2345.png")
+        );
+        assert!(!t.slim && t.cape.is_none() && !t.signed);
+        let full = br#"{"SKIN":{"url":"https://auth.tlauncher.org/a.png","metadata":{"model":"slim"}},"CAPE":{"url":"/c.png"}}"#;
+        let t = super::site_textures(full, profile, &hosts).unwrap();
+        assert!(t.slim);
+        assert_eq!(t.cape.as_deref(), Some("https://auth.tlauncher.org/c.png"));
+        // Nothing for the name, or a texture elsewhere.
+        assert_eq!(super::site_textures(b"{}", profile, &hosts), None);
+        assert_eq!(super::site_textures(b"", profile, &hosts), None);
+        let elsewhere = br#"{"SKIN":{"url":"https://evil.example/a.png"}}"#;
+        assert_eq!(super::site_textures(elsewhere, profile, &hosts), None);
+        let user = br#"{"SKIN":{"url":"https://auth.tlauncher.org@evil.example/a.png"}}"#;
+        assert_eq!(super::site_textures(user, profile, &hosts), None);
+        assert_eq!(super::percent_encode("A_b-1 ü"), "A_b-1%20%C3%BC");
+    }
+
     /// `MinecraftProfileTexture.getMetadata("model")`: `slim` marks a slim
     /// skin; no metadata is the wide (classic) model.
     #[test]

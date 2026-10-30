@@ -83,6 +83,14 @@ pub use render_bindings::horizon::mods::render::{
     TextShape, Zoom as ModZoom,
 };
 use render_bindings::{RenderHost, horizon::mods::render};
+/// Capability `skins`'s import (docs/mods.md): the skin sites the game asks.
+mod skins_bindings {
+    wasmtime::component::bindgen!({
+        path: "../horizon-mod-sdk/wit",
+        world: "skins-host",
+    });
+}
+use skins_bindings::{SkinsHost, horizon::mods::skins};
 /// Capability `recipes`'s imports (docs/mods.md): the game's recipes and items.
 mod recipes_bindings {
     wasmtime::component::bindgen!({
@@ -416,6 +424,9 @@ struct State {
     minimap: Option<ModMinimap>,
     /// Capability `render`'s far terrain, when the mod draws one.
     far_terrain: Option<ModFarTerrain>,
+    /// Capability `skins`: the manifest's hosts, and the sources on them.
+    hosts: Vec<String>,
+    skin_sources: Vec<SkinSource>,
     input: InputState,
     browser: BrowserState,
     /// Capability `storage`'s folder; made on first `set`.
@@ -548,6 +559,8 @@ impl Mods {
                 .map_err(|e| e.to_string())?;
             RecipesHost::add_to_linker::<State, HasSelf<State>>(&mut linker, |s| s)
                 .map_err(|e| e.to_string())?;
+            SkinsHost::add_to_linker::<State, HasSelf<State>>(&mut linker, |s| s)
+                .map_err(|e| e.to_string())?;
             self.engine = Some((engine, linker));
         }
         Ok(self.engine.as_ref().expect("made above"))
@@ -619,6 +632,8 @@ impl Mods {
             zoom: None,
             minimap: None,
             far_terrain: None,
+            hosts: m.hosts.clone(),
+            skin_sources: Vec::new(),
             input: InputState::default(),
             browser: BrowserState::default(),
             data_dir,
@@ -1172,6 +1187,14 @@ impl Mods {
         self.entries
             .iter()
             .find_map(|e| e.run.as_ref()?.store.data().minimap)
+    }
+    /// The running mods' skin sources, in load order (capability `skins`).
+    pub fn skin_sources(&self) -> Vec<SkinSource> {
+        self.entries
+            .iter()
+            .filter_map(|e| e.run.as_ref())
+            .flat_map(|r| r.store.data().skin_sources.iter().cloned())
+            .collect()
     }
     /// The far terrain the first running mod draws (capability `render`).
     pub fn far_terrain(&self) -> Option<ModFarTerrain> {
@@ -1913,6 +1936,61 @@ impl ui::Host for State {
         self.ui.settings = clip_widgets(widgets);
     }
 }
+/// A skin site a mod named (capability `skins`): the game asks it for a
+/// player's skin by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkinSource {
+    /// The mod's name for it, for the log.
+    pub name: String,
+    /// The profile's address, `{name}` for the player's name.
+    pub profile: String,
+    /// The manifest's hosts: textures come from these only.
+    pub hosts: Vec<String>,
+}
+/// At most this many sources per mod.
+const MAX_SKIN_SOURCES: usize = 8;
+/// The host of an http or https address, without a port or user.
+pub fn url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+impl skins::Host for State {
+    fn set_sources(&mut self, sources: Vec<skins::Source>) -> Result<(), String> {
+        if sources.len() > MAX_SKIN_SOURCES {
+            return Err(format!("more than {MAX_SKIN_SOURCES} sources"));
+        }
+        let mut out = Vec::new();
+        for s in sources {
+            let host = url_host(&s.profile).ok_or_else(|| {
+                format!(
+                    "{}: {:?} is not an http or https address",
+                    s.name, s.profile
+                )
+            })?;
+            if !self.hosts.iter().any(|h| h == host) {
+                return Err(format!("{}: {host} is not in the manifest's hosts", s.name));
+            }
+            if !s.profile.contains("{name}") {
+                return Err(format!("{}: the address has no {{name}}", s.name));
+            }
+            out.push(SkinSource {
+                name: s.name.chars().take(64).collect(),
+                profile: s.profile,
+                hosts: self.hosts.clone(),
+            });
+        }
+        self.skin_sources = out;
+        Ok(())
+    }
+}
+
 impl storage::Host for State {
     fn get(&mut self, key: String) -> Option<Vec<u8>> {
         storage_key_ok(&key)

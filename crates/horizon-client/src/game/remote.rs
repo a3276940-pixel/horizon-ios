@@ -2085,7 +2085,8 @@ impl Game<'_> {
                     p.values = std::mem::take(&mut p.values)
                         .into_iter()
                         .filter_map(|(index, kind_id, value)| {
-                            let index = horizon_protocol::entity_data_1215::to_horizon(kind, index)?;
+                            let index =
+                                horizon_protocol::entity_data_1215::to_horizon(kind, index)?;
                             Some((index, kind_id, value))
                         })
                         .collect();
@@ -3232,6 +3233,26 @@ impl Game<'_> {
             entries.retain(|(u, _)| *u != local);
             entries.push((local, own));
         }
+        // Capability `skins`: a player the server gives no skin (an offline-mode
+        // server) shows the one the mods' skin sites give their name, unsigned.
+        let sites = self.mod_skin_sites();
+        let mut from_sites = std::collections::HashSet::new();
+        {
+            let mut site_skins = self.site_skins.borrow_mut();
+            site_skins.set_sites(sites);
+            if site_skins.active() {
+                for (uuid, name) in &r.players {
+                    if entries.iter().any(|(u, t)| u == uuid && t.skin.is_some()) {
+                        continue;
+                    }
+                    if let Some(textures) = site_skins.textures(name) {
+                        entries.retain(|(u, _)| u != uuid);
+                        entries.push((*uuid, textures));
+                        from_sites.insert(*uuid);
+                    }
+                }
+            }
+        }
         let mut resolved: Vec<(u128, String)> = Vec::new();
         // PlayerSkin.model of each resolved skin: the textures' `slim`.
         let mut slim = std::collections::HashSet::new();
@@ -3240,7 +3261,8 @@ impl Game<'_> {
             // may be unsigned.
             let skin = {
                 let mut downloads = self.skin_downloads.borrow_mut();
-                horizon_client::skins::lookup(&textures, uuid != local, |kind, url| {
+                let secure = uuid != local && !from_sites.contains(&uuid);
+                horizon_client::skins::lookup(&textures, secure, |kind, url| {
                     downloads.state(kind, url)
                 })
             };
@@ -3360,6 +3382,32 @@ impl Game<'_> {
                 mob.skin = skin;
             }
         }
+    }
+    /// Single player's own skin: the signed-in account's, else the one the
+    /// mods' skin sites give the player's name (capability `skins`). Gives
+    /// the player's model the skin and returns its texture; `None` keeps the
+    /// default skin.
+    pub(super) fn update_local_skin(&mut self) -> Option<String> {
+        let name = horizon_client::auth::current()
+            .map_or_else(|| self.options.player_name(), |a| a.name.clone());
+        let textures = self.own_textures().or_else(|| {
+            let sites = self.mod_skin_sites();
+            let mut site_skins = self.site_skins.borrow_mut();
+            site_skins.set_sites(sites);
+            site_skins.textures(&name)
+        })?;
+        let skin = {
+            let mut downloads = self.skin_downloads.borrow_mut();
+            horizon_client::skins::lookup(&textures, false, |kind, url| downloads.state(kind, url))
+        }?;
+        if skin.starts_with("skins/") && !self.again_skin(&skin) {
+            return None;
+        }
+        if let Some(m) = self.player_model.as_mut() {
+            m.skin = Some(skin.clone());
+            m.slim = textures.slim;
+        }
+        Some(skin)
     }
     /// Puts a downloaded skin in an atlas skin slot: a free one, else the
     /// least recently shown.

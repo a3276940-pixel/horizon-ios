@@ -51,7 +51,16 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
   using an entity sends INTERACT_AT then INTERACT as the vanilla client does).
   `buf::Absent` marks a 26.x field 1.21.5 doesn't send.
 - **Joins vanilla 1.21.5**: the client logs in, configures and plays on a vanilla 1.21.5 server
-  (Horizon's resource loader also reports the error a failed load returns).
+  (Horizon's resource loader also reports the error a failed load returns). Checked in game:
+  terrain, sky, mobs, chat, survival HUD, walking, breaking a block (drop picked up, server
+  agrees), sneaking.
+- **Player actions**: PlayerAction and PlayerCommand keep 26.x's numbers in the game and go out
+  as 1.21.5's (`PlayerActionKind`, `PlayerCommandKind`); the shift key is sent as
+  PRESS/RELEASE_SHIFT_KEY as 1.21.5's LocalPlayer does; 26.x's `punch` is 1.21.5's `swing`.
+- **Custom Skins** (`mods/custom-skins`, capability `skins` in docs/mods.md): TLauncher and
+  Ely.by skins by player name, for every player without a signed skin, as CustomSkinLoader
+  shows them; checked on the 1.21.5 server (own and another player's skin, both ways) and in
+  single player.
 - **Block states** are saved as 1.21.5's `{Name, Properties}` (26.x writes `{id, properties}`);
   both are read.
 - **Biomes** read 1.21.5's `spawners`, `spawn_costs`, `creature_spawn_probability` and the
@@ -96,6 +105,10 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
 9. **Server-side mods** of the user's Fabric server (Carpet, Lithium, Alternate Current,
    WorldEdit, Axiom, Servux, Distant Horizons, Fastback, ShulkerFix) as Horizon mods.
 10. **iPad**: the amethyst-shell IPA from this branch (CI), resources prepared from 1.21.5.
+11. **Smaller 1.21.5 gaps found so far**: single player's `/time set` answers
+    `commands.time.no_time_marker_found` (26.x's clocks); the arm swing on using an item isn't
+    sent (1.21.5's client sends `swing` itself, 26.x's server swings); the LAN game-rules
+    screen asks with ClientCommand 2, which a vanilla 1.21.5 server doesn't have.
 
 ## Tools
 

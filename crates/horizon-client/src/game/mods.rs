@@ -264,6 +264,9 @@ impl Game<'_> {
         self.list_native_mods();
     }
     pub(super) fn merge_remote_tree(&mut self) {}
+    pub(super) fn mod_skin_sites(&self) -> Vec<horizon_client::skins::Site> {
+        Vec::new()
+    }
     pub(super) fn sync_mods(&mut self) {}
     pub(super) fn tick_mods(&mut self) {}
     pub(super) fn mods_frame(&mut self, _elapsed: Duration) {}
@@ -284,6 +287,19 @@ impl Game<'_> {
 
 #[cfg(feature = "mods")]
 impl Game<'_> {
+    /// The skin sites the running mods name (capability `skins`), in load order.
+    pub(super) fn mod_skin_sites(&self) -> Vec<horizon_client::skins::Site> {
+        self.mods
+            .mods
+            .skin_sources()
+            .into_iter()
+            .map(|s| horizon_client::skins::Site {
+                name: s.name,
+                profile: s.profile,
+                hosts: s.hosts,
+            })
+            .collect()
+    }
     /// Reads `horizon-mods/` and the dev mods, and starts the ones turned on.
     pub(super) fn start_mods(&mut self) {
         let dir = Self::options_path().with_file_name(mod_list::DIR);

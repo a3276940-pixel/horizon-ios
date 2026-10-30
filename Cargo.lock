@@ -799,6 +799,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "custom-skins"
+version = "1.0.0"
+dependencies = [
+ "horizon-mod-sdk",
+]
+
+[[package]]
 name = "dasp_sample"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

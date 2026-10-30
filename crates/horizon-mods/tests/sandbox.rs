@@ -26,8 +26,9 @@ id = "test_ui_guest"
 name = "Test UI Guest"
 version = "0.1.0"
 api = "0.1"
-capabilities = ["game-read", "chat", "command", "ui", "render", "input", "recipes"]
-experimental = ["ui", "render", "input", "recipes"]
+capabilities = ["game-read", "chat", "command", "ui", "render", "input", "recipes", "skins"]
+experimental = ["ui", "render", "input", "recipes", "skins"]
+hosts = ["skins.example.org"]
 "#;
 
 /// Builds the mods once and writes their `.hmod` files; returns the folder.
@@ -241,8 +242,9 @@ id = "too_new"
 name = "Too New"
 version = "0.1.0"
 api = "0.1"
-capabilities = ["game-read", "chat", "hud", "storage", "command", "ui", "render", "input", "recipes"]
-experimental = ["ui", "render", "input", "recipes"]
+capabilities = ["game-read", "chat", "hud", "storage", "command", "ui", "render", "input", "recipes", "skins"]
+experimental = ["ui", "render", "input", "recipes", "skins"]
+hosts = ["skins.example.org"]
 "#;
     std::fs::write(dir.join("horizon-mod.toml"), manifest).unwrap();
     std::fs::write(dir.join("mod.wasm"), wasm).unwrap();
@@ -255,7 +257,7 @@ experimental = ["ui", "render", "input", "recipes"]
         needed(imports(&wasm).unwrap().iter().map(String::as_str)).0
     };
     assert_eq!(level("coords_hud.hmod"), 0);
-    // The UI guest draws far terrain (`render.set-far-terrain`).
+    // The UI guest names skin sites (`skins.set-sources`).
     assert_eq!(level("horizon_mods_test_ui_guest.hmod"), LEVEL);
 }
 
@@ -738,6 +740,52 @@ fn render_far_terrain_is_clamped_and_ended() {
     assert_eq!(far(&mut mods, "8 0"), Some((64, false)));
     assert_eq!(far(&mut mods, "99999 0"), Some((1024, false)));
     assert_eq!(far(&mut mods, "off"), None);
+}
+
+/// `skins.set-sources`: only http and https addresses with `{name}` on the
+/// manifest's hosts; each call replaces the mod's sources.
+#[test]
+fn skin_sources_stay_on_the_manifest_hosts() {
+    let mut mods = load("horizon_mods_test_ui_guest.hmod");
+    let set = |mods: &mut Mods, args: &str| -> Vec<String> {
+        assert!(mods.command(&format!("skins {args}")));
+        mods.drain()
+            .into_iter()
+            .filter_map(|o| match o {
+                Output::Chat { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(mods.skin_sources().is_empty());
+    let ok = "https://skins.example.org/profile/{name}";
+    assert_eq!(set(&mut mods, ok), ["ok"]);
+    let sources = mods.skin_sources();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].profile, ok);
+    assert_eq!(sources[0].hosts, ["skins.example.org"]);
+    for (bad, why) in [
+        (
+            "https://elsewhere.example.org/{name}",
+            "not in the manifest's hosts",
+        ),
+        (
+            "https://skins.example.org@evil.example/{name}",
+            "not an http or https address",
+        ),
+        (
+            "ftp://skins.example.org/{name}",
+            "not an http or https address",
+        ),
+        ("https://skins.example.org/profile", "no {name}"),
+    ] {
+        let said = set(&mut mods, bad);
+        assert!(said[0].contains(why), "{bad}: {said:?}");
+    }
+    // A refused call keeps the sources; an empty one removes them.
+    assert_eq!(mods.skin_sources().len(), 1);
+    assert_eq!(set(&mut mods, ""), ["ok"]);
+    assert!(mods.skin_sources().is_empty());
 }
 
 /// `game.raycast`: the view's hit the game worked out, up to the distance

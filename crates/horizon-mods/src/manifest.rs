@@ -58,6 +58,11 @@ pub struct Manifest {
     /// accepted here, so the manifest keeps loading once it is promoted.
     #[serde(default)]
     pub experimental: Vec<Capability>,
+    /// The web hosts capability `skins` fetches from (`auth.tlauncher.org`):
+    /// the game asks no other, and the player sees them before turning the
+    /// mod on.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -103,9 +108,12 @@ pub enum Capability {
     /// The recipes and items the game knows, for recipe viewers
     /// (interface `recipes`).
     Recipes,
+    /// Player skins from the skin sites on the manifest's `hosts`, which the
+    /// game fetches (interface `skins`).
+    Skins,
 }
 impl Capability {
-    pub const ALL: [Capability; 12] = [
+    pub const ALL: [Capability; 13] = [
         Capability::GameRead,
         Capability::Chat,
         Capability::Hud,
@@ -118,6 +126,7 @@ impl Capability {
         Capability::Players,
         Capability::World,
         Capability::Recipes,
+        Capability::Skins,
     ];
     /// Whether a server mod may have it: the others act on a local player.
     pub fn on_server(self) -> bool {
@@ -141,6 +150,7 @@ impl Capability {
             Capability::Players => "players",
             Capability::World => "world",
             Capability::Recipes => "recipes",
+            Capability::Skins => "skins",
         }
     }
     /// May change in any release: a mod uses it only with
@@ -148,7 +158,11 @@ impl Capability {
     pub fn is_experimental(self) -> bool {
         matches!(
             self,
-            Capability::Ui | Capability::Render | Capability::Input | Capability::Recipes
+            Capability::Ui
+                | Capability::Render
+                | Capability::Input
+                | Capability::Recipes
+                | Capability::Skins
         )
     }
     /// What the player reads before turning the mod on: "May <this>".
@@ -169,6 +183,9 @@ impl Capability {
             Capability::World => "read and change the world's blocks",
             Capability::Recipes => {
                 "read the game's recipes and items and which recipes you know, place recipes in your crafting grid and, in creative mode, give you items"
+            }
+            Capability::Skins => {
+                "send the names of the players you meet to its skin sites (its hosts) and show you the skins they give"
             }
         }
     }
@@ -211,6 +228,7 @@ impl fmt::Display for Capability {
             Capability::Players => "players",
             Capability::World => "world",
             Capability::Recipes => "recipes",
+            Capability::Skins => "skins",
         };
         f.write_str(name)
     }
@@ -265,6 +283,17 @@ impl Manifest {
                  add experimental = [\"{c}\"] to use it"
             ));
         }
+        let skins = m.capabilities.contains(&Capability::Skins);
+        if skins == m.hosts.is_empty() {
+            return Err(format!(
+                "{MANIFEST}: hosts are the skin sites of capability skins, which needs at least one"
+            ));
+        }
+        if let Some(host) = m.hosts.iter().find(|h| !valid_host(h)) {
+            return Err(format!(
+                "{MANIFEST}: host {host:?} is not a lowercase domain name"
+            ));
+        }
         if !m.namespaces.is_empty() && !m.capabilities.contains(&Capability::Registries) {
             return Err(format!(
                 "{MANIFEST}: namespaces are for content, which needs capability registries"
@@ -310,6 +339,21 @@ impl Manifest {
         }
         Ok(())
     }
+}
+
+/// A domain name for `hosts`: lowercase labels of letters, digits and inner
+/// hyphens, at least two of them.
+fn valid_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    host.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// A mod as found on disk: its manifest and component bytes.
@@ -540,6 +584,48 @@ capabilities = ["game-read", "hud"]
         assert_eq!(p.manifest.id, "coords_hud");
         assert_eq!(p.wasm.as_deref(), Some(&b"\0asm"[..]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skins_name_their_hosts() {
+        let base = "id = \"s\"
+name = \"S\"
+version = \"1\"
+api = \"0.1\"
+";
+        let skins = "capabilities = [\"skins\"]
+experimental = [\"skins\"]
+";
+        let m = Manifest::parse(&format!(
+            "{base}{skins}hosts = [\"auth.tlauncher.org\"]
+"
+        ))
+        .unwrap();
+        assert_eq!(m.hosts, ["auth.tlauncher.org"]);
+        assert_eq!(m.check_imports(["horizon:mods/skins@0.1.0"]), Ok(()));
+        let none = Manifest::parse(&format!("{base}{skins}")).unwrap_err();
+        assert!(none.contains("needs at least one"), "{none}");
+        let unused = Manifest::parse(&format!(
+            "{base}hosts = [\"ely.by\"]
+"
+        ))
+        .unwrap_err();
+        assert!(unused.contains("capability skins"), "{unused}");
+        for bad in [
+            "localhost",
+            "Ely.by",
+            "ely.by/x",
+            "-a.by",
+            "a..by",
+            "http://ely.by",
+        ] {
+            let e = Manifest::parse(&format!(
+                "{base}{skins}hosts = [\"{bad}\"]
+"
+            ))
+            .unwrap_err();
+            assert!(e.contains("lowercase domain"), "{bad}: {e}");
+        }
     }
 
     #[test]

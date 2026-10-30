@@ -19,6 +19,7 @@ The contract between Horizon and its mods: the WIT package `horizon:mods@0.1.0`,
 | `players` | [`players`](#players) | see who is on the server and message them |
 | `world` | [`world`](#world) | read and change the world's blocks |
 | `recipes` | [`recipes`](#recipes) | read the game's recipes and items and which recipes you know, place recipes in your crafting grid and, in creative mode, give you items |
+| `skins` | [`skins`](#skins) | send the names of the players you meet to its skin sites (its hosts) and show you the skins they give |
 
 ## World `horizon-mod`
 
@@ -38,7 +39,7 @@ A server mod (manifest `side = "server"`, `api = "0.3"`, experimental): runs whe
 
 A mod with widgets (capability `ui`): the SDK builds every mod against this world. Mods built for `horizon-mod` alone (no `ui-events` export) still load and simply hear nothing of their widgets.
 
-- Imports (what the game offers): `ui`, `render`, `input`, `recipes`, `browser`, `log`, `game`, `chat`, `hud`, `storage`, `command`
+- Imports (what the game offers): `ui`, `render`, `input`, `recipes`, `browser`, `skins`, `log`, `game`, `chat`, `hud`, `storage`, `command`
 - Exports (what the mod provides): `ui-events`, `events`
 
 ## World `ui-host`
@@ -55,9 +56,14 @@ The game's side of capability `render` (imports only).
 - Imports (what the game offers): `render`, `input`
 - Exports (what the mod provides): 
 
-## World `recipes-host`
+## World `skins-host`
 
 The game's side of capability `recipes` (imports only).
+
+- Imports (what the game offers): `skins`
+- Exports (what the mod provides): 
+
+## World `recipes-host`
 
 - Imports (what the game offers): `recipes`, `browser`
 - Exports (what the mod provides): 
@@ -454,6 +460,23 @@ Any four-cornered shape (a wheel's segment, an arrow): the corners in order roun
 | `set-zoom` | `func(zoom: zoom)` | Zooms the camera until the next call (`factor` 1 ends it), only while playing: a screen opening or the spyglass's own view (which wins) leave the camera vanilla's. With several mods, the strongest zoom counts. |
 | `set-minimap` | `func(minimap: option<minimap>)` | Shows a map of the world around the player in `corner`, stacked with the game's overlays and the mods' panels, until the next call (none hides it). It looks like a map item: vanilla's map colours with their height shading and water depth, and the player's arrow. Underground, under a roof and in the Nether it maps the floor around the player's height. The game keeps the map's tiles and refreshes them within its own frame budget; hidden, they are dropped. One map shows at a time: the first loaded mod's. |
 | `set-far-terrain` | `func(far-terrain: option<far-terrain>)` | Draws the world beyond the render distance as distant terrain, out to `distance` chunks, until the next call (none ends it). The game builds it on its own workers, from the chunks already loaded or saved and, where nobody has been, from the world's generator; the simulation distance doesn't change. Only worlds whose generator the game has (single player and a LAN world you host) show it. The player's own LOD Distance setting, when on, wins. One far terrain shows at a time: the first loaded mod's. |
+
+## `skins`
+
+Access: capability `skins`.
+
+Capability `skins` (experimental): player skins from skin sites, as CustomSkinLoader and TLSkinCape load them. For a player the server gives no signed skin (any offline-mode server, single player), the game asks the mods' sources in order for that player's name and shows the first skin found, with its cape. The game does the fetching, only from the hosts the mod's manifest lists in `hosts`, which the player sees before turning it on.
+
+### record `source`
+
+| Field | Type | |
+| --- | --- | --- |
+| `name` | `string` | The site's name, for the game's log. |
+| `profile` | `string` | The profile's address, `{name}` standing for the player's name. It answers `{"SKIN": {"url": ..., "metadata": {"model": "slim"}}, "CAPE": {"url": ...}}`, TLauncher's and Ely.by's format; `{}` or an error means it has no skin for that name. A texture url with no scheme is on the profile's host. |
+
+| Function | Signature | What it does |
+| --- | --- | --- |
+| `set-sources` | `func(sources: list<source>) -> result<_, string>` | Replaces the mod's sources; an empty list removes them. Refused when an address isn't http or https, has no `{name}`, or is on a host the manifest doesn't list. |
 
 ## `events`
 
