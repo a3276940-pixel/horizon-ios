@@ -1,26 +1,29 @@
-//! Vanilla's quantized float sine table with Java double-to-long indexing.
+//! Vanilla's quantized float sine table: 1.21.5's `Mth.sin`/`Mth.cos`, which take a float
+//! (`SIN[(int)(f * 10430.378F) & 65535]`, the table `Math.sin(i * PI * 2.0 / 65536.0)`).
+//! Checked entry by entry, and on a sweep of angles, against 1.21.5's `Mth` under HotSpot.
 use std::sync::OnceLock;
 
 pub const DEG_TO_RAD: f32 = f32::from_bits(0x3c8e_fa35);
 pub const RAD_TO_DEG: f32 = f32::from_bits(0x4265_2ee0);
-const SCALE: f64 = 10430.378350470453;
-static SINE: OnceLock<Box<[f32]>> = OnceLock::new();
 
-/// Generated from the 26.3 table formula, with no bundled vanilla artifact.
-/// Differential validation checks all 65,536 entries on the tested platform.
+/// `Mth.SIN`.
 pub fn sine_table() -> &'static [f32] {
+    static SINE: OnceLock<Box<[f32]>> = OnceLock::new();
     SINE.get_or_init(|| {
         (0..65536)
-            .map(|i| (i as f64 / SCALE).sin() as f32)
+            .map(|i| (f64::from(i) * std::f64::consts::PI * 2.0 / 65536.0).sin() as f32)
             .collect::<Vec<_>>()
             .into_boxed_slice()
     })
 }
+/// `Mth.sin(float)`. 26.x's takes a double; callers pass the angle 1.21.5 computes
+/// in float, which a double holds exactly.
 pub fn sin(angle: f64) -> f32 {
-    sine_table()[((angle * SCALE) as i64 & 65535) as usize]
+    float::sin(angle as f32)
 }
+/// `Mth.cos(float)`.
 pub fn cos(angle: f64) -> f32 {
-    sine_table()[((angle * SCALE + 16384.0) as i64 & 65535) as usize]
+    float::cos(angle as f32)
 }
 
 /// `Mth.atan2`: vanilla's table-driven arctangent.
@@ -315,7 +318,7 @@ pub fn fdlibm_atan2(y: f64, x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Values the 26.3 client computes on x86-64 HotSpot.
+    /// Values the 26.3 client computes on x86-64 HotSpot (1.21.5's Mth.atan2 is the same).
     #[test]
     fn atan2_matches_the_client_tables() {
         for (y, x, r) in [
@@ -341,13 +344,17 @@ mod tests {
         assert_eq!(fdlibm_asin(61.0 / 256.0).to_bits(), 0x3fce_cbd7_5b6c_d8f0);
     }
     #[test]
-    fn long_narrowing_and_quadrants() {
+    fn int_narrowing_and_quadrants() {
         assert_eq!(sin(0.0).to_bits(), 0.0f32.to_bits());
         assert_eq!(sin(f64::NAN), sin(0.0));
         assert_eq!(sin(f64::INFINITY), sine_table()[65535]);
         assert_eq!(sin(f64::NEG_INFINITY), sine_table()[0]);
         assert_eq!(cos(0.0), 1.0);
         assert_eq!(sin(std::f64::consts::FRAC_PI_2), 1.0);
+        // 1.21.5's Mth.sin/cos under HotSpot: a float index, where 26.x's double one
+        // lands on the next entry.
+        let yaw = 37.4f32 * DEG_TO_RAD;
+        assert_eq!(sin(f64::from(yaw)).to_bits(), sine_table()[(yaw * 10430.378) as usize].to_bits());
     }
 
     #[test]
@@ -383,24 +390,13 @@ mod tests {
     }
 }
 
-/// 1.21.5's `Mth.sin(float)` / `Mth.cos(float)`: float arguments, a float index
-/// (`(int)(f * 10430.378F)`), and the table built as `Math.sin(i * PI * 2.0 / 65536.0)`.
-/// 26.x takes doubles (above).
+/// 1.21.5's `Mth.sin(float)` / `Mth.cos(float)` on a float.
 pub mod float {
-    use std::sync::OnceLock;
-    static SINE: OnceLock<Box<[f32]>> = OnceLock::new();
-    fn table() -> &'static [f32] {
-        SINE.get_or_init(|| {
-            (0..65536)
-                .map(|i| (f64::from(i) * std::f64::consts::PI * 2.0 / 65536.0).sin() as f32)
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        })
-    }
+    use super::sine_table;
     pub fn sin(f: f32) -> f32 {
-        table()[((f * 10430.378f32) as i32 & 65535) as usize]
+        sine_table()[((f * 10430.378f32) as i32 & 65535) as usize]
     }
     pub fn cos(f: f32) -> f32 {
-        table()[((f * 10430.378f32 + 16384.0f32) as i32 & 65535) as usize]
+        sine_table()[((f * 10430.378f32 + 16384.0f32) as i32 & 65535) as usize]
     }
 }

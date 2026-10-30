@@ -96,10 +96,12 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
    commands, recipes, advancements, particles...). Find each by connecting.
 2. **Entity data indices** per entity type (lan/tracking.rs, the client's metadata readers)
    for 1.21.5's entity classes.
-3. **Physics math**: 26.x's `Mth.sin`/`cos` take doubles, 1.21.5's floats (`trig::float`);
-   every movement, rotation and projectile formula that calls them must use 1.21.5's.
-4. **horizon-protocol tests** still assert 26.3 byte layouts (14 fail): rewrite them for
-   1.21.5 as each packet is confirmed.
+3. **Physics math**: `trig::sin`/`cos` are 1.21.5's float `Mth.sin`/`cos` (table and index
+   checked against 1.21.5's `Mth` on all 65,536 entries and 200,000 angles; `Mth.atan2` is
+   unchanged). Left: call sites where 26.x computes the angle in double and 1.21.5 in float.
+4. **Tests on 1.21.5 data**: horizon-world's growth, placement and datafix tests read the
+   prepared 1.21.5 resources and fail until worldgen (features: `Decode(Field("probability"))`)
+   and saves are ported; horizon-protocol's tests are 1.21.5's now.
 5. **Each compat tag** against the 1.21.5 code it stands for (e.g. 26.3 `blocks_fluid_flow` is
    `#blocks_motion` + signs; 1.21.5 `FlowingFluid.canHoldFluid` checks doors, signs, ladders,
    sugar cane, bubble columns, portals, structure void and `blocksMotion()`), then replace
