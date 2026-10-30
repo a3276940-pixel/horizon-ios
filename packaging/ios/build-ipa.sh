@@ -10,7 +10,8 @@ TARGET=aarch64-apple-ios
 export IPHONEOS_DEPLOYMENT_TARGET=15.0
 OUT=build/ios
 
-cargo build --release --locked -p horizon-client --bin horizon-client --target "$TARGET"
+# Code mods run there too (`mods`): wasmtime's Pulley interpreter, as iOS has no JIT.
+cargo build --release --locked -p horizon-client --bin horizon-client --features mods --target "$TARGET"
 # The 1.21.5 port is its own app beside 26.3's Horizon (dev.horizon.ios), with its own
 # Documents for 1.21.5's resources; later 1.21.5 builds keep this id, so an update keeps them.
 crates/amethyst-shell/package-ipa.sh \
