@@ -758,7 +758,29 @@ packet!(
     /// ClientboundProjectilePowerPacket: an AbstractHurtingProjectile's accelerationPower.
     ProjectilePower { id: i32 => VarInt, power: f64 => Double }
 );
-packet!(PlayerRotation { yaw: f32 => Float, relative_yaw: bool => Bool, pitch: f32 => Float, relative_pitch: bool => Bool });
+/// ClientboundPlayerRotationPacket. 1.21.5 sends only the absolute yaw and pitch;
+/// 26.x's relative flags read as false (and a relative turn can't be sent).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerRotation {
+    pub yaw: f32,
+    pub relative_yaw: bool,
+    pub pitch: f32,
+    pub relative_pitch: bool,
+}
+impl Codec<PlayerRotation> for PlayerRotation {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            yaw: r.f32()?,
+            relative_yaw: false,
+            pitch: r.f32()?,
+            relative_pitch: false,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        w.f32(v.yaw);
+        w.f32(v.pitch);
+    }
+}
 packet!(RemoveEntities { ids: Vec<i32> => List<VarInt> });
 packet!(Respawn { spawn: SpawnInfo => SpawnInfo, keep: i8 => Byte });
 packet!(RotateHead { id: i32 => VarInt, head_yaw: i8 => Byte });
@@ -1032,7 +1054,8 @@ impl Codec<SetObjective> for SetObjective {
 /// client's particle setting (`overrideLimiter`) and its distance limit
 /// (`alwaysShow`), where, the spread and the speed on each axis, how many
 /// (0: one, moving by speed times spread) and the randomization type
-/// (0 default: gaussian spread and speed).
+/// (0 default: gaussian spread and speed). 1.21.5 sends one speed for every
+/// axis, the count as an int and the particle last, and has no randomization.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelParticles {
     pub particle: Particle,
@@ -1046,27 +1069,32 @@ pub struct LevelParticles {
 }
 impl Codec<LevelParticles> for LevelParticles {
     fn read(r: &mut Reader) -> Result<Self> {
+        let (override_limiter, always_show) = (r.bool()?, r.bool()?);
+        let pos = Vec3d::read(r)?;
+        let dist = [r.f32()?, r.f32()?, r.f32()?];
+        let max_speed = r.f32()?;
+        let count = r.i32()?;
         Ok(Self {
             particle: Particle::read(r)?,
-            override_limiter: r.bool()?,
-            always_show: r.bool()?,
-            pos: Vec3d::read(r)?,
-            dist: [r.f32()?, r.f32()?, r.f32()?],
-            max_speed: [r.f32()?, r.f32()?, r.f32()?],
-            count: r.varint()?,
-            randomization: r.varint()?,
+            override_limiter,
+            always_show,
+            pos,
+            dist,
+            max_speed: [max_speed; 3],
+            count,
+            randomization: 0,
         })
     }
     fn write(v: &Self, w: &mut Writer) {
-        v.particle.write(w);
         w.bool(v.override_limiter);
         w.bool(v.always_show);
         Vec3d::write(&v.pos, w);
-        for f in v.dist.iter().chain(&v.max_speed) {
-            w.f32(*f);
+        for f in v.dist {
+            w.f32(f);
         }
-        w.varint(v.count);
-        w.varint(v.randomization);
+        w.f32(v.max_speed[0]);
+        w.i32(v.count);
+        v.particle.write(w);
     }
 }
 /// `ExplosionParticleInfo` in a `WeightedList`: a particle the blast
@@ -1080,7 +1108,9 @@ pub struct ExplosionParticle {
 }
 /// ClientboundExplodePacket: the centre, radius and blocks destroyed, the
 /// push the receiving player takes, the particle at the centre, the sound,
-/// the particles the blast scatters, and whether the sound plays.
+/// the particles the blast scatters, and whether the sound plays. 1.21.5
+/// sends the centre, the push, the particle and the sound: no blocks or block
+/// particles, and the sound always plays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Explode {
     pub center: [f64; 3],
@@ -1094,51 +1124,27 @@ pub struct Explode {
 }
 impl Codec<Explode> for Explode {
     fn read(r: &mut Reader) -> Result<Self> {
-        let center = Vec3d::read(r)?;
-        let radius = r.f32()?;
-        let block_count = r.i32()?;
-        let knockback = <Opt<Vec3d>>::read(r)?;
-        let particle = Particle::read(r)?;
-        let sound = SoundHolder::read(r)?;
-        let n = r.varint()?;
-        let mut block_particles = Vec::new();
-        for _ in 0..n {
-            block_particles.push(ExplosionParticle {
-                particle: Particle::read(r)?,
-                scaling: r.f32()?,
-                speed: r.f32()?,
-                weight: r.varint()?,
-            });
-        }
         Ok(Self {
-            center,
-            radius,
-            block_count,
-            knockback,
-            particle,
-            sound,
-            block_particles,
-            play_sound: r.bool()?,
+            center: Vec3d::read(r)?,
+            radius: 0.0,
+            block_count: 0,
+            knockback: <Opt<Vec3d>>::read(r)?,
+            particle: Particle::read(r)?,
+            sound: SoundHolder::read(r)?,
+            block_particles: Vec::new(),
+            play_sound: true,
         })
     }
     fn write(v: &Self, w: &mut Writer) {
         Vec3d::write(&v.center, w);
-        w.f32(v.radius);
-        w.i32(v.block_count);
         <Opt<Vec3d>>::write(&v.knockback, w);
         v.particle.write(w);
         SoundHolder::write(&v.sound, w);
-        w.varint(v.block_particles.len() as i32);
-        for b in &v.block_particles {
-            b.particle.write(w);
-            w.f32(b.scaling);
-            w.f32(b.speed);
-            w.varint(b.weight);
-        }
-        w.bool(v.play_sound);
     }
 }
-/// `ClientboundSetPlayerTeamPacket.Parameters`.
+/// `ClientboundSetPlayerTeamPacket.Parameters`. 1.21.5 sends the display name,
+/// the options, the name tag visibility, the collision rule, the colour as a
+/// `ChatFormatting` ordinal (21, RESET, for none), then the prefix and suffix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TeamParameters {
     pub display_name: Tag,
@@ -1153,6 +1159,8 @@ pub struct TeamParameters {
     /// 1: friendly fire, 2: see friendly invisibles.
     pub options: i8,
 }
+/// `ChatFormatting.RESET`'s ordinal: a team with no colour.
+const CHAT_FORMATTING_RESET: i32 = 21;
 /// ClientboundSetPlayerTeamPacket: method 0 adds (parameters and players),
 /// 1 removes, 2 changes (parameters), 3 joins and 4 leaves (players).
 #[derive(Clone, Debug, PartialEq)]
@@ -1167,14 +1175,20 @@ impl Codec<SetPlayerTeam> for SetPlayerTeam {
         let name = r.string(32767)?;
         let method = r.i8()?;
         let parameters = if method == 0 || method == 2 {
+            let display_name = r.nbt()?;
+            let options = r.i8()?;
+            let name_tag_visibility = r.varint()?;
+            let collision_rule = r.varint()?;
+            // ChatFormatting: the 16 colours first; a format code or RESET is no colour.
+            let color = Some(r.varint()?).filter(|c| (0..16).contains(c));
             Some(TeamParameters {
-                display_name: r.nbt()?,
+                display_name,
                 prefix: r.nbt()?,
                 suffix: r.nbt()?,
-                name_tag_visibility: r.varint()?,
-                collision_rule: r.varint()?,
-                color: <Opt<VarInt>>::read(r)?,
-                options: r.i8()?,
+                name_tag_visibility,
+                collision_rule,
+                color,
+                options,
             })
         } else {
             None
@@ -1205,12 +1219,12 @@ impl Codec<SetPlayerTeam> for SetPlayerTeam {
                 options: 0,
             });
             w.nbt(&p.display_name);
-            w.nbt(&p.prefix);
-            w.nbt(&p.suffix);
+            w.i8(p.options);
             w.varint(p.name_tag_visibility);
             w.varint(p.collision_rule);
-            <Opt<VarInt>>::write(&p.color, w);
-            w.i8(p.options);
+            w.varint(p.color.unwrap_or(CHAT_FORMATTING_RESET));
+            w.nbt(&p.prefix);
+            w.nbt(&p.suffix);
         }
         if matches!(v.method, 0 | 3 | 4) {
             <List<Str>>::write(&v.players, w);
@@ -1296,6 +1310,8 @@ pub struct CommandNode {
     /// 0 root, 1 literal, 2 argument.
     pub kind: u8,
     pub executable: bool,
+    /// 26.x's FLAG_RESTRICTED (32), which 1.21.5 neither sends nor reads: always
+    /// false from a 1.21.5 server, and never written.
     pub restricted: bool,
     pub children: Vec<i32>,
     pub redirect: Option<i32>,
@@ -1305,8 +1321,9 @@ pub struct CommandNode {
     /// Custom suggestion provider (`minecraft:ask_server`).
     pub suggestions: Option<String>,
 }
-/// The `minecraft:command_argument_type` registry of 26.3 in id order
-/// (ArgumentTypeInfos.bootstrap).
+/// The `minecraft:command_argument_type` registry of 1.21.5 in id order
+/// (ArgumentTypeInfos.bootstrap). `minecraft:color` is 26.x's `team_color`; 1.21.5
+/// has no `hex_color`.
 pub const ARGUMENT_TYPES: &[&str] = &[
     "brigadier:bool",
     "brigadier:float",
@@ -1324,8 +1341,7 @@ pub const ARGUMENT_TYPES: &[&str] = &[
     "minecraft:block_predicate",
     "minecraft:item_stack",
     "minecraft:item_predicate",
-    "minecraft:team_color",
-    "minecraft:hex_color",
+    "minecraft:color",
     "minecraft:component",
     "minecraft:style",
     "minecraft:message",
@@ -1363,12 +1379,6 @@ pub const ARGUMENT_TYPES: &[&str] = &[
     "minecraft:loot_table",
     "minecraft:loot_predicate",
     "minecraft:loot_modifier",
-    "minecraft:context_float_provider",
-    "minecraft:context_int_provider",
-    "minecraft:slot_source",
-    "minecraft:dialog",
-    "minecraft:feature",
-    "minecraft:swing_animation",
     "minecraft:uuid",
 ];
 
@@ -1537,9 +1547,6 @@ impl Codec<Commands> for Commands {
             }
             if n.suggestions.is_some() {
                 flags |= 16;
-            }
-            if n.restricted {
-                flags |= 32;
             }
             w.u8(flags);
             w.varint(n.children.len() as i32);
@@ -2896,7 +2903,7 @@ mod tests {
             Clientbound::SetEntityLink(SetEntityLink { source: 2, dest: 0 }),
             Clientbound::LevelParticles(LevelParticles {
                 particle: Particle {
-                    id: 21,
+                    id: 13,
                     data: Some(crate::entity_data::ParticleData::ColorScale(0xFF0000, 1.5)),
                 },
                 override_limiter: true,
@@ -2909,17 +2916,12 @@ mod tests {
             }),
             Clientbound::Explode(Explode {
                 center: [1.0, 2.0, 3.0],
-                radius: 4.0,
-                block_count: 12,
+                radius: 0.0,
+                block_count: 0,
                 knockback: Some([0.5, 0.1, 0.0]),
-                particle: Particle { id: 29, data: None },
+                particle: Particle { id: 22, data: None },
                 sound: (-1, Some(("minecraft:entity.generic.explode".into(), None))),
-                block_particles: vec![ExplosionParticle {
-                    particle: Particle { id: 69, data: None },
-                    scaling: 0.5,
-                    speed: 1.0,
-                    weight: 1,
-                }],
+                block_particles: Vec::new(),
                 play_sound: true,
             }),
             Clientbound::ProjectilePower(ProjectilePower { id: 4, power: 0.1 }),

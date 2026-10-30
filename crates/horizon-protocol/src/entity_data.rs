@@ -130,7 +130,7 @@ fn write_profile(p: &Profile, w: &mut Writer) {
     }
 }
 /// One `ParticleTypes.STREAM_CODEC` value: the `minecraft:particle_type` id,
-/// then the data its type carries (26.3 registry order).
+/// then the data its type carries (1.21.5's registry order and codecs).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Particle {
     pub id: i32,
@@ -172,34 +172,45 @@ pub enum PositionSource {
     Entity { id: i32, y_offset: f32 },
 }
 impl Particle {
+    /// Whether 1.21.5's particle type `id` carries `data`.
+    fn carries(id: i32, data: &ParticleData) -> bool {
+        matches!(
+            (id, data),
+            (1 | 2 | 28 | 108 | 112, ParticleData::State(_))
+                | (20 | 35, ParticleData::Color(_))
+                | (13, ParticleData::ColorScale(..))
+                | (14, ParticleData::ColorScale2(..))
+                | (37, ParticleData::Scalar(_))
+                | (102, ParticleData::Delay(_))
+                | (48, ParticleData::Trail(..))
+                | (46, ParticleData::Item(_))
+                | (47, ParticleData::Vibration { .. })
+        )
+    }
     pub fn read(r: &mut Reader) -> Result<Particle> {
         let id = r.varint()?;
-        // `minecraft:particle_type` registry order as of 26.3.
+        // `minecraft:particle_type` registry order as of 1.21.5 (ParticleTypes).
         let data = match id {
-            1 | 2 | 36 | 121 | 125 => Some(ParticleData::State(r.varint()?)),
-            28 | 46 | 52 => Some(ParticleData::Color(r.i32()?)),
-            21 => {
+            1 | 2 | 28 | 108 | 112 => Some(ParticleData::State(r.varint()?)),
+            20 | 35 => Some(ParticleData::Color(r.i32()?)),
+            13 => {
                 let color = r.i32()?;
                 Some(ParticleData::ColorScale(color, r.f32()?))
             }
-            22 => {
+            14 => {
                 let from = r.i32()?;
                 let to = r.i32()?;
                 Some(ParticleData::ColorScale2(from, to, r.f32()?))
             }
-            23 | 56 => {
-                let color = r.i32()?;
-                Some(ParticleData::ColorPower(color, r.f32()?))
-            }
-            15 | 48 => Some(ParticleData::Scalar(r.f32()?)),
-            115 => Some(ParticleData::Delay(r.varint()?)),
-            59 => {
+            37 => Some(ParticleData::Scalar(r.f32()?)),
+            102 => Some(ParticleData::Delay(r.varint()?)),
+            48 => {
                 let at = [r.f64()?, r.f64()?, r.f64()?];
                 let color = r.i32()?;
                 Some(ParticleData::Trail(at, color, r.varint()?))
             }
-            57 => Some(ParticleData::Item(Template::read(r)?)),
-            58 => {
+            46 => Some(ParticleData::Item(Template::read(r)?)),
+            47 => {
                 let source = match r.varint()? {
                     0 => PositionSource::Block(crate::buf::Pos::read(r)?),
                     1 => {
@@ -216,11 +227,6 @@ impl Particle {
                     ticks: r.varint()?,
                 })
             }
-            7 | 10 => Some(ParticleData::Geyser(r.i32()?)),
-            8 | 9 => {
-                let water = r.i32()?;
-                Some(ParticleData::GeyserBase(water, r.f32()?))
-            }
             // Every other registered particle carries no data.
             _ => None,
         };
@@ -229,6 +235,11 @@ impl Particle {
     pub fn write(&self, w: &mut Writer) {
         w.varint(self.id);
         let Some(data) = &self.data else { return };
+        // 26.x data 1.21.5's type of that id doesn't carry (a spell's colour and
+        // power, a geyser's water) is not sent.
+        if !Self::carries(self.id, data) {
+            return;
+        }
         match data {
             ParticleData::State(s) | ParticleData::Delay(s) => w.varint(*s),
             ParticleData::Color(c) | ParticleData::Geyser(c) => w.i32(*c),
@@ -486,22 +497,37 @@ mod tests {
         );
     }
 
-    /// Every particle data shape (26.3 codecs) round-trips, and a PARTICLES
+    /// 26.x particle data 1.21.5's type of that id doesn't carry is left out.
+    #[test]
+    fn data_1_21_5_has_not_is_not_sent() {
+        let spell = Particle {
+            id: 15,
+            data: Some(ParticleData::ColorPower(-1, 2.0)),
+        };
+        let mut w = Writer::new();
+        spell.write(&mut w);
+        assert_eq!(w.data, [15]);
+    }
+
+    /// Every particle data shape (1.21.5 codecs) round-trips, and a PARTICLES
     /// list is a VarInt count then each particle, so the entry after it
     /// still decodes.
     #[test]
     fn particles_round_trip() {
+        // 1.21.5's ids: block, dust_pillar, block_crumble, entity_effect,
+        // tinted_leaves, dust, dust_color_transition, sculk_charge, item,
+        // vibration, trail, shriek.
         let all = [
             (1, Some(ParticleData::State(2))),
-            (7, Some(ParticleData::Geyser(5))),
-            (8, Some(ParticleData::GeyserBase(3, 0.5))),
-            (15, Some(ParticleData::Scalar(1.0))),
-            (21, Some(ParticleData::ColorScale(0xff0000, 1.5))),
-            (22, Some(ParticleData::ColorScale2(1, 2, 0.75))),
-            (23, Some(ParticleData::ColorPower(-1, 2.0))),
-            (28, Some(ParticleData::Color(0x7f00ff00))),
+            (108, Some(ParticleData::State(3))),
+            (112, Some(ParticleData::State(4))),
+            (20, Some(ParticleData::Color(0x7f00ff00))),
+            (35, Some(ParticleData::Color(5))),
+            (13, Some(ParticleData::ColorScale(0xff0000, 1.5))),
+            (14, Some(ParticleData::ColorScale2(1, 2, 0.75))),
+            (37, Some(ParticleData::Scalar(1.0))),
             (
-                57,
+                46,
                 Some(ParticleData::Item(Stack {
                     item: 42,
                     count: 3,
@@ -511,14 +537,14 @@ mod tests {
                 })),
             ),
             (
-                58,
+                47,
                 Some(ParticleData::Vibration {
                     source: PositionSource::Block([-12, 64, 300]),
                     ticks: 20,
                 }),
             ),
             (
-                58,
+                47,
                 Some(ParticleData::Vibration {
                     source: PositionSource::Entity {
                         id: 99,
@@ -527,8 +553,12 @@ mod tests {
                     ticks: 8,
                 }),
             ),
-            (59, Some(ParticleData::Trail([1.5, -2.0, 3.25], 9, 40))),
-            (115, Some(ParticleData::Delay(6))),
+            (48, Some(ParticleData::Trail([1.5, -2.0, 3.25], 9, 40))),
+            (102, Some(ParticleData::Delay(6))),
+            // effect, instant_effect and dragon_breath carry nothing in 1.21.5.
+            (15, None),
+            (45, None),
+            (7, None),
             (0, None),
         ]
         .map(|(id, data)| Particle { id, data });

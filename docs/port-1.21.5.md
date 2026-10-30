@@ -56,7 +56,19 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
   agrees), sneaking.
 - **Player actions**: PlayerAction and PlayerCommand keep 26.x's numbers in the game and go out
   as 1.21.5's (`PlayerActionKind`, `PlayerCommandKind`); the shift key is sent as
-  PRESS/RELEASE_SHIFT_KEY as 1.21.5's LocalPlayer does; 26.x's `punch` is 1.21.5's `swing`.
+  PRESS/RELEASE_SHIFT_KEY as 1.21.5's LocalPlayer does; 26.x's `punch` is 1.21.5's `swing`,
+  sent for every swing of either hand (LocalPlayer.swing), as 1.21.5's client does.
+- **Wire audit**: every class of `network/protocol/{game,common,configuration,login}` and the
+  shared codecs (chat signing, effects, trades, sounds, number formats, command argument
+  serializers) compared between 26.3's and 1.21.5's bytecode (read constructor, write, stream
+  codecs). The differences found are ported: particles (1.21.5's registry ids and payloads, one
+  speed, int count, particle last), explosions (centre, push, particle, sound), team parameters
+  (options and colour before prefix/suffix, `ChatFormatting` ordinal), player rotation (two
+  absolute floats), command argument type ids (1.21.5's registry, `color` for `team_color`, no
+  `hex_color`), no 26.x `restricted` command node flag. Checked live with a stress run (items with
+  components, particles, titles, boss bar, sidebar with team prefixes, entities of every kind,
+  explosions, weather, advancements, recipes) and actions (place, break, eat, drop, swap hands,
+  inventory clicks, attack, trading, `/rotate`): no packet skipped, no disconnect.
 - **Custom Skins** (`mods/custom-skins`, capability `skins` in docs/mods.md): TLauncher and
   Ely.by skins by player name, for every player without a signed skin, as CustomSkinLoader
   shows them; checked on the 1.21.5 server (own and another player's skin, both ways) and in
@@ -105,10 +117,15 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
 9. **Server-side mods** of the user's Fabric server (Carpet, Lithium, Alternate Current,
    WorldEdit, Axiom, Servux, Distant Horizons, Fastback, ShulkerFix) as Horizon mods.
 10. **iPad**: the amethyst-shell IPA from this branch (CI), resources prepared from 1.21.5.
-11. **Smaller 1.21.5 gaps found so far**: single player's `/time set` answers
-    `commands.time.no_time_marker_found` (26.x's clocks); the arm swing on using an item isn't
-    sent (1.21.5's client sends `swing` itself, 26.x's server swings); the LAN game-rules
-    screen asks with ClientCommand 2, which a vanilla 1.21.5 server doesn't have.
+11. **Command tree** (single player, LAN, the dedicated server): `horizon-command`'s tree is
+    26.3's. Against 1.21.5's commands report: 26.3 adds compute, dialog, fetchprofile,
+    posteffect, stopwatch, swing, unpublish, version, waypoint (and more); `time` (clocks and
+    markers: `/time set noon` answers `no_time_marker_found`), `gamerule`, `spawnpoint`,
+    `setworldspawn` and `publish` are restructured; about 60 commands differ in details.
+    `tools/version_port.py`'s `diff_commands` lists every node.
+12. **Screens**: the menus are 26.3's where 1.21.5's differ, e.g. 26.3's WorldOptionsScreen
+    (game rules, restrictions; its game rules ask a server with ClientCommand 2) where 1.21.5
+    has ShareToLanScreen.
 
 ## Tools
 

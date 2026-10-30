@@ -287,11 +287,9 @@ impl Game<'_> {
             particles.add_with(&options, at, v, p.override_limiter, p.always_show);
         };
         if p.count == 0 {
-            add(
-                &mut self.particles,
-                p.pos,
-                [s[0] * d[0], s[1] * d[1], s[2] * d[2]],
-            );
+            // 1.21.5 multiplies the floats, then widens.
+            let v: [f64; 3] = std::array::from_fn(|i| f64::from(p.max_speed[i] * p.dist[i]));
+            add(&mut self.particles, p.pos, v);
             return;
         }
         for _ in 0..p.count {

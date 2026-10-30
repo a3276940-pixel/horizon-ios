@@ -1829,12 +1829,12 @@ impl Game<'_> {
                 } else {
                     p.yaw
                 };
-                self.pitch = (if p.relative_pitch {
-                    self.pitch + p.pitch
+                // 1.21.5's handleRotatePlayer: Entity.setXRot, unclamped.
+                self.pitch = if p.relative_pitch {
+                    (self.pitch + p.pitch).clamp(-90.0, 90.0)
                 } else {
                     p.pitch
-                })
-                .clamp(-90.0, 90.0);
+                };
             }
             C::LevelChunkWithLight(p) => self.remote_chunk(&p, None),
             C::LightUpdate(p) => self.remote_light_update(&p),
@@ -5539,7 +5539,6 @@ impl Game<'_> {
             self.reset_attack_strength();
         }
         self.swing_arm();
-        self.send(S::Punch(play::Swing { hand: 0 }));
         instant
     }
 
@@ -5565,7 +5564,6 @@ impl Game<'_> {
             if !self.res.facts().is_air(state) {
                 self.remote_mining(false);
                 self.swing_arm();
-                self.send(S::Punch(play::Swing { hand: 0 }));
             } else {
                 if let Some(r) = self.remote.as_mut() {
                     r.destroying = None;

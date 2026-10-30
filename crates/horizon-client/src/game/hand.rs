@@ -53,6 +53,14 @@ impl Game<'_> {
         if self.swing.start_if_able(hand, animation, duration) {
             self.swings_started += 1;
         }
+        // 1.21.5's LocalPlayer.swing tells the server of every swing
+        // (ServerboundSwingPacket, 26.x's punch), started or not.
+        if self.remote.is_some() {
+            let hand = i32::from(hand == Hand::Off);
+            self.send(horizon_protocol::packets::play::Serverbound::Punch(
+                horizon_protocol::packets::play::Swing { hand },
+            ));
+        }
     }
     /// `swing(hand)` for the hand that acts, with the default animation.
     pub(super) fn swing_arm(&mut self) {
