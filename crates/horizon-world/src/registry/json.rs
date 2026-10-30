@@ -44,7 +44,11 @@ impl<'a> BlockStateJsonCodec<'a> {
         let name = if !full && value.is_string() {
             value.as_str()
         } else {
-            value.get("id").and_then(Value::as_str)
+            // 1.21.5: `Name` and `Properties`; 26.x: `id` and `properties`.
+            value
+                .get("Name")
+                .or_else(|| value.get("id"))
+                .and_then(Value::as_str)
         }
         .ok_or_else(|| invalid("missing block identifier"))?;
         let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));
@@ -61,7 +65,11 @@ impl<'a> BlockStateJsonCodec<'a> {
             .default_state(&name)
             .ok_or_else(|| invalid("unknown block identifier"))?;
         let mut state = self.registry.state(default).unwrap().clone();
-        if let Some(properties) = value.get("properties").and_then(Value::as_object) {
+        if let Some(properties) = value
+            .get("Properties")
+            .or_else(|| value.get("properties"))
+            .and_then(Value::as_object)
+        {
             for (key, raw) in properties {
                 if !state.properties.contains_key(key) {
                     continue;
@@ -97,7 +105,7 @@ impl<'a> BlockStateJsonCodec<'a> {
         } else if self.counts[&state.name] == 1 {
             serde_json::json!({"id":state.name})
         } else {
-            serde_json::json!({"id":state.name,"properties":state.properties})
+            serde_json::json!({"Name":state.name,"Properties":state.properties})
         };
         serde_json::to_string(&value).map_err(|e| invalid(e.to_string()))
     }

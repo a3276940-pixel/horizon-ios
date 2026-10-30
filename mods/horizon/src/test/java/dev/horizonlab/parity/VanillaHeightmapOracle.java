@@ -30,7 +30,9 @@ public final class VanillaHeightmapOracle {
             var entry=new JsonArray();
             entry.add(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
             entry.add(state.isAir());entry.add(!state.getFluidState().isEmpty());
-            entry.add(state.toString());entry.add(BlockState.CODEC.encodeStart(JsonOps.INSTANCE,state).getOrThrow());states.add(entry);
+            entry.add(state.toString());entry.add(BlockState.CODEC.encodeStart(JsonOps.INSTANCE,state).getOrThrow());
+            // 1.21.5 Heightmap.Types MOTION_BLOCKING and NO_LEAVES without the fluid check (26.x reads tags).
+            entry.add(state.blocksMotion());entry.add(state.blocksMotion()&&!(state.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock));states.add(entry);
         }
         for(var id:new TreeSet<>(BuiltInRegistries.BLOCK.keySet()))
             defaults.addProperty(id.toString(),Block.getId(BuiltInRegistries.BLOCK.getValue(id).defaultBlockState()));

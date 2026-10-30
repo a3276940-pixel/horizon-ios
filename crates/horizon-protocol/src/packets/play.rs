@@ -2,7 +2,7 @@
 use crate::{
     Error, Result,
     buf::{
-        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, LpVec3, Nbt,
+        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, Nbt,
         Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong,
         Vec3d, Writer,
     },
@@ -34,8 +34,8 @@ packet!(
         dimension_type: i32 => VarInt,
         dimension: String => Ident,
         seed: i64 => Long,
-        game_type: i32 => VarInt,
-        previous_game_type: Option<i32> => OptVarInt,
+        game_type: i32 => crate::buf::ByteId,
+        previous_game_type: Option<i32> => crate::buf::NullableByteId,
         debug: bool => Bool,
         flat: bool => Bool,
         last_death: Option<GlobalPos> => Opt<GlobalPos>,
@@ -59,16 +59,34 @@ pub mod relative {
 
 // ---- clientbound -------------------------------------------------------
 
+/// 1.21.5's entity velocity: three shorts in 1/8000 blocks per tick, clamped to 3.9
+/// (`(int)(Mth.clamp(v, -3.9, 3.9) * 8000.0)`); 26.x packs an LpVec3.
+pub struct ShortVelocity;
+impl Codec<[f64; 3]> for ShortVelocity {
+    fn read(r: &mut Reader) -> Result<[f64; 3]> {
+        Ok([
+            f64::from(r.i16()?) / 8000.0,
+            f64::from(r.i16()?) / 8000.0,
+            f64::from(r.i16()?) / 8000.0,
+        ])
+    }
+    fn write(v: &[f64; 3], w: &mut Writer) {
+        for c in v {
+            w.i16((c.clamp(-3.9, 3.9) * 8000.0) as i32 as i16);
+        }
+    }
+}
+// 1.21.5 sends the velocity last.
 packet!(AddEntity {
     id: i32 => VarInt,
     uuid: u128 => Uuid,
     kind: i32 => VarInt,
     position: [f64; 3] => Vec3d,
-    velocity: [f64; 3] => LpVec3,
     pitch: i8 => Byte,
     yaw: i8 => Byte,
     head_yaw: i8 => Byte,
     data: i32 => VarInt,
+    velocity: [f64; 3] => ShortVelocity,
 });
 packet!(Animate { id: i32 => VarInt, action: u8 => UByte });
 packet!(BlockChangedAck { sequence: i32 => VarInt });
@@ -305,7 +323,21 @@ impl Codec<PositionPath> for PositionPath {
         }
     }
 }
-packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => PositionPath, yaw: f32 => Float, pitch: f32 => Float, on_ground: bool => Bool });
+/// 1.21.5's PositionMoveRotation position and delta movement (the delta goes unused by
+/// handleEntityPositionSync), as 26.x's path to that position.
+pub struct SyncPosition;
+impl Codec<PositionPath> for SyncPosition {
+    fn read(r: &mut Reader) -> Result<PositionPath> {
+        let position = Vec3d::read(r)?;
+        Vec3d::read(r)?;
+        Ok(PositionPath::Linear(position))
+    }
+    fn write(v: &PositionPath, w: &mut Writer) {
+        Vec3d::write(&v.end(), w);
+        Vec3d::write(&[0.0; 3], w);
+    }
+}
+packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => SyncPosition, yaw: f32 => Float, pitch: f32 => Float, on_ground: bool => Bool });
 packet!(ForgetLevelChunk { pos: [i32; 2] => ChunkPos });
 packet!(GameEvent { event: u8 => UByte, param: f32 => Float });
 packet!(HurtAnimation { id: i32 => VarInt, yaw: f32 => Float });
@@ -335,7 +367,7 @@ packet!(Login {
     show_death_screen: bool => Bool,
     limited_crafting: bool => Bool,
     spawn: SpawnInfo => SpawnInfo,
-    online_mode: bool => Bool,
+    online_mode: bool => crate::buf::Absent,
     enforces_secure_chat: bool => Bool,
 });
 packet!(
@@ -425,6 +457,8 @@ impl VecDelta {
             Self::Stepped(steps) => steps.iter().fold(base, |p, (d, _)| Self::apply(p, *d)),
         }
     }
+    // 26.x's stepped VecDelta encoding; 1.21.5 sends three shorts (move_entity!).
+    #[allow(dead_code)]
     fn read(r: &mut Reader, steps: usize) -> Result<Self> {
         if steps == 0 {
             return Ok(Self::Linear([r.i16()?, r.i16()?, r.i16()?]));
@@ -441,12 +475,14 @@ impl VecDelta {
                 .collect::<Result<_>>()?,
         ))
     }
+    #[allow(dead_code)]
     fn steps(&self) -> usize {
         match self {
             Self::Linear(_) => 0,
             Self::Stepped(s) => s.len(),
         }
     }
+    #[allow(dead_code)]
     fn write(&self, w: &mut Writer) {
         match self {
             Self::Linear(d) => d.iter().for_each(|v| w.i16(*v)),
@@ -480,41 +516,41 @@ macro_rules! move_entity {
             }
         }
         impl $name {
+            // ClientboundMoveEntityPacket (1.21.5): the id, the position delta as three
+            // shorts (1/4096 blocks), the rotation as two bytes, then on_ground.
             fn read_inner(r: &mut Reader) -> Result<MoveEntity> {
                 let id = r.varint()?;
-                if !$pos {
-                    let on_ground = r.bool()?;
-                    let rotation = Some((r.i8()?, r.i8()?));
-                    return Ok(MoveEntity {
-                        id,
-                        delta: None,
-                        rotation,
-                        on_ground,
-                    });
-                }
-                let properties = r.varint()?;
-                let delta = Some(VecDelta::read(r, (properties as u32 >> 1) as usize)?);
+                let delta = if $pos {
+                    Some(VecDelta::Linear([r.i16()?, r.i16()?, r.i16()?]))
+                } else {
+                    None
+                };
                 let rotation = if $rot { Some((r.i8()?, r.i8()?)) } else { None };
                 Ok(MoveEntity {
                     id,
                     delta,
                     rotation,
-                    on_ground: properties & 1 != 0,
+                    on_ground: r.bool()?,
                 })
             }
             fn write_inner(v: &MoveEntity, w: &mut Writer) {
                 w.varint(v.id);
-                if !$pos {
-                    w.bool(v.on_ground);
-                } else {
-                    let delta = v.delta.clone().unwrap_or(VecDelta::Linear([0; 3]));
-                    w.varint(i32::from(v.on_ground) | (delta.steps() as i32) << 1);
-                    delta.write(w);
+                if $pos {
+                    // 1.21.5 has one step per packet: a stepped path sends its end.
+                    let delta = match v.delta.clone().unwrap_or(VecDelta::Linear([0; 3])) {
+                        VecDelta::Linear(d) => d,
+                        VecDelta::Stepped(steps) => steps.iter().fold([0i16; 3], |acc, (d, _)| {
+                            std::array::from_fn(|i| acc[i].wrapping_add(d[i]))
+                        }),
+                    };
+                    delta.iter().for_each(|d| w.i16(*d));
                 }
-                if let Some((y, x)) = v.rotation.filter(|_| $rot) {
+                if $rot {
+                    let (y, x) = v.rotation.unwrap_or((0, 0));
                     w.i8(y);
                     w.i8(x);
                 }
+                w.bool(v.on_ground);
             }
         }
     };
@@ -742,9 +778,24 @@ packet!(
 );
 packet!(Distance { distance: i32 => VarInt });
 packet!(SetCursorItem { item: Option<Stack> => Slot });
-packet!(SetDefaultSpawnPosition { pos: GlobalPos => GlobalPos, yaw: f32 => Float, pitch: f32 => Float });
+/// 1.21.5's spawn position: a block position only, in the player's dimension.
+pub struct SpawnPos;
+impl Codec<GlobalPos> for SpawnPos {
+    fn read(r: &mut Reader) -> Result<GlobalPos> {
+        // The world spawn is the overworld's (LevelData).
+        Ok(GlobalPos {
+            dimension: "minecraft:overworld".into(),
+            pos: crate::buf::Pos::read(r)?,
+        })
+    }
+    fn write(v: &GlobalPos, w: &mut Writer) {
+        crate::buf::Pos::write(&v.pos, w)
+    }
+}
+// 1.21.5: the position and an angle (26.x: a GlobalPos, yaw and pitch).
+packet!(SetDefaultSpawnPosition { pos: GlobalPos => SpawnPos, yaw: f32 => Float, pitch: f32 => crate::buf::Absent });
 packet!(SetEntityData { id: i32 => VarInt, values: Vec<(u8, i32, Value)> => EntityData });
-packet!(SetEntityMotion { id: i32 => VarInt, velocity: [f64; 3] => LpVec3 });
+packet!(SetEntityMotion { id: i32 => VarInt, velocity: [f64; 3] => ShortVelocity });
 packet!(
     /// ClientboundSetEntityLinkPacket: the entity holding a leashed entity's
     /// lead, 0 when none (Leashable.setDelayedLeashHolderId).
@@ -788,7 +839,27 @@ packet!(
     /// ClockNetworkState for one world clock (registry id).
     ClockState { clock: i32 => VarInt, total_ticks: i64 => VarLong, partial_tick: f32 => Float, rate: f32 => Float }
 );
-packet!(SetTime { game_time: i64 => Long, clocks: Vec<ClockState> => List<ClockState> });
+/// 1.21.5's ClientboundSetTimePacket after the game time: the day time and whether it
+/// advances (the gamerule doDaylightCycle), as the one clock 26.x would send.
+pub struct DayTime;
+impl Codec<Vec<ClockState>> for DayTime {
+    fn read(r: &mut Reader) -> Result<Vec<ClockState>> {
+        let total_ticks = r.i64()?;
+        let ticking = r.bool()?;
+        Ok(vec![ClockState {
+            clock: 0,
+            total_ticks,
+            partial_tick: 0.0,
+            rate: if ticking { 1.0 } else { 0.0 },
+        }])
+    }
+    fn write(v: &Vec<ClockState>, w: &mut Writer) {
+        let clock = v.first();
+        w.i64(clock.map_or(0, |c| c.total_ticks));
+        w.bool(clock.is_some_and(|c| c.rate != 0.0));
+    }
+}
+packet!(SetTime { game_time: i64 => Long, clocks: Vec<ClockState> => DayTime });
 packet!(TitlesAnimation { fade_in: i32 => Int, stay: i32 => Int, fade_out: i32 => Int });
 /// SoundEvent holder: a registry id, or an inline location with optional range.
 pub struct SoundHolder;
@@ -1539,6 +1610,9 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
             } else {
                 None
             };
+            // 1.21.5's DisplayInfo carries the tree position (x, y) at its end; 26.x moves it
+            // after the telemetry flag.
+            let (mut x, mut y) = (0.0, 0.0);
             let display = if r.bool()? {
                 let title = r.nbt()?;
                 let description = r.nbt()?;
@@ -1550,6 +1624,7 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 } else {
                     None
                 };
+                (x, y) = (r.f32()?, r.f32()?);
                 Some(AdvancementDisplay {
                     title,
                     description,
@@ -1569,7 +1644,6 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 requirements.push((0..k).map(|_| r.string(32767)).collect::<Result<_>>()?);
             }
             let telemetry = r.bool()?;
-            let (x, y) = (r.f32()?, r.f32()?);
             added.push(Advancement {
                 id,
                 parent,
@@ -1627,6 +1701,8 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 if let Some(b) = &d.background {
                     w.string(b);
                 }
+                w.f32(a.x);
+                w.f32(a.y);
             }
             w.varint(a.requirements.len() as i32);
             for g in &a.requirements {
@@ -1636,8 +1712,6 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 }
             }
             w.bool(a.telemetry);
-            w.f32(a.x);
-            w.f32(a.y);
         }
         w.varint(v.removed.len() as i32);
         for id in &v.removed {
@@ -2045,7 +2119,8 @@ impl Codec<TrackedWaypoint> for TrackedWaypoint {
 
 // ---- serverbound -------------------------------------------------------
 
-packet!(AcceptTeleportation { id: i32 => VarInt, x: f64 => Double, y: f64 => Double, z: f64 => Double, yaw: f32 => Float, pitch: f32 => Float });
+// 1.21.5 sends only the id; 26.x adds the position and rotation.
+packet!(AcceptTeleportation { id: i32 => VarInt, x: f64 => crate::buf::Absent, y: f64 => crate::buf::Absent, z: f64 => crate::buf::Absent, yaw: f32 => crate::buf::Absent, pitch: f32 => crate::buf::Absent });
 packet!(Attack { id: i32 => VarInt });
 packet!(TeleportToEntity { uuid: u128 => Uuid });
 packet!(
@@ -2227,7 +2302,60 @@ packet!(
     /// optional `mob_effect` id.
     SetBeacon { primary: Option<i32> => Opt<VarInt>, secondary: Option<i32> => Opt<VarInt> }
 );
-packet!(Interact { id: i32 => VarInt, hand: i32 => VarInt, location: [f64; 3] => LpVec3, secondary: bool => Bool });
+/// ServerboundInteractPacket (1.21.5): the entity, the action and its fields, and whether
+/// the player sneaks. 26.x sends attacks as their own packet and one interaction with its
+/// location.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interact {
+    pub id: i32,
+    /// [`interact_action`].
+    pub action: i32,
+    pub hand: i32,
+    /// For INTERACT_AT: the hit position relative to the entity.
+    pub location: [f64; 3],
+    pub secondary: bool,
+}
+/// ServerboundInteractPacket.ActionType, by ordinal.
+pub mod interact_action {
+    pub const INTERACT: i32 = 0;
+    pub const ATTACK: i32 = 1;
+    pub const INTERACT_AT: i32 = 2;
+}
+impl Codec<Interact> for Interact {
+    fn read(r: &mut Reader) -> Result<Self> {
+        let id = r.varint()?;
+        let action = r.varint()?;
+        let (hand, location) = match action {
+            interact_action::INTERACT => (r.varint()?, [0.0; 3]),
+            interact_action::ATTACK => (0, [0.0; 3]),
+            interact_action::INTERACT_AT => {
+                let location = [f64::from(r.f32()?), f64::from(r.f32()?), f64::from(r.f32()?)];
+                (r.varint()?, location)
+            }
+            other => return Err(crate::Error::new(format!("unknown interact action {other}"))),
+        };
+        Ok(Self {
+            id,
+            action,
+            hand,
+            location,
+            secondary: r.bool()?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        w.varint(v.id);
+        w.varint(v.action);
+        match v.action {
+            interact_action::INTERACT => w.varint(v.hand),
+            interact_action::INTERACT_AT => {
+                v.location.iter().for_each(|c| w.f32(*c as f32));
+                w.varint(v.hand);
+            }
+            _ => {}
+        }
+        w.bool(v.secondary);
+    }
+}
 packet!(
     /// ServerboundMovePlayerPacket flags: 1 on ground, 2 horizontal collision.
     MovePlayerPos { x: f64 => Double, y: f64 => Double, z: f64 => Double, flags: u8 => UByte }
@@ -2356,10 +2484,10 @@ mod tests {
     #[test]
     fn merchant_cost_predicate_is_a_typed_list_without_patch_counts() {
         // ItemCost.STREAM_CODEC: item=7, count=1, one typed component,
-        // potion_contents=53, potion present (water=0), no color/effects/name.
+        // potion_contents=42, potion present (water=0), no color/effects/name.
         // Result: count=1, item=8, empty component patch. Secondary cost:
         // item=9, count=2, empty predicate, followed by the offer fields.
-        let mut bytes = vec![1, 7, 1, 1, 53, 1, 0, 0, 0, 0, 1, 8, 0, 0, 1, 9, 2, 0, 0];
+        let mut bytes = vec![1, 7, 1, 1, 42, 1, 0, 0, 0, 0, 1, 8, 0, 0, 1, 9, 2, 0, 0];
         bytes.extend_from_slice(&[0; 4]); // uses
         bytes.extend_from_slice(&2i32.to_be_bytes()); // max uses
         bytes.extend_from_slice(&[0; 16]); // xp, special price, multiplier, demand
@@ -2369,7 +2497,7 @@ mod tests {
         assert_eq!(
             offers[0].cost_a.components,
             vec![(
-                53,
+                42,
                 Component::Potion {
                     potion: Some(0),
                     color: None,
@@ -2408,6 +2536,7 @@ mod tests {
         assert_eq!(&lock.encode()[1..], &[1]);
         round_trip(lock, Serverbound::encode, Serverbound::decode);
         let payload = b"\x01\x18minecraft:keep_inventory\x04true";
+        // The game rule packets are 26.x's; their codecs still match it.
         let entry = GameRuleEntry {
             name: "minecraft:keep_inventory".into(),
             value: "true".into(),
@@ -2415,7 +2544,7 @@ mod tests {
         let set = Serverbound::SetGameRule(SetGameRule {
             entries: vec![entry.clone()],
         });
-        assert_eq!(&set.encode()[1..], payload);
+        assert_eq!(&set.encode()[5..], payload);
         assert_eq!(
             Serverbound::decode(crate::ids::play::serverbound::SET_GAME_RULE, payload).unwrap(),
             set
@@ -2423,7 +2552,7 @@ mod tests {
         let values = Clientbound::GameRuleValues(GameRuleValues {
             entries: vec![entry],
         });
-        assert_eq!(&values.encode()[1..], payload);
+        assert_eq!(&values.encode()[5..], payload);
         assert_eq!(
             Clientbound::decode(crate::ids::play::clientbound::GAME_RULE_VALUES, payload).unwrap(),
             values
@@ -2456,39 +2585,14 @@ mod tests {
     }
 
     #[test]
-    fn tracked_waypoint_bytes() {
-        // TRACK, a UUID, the default style, red (#FF5555), a block position.
-        let track = Clientbound::TrackedWaypoint(TrackedWaypoint {
-            operation: waypoint_operation::TRACK,
-            id: WaypointId::Uuid(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10),
-            style: "minecraft:default".into(),
-            color: Some(0xFFFF_5555_u32 as i32),
-            target: WaypointTarget::Block([1, -2, 300]),
-        });
-        let mut expected = vec![141, 1, 0, 1];
-        expected.extend(1..=16u8);
-        expected.push(17);
-        expected.extend(b"minecraft:default");
-        expected.extend([
-            1, 0xFF, 0x55, 0x55, 1, 1, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F, 0xAC, 0x02,
-        ]);
-        assert_eq!(track.encode(), expected);
-        assert_eq!(Clientbound::decode(141, &expected[2..]).unwrap(), track);
-        for target in [
-            WaypointTarget::Empty,
-            WaypointTarget::Chunk([-3, 4]),
-            WaypointTarget::Azimuth(-1.25),
-        ] {
-            let packet = Clientbound::TrackedWaypoint(TrackedWaypoint {
-                operation: waypoint_operation::UPDATE,
-                id: WaypointId::Name("spawn".into()),
-                style: "minecraft:bowtie".into(),
-                color: None,
-                target,
-            });
-            let bytes = packet.encode();
-            assert_eq!(Clientbound::decode(141, &bytes[2..]).unwrap(), packet);
-        }
+    fn packets_newer_than_1_21_5_are_dropped() {
+        // Waypoints, game rules, game mode requests and dialogs are 26.x packets: negative
+        // ids, which ConnWriter::send drops.
+        assert!(crate::ids::play::clientbound::WAYPOINT < 0);
+        assert!(crate::ids::play::clientbound::GAME_RULE_VALUES < 0);
+        assert!(crate::ids::play::serverbound::SET_GAME_RULE < 0);
+        assert!(crate::ids::play::serverbound::CHANGE_GAME_MODE < 0);
+        assert!(crate::ids::play::clientbound::SHOW_DIALOG < 0);
     }
 
     #[test]
@@ -2585,7 +2689,7 @@ mod tests {
             }),
             Clientbound::EntityPositionSync(EntityPositionSync {
                 id: 1,
-                path: PositionPath::Stepped(vec![([1.0, 2.0, 3.0], 0), ([1.5, 2.0, 3.0], 2)]),
+                path: PositionPath::Linear([1.5, 2.0, 3.0]),
                 yaw: 1.0,
                 pitch: 2.0,
                 on_ground: true,
@@ -2639,7 +2743,7 @@ mod tests {
             })),
             Clientbound::MoveEntityPosRot(MoveEntityPosRot(MoveEntity {
                 id: 3,
-                delta: Some(VecDelta::Stepped(vec![([1, 2, 3], 1), ([0, 0, 1], 2)])),
+                delta: Some(VecDelta::Linear([1, 2, 4])),
                 rotation: Some((10, -10)),
                 on_ground: false,
             })),
@@ -2880,9 +2984,9 @@ mod tests {
             Serverbound::PingRequest(crate::packets::status::Ping { time: -7 }),
             Serverbound::AcceptTeleportation(AcceptTeleportation {
                 id: 1,
-                x: 0.5,
-                y: 64.0,
-                z: 0.5,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
                 yaw: 0.0,
                 pitch: 0.0,
             }),
@@ -2962,6 +3066,7 @@ mod tests {
             }),
             Serverbound::Interact(Interact {
                 id: 9,
+                action: interact_action::INTERACT_AT,
                 hand: 0,
                 location: [0.25, 1.0, 0.0],
                 secondary: false,
@@ -2969,7 +3074,7 @@ mod tests {
         ];
         for p in packets {
             if let Serverbound::Interact(_) = &p {
-                // LpVec3 is lossy; check bytes instead.
+                // The location goes as floats: check it decodes.
                 let body = p.encode();
                 let mut r = Reader::new(&body);
                 let id = r.varint().unwrap();
@@ -3034,14 +3139,6 @@ mod tests {
         assert_eq!(body[body.len() - 1], 0);
     }
 
-    #[test]
-    fn change_game_mode_uses_the_game_type_varint() {
-        for mode in 0..=3 {
-            let packet = Serverbound::ChangeGameMode(ChangeGameMode { mode });
-            assert_eq!(packet.encode(), vec![5, mode as u8]);
-            round_trip(packet, Serverbound::encode, Serverbound::decode);
-        }
-    }
 
     #[test]
     fn move_entity_deltas_decode_like_vec_delta_codec() {
@@ -3087,16 +3184,16 @@ mod tests {
             }],
         });
         let body = p.encode();
-        // The packet id (134) is a two-byte VarInt.
-        let mut expected = vec![134, 1, 5, 1, 1];
+        // The packet id (124) is a one-byte VarInt.
+        let mut expected = vec![124, 5, 1, 1];
         expected.extend(0.0f64.to_be_bytes());
         expected.extend([1, 22]);
         expected.extend(b"minecraft:armor.helmet");
         expected.extend(3.0f64.to_be_bytes());
         expected.push(0);
         assert_eq!(body, expected);
-        assert_eq!(crate::ids::play::clientbound::UPDATE_ATTRIBUTES, 134);
-        assert_eq!(Clientbound::decode(134, &body[2..]).unwrap(), p);
+        assert_eq!(crate::ids::play::clientbound::UPDATE_ATTRIBUTES, 124);
+        assert_eq!(Clientbound::decode(124, &body[1..]).unwrap(), p);
     }
 
     #[test]

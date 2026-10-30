@@ -119,6 +119,65 @@ pub struct Environment {
     period: i64,
     tracks: HashMap<String, Track>,
     base: HashMap<String, [f32; 4]>,
+    /// 1.21.5 has no timelines: its sky is computed (see [`Legacy`]).
+    legacy: Option<Legacy>,
+}
+
+/// 1.21.5's DimensionSpecialEffects of a dimension type (`effects`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Effects {
+    Overworld,
+    Nether,
+    End,
+}
+
+/// 1.21.5's sky: `DimensionType.timeOfDay`, ClientLevel's getSkyColor, getStarBrightness,
+/// getCloudColor and getSkyDarken, DimensionSpecialEffects' sunrise and brightness-dependent
+/// fog colour, FogRenderer's weather darkening.
+#[derive(Clone, Copy, Debug)]
+struct Legacy {
+    effects: Effects,
+    fixed_time: Option<i64>,
+}
+
+const TAU: f32 = (std::f64::consts::PI * 2.0) as f32;
+
+impl Legacy {
+    /// `DimensionType.timeOfDay`.
+    fn time_of_day(&self, day_time: i64) -> f32 {
+        let d = self.fixed_time.unwrap_or(day_time) as f64 / 24000.0 - 0.25;
+        let d = d - d.floor();
+        let e = 0.5 - (d * std::f64::consts::PI).cos() / 2.0;
+        (d * 2.0 + e) as f32 / 3.0
+    }
+}
+
+fn cos(f: f32) -> f32 {
+    horizon_core::geometry::trig::float::cos(f)
+}
+
+/// ARGB in 8-bit channels, as 1.21.5 keeps sky and cloud colours.
+fn channel(v: f32) -> i32 {
+    (v * 255.0).floor() as i32
+}
+fn rgb8(c: [f32; 3]) -> [i32; 3] {
+    c.map(|v| (v * 255.0).round() as i32)
+}
+fn float3(c: [i32; 3]) -> [f32; 3] {
+    c.map(|v| v as f32 / 255.0)
+}
+/// `ARGB.greyscale`.
+fn greyscale(c: [i32; 3]) -> [i32; 3] {
+    let g = (c[0] as f32 * 0.3 + c[1] as f32 * 0.59 + c[2] as f32 * 0.11) as i32;
+    [g; 3]
+}
+/// `ARGB.scaleRGB`.
+fn scale_rgb(c: [i32; 3], f: f32) -> [i32; 3] {
+    c.map(|v| ((v as f32 * f) as i32).clamp(0, 255))
+}
+/// `ARGB.lerp` (`Mth.lerpInt` per channel).
+fn lerp_rgb(t: f32, a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
+    std::array::from_fn(|i| a[i] + (t * (b[i] - a[i]) as f32).floor() as i32)
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sky {
@@ -136,6 +195,8 @@ pub struct Sky {
     pub cloud_color: [f32; 4],
     /// `gameplay/sky_light_level`, the server-side sky darkening.
     pub sky_light_level: f32,
+    /// 1.21.5: (the daylight factor, getSkyDarken before weather), for [`apply_weather`].
+    pub legacy: Option<(f32, f32)>,
     /// Environmental fog (`visual/fog_start_distance` / `fog_end_distance`).
     pub fog_start: f32,
     pub fog_end: f32,
@@ -148,14 +209,23 @@ impl Environment {
     }
     /// A dimension's base attributes, optionally driven by the day timeline.
     pub fn load_dimension(root: &Path, dimension: &str, day_cycle: bool) -> Result<Self> {
-        let timeline: Value = if day_cycle {
-            serde_json::from_slice(&fs::read(root.join("data/minecraft/timeline/day.json"))?)?
-        } else {
-            serde_json::json!({"period_ticks": 24000, "tracks": {}})
-        };
         let dimension: Value = serde_json::from_slice(&fs::read(
             root.join(format!("data/minecraft/dimension_type/{dimension}.json")),
         )?)?;
+        let day = root.join("data/minecraft/timeline/day.json");
+        let legacy = (!day.exists() && dimension.get("attributes").is_none()).then(|| Legacy {
+            effects: match dimension["effects"].as_str() {
+                Some("minecraft:the_nether") => Effects::Nether,
+                Some("minecraft:the_end") => Effects::End,
+                _ => Effects::Overworld,
+            },
+            fixed_time: dimension["fixed_time"].as_i64(),
+        });
+        let timeline: Value = if day_cycle && legacy.is_none() {
+            serde_json::from_slice(&fs::read(day)?)?
+        } else {
+            serde_json::json!({"period_ticks": 24000, "tracks": {}})
+        };
         let mut tracks = HashMap::new();
         for (name, track) in timeline["tracks"].as_object().ok_or("invalid timeline")? {
             let easing = match &track["ease"] {
@@ -212,7 +282,64 @@ impl Environment {
             period: timeline["period_ticks"].as_i64().unwrap_or(24000),
             tracks,
             base,
+            legacy,
         })
+    }
+    /// 1.21.5's clear-weather sky (rain and thunder: [`apply_weather`]).
+    fn sample_legacy(
+        &self,
+        legacy: &Legacy,
+        ticks: i64,
+        biome_sky: Option<[f32; 3]>,
+        biome_fog: Option<[f32; 3]>,
+    ) -> Sky {
+        let t = legacy.time_of_day(ticks);
+        let c = cos(t * TAU);
+        let day = (c * 2.0 + 0.5).clamp(0.0, 1.0);
+        let sky = biome_sky.unwrap_or_else(|| self.base_rgb("minecraft:visual/sky_color"));
+        let sky = sky.map(|v| channel(v * day) as f32 / 255.0);
+        let fog = biome_fog.unwrap_or_else(|| self.base_rgb("minecraft:visual/fog_color"));
+        let fog = match legacy.effects {
+            Effects::Overworld => [
+                fog[0] * (day * 0.94 + 0.06),
+                fog[1] * (day * 0.94 + 0.06),
+                fog[2] * (day * 0.91 + 0.09),
+            ],
+            Effects::Nether => fog,
+            Effects::End => fog.map(|v| v * 0.15),
+        };
+        let star = (1.0 - (c * 2.0 + 0.25)).clamp(0.0, 1.0);
+        let darken = 1.0 - (1.0 - (c * 2.0 + 0.2)).clamp(0.0, 1.0);
+        let sunrise = if legacy.effects == Effects::Overworld && (-0.4..=0.4).contains(&c) {
+            let f = c / 0.4 * 0.5 + 0.5;
+            let a = 1.0
+                - (1.0 - horizon_core::geometry::trig::float::sin(f * std::f32::consts::PI)) * 0.99;
+            let q = |v: f32| channel(v) as f32 / 255.0;
+            [q(f * 0.3 + 0.7), q(f * f * 0.7 + 0.2), q(0.2), q(a * a)]
+        } else {
+            [0.0; 4]
+        };
+        let cloud = [day * 0.9 + 0.1, day * 0.9 + 0.1, day * 0.85 + 0.15]
+            .map(|v| channel(v) as f32 / 255.0);
+        Sky {
+            sky_color: sky,
+            fog_color: fog,
+            sky_light_factor: darken * 0.8 + 0.2,
+            sky_light_color: [1.0; 3],
+            block_light_tint: [1.0, 0.847, 0.549],
+            ambient_light_color: [0.0; 3],
+            sun_angle: t * 360.0,
+            moon_angle: t * 360.0,
+            star_angle: t * 360.0,
+            star_brightness: star * star * 0.5,
+            sunrise_color: sunrise,
+            cloud_color: [cloud[0], cloud[1], cloud[2], 1.0],
+            sky_light_level: 1.0,
+            legacy: Some((day, darken)),
+            fog_start: 0.0,
+            fog_end: 1024.0,
+            cloud_fog_end: 2048.0,
+        }
     }
     fn value(&self, name: &str, base: [f32; 4], ticks: i64) -> [f32; 4] {
         match self.tracks.get(name) {
@@ -243,6 +370,9 @@ impl Environment {
         biome_sky: Option<[f32; 3]>,
         biome_fog: Option<[f32; 3]>,
     ) -> Sky {
+        if let Some(legacy) = &self.legacy {
+            return self.sample_legacy(legacy, ticks, biome_sky, biome_fog);
+        }
         let rgb = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
         let v = |name: &str, base: [f32; 4]| self.value(name, base, ticks);
         let three = |a: [f32; 4]| [a[0], a[1], a[2]];
@@ -297,6 +427,7 @@ impl Environment {
                     .unwrap_or([0.0; 4]),
             ),
             sky_light_level: scalar("minecraft:gameplay/sky_light_level") / 15.0,
+            legacy: None,
             fog_start: self
                 .base
                 .get("minecraft:visual/fog_start_distance")
@@ -315,6 +446,9 @@ impl Environment {
 /// WeatherAttributes: rain then thunder layers lerped by their levels
 /// (rain counts only the part not covered by thunder).
 pub fn apply_weather(sky: &mut Sky, rain: f32, thunder: f32) {
+    if let Some((day, darken)) = sky.legacy {
+        return apply_weather_legacy(sky, day, darken, rain, thunder);
+    }
     let grey = |c: [f32; 3]| c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11;
     let lerp3 = |t: f32, a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
         std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
@@ -390,7 +524,54 @@ pub fn apply_weather(sky: &mut Sky, rain: f32, thunder: f32) {
     }
 }
 
+/// 1.21.5: getSkyColor's and getCloudColor's rain and thunder layers, FogRenderer's fog
+/// darkening, getSkyDarken, and the stars fading with rain (SkyRenderer).
+fn apply_weather_legacy(sky: &mut Sky, day: f32, darken: f32, rain: f32, thunder: f32) {
+    let mut c = rgb8(sky.sky_color);
+    if rain > 0.0 {
+        c = lerp_rgb(rain * 0.75, c, scale_rgb(greyscale(c), 0.6));
+    }
+    if thunder > 0.0 {
+        c = lerp_rgb(thunder * 0.75, c, scale_rgb(greyscale(c), 0.2));
+    }
+    sky.sky_color = float3(c);
+    if rain > 0.0 {
+        let (a, b) = (1.0 - rain * 0.5, 1.0 - rain * 0.4);
+        sky.fog_color = [
+            sky.fog_color[0] * a,
+            sky.fog_color[1] * a,
+            sky.fog_color[2] * b,
+        ];
+    }
+    if thunder > 0.0 {
+        let a = 1.0 - thunder * 0.5;
+        sky.fog_color = sky.fog_color.map(|v| v * a);
+    }
+    let mut cloud = [255; 3];
+    if rain > 0.0 {
+        cloud = lerp_rgb(rain * 0.95, cloud, scale_rgb(greyscale(cloud), 0.6));
+    }
+    let m = [day * 0.9 + 0.1, day * 0.9 + 0.1, day * 0.85 + 0.15].map(channel);
+    cloud = std::array::from_fn(|i| cloud[i] * m[i] / 255);
+    if thunder > 0.0 {
+        cloud = lerp_rgb(thunder * 0.95, cloud, scale_rgb(greyscale(cloud), 0.2));
+    }
+    let cloud = float3(cloud);
+    sky.cloud_color = [cloud[0], cloud[1], cloud[2], 1.0];
+    let darken = darken * (1.0 - rain * 5.0 / 16.0) * (1.0 - thunder * 5.0 / 16.0);
+    sky.sky_light_factor = darken * 0.8 + 0.2;
+    sky.star_brightness *= 1.0 - rain;
+}
+
 pub fn sky_darken(environment: &Environment, day_time: i64, rain: f32, thunder: f32) -> i32 {
+    if let Some(legacy) = &environment.legacy {
+        // 1.21.5 Level.updateSkyBrightness.
+        let d0 = 1.0 - f64::from(rain * 5.0) / 16.0;
+        let d1 = 1.0 - f64::from(thunder * 5.0) / 16.0;
+        let c = f64::from(cos(legacy.time_of_day(day_time) * TAU));
+        let d2 = 0.5 + 2.0 * c.clamp(-0.25, 0.25);
+        return ((1.0 - d2 * d0 * d1) * 11.0) as i32;
+    }
     let mut sky = environment.sample(day_time, None, None);
     apply_weather(&mut sky, rain, thunder);
     // Level.updateSkyBrightness: darkening from the sky light level.

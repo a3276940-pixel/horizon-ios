@@ -29,7 +29,8 @@ packet!(Hello {
     challenge: Vec<u8> => Bytes,
     should_authenticate: bool => Bool,
 });
-packet!(LoginFinished { profile: GameProfile => GameProfile, session: u128 => Uuid });
+// 1.21.5 sends no session id after the profile.
+packet!(LoginFinished { profile: GameProfile => GameProfile, session: u128 => crate::buf::Absent });
 packet!(Compression { threshold: i32 => VarInt });
 packet!(CustomQuery { transaction: i32 => VarInt, channel: String => Ident, data: Vec<u8> => Rest });
 packet!(CookieRequest { key: String => Ident });
@@ -84,7 +85,7 @@ mod tests {
             }),
             Clientbound::LoginFinished(LoginFinished {
                 profile,
-                session: 7,
+                session: 0,
             }),
             Clientbound::Compression(Compression { threshold: 256 }),
             Clientbound::CustomQuery(CustomQuery {

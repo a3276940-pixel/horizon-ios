@@ -578,10 +578,11 @@ fn steps(
     }
 
     let block_tags = "data/minecraft/tags/block/";
-    let tags = json_resources(&mut open_zip(&run.server)?, block_tags)?;
+    let mut tags = json_resources(&mut open_zip(&run.server)?, block_tags)?;
     if tags != json_resources(&mut open_zip(&run.client)?, block_tags)? {
         return Err("Reference block tags disagree".into());
     }
+    add_compat_tags(&mut tags)?;
     write_json(&root.join("block-tags.json"), &tags)?;
 
     let visibility = run.oracle("VanillaFaceVisibilityOracle.java");
@@ -1078,6 +1079,20 @@ fn json_files(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// 26.x's block tags for checks 1.21.5 hard-codes (tools/gen_compat_tags.py), added where the
+/// pinned data pack has no tag of that name.
+const COMPAT_TAGS: &str = include_str!("compat_tags.json");
+
+fn add_compat_tags(tags: &mut Value) -> Result<(), String> {
+    let compat = pyjson::loads(COMPAT_TAGS).map_err(|e| format!("compat_tags.json: {e}"))?;
+    for (name, text) in compat.as_object().ok_or("compat_tags.json is not an object")? {
+        if tags.get(name).is_none() {
+            tags.insert(name, text.clone());
+        }
+    }
+    Ok(())
+}
+
 const WORLDGEN_BUNDLES: [(&str, &str); 19] = [
     ("noises", "worldgen/noise"),
     ("densities", "worldgen/density_function"),
@@ -1138,7 +1153,7 @@ fn prepare_worldgen(run: &Run) -> Result<(), String> {
             other => other,
         };
         let prefix = format!("data/minecraft/{path}/");
-        let resources = json_resources(&mut server, &prefix)?;
+        let mut resources = json_resources(&mut server, &prefix)?;
         let absent = matches!(
             path,
             "worldgen/material_rule"
@@ -1150,6 +1165,9 @@ fn prepare_worldgen(run: &Run) -> Result<(), String> {
             || resources != json_resources(&mut client, &prefix)?)
         {
             return Err(format!("Reference worldgen resources disagree: {path}"));
+        }
+        if name == "block_tags" {
+            add_compat_tags(&mut resources)?;
         }
         write_text(
             &out.join(format!("{name}.json")),

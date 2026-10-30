@@ -192,6 +192,8 @@ pub(super) struct Remote {
     online_mode: bool,
     /// Player entities in the level: entity id to profile UUID.
     level_players: HashMap<i32, u128>,
+    /// Each entity's type, for its 1.21.5 entity data indices (entity_data_1215).
+    entity_kinds: HashMap<i32, String>,
     /// Entities with shared flag 6 (`Entity.isCurrentlyGlowing` on a client); mobs keep
     /// theirs in `Mob::glowing`.
     glowing: std::collections::HashSet<i32>,
@@ -502,6 +504,7 @@ impl Game<'_> {
             listed: Default::default(),
             online_mode: false,
             level_players: HashMap::new(),
+            entity_kinds: HashMap::new(),
             glowing: Default::default(),
             profile: 0,
             profile_name: String::new(),
@@ -1938,6 +1941,7 @@ impl Game<'_> {
                 let rotation =
                     [p.yaw, p.pitch, p.head_yaw].map(horizon_protocol::buf::unpack_degrees);
                 if let Some(r) = self.remote.as_mut() {
+                    r.entity_kinds.insert(p.id, kind.clone());
                     if kind == "minecraft:player" {
                         r.level_players.insert(p.id, p.uuid);
                     } else {
@@ -2066,7 +2070,23 @@ impl Game<'_> {
                     r.head_lerps.insert(p.id, (yaw, 3));
                 }
             }
-            C::SetEntityData(p) => {
+            C::SetEntityData(mut p) => {
+                // 1.21.5 sends some fields at other indices than the 26.3 code reads.
+                let player = self.remote.as_ref().map(|r| r.entity_id) == Some(p.id);
+                if let Some(kind) = self.remote.as_ref().and_then(|r| {
+                    r.entity_kinds
+                        .get(&p.id)
+                        .map(String::as_str)
+                        .or(player.then_some("minecraft:player"))
+                }) {
+                    p.values = std::mem::take(&mut p.values)
+                        .into_iter()
+                        .filter_map(|(index, kind_id, value)| {
+                            let index = horizon_protocol::entity_data_1215::to_horizon(kind, index)?;
+                            Some((index, kind_id, value))
+                        })
+                        .collect();
+                }
                 // Entity.DATA_SHARED_FLAGS_ID, DATA_CUSTOM_NAME and
                 // DATA_CUSTOM_NAME_VISIBLE: server NPCs and holograms rely on
                 // these instead of saved NBT.
@@ -4686,10 +4706,19 @@ impl Game<'_> {
             if hand == Hand::Off {
                 return false;
             }
+            // Minecraft.startUseItem: interactAt, then interact (the object takes it).
             self.send(S::Interact(play::Interact {
                 id: hit.id,
+                action: play::interact_action::INTERACT_AT,
                 hand: 0,
                 location: hit.location,
+                secondary: sneaking,
+            }));
+            self.send(S::Interact(play::Interact {
+                id: hit.id,
+                action: play::interact_action::INTERACT,
+                hand: 0,
+                location: [0.0; 3],
                 secondary: sneaking,
             }));
             self.swing_arm();
@@ -4701,8 +4730,16 @@ impl Game<'_> {
             let id = self.mobs[i].id as i32;
             self.send(S::Interact(play::Interact {
                 id,
+                action: play::interact_action::INTERACT_AT,
                 hand: hand_id(hand),
                 location: [0.0, 1.0, 0.0],
+                secondary: sneaking,
+            }));
+            self.send(S::Interact(play::Interact {
+                id,
+                action: play::interact_action::INTERACT,
+                hand: hand_id(hand),
+                location: [0.0; 3],
                 secondary: sneaking,
             }));
             // Player.interactOn: another player passes, and so does a mob
@@ -5394,8 +5431,12 @@ impl Game<'_> {
             && self.before_block(distance)
             && self.creatures.projectiles[i].id != 0
         {
-            self.send(S::Attack(play::Attack {
+            self.send(S::Interact(play::Interact {
                 id: self.creatures.projectiles[i].id as i32,
+                action: play::interact_action::ATTACK,
+                hand: 0,
+                location: [0.0; 3],
+                secondary: self.keys.contains(&KeyCode::ShiftLeft),
             }));
             self.reset_attack_strength();
         } else if let Some(hit) = self.remote_object_hit(true)
@@ -5404,13 +5445,23 @@ impl Game<'_> {
         {
             // VehicleEntity.hurtServer, ItemFrame and ArmorStand hurtServer,
             // a painting broken or an EndCrystal hurtServer: the server decides.
-            self.send(S::Attack(play::Attack { id: hit.id }));
+            self.send(S::Interact(play::Interact {
+                id: hit.id,
+                action: play::interact_action::ATTACK,
+                hand: 0,
+                location: [0.0; 3],
+                secondary: self.keys.contains(&KeyCode::ShiftLeft),
+            }));
             self.reset_attack_strength();
         } else if let Some((i, distance)) = self.mob_hit()
             && self.before_block(distance)
         {
-            self.send(S::Attack(play::Attack {
+            self.send(S::Interact(play::Interact {
                 id: self.mobs[i].id as i32,
+                action: play::interact_action::ATTACK,
+                hand: 0,
+                location: [0.0; 3],
+                secondary: self.keys.contains(&KeyCode::ShiftLeft),
             }));
             self.reset_attack_strength();
         } else if !self.entity_targeted()

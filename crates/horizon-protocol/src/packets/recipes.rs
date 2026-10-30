@@ -93,22 +93,16 @@ impl SlotDisplay {
             return Err(crate::Error::new("slot displays nest too deep"));
         }
         let inner = |r: &mut Reader| Self::read_at(r, depth + 1).map(Box::new);
+        // slot_display ids (1.21.5): empty, any_fuel, item, item_stack, tag (a TagKey),
+        // smithing_trim, with_remainder, composite. 26.x adds with_any_potion,
+        // only_with_component and dyed.
         Ok(match r.varint()? {
             0 => Self::Empty,
             1 => Self::AnyFuel,
-            2 => Self::WithAnyPotion(inner(r)?),
-            3 => {
-                let source = inner(r)?;
-                Self::OnlyWithComponent(source, r.varint()?)
-            }
-            4 => Self::Item(r.varint()?),
-            5 => Self::ItemStack(Template::read(r)?),
-            6 => Self::Tag(HolderSet::read(r)?),
-            7 => Self::Dyed {
-                dye: inner(r)?,
-                target: inner(r)?,
-            },
-            8 => {
+            2 => Self::Item(r.varint()?),
+            3 => Self::ItemStack(Template::read(r)?),
+            4 => Self::Tag(HolderSet::Tag(r.string(32767)?)),
+            5 => {
                 let base = inner(r)?;
                 let material = inner(r)?;
                 let pattern = match r.varint()? {
@@ -125,11 +119,11 @@ impl SlotDisplay {
                     pattern,
                 }
             }
-            9 => Self::WithRemainder {
+            6 => Self::WithRemainder {
                 input: inner(r)?,
                 remainder: inner(r)?,
             },
-            10 => {
+            7 => {
                 let n = r.count(r.remaining())?;
                 let mut out = Vec::with_capacity(n.min(256));
                 for _ in 0..n {
@@ -144,38 +138,38 @@ impl SlotDisplay {
         match self {
             Self::Empty => w.varint(0),
             Self::AnyFuel => w.varint(1),
-            Self::WithAnyPotion(d) => {
-                w.varint(2);
-                d.write(w);
-            }
-            Self::OnlyWithComponent(d, component) => {
-                w.varint(3);
-                d.write(w);
-                w.varint(*component);
-            }
+            // 1.21.5 has no potion, component or dye displays: what they show.
+            Self::WithAnyPotion(d) | Self::OnlyWithComponent(d, _) => d.write(w),
+            Self::Dyed { target, .. } => target.write(w),
             Self::Item(id) => {
-                w.varint(4);
+                w.varint(2);
                 w.varint(*id);
             }
             Self::ItemStack(stack) => {
-                w.varint(5);
+                w.varint(3);
                 Template::write(stack, w);
             }
-            Self::Tag(set) => {
-                w.varint(6);
-                set.write(w);
-            }
-            Self::Dyed { dye, target } => {
-                w.varint(7);
-                dye.write(w);
-                target.write(w);
-            }
+            Self::Tag(set) => match set {
+                HolderSet::Tag(tag) => {
+                    w.varint(4);
+                    w.string(tag);
+                }
+                // A list of items has no 1.21.5 tag form: a composite of them.
+                HolderSet::Items(items) => {
+                    w.varint(7);
+                    w.varint(items.len() as i32);
+                    for id in items {
+                        w.varint(2);
+                        w.varint(*id);
+                    }
+                }
+            },
             Self::SmithingTrim {
                 base,
                 material,
                 pattern,
             } => {
-                w.varint(8);
+                w.varint(5);
                 base.write(w);
                 material.write(w);
                 match pattern {
@@ -193,12 +187,12 @@ impl SlotDisplay {
                 }
             }
             Self::WithRemainder { input, remainder } => {
-                w.varint(9);
+                w.varint(6);
                 input.write(w);
                 remainder.write(w);
             }
             Self::Composite(list) => {
-                w.varint(10);
+                w.varint(7);
                 w.varint(list.len() as i32);
                 list.iter().for_each(|d| d.write(w));
             }
@@ -603,16 +597,10 @@ mod tests {
                             input: Box::new(SlotDisplay::AnyFuel),
                             remainder: Box::new(SlotDisplay::Item(2)),
                         },
-                        addition: SlotDisplay::OnlyWithComponent(
-                            Box::new(SlotDisplay::WithAnyPotion(Box::new(SlotDisplay::Item(3)))),
-                            9,
-                        ),
+                        addition: SlotDisplay::Item(3),
                         result: SlotDisplay::SmithingTrim {
                             base: Box::new(SlotDisplay::Item(4)),
-                            material: Box::new(SlotDisplay::Dyed {
-                                dye: Box::new(SlotDisplay::Item(5)),
-                                target: Box::new(SlotDisplay::Item(6)),
-                            }),
+                            material: Box::new(SlotDisplay::Item(6)),
                             pattern: TrimPattern::Id(2),
                         },
                         station: SlotDisplay::Item(7),

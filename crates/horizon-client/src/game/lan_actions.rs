@@ -1270,6 +1270,12 @@ impl Game<'_> {
                 self.lan_swing_back(host, conn, swung);
             }
             S::Attack(p) => self.guest_attack(host, conn, p.id),
+            // 1.21.5 guests attack with an interact action; INTERACT_AT's position is
+            // what the 26.x handler looks with, the INTERACT after it uses the entity.
+            S::Interact(p) if p.action == play::interact_action::ATTACK => {
+                self.guest_attack(host, conn, p.id)
+            }
+            S::Interact(p) if p.action == play::interact_action::INTERACT_AT => {}
             S::Interact(p) => {
                 let before = host.hub.guests[gi].vehicle;
                 if self

@@ -36,7 +36,9 @@ macro_rules! packet_enum {
                 use $ids as ids;
                 let mut r = $crate::buf::Reader::new(payload);
                 let packet = match id {
-                    $(ids::$id => Self::$variant(<$ty as $crate::buf::Codec<$ty>>::read(&mut r)?),)*
+                    $(ids::$id => Self::$variant(<$ty as $crate::buf::Codec<$ty>>::read(&mut r).map_err(|e| {
+                        $crate::Error::new(format!("{} ({} {}): {}", stringify!($variant), stringify!($name), id, e))
+                    })?),)*
                     _ => return Ok(Self::Unknown(id, payload.to_vec())),
                 };
                 if r.remaining() != 0 {

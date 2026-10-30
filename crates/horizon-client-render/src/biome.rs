@@ -26,6 +26,17 @@ pub fn parse_entries(list: &Value) -> Vec<SpawnEntry> {
         .into_iter()
         .flatten()
         .filter_map(|e| {
+            // 1.21.5's SpawnerData: minCount and maxCount, and the group size is always drawn
+            // (`minCount + nextInt(1 + maxCount - minCount)`).
+            if let (Some(min), Some(max)) = (e["minCount"].as_u64(), e["maxCount"].as_u64()) {
+                return Some(SpawnEntry {
+                    entity: e["type"].as_str()?.to_owned(),
+                    weight: e["weight"].as_u64().unwrap_or(1) as u32,
+                    min: min as u32,
+                    max: max as u32,
+                    constant: false,
+                });
+            }
             let count = &e["count"];
             let (min, max, constant) = match count {
                 Value::Number(n) => {
@@ -196,7 +207,14 @@ impl Biomes {
                 _ => GrassModifier::None,
             };
             let mut spawns: HashMap<String, Vec<SpawnEntry>> = HashMap::new();
-            let natural = &attributes["minecraft:gameplay/natural_mob_spawns"];
+            // 1.21.5: `spawners`, `spawn_costs` and `creature_spawn_probability` at the top,
+            // sky, fog and water fog colours in `effects`; 26.x moved them into attributes.
+            let legacy = attributes.is_null();
+            let natural = if legacy {
+                &v
+            } else {
+                &attributes["minecraft:gameplay/natural_mob_spawns"]
+            };
             // A modifier object ({argument, modifier: overlay}) or the plain value;
             // the overlay over the dimension's empty default is the biome's value.
             let natural = if natural["argument"].is_object() {
@@ -204,7 +222,11 @@ impl Biomes {
             } else {
                 natural
             };
-            let categories = &natural["spawns_by_category"];
+            let categories = if legacy {
+                &v["spawners"]
+            } else {
+                &natural["spawns_by_category"]
+            };
             for (category, entries) in categories.as_object().into_iter().flatten() {
                 let list = parse_entries(entries);
                 spawns.insert(category.clone(), list);
@@ -212,10 +234,13 @@ impl Biomes {
             list.push(BiomeInfo {
                 spawns,
                 spawn_costs: parse_costs(&natural["spawn_costs"]),
-                creature_probability:
-                    attributes["minecraft:gameplay/creature_world_gen_spawn_probability"]
-                        .as_f64()
-                        .unwrap_or(0.1) as f32,
+                creature_probability: if legacy {
+                    &v["creature_spawn_probability"]
+                } else {
+                    &attributes["minecraft:gameplay/creature_world_gen_spawn_probability"]
+                }
+                .as_f64()
+                .unwrap_or(0.1) as f32,
                 increased_fire_burnout: attributes["minecraft:gameplay/increased_fire_burnout"]
                     .as_bool()
                     .unwrap_or(false),
@@ -231,10 +256,22 @@ impl Biomes {
                 dry_foliage: color(&effects["dry_foliage_color"])
                     .unwrap_or_else(|| sample(&dry, temperature, downfall, 0x5D4930)),
                 water: color(&effects["water_color"]).unwrap_or(0x3F76E4),
-                sky: color(&attributes["minecraft:visual/sky_color"]),
-                fog: color(&attributes["minecraft:visual/fog_color"]),
-                water_fog: color(&attributes["minecraft:visual/water_fog_color"])
-                    .unwrap_or(0x050533),
+                sky: color(if legacy {
+                    &effects["sky_color"]
+                } else {
+                    &attributes["minecraft:visual/sky_color"]
+                }),
+                fog: color(if legacy {
+                    &effects["fog_color"]
+                } else {
+                    &attributes["minecraft:visual/fog_color"]
+                }),
+                water_fog: color(if legacy {
+                    &effects["water_fog_color"]
+                } else {
+                    &attributes["minecraft:visual/water_fog_color"]
+                })
+                .unwrap_or(0x050533),
                 name,
             });
         }

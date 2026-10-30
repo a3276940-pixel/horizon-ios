@@ -1,0 +1,105 @@
+# Horizon on Minecraft 1.21.5
+
+This branch (`port/1.21.5`) moves Horizon from Minecraft 26.3 (protocol 777, data version 5023)
+back to **1.21.5** (protocol 770, data version 4325): the client joins 1.21.5 servers (vanilla,
+Fabric, Paper), the integrated and dedicated servers speak 1.21.5 and save worlds 1.21.5 opens,
+and the iPad build runs it inside amethyst-shell. Going back is unusual (docs/version-ports.md
+goes forward), so this page records what differs and what has been done.
+
+## How 1.21.5 differs from 26.3
+
+Measured with Horizon's own tools on the two jars (`tools/class_index.py`, the data generator
+reports):
+
+| | 26.3 | 1.21.5 |
+| --- | --- | --- |
+| Jars | unobfuscated | obfuscated: Mojang's ProGuard mappings rename them (below) |
+| Packets | play 144 clientbound / 69 serverbound | 131 / 64, 104 and 61 renumbered |
+| Blocks / states | 1286 / 35723 | 1104 / 27914 |
+| Items | 1658 | 1396 |
+| Data components | 122 | 96 (27 are 26.x only, `map_color` is 1.21.5 only) |
+| Entity data serializers | 44 | 35 (`COMPOUND_TAG` is 1.21.5 only) |
+| Block tags | +121 that 1.21.5 hard-codes in Java | 12 renamed or removed later |
+| Worldgen data | material rules/conditions, block state providers and features are registries; density functions restructured | surface rules inline in noise settings, configured features/carvers, 1.21.5's density function types |
+
+26.x is not 1.21.5 plus content: much of what 1.21.5 decides in Java code (plant support,
+fluid flow, heightmaps, bounce, fall damage) 26.x reads from tags, attributes and registries.
+Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code does.
+
+## Done
+
+- **Remapping.** `horizon-prepare` renames the obfuscated jars with Mojang's mappings
+  (`crates/horizon-prepare/remap/Remap.java` on ASM; the mappings, ASM and JSR 305 are fetched
+  once with SHA-1 checks) into `.local/minecraft/1.21.5/jars/named/`, and the exporters read
+  those. Classpaths drop Windows' `\\?\` prefixes, which Java can't open.
+- **The pin**: `research-lock.json`, `crates/horizon-core/src/version.rs` (generator taught the
+  old pack format).
+- **Exporters and oracles** compile and run on the 1.21.5 API (`Identifier` → `ResourceLocation`,
+  registry loading, permission levels, `ConfiguredFeature`, the block model classes, ...);
+  `Compat1215.java` holds what 26.3's API had and 1.21.5 lacks. `horizon-prepare` completes and
+  writes a 1.21.5 resource folder.
+- **Protocol 770**: packet ids regenerated; packets 26.x added get negative ids (never decoded,
+  dropped when sent), `mount_screen_open` is 1.21.5's `horse_screen_open`. Entity data
+  serializer ids, item data component ids and every component's stream codec (checked against
+  the 1.21.5 classes with javap), item stacks count-first, `ResolvableProfile`.
+- **Play packets checked against 1.21.5** (javap of each `write`): Login (no `online_mode`),
+  CommonPlayerSpawnInfo (game types as bytes), LoginFinished (no session id),
+  AcceptTeleportation (id only), AddEntity and SetEntityMotion (velocity last, three shorts),
+  SetTime (day time and whether it ticks, as one clock), SetDefaultSpawnPosition (position and
+  angle), light BitSets (long arrays), slot displays (1.21.5's eight types), advancements (the
+  tree position inside the display), Interact (one packet with an action: attacks are action 1,
+  using an entity sends INTERACT_AT then INTERACT as the vanilla client does).
+  `buf::Absent` marks a 26.x field 1.21.5 doesn't send.
+- **Joins vanilla 1.21.5**: the client logs in, configures and plays on a vanilla 1.21.5 server
+  (Horizon's resource loader also reports the error a failed load returns).
+- **Block states** are saved as 1.21.5's `{Name, Properties}` (26.x writes `{id, properties}`);
+  both are read.
+- **Biomes** read 1.21.5's `spawners`, `spawn_costs`, `creature_spawn_probability` and the
+  `effects` colours (group sizes always drawn, as 1.21.5 does).
+- **Sky**: 1.21.5 has no timelines; `environment.rs` computes the sky, fog, clouds, stars,
+  sunrise and sky darkening with 1.21.5's formulas (ClientLevel, DimensionType,
+  DimensionSpecialEffects, FogRenderer's weather part, Level.updateSkyBrightness), and
+  `trig::float` is 1.21.5's float `Mth.sin`/`cos`. Not yet: FogRenderer's camera-dependent
+  parts (render-distance blend, sunrise glow by view direction) and 1.21.5's LightTexture.
+- **Heightmaps** use 1.21.5's per-state `blocksMotion()` (exported in facts.json).
+- **Compat tags**: the 121 block tags 26.3 has and 1.21.5 lacks are added to the resources from
+  26.3's definitions minus 26.x blocks (`tools/gen_compat_tags.py`,
+  `crates/horizon-prepare/src/compat_tags.json`), so the code reading them runs. They
+  approximate 1.21.5: see below.
+
+## To do, in order
+
+1. **Join a 1.21.5 server** (the user's Fabric server): configuration (known packs, registry
+   data of the 1.21.5 synced registries: no timelines, dialogs, environment attributes), play
+   packets whose fields changed (login, respawn, chunk data, entity spawn, player info, chat,
+   commands, recipes, advancements, particles...). Find each by connecting.
+2. **Entity data indices** per entity type (lan/tracking.rs, the client's metadata readers)
+   for 1.21.5's entity classes.
+3. **Physics math**: 26.x's `Mth.sin`/`cos` take doubles, 1.21.5's floats (`trig::float`);
+   every movement, rotation and projectile formula that calls them must use 1.21.5's.
+4. **horizon-protocol tests** still assert 26.3 byte layouts (14 fail): rewrite them for
+   1.21.5 as each packet is confirmed.
+5. **Each compat tag** against the 1.21.5 code it stands for (e.g. 26.3 `blocks_fluid_flow` is
+   `#blocks_motion` + signs; 1.21.5 `FlowingFluid.canHoldFluid` checks doors, signs, ladders,
+   sugar cane, bubble columns, portals, structure void and `blocksMotion()`), then replace
+   approximations by exact 1.21.5 logic.
+6. **Physics and block behaviour**: bounce (1.21.5 `SlimeBlock`/`BedBlock`
+   `updateEntityMovementAfterFallOn`, not 26.x's restitution), fall damage, the survival rules
+   marked `Unported1215:` in survival-rules.json, every `tools/test_*_parity.py` harness run on
+   1.21.5 (their oracles now compile against 1.21.5 for the prepare set; the rest need the same
+   API port).
+7. **World generation** on 1.21.5's data formats and algorithms (the class diff shows changes in
+   density functions, aquifers, noise settings, features, structures): Singleplayer and the
+   dedicated server need it.
+8. **Saves**: chunk, entity and level.dat formats of data version 4325; reading the user's
+   existing world without upgrading it.
+9. **Server-side mods** of the user's Fabric server (Carpet, Lithium, Alternate Current,
+   WorldEdit, Axiom, Servux, Distant Horizons, Fastback, ShulkerFix) as Horizon mods.
+10. **iPad**: the amethyst-shell IPA from this branch (CI), resources prepared from 1.21.5.
+
+## Tools
+
+- `tools/gen_compat_tags.py 26.3/block-tags.json 1.21.5-resources` regenerates the compat tags.
+- `tools/generate_packet_ids.py --report <1.21.5 packets.json>`: `ALIASES` and `ABSENT` list
+  the 26.x packets Horizon models.
+- Class diffs: `tools/class_index.py` on both versions' named jars, then compare per package.

@@ -100,6 +100,20 @@ pub struct RenderAssets {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+/// facts.json's sixth and seventh columns (blocks motion, and without leaves), when every
+/// row has them.
+fn motion_columns(root: &Path) -> Result<Option<Vec<(bool, bool)>>> {
+    let facts: Value =
+        serde_json::from_reader(BufReader::new(File::open(root.join("facts.json"))?))?;
+    let rows = facts["states"]
+        .as_array()
+        .ok_or_else(|| invalid("facts.json has no states"))?;
+    Ok(rows
+        .iter()
+        .map(|row| Some((row.get(5)?.as_bool()?, row.get(6)?.as_bool()?)))
+        .collect())
+}
+
 impl Assets {
     pub fn load(root: &Path) -> Result<Self> {
         let manifest: Value = serde_json::from_reader(BufReader::new(File::open(
@@ -150,6 +164,9 @@ impl Assets {
             .iter()
             .cloned()
             .collect();
+        // 1.21.5's heightmaps test BlockState.blocksMotion(), a property of each state (its
+        // shape), where 26.x reads the tags: facts.json gives it per state when it can.
+        let per_state = motion_columns(root)?;
         let properties = Properties(Arc::new(
             flags
                 .iter()
@@ -159,12 +176,19 @@ impl Assets {
                         .state(BlockStateId(i as u32))
                         .ok_or_else(|| invalid("missing registry state"))?
                         .name;
+                    let (motion, no_leaves) = match per_state.as_ref().and_then(|s| s.get(i)) {
+                        Some(&columns) => columns,
+                        None => (
+                            motion.contains(name.as_str()),
+                            no_leaves.contains(name.as_str()),
+                        ),
+                    };
                     Ok(StateFacts {
                         air,
                         fluid,
                         air_block: name == "minecraft:air",
-                        motion: motion.contains(name.as_str()),
-                        no_leaves: no_leaves.contains(name.as_str()),
+                        motion,
+                        no_leaves,
                     })
                 })
                 .collect::<Result<_>>()?,

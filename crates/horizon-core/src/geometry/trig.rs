@@ -382,3 +382,25 @@ mod tests {
         }
     }
 }
+
+/// 1.21.5's `Mth.sin(float)` / `Mth.cos(float)`: float arguments, a float index
+/// (`(int)(f * 10430.378F)`), and the table built as `Math.sin(i * PI * 2.0 / 65536.0)`.
+/// 26.x takes doubles (above).
+pub mod float {
+    use std::sync::OnceLock;
+    static SINE: OnceLock<Box<[f32]>> = OnceLock::new();
+    fn table() -> &'static [f32] {
+        SINE.get_or_init(|| {
+            (0..65536)
+                .map(|i| (f64::from(i) * std::f64::consts::PI * 2.0 / 65536.0).sin() as f32)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+    }
+    pub fn sin(f: f32) -> f32 {
+        table()[((f * 10430.378f32) as i32 & 65535) as usize]
+    }
+    pub fn cos(f: f32) -> f32 {
+        table()[((f * 10430.378f32 + 16384.0f32) as i32 & 65535) as usize]
+    }
+}

@@ -246,6 +246,7 @@ pub(super) fn spawn_loader(
                 loaded
             })
             .map_err(|error| error.to_string());
+            eprintln!("DEBUG loader done: {:?}", result.as_ref().err());
             let _ = sender.send(LoaderMsg::Done(result));
         })?;
     Ok((receiver, handle))
@@ -263,8 +264,17 @@ impl Loading {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        if let Some(handle) = self.handle.take() {
-                            let _ = handle.join();
+                        // A panic's message says what in the resources it could not read.
+                        if let Some(Err(panic)) = self.handle.take().map(JoinHandle::join) {
+                            let message = panic
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| panic.downcast_ref::<&str>().copied())
+                                .unwrap_or("no message");
+                            return Err(
+                                format!("resource loader stopped before finishing: {message}")
+                                    .into(),
+                            );
                         }
                         return Err("resource loader stopped before finishing".into());
                     }

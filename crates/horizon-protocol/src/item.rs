@@ -901,8 +901,8 @@ mod tests {
     #[test]
     fn charged_projectiles_are_item_stack_templates() {
         // A crossbow (id 7) loaded with one arrow (id 9): ChargedProjectiles
-        // is a list of ItemStackTemplate, the item before the count.
-        let bytes = [1, 7, 1, 0, 51, 1, 9, 1, 0, 0];
+        // is a list of ItemStack.STREAM_CODEC, the count before the item.
+        let bytes = [1, 7, 1, 0, 40, 1, 1, 9, 0, 0];
         let stack = Slot::read(&mut Reader::new(&bytes)).unwrap().unwrap();
         assert_eq!(
             stack.component(component::CHARGED_PROJECTILES),
@@ -916,8 +916,8 @@ mod tests {
     #[test]
     fn bundle_contents_are_item_stack_templates() {
         // A bundle (id 7) holding 32 of item 9: BundleContents is a list of
-        // ItemStackTemplate, as ChargedProjectiles is.
-        let bytes = [1, 7, 1, 0, 52, 1, 9, 32, 0, 0];
+        // ItemStack.STREAM_CODEC, as ChargedProjectiles is.
+        let bytes = [1, 7, 1, 0, 41, 1, 32, 9, 0, 0];
         let stack = Slot::read(&mut Reader::new(&bytes)).unwrap().unwrap();
         assert_eq!(
             stack.component(component::BUNDLE_CONTENTS),
@@ -931,7 +931,7 @@ mod tests {
     #[test]
     fn filtered_book_pages_are_read_and_dropped() {
         // A writable book with one page "hi" and its filtered "**".
-        let bytes = [1, 7, 1, 0, 56, 1, 2, b'h', b'i', 1, 2, b'*', b'*'];
+        let bytes = [1, 7, 1, 0, 45, 1, 2, b'h', b'i', 1, 2, b'*', b'*'];
         let stack = Slot::read(&mut Reader::new(&bytes)).unwrap().unwrap();
         assert_eq!(
             stack.component(component::WRITABLE_BOOK_CONTENT),
@@ -951,18 +951,14 @@ mod tests {
 
     #[test]
     fn unknown_components_are_errors() {
-        // 122 is past DataComponents' last id (cushion_color, 121).
-        let bytes = [1, 5, 1, 0, 122];
+        // 96 is past DataComponents' last id (shulker/color, 95).
+        let bytes = [1, 5, 1, 0, 96];
         assert!(Slot::read(&mut Reader::new(&bytes)).is_err());
     }
 
     #[test]
-    fn attack_range_and_profiles_round_trip() {
+    fn profiles_round_trip() {
         let mut sword = Stack::new(900, 1);
-        sword.added.push((
-            component::ATTACK_RANGE,
-            Component::AttackRange([0.0, 3.0, 0.0, 4.0, 0.1, 1.0]),
-        ));
         sword.added.push((
             component::PROFILE,
             Component::Profile(Profile {
@@ -976,18 +972,17 @@ mod tests {
 
     #[test]
     fn a_partial_profile_decodes_from_the_wire() {
-        // count 1, item 1, one added component of kind 72 (profile): a partial
-        // profile with an empty name, a UUID, one unsigned texture property
-        // and an empty skin patch.
+        // count 1, item 1, one added component of kind 61 (profile): an empty
+        // name, a UUID and one unsigned texture property.
         let uuid = [
             0x7a, 0x5d, 0x6a, 0x1a, 0x30, 0xd7, 0x41, 0x87, 0x88, 0xc5, 0xef, 0xe9, 0x12, 0x01,
             0x89, 0x22,
         ];
-        let mut bytes = vec![1, 1, 1, 0, 72, 0, 1, 0, 1];
+        let mut bytes = vec![1, 1, 1, 0, 61, 1, 0, 1];
         bytes.extend_from_slice(&uuid);
         bytes.extend_from_slice(&[1, 8]);
         bytes.extend_from_slice(b"textures");
-        bytes.extend_from_slice(&[1, b'x', 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[1, b'x', 0]);
         let mut r = Reader::new(&bytes);
         let stack = Slot::read(&mut r).unwrap().unwrap();
         assert_eq!(r.remaining(), 0);
@@ -1004,15 +999,14 @@ mod tests {
 
     #[test]
     fn components_read_past_keep_their_bytes() {
-        // Vanilla 26.3's encoding (tools/test_item_wire_parity.py) of a chestplate's
-        // armour trim (decoded: both holders are references), a banner's patterns
-        // (one direct), a pot's sherds and a stew's effects: one server's
-        // inventory, recipe book and advancements had them.
+        // 1.21.5's encoding of a chestplate's armour trim (decoded: both holders are
+        // references), a banner's patterns (one direct), a pot's four sides (item ids) and
+        // a stew's effects.
         for (hex, kind) in [
-            ("01bd0801003a0502", 58),
-            ("01890b01004a02200e000b6d696e6563726166743a7801790b", 74),
-            ("01880301004c01f60801000001be0c0100000001d30c010000", 76),
-            ("01a408010037020f6412a001", 55),
+            ("01bd0801002f0502", 47),
+            ("01890b01003f02200e000b6d696e6563726166743a7801790b", 63),
+            ("01880301004104f608be0cd30cf608", 65),
+            ("01a40801002c020f6412a001", 44),
         ] {
             let bytes: Vec<u8> = (0..hex.len())
                 .step_by(2)
@@ -1022,7 +1016,7 @@ mod tests {
             let stack = Slot::read(&mut r).unwrap();
             assert_eq!(r.remaining(), 0, "component {kind}");
             let expected = |c: &Component| match kind {
-                58 => {
+                47 => {
                     *c == Component::Trim {
                         material: 4,
                         pattern: 1,

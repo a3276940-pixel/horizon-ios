@@ -57,6 +57,13 @@ impl<'de> Deserialize<'de> for State {
         #[serde(untagged)]
         enum Shape {
             Name(String),
+            // BlockState.CODEC (1.21.5).
+            Named {
+                #[serde(rename = "Name")]
+                name: String,
+                #[serde(default, rename = "Properties")]
+                properties: BTreeMap<String, String>,
+            },
             Full {
                 id: String,
                 #[serde(default)]
@@ -68,6 +75,7 @@ impl<'de> Deserialize<'de> for State {
                 name,
                 properties: BTreeMap::new(),
             },
+            Shape::Named { name, properties } => BlockState { name, properties },
             Shape::Full { id, properties } => BlockState {
                 name: id,
                 properties,

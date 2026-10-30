@@ -7,6 +7,7 @@ pub mod chunk;
 pub mod connection;
 pub mod crypto;
 pub mod entity_data;
+pub mod entity_data_1215;
 pub mod frame;
 pub mod ids;
 pub mod item;
