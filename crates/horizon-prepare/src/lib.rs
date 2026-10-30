@@ -16,8 +16,8 @@ mod files;
 mod inventory;
 pub mod java;
 pub mod pyjson;
-mod sounds;
 mod remap;
+mod sounds;
 mod survival;
 mod worker;
 
@@ -462,7 +462,9 @@ fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathB
     };
     // 1.21.5 and older: the exporters read the jars under Mojang's names.
     let compile_only_libraries = remap::named(&lock, &mut found, &homes, log)?;
-    found.libraries.extend(compile_only_libraries.iter().cloned());
+    found
+        .libraries
+        .extend(compile_only_libraries.iter().cloned());
     client_libraries.extend(compile_only_libraries);
     let local = root.join(".local");
     let resources = local.join("horizon-client").join(&lock.version);
@@ -1085,7 +1087,10 @@ const COMPAT_TAGS: &str = include_str!("compat_tags.json");
 
 fn add_compat_tags(tags: &mut Value) -> Result<(), String> {
     let compat = pyjson::loads(COMPAT_TAGS).map_err(|e| format!("compat_tags.json: {e}"))?;
-    for (name, text) in compat.as_object().ok_or("compat_tags.json is not an object")? {
+    for (name, text) in compat
+        .as_object()
+        .ok_or("compat_tags.json is not an object")?
+    {
         if tags.get(name).is_none() {
             tags.insert(name, text.clone());
         }
@@ -1148,8 +1153,20 @@ fn prepare_worldgen(run: &Run) -> Result<(), String> {
         // are inline in noise_settings, providers inline in features): those bundles are empty
         // until the generator reads 1.21.5's formats.
         let path = match path {
-            "worldgen/carver" if !zip_names(&server).iter().any(|n| n.starts_with("data/minecraft/worldgen/carver/")) => "worldgen/configured_carver",
-            "worldgen/feature" if !zip_names(&server).iter().any(|n| n.starts_with("data/minecraft/worldgen/feature/")) => "worldgen/configured_feature",
+            "worldgen/carver"
+                if !zip_names(&server)
+                    .iter()
+                    .any(|n| n.starts_with("data/minecraft/worldgen/carver/")) =>
+            {
+                "worldgen/configured_carver"
+            }
+            "worldgen/feature"
+                if !zip_names(&server)
+                    .iter()
+                    .any(|n| n.starts_with("data/minecraft/worldgen/feature/")) =>
+            {
+                "worldgen/configured_feature"
+            }
             other => other,
         };
         let prefix = format!("data/minecraft/{path}/");
@@ -1161,8 +1178,9 @@ fn prepare_worldgen(run: &Run) -> Result<(), String> {
                 | "worldgen/block_state_provider"
                 | "tags/worldgen/feature"
         ) && resources.as_object().is_none_or(<[_]>::is_empty);
-        if !absent && (resources.as_object().is_none_or(<[_]>::is_empty)
-            || resources != json_resources(&mut client, &prefix)?)
+        if !absent
+            && (resources.as_object().is_none_or(<[_]>::is_empty)
+                || resources != json_resources(&mut client, &prefix)?)
         {
             return Err(format!("Reference worldgen resources disagree: {path}"));
         }

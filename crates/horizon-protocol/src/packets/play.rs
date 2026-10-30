@@ -2,9 +2,9 @@
 use crate::{
     Error, Result,
     buf::{
-        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, Nbt,
-        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong,
-        Vec3d, Writer,
+        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, Nbt, Opt,
+        OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong, Vec3d,
+        Writer,
     },
     chunk::{ChunkData, LightData},
     entity_data::{EntityData, Particle, Value},
@@ -2330,10 +2330,18 @@ impl Codec<Interact> for Interact {
             interact_action::INTERACT => (r.varint()?, [0.0; 3]),
             interact_action::ATTACK => (0, [0.0; 3]),
             interact_action::INTERACT_AT => {
-                let location = [f64::from(r.f32()?), f64::from(r.f32()?), f64::from(r.f32()?)];
+                let location = [
+                    f64::from(r.f32()?),
+                    f64::from(r.f32()?),
+                    f64::from(r.f32()?),
+                ];
                 (r.varint()?, location)
             }
-            other => return Err(crate::Error::new(format!("unknown interact action {other}"))),
+            other => {
+                return Err(crate::Error::new(format!(
+                    "unknown interact action {other}"
+                )));
+            }
         };
         Ok(Self {
             id,
@@ -2390,7 +2398,10 @@ impl Codec<i32> for PlayerActionKind {
     }
     fn write(v: &i32, w: &mut Writer) {
         let wire = PLAYER_ACTIONS_1_21_5.iter().position(|a| a == v);
-        debug_assert!(wire.is_some(), "player action {v} has no 1.21.5 counterpart");
+        debug_assert!(
+            wire.is_some(),
+            "player action {v} has no 1.21.5 counterpart"
+        );
         w.varint(wire.map_or(-1, |i| i as i32));
     }
 }
@@ -3182,7 +3193,6 @@ mod tests {
         assert_eq!(&body[1..3], [21, b'm']);
         assert_eq!(body[body.len() - 1], 0);
     }
-
 
     #[test]
     fn move_entity_deltas_decode_like_vec_delta_codec() {

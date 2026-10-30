@@ -320,7 +320,11 @@ pub fn classpath<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
     paths
         .into_iter()
         // Java does not open `\?` (verbatim) paths, which canonicalized roots have on Windows.
-        .map(|p| without_verbatim(p.to_path_buf()).to_string_lossy().into_owned())
+        .map(|p| {
+            without_verbatim(p.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect::<Vec<_>>()
         .join(separator)
 }

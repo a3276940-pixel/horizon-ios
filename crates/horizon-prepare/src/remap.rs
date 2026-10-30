@@ -65,7 +65,9 @@ fn fetch(url: &str, path: &Path, sha1: &str, log: Log) -> Result<(), String> {
 }
 
 fn mappings(manifest: &Value, side: &str) -> Option<(String, String)> {
-    let d = manifest.get("downloads")?.get(&format!("{side}_mappings"))?;
+    let d = manifest
+        .get("downloads")?
+        .get(&format!("{side}_mappings"))?;
     Some((
         d.get("url")?.as_str()?.to_string(),
         d.get("sha1")?.as_str()?.to_string(),
@@ -118,8 +120,8 @@ pub(crate) fn named(
         let output = named_dir.join(file);
         let stamp_path = named_dir.join(format!("{side}.stamp"));
         let stamp = format!("{} {sha1} {source_hash}", digest(input, "sha256")?);
-        let fresh = output.is_file()
-            && fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == stamp);
+        let fresh =
+            output.is_file() && fs::read_to_string(&stamp_path).is_ok_and(|s| s.trim() == stamp);
         if !fresh {
             let jdk = match &mut jdk {
                 Some(j) => &*j,
@@ -127,7 +129,8 @@ pub(crate) fn named(
                     let j = crate::java::find(lock.java_major, java_homes)?;
                     mkdir(&classes)?;
                     fs::write(&source, REMAP_SOURCE).map_err(|e| e.to_string())?;
-                    let log_file = fs::File::create(tools.join("javac.log")).map_err(|e| e.to_string())?;
+                    let log_file =
+                        fs::File::create(tools.join("javac.log")).map_err(|e| e.to_string())?;
                     j.javac(
                         lock.java_major,
                         &[

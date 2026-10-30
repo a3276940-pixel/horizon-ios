@@ -2,7 +2,9 @@
 //! COM and registry calls the game crate, which forbids unsafe code, can't make itself.
 #![cfg(windows)]
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::core::{GUID, w};
@@ -13,9 +15,19 @@ fn desktops() -> Result<Vec<GUID>, String> {
     let value = w!("VirtualDesktopIDs");
     let mut len = 0u32;
     // SAFETY: a size query, then a read into a buffer of that size.
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_BINARY, None, None, Some(&mut len)) }
-        .ok()
-        .map_err(|e| format!("no virtual desktops listed ({e})"))?;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            value,
+            RRF_RT_REG_BINARY,
+            None,
+            None,
+            Some(&mut len),
+        )
+    }
+    .ok()
+    .map_err(|e| format!("no virtual desktops listed ({e})"))?;
     let mut bytes = vec![0u8; len as usize];
     unsafe {
         RegGetValueW(
@@ -56,7 +68,10 @@ pub fn move_to(hwnd: isize, index: usize) -> Result<(), String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let manager: IVirtualDesktopManager =
-            CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
-        manager.MoveWindowToDesktop(HWND(hwnd as *mut _), &desktop).map_err(|e| e.to_string())
+            CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL)
+                .map_err(|e| e.to_string())?;
+        manager
+            .MoveWindowToDesktop(HWND(hwnd as *mut _), &desktop)
+            .map_err(|e| e.to_string())
     }
 }

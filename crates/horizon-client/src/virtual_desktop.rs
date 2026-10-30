@@ -7,7 +7,11 @@ use winit::window::{Window, WindowAttributes};
 
 /// The desktop the variable names, as an index into the desktops (0 is the first).
 fn requested() -> Option<usize> {
-    let n: usize = std::env::var("HORIZON_VIRTUAL_DESKTOP").ok()?.trim().parse().ok()?;
+    let n: usize = std::env::var("HORIZON_VIRTUAL_DESKTOP")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
     n.checked_sub(1)
 }
 
@@ -26,7 +30,10 @@ pub fn place(window: &Window) {
     #[cfg(windows)]
     match hwnd(window).and_then(|h| horizon_virtual_desktop::move_to(h, index)) {
         Ok(()) => eprintln!("Horizon: window on virtual desktop {}", index + 1),
-        Err(e) => eprintln!("Horizon: window not moved to virtual desktop {}: {e}", index + 1),
+        Err(e) => eprintln!(
+            "Horizon: window not moved to virtual desktop {}: {e}",
+            index + 1
+        ),
     }
     #[cfg(not(windows))]
     let _ = index;

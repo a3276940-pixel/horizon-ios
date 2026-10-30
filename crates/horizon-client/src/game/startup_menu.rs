@@ -270,10 +270,10 @@ impl Loading {
                                 .map(String::as_str)
                                 .or_else(|| panic.downcast_ref::<&str>().copied())
                                 .unwrap_or("no message");
-                            return Err(
-                                format!("resource loader stopped before finishing: {message}")
-                                    .into(),
-                            );
+                            return Err(format!(
+                                "resource loader stopped before finishing: {message}"
+                            )
+                            .into());
                         }
                         return Err("resource loader stopped before finishing".into());
                     }
