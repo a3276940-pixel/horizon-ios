@@ -48,7 +48,7 @@ def main():
                 values.append(v)
         doc["values"] = OVERRIDES.get(name, values)
         out[name] = json.dumps(doc, separators=(",", ":"))
-    OUT.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    OUT.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {len(out)} tags to {OUT}")
 
 
