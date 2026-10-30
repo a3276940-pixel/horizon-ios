@@ -39,6 +39,34 @@ final class Compat1215 {
         return 0.0f;
     }
 
+    /**
+     * The attributes 26.x added, appended (after 1.21.5's, so its ids stay) with the defaults
+     * that make 26.x's formulas 1.21.5's constants: drag and friction multipliers 1, no
+     * bounce, the third-person camera at 4 blocks, name tags at their fixed distances, no
+     * waypoints. Never synced: 1.21.5 servers don't know them.
+     */
+    static void addAttributes(com.google.gson.JsonArray defs) {
+        String[][] extra = {
+            {"minecraft:air_drag_modifier", "3ff0000000000000", "40a0000000000000"},
+            {"minecraft:below_name_distance", "4024000000000000", "4080000000000000"},
+            {"minecraft:bounciness", "0000000000000000", "3ff0000000000000"},
+            {"minecraft:camera_distance", "4010000000000000", "4040000000000000"},
+            {"minecraft:friction_modifier", "3ff0000000000000", "40a0000000000000"},
+            {"minecraft:name_tag_distance", "4050000000000000", "4080000000000000"},
+            {"minecraft:waypoint_transmit_range", "0000000000000000", "418c9c3800000000"},
+            {"minecraft:waypoint_receive_range", "0000000000000000", "418c9c3800000000"},
+        };
+        for (String[] a : extra) {
+            var d = new com.google.gson.JsonObject();
+            d.addProperty("id", a[0]);
+            d.addProperty("default", a[1]);
+            d.addProperty("syncable", false);
+            d.addProperty("min", "0000000000000000");
+            d.addProperty("max", a[2]);
+            defs.add(d);
+        }
+    }
+
     /** RepeatingPlacement.count, protected in 1.21.5. */
     static int count(net.minecraft.world.level.levelgen.placement.RepeatingPlacement placement, net.minecraft.util.RandomSource random, net.minecraft.core.BlockPos pos) {
         try {

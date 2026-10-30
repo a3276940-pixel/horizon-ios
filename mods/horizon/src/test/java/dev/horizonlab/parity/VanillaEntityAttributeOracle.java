@@ -15,6 +15,7 @@ public final class VanillaEntityAttributeOracle {
         var root=new JsonObject();root.addProperty("data_version",net.minecraft.SharedConstants.getCurrentVersion().getDataVersion().getVersion());
         var defs=new JsonArray();
         for(var a:attributes){var v=a.value();var d=new JsonObject();d.addProperty("id",a.getRegisteredName());d.addProperty("default",bits(v.getDefaultValue()));d.addProperty("syncable",v.isClientSyncable());if(v instanceof RangedAttribute r){d.addProperty("min",bits(r.getMinValue()));d.addProperty("max",bits(r.getMaxValue()));}defs.add(d);}
+        Compat1215.addAttributes(defs);
         root.add("attributes",defs);var entities=new JsonObject();
         for(var e:BuiltInRegistries.ENTITY_TYPE){if(!DefaultAttributes.hasSupplier(e))continue;var supplier=supplier(e);var bases=new JsonObject();for(var a:attributes)if(supplier.hasAttribute(a)){var instance=supplier.createInstance(v->{},a);if(!instance.getModifiers().isEmpty())throw new AssertionError("default modifiers require export support");bases.addProperty(a.getRegisteredName(),bits(supplier.getBaseValue(a)));}entities.add(BuiltInRegistries.ENTITY_TYPE.getKey(e).toString(),bases);}
         root.add("entities",entities);return root;

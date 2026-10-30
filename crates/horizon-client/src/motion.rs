@@ -632,10 +632,17 @@ impl PlayerMotion {
             .attributes
             .key(name)
             .ok_or_else(|| format!("missing movement attribute {name}"))?;
-        Ok(self
-            .attributes
-            .value(Some(key), ValueKind::Computed)
-            .map_err(attribute_error)?)
+        match self.attributes.value(Some(key), ValueKind::Computed) {
+            Ok(value) => Ok(value),
+            // A 26.x attribute (air_drag_modifier, friction_modifier, bounciness...) no 1.21.5
+            // entity has: its default is what 1.21.5's constants amount to.
+            Err(e) if format!("{e:?}").contains("MissingAttribute") => {
+                let catalog = self.attributes.catalog();
+                let id = catalog.id(name).ok_or("unknown attribute")?;
+                Ok(catalog.attribute(id).definition.default_value())
+            }
+            Err(e) => Err(attribute_error(e))?,
+        }
     }
     /// Add (or remove) a transient attribute modifier, e.g. from equipment
     /// (`LivingEntity.collectEquipmentChanges` applying item modifiers).
