@@ -13,7 +13,7 @@ import net.minecraft.network.protocol.game.ClientboundGameRuleValuesPacket;
 import net.minecraft.network.protocol.game.ServerboundChangeDifficultyPacket;
 import net.minecraft.network.protocol.game.ServerboundLockDifficultyPacket;
 import net.minecraft.network.protocol.game.ServerboundSetGameRulePacket;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.Difficulty;
 
@@ -32,7 +32,7 @@ public final class VanillaWorldOptionsOracle {
                 case "set", "values" -> {
                     var entries = fields.length == 1 ? List.<ServerboundSetGameRulePacket.Entry>of()
                         : List.of(new ServerboundSetGameRulePacket.Entry(ResourceKey.create(
-                            Registries.GAME_RULE, Identifier.withDefaultNamespace(fields[1])), fields[2]));
+                            Registries.GAME_RULE, ResourceLocation.withDefaultNamespace(fields[1])), fields[2]));
                     if (fields[0].equals("set")) {
                         ServerboundSetGameRulePacket.STREAM_CODEC.encode(buffer,
                             new ServerboundSetGameRulePacket(entries));

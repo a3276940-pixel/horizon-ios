@@ -12,7 +12,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.tags.TagFile;
 import net.minecraft.tags.TagKey;
@@ -25,7 +25,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.SpawnPlacementTypes;
 import net.minecraft.world.entity.SpawnPlacements;
 import net.minecraft.world.level.BlockGetter;
@@ -71,11 +71,11 @@ public final class VanillaMobDataExporter {
             if (state.isPathfindable(PathComputationType.LAND)) flags |= 1;
             if (state.isPathfindable(PathComputationType.WATER)) flags |= 2;
             if (state.isPathfindable(PathComputationType.AIR)) flags |= 4;
-            if (state.isValidSpawn(empty, BlockPos.ZERO, EntityTypes.ZOMBIE)) flags |= 8;
-            if (state.isValidSpawn(empty, BlockPos.ZERO, EntityTypes.OCELOT)) flags |= 16;
-            if (state.isValidSpawn(empty, BlockPos.ZERO, EntityTypes.POLAR_BEAR)) flags |= 32;
+            if (state.isValidSpawn(empty, BlockPos.ZERO, EntityType.ZOMBIE)) flags |= 8;
+            if (state.isValidSpawn(empty, BlockPos.ZERO, EntityType.OCELOT)) flags |= 16;
+            if (state.isValidSpawn(empty, BlockPos.ZERO, EntityType.POLAR_BEAR)) flags |= 32;
             if (state.isRedstoneConductor(empty, BlockPos.ZERO)) flags |= 64;
-            if (net.minecraft.world.level.NaturalSpawner.isValidEmptySpawnBlock(level, BlockPos.ZERO, state, state.getFluidState(), EntityTypes.ZOMBIE)) flags |= 128;
+            if (net.minecraft.world.level.NaturalSpawner.isValidEmptySpawnBlock(level, BlockPos.ZERO, state, state.getFluidState(), EntityType.ZOMBIE)) flags |= 128;
             if (state.isFaceSturdy(empty, BlockPos.ZERO, Direction.UP)) flags |= 256;
             if (state.isSolid()) flags |= 512;
             if (state.isSolidRender()) flags |= 1024;
@@ -123,8 +123,8 @@ public final class VanillaMobDataExporter {
                 for (Keyframe k : channel.keyframes()) {
                     var f = new JsonArray();
                     f.add(k.timestamp());
-                    f.add(vector(k.preTarget()));
-                    f.add(vector(k.postTarget()));
+                    f.add(vector(k.target()));
+                    f.add(vector(k.target()));
                     f.add(k.interpolation() == AnimationChannel.Interpolations.CATMULLROM ? "catmullrom" : "linear");
                     frames.add(f);
                 }
@@ -163,7 +163,7 @@ public final class VanillaMobDataExporter {
     /** Binds one registry's vanilla tags from the jar's data pack, as a server reload would. */
     private static <T> void bindTags(ZipFile jar, Registry<T> registry, ResourceKey<? extends Registry<T>> key, String folder) throws Exception {
         var loader = new TagLoader<Holder<T>>((id, required) -> registry.get(id).map(value -> (Holder<T>) value), "tags/" + folder);
-        var definitions = new HashMap<Identifier, List<TagLoader.EntryWithSource>>();
+        var definitions = new HashMap<ResourceLocation, List<TagLoader.EntryWithSource>>();
         var prefix = "data/minecraft/tags/" + folder + "/";
         var entries = jar.entries();
         while (entries.hasMoreElements()) {
@@ -174,7 +174,7 @@ public final class VanillaMobDataExporter {
             var file = TagFile.CODEC.parse(JsonOps.INSTANCE, JsonParser.parseString(text)).getOrThrow();
             var list = new ArrayList<TagLoader.EntryWithSource>();
             for (var e : file.entries()) list.add(new TagLoader.EntryWithSource(e, "vanilla"));
-            definitions.put(Identifier.parse("minecraft:" + name.substring(prefix.length(), name.length() - 5)), list);
+            definitions.put(ResourceLocation.parse("minecraft:" + name.substring(prefix.length(), name.length() - 5)), list);
         }
         var tags = new HashMap<TagKey<T>, List<Holder<T>>>();
         loader.build(definitions).forEach((id, values) -> tags.put(TagKey.create(key, id), List.copyOf(values)));

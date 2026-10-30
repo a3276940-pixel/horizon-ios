@@ -70,7 +70,7 @@ public final class VanillaCreativeSearchOracle {
                 queries.add(line);
                 queries.add(line.substring(0, (line.length() + 1) / 2));
             }
-            stack.tags().forEach(t -> tags.add(t.location().toString()));
+            stack.getTags().forEach(t -> tags.add(t.location().toString()));
         }
         for (String tag : tags) {
             queries.add("#" + tag);

@@ -9,7 +9,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.RegistryLayer;
@@ -205,7 +205,7 @@ public final class VanillaStructurePlacementOracle {
                     if(method.isDefault())return InvocationHandler.invokeDefault(proxy,method,values);
                     throw new AssertionError(method);
                 });
-                self[0]=randomState.getOrCreateRandomFactory(Identifier.withDefaultNamespace("worldgen_region_random")).at(new ChunkPos(cx,cz).getWorldPosition());
+                self[0]=randomState.getOrCreateRandomFactory(ResourceLocation.withDefaultNamespace("worldgen_region_random")).at(new ChunkPos(cx,cz).getWorldPosition());
                 zoom[0]=new BiomeManager(level,BiomeManager.obfuscateSeed(seed));
                 attributes[0]=net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().addStaticLayers(level).build();
                 var manager=new StructureManager(level,new WorldOptions(seed,true,false),null);
@@ -249,8 +249,8 @@ public final class VanillaStructurePlacementOracle {
                 entities.putAll(target.getBlockEntities());
                 for(var e:entities.values()) {
                     var p=e.getBlockPos();String table="-",lootSeed="-";
-                    if(e instanceof RandomizableContainer rc&&rc.getLootTable()!=null){table=rc.getLootTable().identifier().toString();lootSeed=Long.toString(rc.getLootTableSeed());}
-                    if(e instanceof net.minecraft.world.level.block.entity.BrushableBlockEntity){try{var f=e.getClass().getDeclaredField("lootTable");f.setAccessible(true);var key=(net.minecraft.resources.ResourceKey<?>)f.get(e);var s=e.getClass().getDeclaredField("lootTableSeed");s.setAccessible(true);if(key!=null){table=key.identifier().toString();lootSeed=Long.toString(s.getLong(e));}}catch(ReflectiveOperationException ex){throw new RuntimeException(ex);}}
+                    if(e instanceof RandomizableContainer rc&&rc.getLootTable()!=null){table=rc.getLootTable().location().toString();lootSeed=Long.toString(rc.getLootTableSeed());}
+                    if(e instanceof net.minecraft.world.level.block.entity.BrushableBlockEntity){try{var f=e.getClass().getDeclaredField("lootTable");f.setAccessible(true);var key=(net.minecraft.resources.ResourceKey<?>)f.get(e);var s=e.getClass().getDeclaredField("lootTableSeed");s.setAccessible(true);if(key!=null){table=key.location().toString();lootSeed=Long.toString(s.getLong(e));}}catch(ReflectiveOperationException ex){throw new RuntimeException(ex);}}
                     w.println("be "+p.getX()+" "+p.getY()+" "+p.getZ()+" "+BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(e.getType())+" "+table+" "+lootSeed);
                 }
             }

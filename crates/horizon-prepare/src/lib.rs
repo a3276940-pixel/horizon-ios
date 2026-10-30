@@ -443,7 +443,7 @@ fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathB
     } else {
         None
     };
-    let (mut found, client_libraries) = match reused {
+    let (mut found, mut client_libraries) = match reused {
         Some(checked) => checked,
         None => {
             if options.import {
@@ -461,7 +461,9 @@ fn prepare_impl(options: &Options, log: Log, compile_only: bool) -> Result<PathB
         }
     };
     // 1.21.5 and older: the exporters read the jars under Mojang's names.
-    remap::named(&lock, &mut found, &homes, log)?;
+    let compile_only_libraries = remap::named(&lock, &mut found, &homes, log)?;
+    found.libraries.extend(compile_only_libraries.iter().cloned());
+    client_libraries.extend(compile_only_libraries);
     let local = root.join(".local");
     let resources = local.join("horizon-client").join(&lock.version);
     mkdir(&resources)?;

@@ -11,7 +11,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
@@ -81,9 +81,9 @@ public final class VanillaMarkerParticlesOracle {
                 var c = JsonParser.parseString(line).getAsJsonObject();
                 mode.mode = GameType.byName(c.get("mode").getAsString());
                 player.main = new ItemStack(BuiltInRegistries.ITEM.getValue(
-                    Identifier.parse("minecraft:" + c.get("main").getAsString())), c.get("count").getAsInt());
+                    ResourceLocation.parse("minecraft:" + c.get("main").getAsString())), c.get("count").getAsInt());
                 player.off = new ItemStack(BuiltInRegistries.ITEM.getValue(
-                    Identifier.parse("minecraft:" + c.get("off").getAsString())));
+                    ResourceLocation.parse("minecraft:" + c.get("off").getAsString())));
                 var block = (Block) select.invoke(level);
                 out.write(block == null ? "none" : BuiltInRegistries.BLOCK.getKey(block).toString());
                 out.newLine();

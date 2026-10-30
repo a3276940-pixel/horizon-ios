@@ -21,6 +21,12 @@ const ASM: [(&str, &str); 3] = [
     ("asm-commons", "36e4d212970388e5bd2c5180292012502df461bb"),
     ("asm-tree", "018419ca5b77a2f81097c741e7872e6ab8d2f40d"),
 ];
+/// javax.annotation (JSR 305): 1.21.5's classes are annotated with it but the server bundle
+/// leaves it out, and javac stops on the missing annotation class.
+const JSR305: (&str, &str) = (
+    "https://repo1.maven.org/maven2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.jar",
+    "25ea2e8b0c338a877313bd4672d3fe056ea78f0d",
+);
 const REMAP_SOURCE: &str = include_str!("../remap/Remap.java");
 
 fn sep() -> &'static str {
@@ -71,17 +77,20 @@ pub fn obfuscated(manifest: &Value) -> bool {
     mappings(manifest, "client").is_some()
 }
 
-/// Replaces `found.jars` with named copies when the release is obfuscated.
+/// Replaces `found.jars` with named copies when the release is obfuscated; returns the
+/// libraries the exporters need besides the game's own.
 pub(crate) fn named(
     lock: &Lock,
     found: &mut Artifacts,
     java_homes: &[PathBuf],
     log: Log,
-) -> Result<(), String> {
+) -> Result<Vec<PathBuf>, String> {
     if !obfuscated(&found.manifest) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let tools = lock.directory.join("remap");
+    let jsr305 = tools.join("jsr305-3.0.2.jar");
+    fetch(JSR305.0, &jsr305, JSR305.1, log)?;
     let mut classpath = Vec::new();
     for (name, sha1) in ASM {
         let jar = tools.join(format!("{name}-{ASM_VERSION}.jar"));
@@ -157,5 +166,5 @@ pub(crate) fn named(
         }
         found.jars.insert(side, output);
     }
-    Ok(())
+    Ok(vec![jsr305])
 }

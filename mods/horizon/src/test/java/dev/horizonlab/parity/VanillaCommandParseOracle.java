@@ -43,9 +43,6 @@ import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
-import net.minecraft.server.permissions.LevelBasedPermissionSet;
-import net.minecraft.server.permissions.PermissionLevel;
-import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.tags.TagLoader;
 import net.minecraft.world.flag.FeatureFlagSet;
@@ -74,11 +71,11 @@ public final class VanillaCommandParseOracle {
     static final class Src extends CommandSourceStack {
         final RegistryAccess access;
         final HolderLookup.Provider lookup;
-        Src(MinecraftServer server, PermissionSet perms, RegistryAccess access, HolderLookup.Provider lookup) {
+        Src(MinecraftServer server, int perms, RegistryAccess access, HolderLookup.Provider lookup) {
             this(server, null, perms, access, lookup);
         }
-        Src(MinecraftServer server, net.minecraft.server.level.ServerLevel level, PermissionSet perms, RegistryAccess access, HolderLookup.Provider lookup) {
-            super(CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level, perms, Component.literal("Player"), server);
+        Src(MinecraftServer server, net.minecraft.server.level.ServerLevel level, int perms, RegistryAccess access, HolderLookup.Provider lookup) {
+            super(CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, level, perms, "Player", Component.literal("Player"), server, null);
             this.access = access;
             this.lookup = lookup;
         }
@@ -87,12 +84,12 @@ public final class VanillaCommandParseOracle {
         @Override public RegistryAccess registryAccess() { return access; }
         @Override public Set<ResourceKey<Level>> levels() { return Set.of(Level.OVERWORLD, Level.NETHER, Level.END); }
         @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
-        @Override public <E> java.util.concurrent.CompletableFuture<Suggestions> suggestRegistryElements(ResourceKey<? extends Registry<E>> key, SharedSuggestionProvider.ElementSuggestionType elements, com.mojang.brigadier.suggestion.SuggestionsBuilder builder, com.mojang.brigadier.context.CommandContext<?> context, java.util.function.Predicate<E> filter) {
-            java.util.Optional<? extends HolderLookup<E>> registry = access.lookup(key);
-            if (registry.isEmpty()) registry = lookup.lookup(key);
-            if (registry.isEmpty()) return Suggestions.empty();
-            this.suggestRegistryElements(registry.get(), elements, builder, filter);
-            return builder.buildFuture();
+        @Override public java.util.concurrent.CompletableFuture<Suggestions> suggestRegistryElements(ResourceKey<? extends Registry<?>> key, SharedSuggestionProvider.ElementSuggestionType elements, com.mojang.brigadier.suggestion.SuggestionsBuilder builder, com.mojang.brigadier.context.CommandContext<?> context) {
+            // 1.21.5: CommandSourceStack.suggestRegistryElements reads the registry access.
+            return access.lookup(key).map(registry -> {
+                this.suggestRegistryElements(registry, elements, builder);
+                return builder.buildFuture();
+            }).orElseGet(Suggestions::empty);
         }
     }
 
@@ -120,19 +117,17 @@ public final class VanillaCommandParseOracle {
         var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
         var layers = RegistryLayer.createRegistryAccess();
         var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        var dims = RegistryDataLoader.load(resources, java.util.stream.Stream.concat(context.stream(), world.listRegistries()).toList(), RegistryDataLoader.DIMENSION_REGISTRIES, Runnable::run).join();
-        var worldLayers = layers.replaceFrom(RegistryLayer.WORLD, world, dims);
+        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLDGEN), staticTags);
+        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dims = RegistryDataLoader.load(resources, java.util.stream.Stream.concat(context.stream(), world.listRegistries()).toList(), RegistryDataLoader.DIMENSION_REGISTRIES);
+        var worldLayers = layers.replaceFrom(RegistryLayer.WORLDGEN, world, dims);
         var loaded = ReloadableServerRegistries.reload(worldLayers, staticTags, resources, Runnable::run).join();
         // The data pack managers (advancements, functions, recipes) a running server holds.
         var managers = net.minecraft.server.ReloadableServerResources.loadResources(
             resources, worldLayers, staticTags, FeatureFlags.VANILLA_SET, Commands.CommandSelection.INTEGRATED,
-            LevelBasedPermissionSet.GAMEMASTER, Runnable::run, Runnable::run).join();
+            2, Runnable::run, Runnable::run).join();
         HolderLookup.Provider lookup = loaded.lookupWithUpdatedTags();
-        var components = BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup);
         staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
         RegistryAccess access = loaded.layers().compositeAccess();
 
         if (args[0].equals("registries")) {
@@ -163,18 +158,14 @@ public final class VanillaCommandParseOracle {
         put(server, MinecraftServer.class, "functionManager", new net.minecraft.server.ServerFunctionManager(server, managers.getFunctionLibrary()));
         put(server, MinecraftServer.class, "packRepository", repo);
         put(server, MinecraftServer.class, "commandStorage", new net.minecraft.world.level.storage.CommandStorage(null));
-        var stopwatchesCtor = net.minecraft.world.Stopwatches.class.getDeclaredConstructor();
-        stopwatchesCtor.setAccessible(true);
-        put(server, MinecraftServer.class, "stopwatches", stopwatchesCtor.newInstance());
         put(server, MinecraftServer.class, "customBossEvents", new net.minecraft.server.bossevents.CustomBossEvents());
-        put(server, MinecraftServer.class, "randomSequences", new net.minecraft.world.RandomSequences());
-        put(server, MinecraftServer.class, "scheduledEvents", new net.minecraft.world.level.timers.TimerQueue<MinecraftServer>());
-        var clocks = net.minecraft.world.clock.ServerClockManager.TYPE.constructor().get();
-        clocks.init(server);
-        put(server, MinecraftServer.class, "clockManager", clocks);
+        put(server, MinecraftServer.class, "randomSequences", new net.minecraft.world.RandomSequences(0L));
+        put(server, MinecraftServer.class, "scheduledEvents", new net.minecraft.world.level.timers.TimerQueue<MinecraftServer>(net.minecraft.world.level.timers.TimerCallbacks.SERVER_CALLBACKS));
         var templates = (net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager) unsafe.allocateInstance(
             net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class);
-        put(templates, net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class, "sources", List.of(templateSource(lookup, resources)));
+        put(templates, net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class, "sources", List.of(templateSource(resources)));
+        put(templates, net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class, "structureRepository", new java.util.concurrent.ConcurrentHashMap<>());
+        put(templates, net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class, "resourceManager", resources);
         put(server, MinecraftServer.class, "structureTemplateManager", templates);
         var level = (net.minecraft.server.level.ServerLevel) unsafe.allocateInstance(net.minecraft.server.level.ServerLevel.class);
         put(level, Level.class, "dimensionTypeRegistration",
@@ -192,7 +183,7 @@ public final class VanillaCommandParseOracle {
         Object holder = null;
         for (String tracked : TRACKED)
             scoreboard.getOrCreatePlayerScore(net.minecraft.world.scores.ScoreHolder.forNameOnly(tracked), scoreboard.getObjective("kills"));
-        PermissionSet perms = LevelBasedPermissionSet.forLevel(PermissionLevel.byId(Integer.parseInt(args[3])));
+        int perms = Integer.parseInt(args[3]);
         Src source = new Src(server, level, perms, access, lookup);
 
         List<String> lines = Files.readAllLines(Path.of(args[2]), StandardCharsets.UTF_8);
@@ -264,16 +255,26 @@ public final class VanillaCommandParseOracle {
         sb.close();
     }
 
-    static net.minecraft.world.level.levelgen.structure.templatesystem.loader.ResourceManagerTemplateSource templateSource(HolderLookup.Provider lookup, MultiPackResourceManager resources) {
-        return new net.minecraft.world.level.levelgen.structure.templatesystem.loader.ResourceManagerTemplateSource(
-            net.minecraft.util.datafix.DataFixers.getDataFixer(), lookup.lookupOrThrow(Registries.BLOCK), resources,
-            new net.minecraft.resources.FileToIdConverter("structure", ".nbt"));
+    /** The data pack's structure ids (StructureTemplateManager.listResources). */
+    static java.util.stream.Stream<net.minecraft.resources.ResourceLocation> templateIds(MultiPackResourceManager resources) {
+        var lister = new net.minecraft.resources.FileToIdConverter("structure", ".nbt");
+        return lister.listMatchingResources(resources).keySet().stream().map(lister::fileToId);
+    }
+
+    /** A StructureTemplateManager.Source that only lists (suggestions never load a template). */
+    static Object templateSource(MultiPackResourceManager resources) throws Exception {
+        Class<?> source = Class.forName("net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager$Source");
+        var ctor = source.getDeclaredConstructor(java.util.function.Function.class, java.util.function.Supplier.class);
+        ctor.setAccessible(true);
+        java.util.function.Function<net.minecraft.resources.ResourceLocation, java.util.Optional<?>> loader = id -> java.util.Optional.empty();
+        java.util.function.Supplier<java.util.stream.Stream<net.minecraft.resources.ResourceLocation>> lister = () -> templateIds(resources);
+        return ctor.newInstance(loader, lister);
     }
 
     static void exportRegistries(Path out, RegistryAccess access, HolderLookup.Provider lookup, net.minecraft.server.packs.repository.PackRepository repo, MultiPackResourceManager resources, net.minecraft.server.ReloadableServerResources managers) throws Exception {
         JsonObject o = new JsonObject();
         Set<String> learnable = new TreeSet<>();
-        lookup.lookupOrThrow(Registries.RECIPE).listElements().filter(h -> !h.value().isSpecial()).forEach(h -> learnable.add(h.key().identifier().toString()));
+        lookup.lookupOrThrow(Registries.RECIPE).listElements().filter(h -> !h.value().isSpecial()).forEach(h -> learnable.add(h.key().location().toString()));
         JsonArray learnableArr = new JsonArray();
         learnable.forEach(learnableArr::add);
         o.add("learnable_recipes", learnableArr);
@@ -294,14 +295,14 @@ public final class VanillaCommandParseOracle {
         o.add("block_entities", blockEntities);
         Set<String> persistent = new TreeSet<>();
         for (var entry : BuiltInRegistries.DATA_COMPONENT_TYPE.entrySet())
-            if (!entry.getValue().isTransient()) persistent.add(entry.getKey().identifier().toString());
+            if (!entry.getValue().isTransient()) persistent.add(entry.getKey().location().toString());
         JsonArray persistentArr = new JsonArray();
         persistent.forEach(persistentArr::add);
         o.add("persistent_components", persistentArr);
         JsonObject blockTagMembers = new JsonObject();
         lookup.lookupOrThrow(Registries.BLOCK).listTags().sorted(java.util.Comparator.comparing(t -> t.key().location().toString())).forEach(tag -> {
             JsonArray members = new JsonArray();
-            tag.forEach(holder -> members.add(holder.unwrapKey().orElseThrow().identifier().toString()));
+            tag.forEach(holder -> members.add(holder.unwrapKey().orElseThrow().location().toString()));
             blockTagMembers.add(tag.key().location().toString(), members);
         });
         o.add("block_tag_members", blockTagMembers);
@@ -315,18 +316,10 @@ public final class VanillaCommandParseOracle {
         repo.getAvailablePacks().stream().filter(p -> p.getRequestedFeatures().isSubsetOf(FeatureFlags.VANILLA_SET))
             .forEach(p -> enableable.add(p.getId()));
         o.add("datapacks_enableable", enableable);
-        // ServerClockManager.commandTimeMarkersForClock, from the timelines' markers.
-        java.util.Map<String, Set<String>> markers = new java.util.TreeMap<>();
-        access.lookupOrThrow(Registries.WORLD_CLOCK).listElementIds().forEach(k -> markers.put(k.identifier().toString(), new TreeSet<>()));
-        access.lookupOrThrow(Registries.TIMELINE).listElements().forEach(t -> t.value().registerTimeMarkers((key, marker) -> {
-            if (marker.showInCommands())
-                markers.computeIfAbsent(marker.clock().unwrapKey().orElseThrow().identifier().toString(), x -> new TreeSet<>()).add(key.identifier().toString());
-        }));
-        JsonObject markerObj = new JsonObject();
-        markers.forEach((clock, ids) -> { JsonArray a = new JsonArray(); ids.forEach(a::add); markerObj.add(clock, a); });
-        o.add("clock_time_markers", markerObj);
+        // 1.21.5 has no world clocks or timelines.
+        o.add("clock_time_markers", new JsonObject());
         Set<String> templates = new TreeSet<>();
-        templateSource(lookup, resources).list().forEach(id -> templates.add(id.toString()));
+        templateIds(resources).forEach(id -> templates.add(id.toString()));
         JsonArray templateArr = new JsonArray();
         templates.forEach(templateArr::add);
         o.add("templates", templateArr);
@@ -370,25 +363,25 @@ public final class VanillaCommandParseOracle {
         o.add("structures", dynamic(access, Registries.STRUCTURE));
         o.add("biomes", dynamic(access, Registries.BIOME));
         o.add("damage_types", dynamic(access, Registries.DAMAGE_TYPE));
-        o.add("clocks", dynamic(access, Registries.WORLD_CLOCK));
-        o.add("timelines", dynamic(access, Registries.TIMELINE));
+        o.add("clocks", new JsonArray());
+        o.add("timelines", new JsonArray());
         o.add("dimensions", arr("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"));
         o.add("players", arr(PLAYERS));
         o.add("teams", arr(TEAMS));
         o.add("objectives", arr(OBJECTIVES));
         o.add("tracked", arr(TRACKED));
         JsonObject by = new JsonObject();
-        lookup.listRegistryKeys().sorted(java.util.Comparator.comparing(k -> k.identifier().toString())).forEach(key -> {
+        lookup.listRegistryKeys().sorted(java.util.Comparator.comparing(k -> k.location().toString())).forEach(key -> {
             var reg = lookup.lookupOrThrow(key);
             JsonObject entry = new JsonObject();
-            java.util.List<String> ids = reg.listElementIds().map(k -> k.identifier().toString()).sorted().toList();
+            java.util.List<String> ids = reg.listElementIds().map(k -> k.location().toString()).sorted().toList();
             JsonArray idArr = new JsonArray();
             ids.forEach(idArr::add);
             entry.add("ids", idArr);
             JsonArray tagArr = new JsonArray();
             reg.listTagIds().map(t -> t.location().toString()).sorted().forEach(tagArr::add);
             entry.add("tags", tagArr);
-            by.add(key.identifier().toString(), entry);
+            by.add(key.location().toString(), entry);
         });
         o.add("by_registry", by);
         Files.writeString(out.resolve("registries.json"), o.toString());

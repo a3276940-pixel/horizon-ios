@@ -26,7 +26,7 @@ public final class VanillaTerrainOracle {
     private static MappedRegistry<NormalNoise> noises;
     private static RegistryOps<JsonElement> ops;
     private static Holder<Biome> biome;
-    private static PalettedContainerFactory factory;
+    private static net.minecraft.core.Registry<Biome> factory;
     @SuppressWarnings("unchecked")
     private static void load(JsonObject bundle) {
         noises=new MappedRegistry<>(Registries.NOISE,Lifecycle.stable());
@@ -39,14 +39,14 @@ public final class VanillaTerrainOracle {
                 return Optional.empty();
             }
         });
-        for(var e:bundle.getAsJsonObject("noises").entrySet())noises.register(ResourceKey.create(Registries.NOISE,Identifier.parse(e.getKey())),NormalNoise.DIRECT_CODEC.parse(ops,JsonParser.parseString(e.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
+        for(var e:bundle.getAsJsonObject("noises").entrySet())noises.register(ResourceKey.create(Registries.NOISE,ResourceLocation.parse(e.getKey())),NormalNoise.DIRECT_CODEC.parse(ops,JsonParser.parseString(e.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
         noises.freeze();
-        for(var e:bundle.getAsJsonObject("densities").entrySet())densities.register(ResourceKey.create(Registries.DENSITY_FUNCTION,Identifier.parse(e.getKey())),DensityFunctions.DIRECT_CODEC.parse(ops,JsonParser.parseString(e.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
+        for(var e:bundle.getAsJsonObject("densities").entrySet())densities.register(ResourceKey.create(Registries.DENSITY_FUNCTION,ResourceLocation.parse(e.getKey())),DensityFunctions.DIRECT_CODEC.parse(ops,JsonParser.parseString(e.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
         densities.freeze();
         VanillaHeightmapOracle.bindTags(bundle.getAsJsonObject("tags"));
         biome=Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},Biomes.PLAINS);
         var ids=new IdMapper<Holder<Biome>>();ids.add(biome);
-        factory=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,Strategy.createForBiomes(ids),biome,null);
+        factory=Compat1215.plainsOnly();
     }
     private static Beardifier structure(JsonObject f) {
         if(!f.has("structure"))return Beardifier.EMPTY;
@@ -65,7 +65,7 @@ public final class VanillaTerrainOracle {
         var router=NoiseRouter.CODEC.parse(ops,f.get("router")).getOrThrow();
         Optional<Aquifer.Config> config=f.get("aquifers").isJsonNull()?Optional.empty():Optional.of(Aquifer.Config.CODEC.parse(ops,f.get("aquifers")).getOrThrow());
         // Neither material rules nor biome properties are evaluated by doFill.
-        var rule=Holder.Reference.createStandAlone(new HolderOwner<MaterialRule>(){},ResourceKey.create(Registries.MATERIAL_RULE,Identifier.parse("horizon:unused")));
+        var rule=Holder.Reference.createStandAlone(new HolderOwner<MaterialRule>(){},ResourceKey.create(Registries.MATERIAL_RULE,ResourceLocation.parse("horizon:unused")));
         var settings=new NoiseGeneratorSettings(NoiseSettings.create(noiseMin,noiseHeight),block,fluid,router,rule,List.of(),sea,false,config,legacy,NoiseGeneratorSettings.DebugFunctions.EMPTY);
         var state=RandomState.create(noises,seed,legacy,block,sea,router);
         var generator=new NoiseBasedChunkGenerator(new FixedBiomeSource(biome),Holder.direct(settings));

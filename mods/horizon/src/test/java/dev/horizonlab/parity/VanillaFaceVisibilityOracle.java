@@ -46,7 +46,7 @@ public final class VanillaFaceVisibilityOracle {
                 var state=block.defaultBlockState();var ids=new ArrayList<Integer>();
                 for(var value:block.getStateDefinition().getPossibleStates())ids.add(Block.getId(value));
                 definitions.put(BuiltInRegistries.BLOCK.getKey(block).toString(),Map.of("rule",rule(block),
-                    "can_occlude",state.canOcclude(),"bars_tag",state.is(BlockTags.BARS),"default",Block.getId(state),"states",ids));
+                    "can_occlude",state.canOcclude(),"bars_tag",state.is(net.minecraft.world.level.block.Blocks.IRON_BARS),"default",Block.getId(state),"states",ids));
             }
             Files.writeString(directory.resolve("definitions.json"),JSON.toJson(definitions));return;
         }
@@ -55,7 +55,7 @@ public final class VanillaFaceVisibilityOracle {
                 var values=line.split(" ");int a=Integer.parseInt(values[0]),b=Integer.parseInt(values[1]);
                 var state=Block.stateById(a);var neighbor=Block.stateById(b);
                 for(boolean cutout:new boolean[]{false,true}) {
-                    LeavesBlock.setCutoutLeaves(cutout);int skip=0,visible=0;
+                    /* 1.21.5: the graphics mode does not change leaf culling */int skip=0,visible=0;
                     for(var direction:Direction.values()) {
                         if(state.skipRendering(neighbor,direction))skip|=1<<direction.ordinal();
                         if(Block.shouldRenderFace(state,neighbor,direction))visible|=1<<direction.ordinal();

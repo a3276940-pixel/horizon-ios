@@ -16,7 +16,7 @@ import net.minecraft.world.level.storage.loot.LootTable;
 /** Native proto-chunk entity storage and numeric position transport. */
 public final class VanillaBlockEntityStorageOracle {
     private static final Comparator<BlockPos> ORDER=Comparator.<BlockPos>comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getZ);
-    private static PalettedContainerFactory factory;
+    private static net.minecraft.core.Registry<Biome> factory;
     private static String xyz(BlockPos p){return p.getX()+" "+p.getY()+" "+p.getZ();}
     private static final class Input {
         String[] words;int cursor=1;Input(String line){words=line.split(" ");}
@@ -38,9 +38,9 @@ public final class VanillaBlockEntityStorageOracle {
     public static void main(String[] args)throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
         Holder<Biome> biome=Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},Biomes.PLAINS);var ids=new IdMapper<Holder<Biome>>();ids.add(biome);
-        factory=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,Strategy.createForBiomes(ids),biome,null);
+        factory=Compat1215.plainsOnly();
         var registries=RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
-        var loot=ResourceKey.create(Registries.LOOT_TABLE,Identifier.parse("horizon:storage_probe"));
+        var loot=ResourceKey.create(Registries.LOOT_TABLE,ResourceLocation.parse("horizon:storage_probe"));
         ProtoChunk chunk=null;
         try(var input=Files.newBufferedReader(Path.of(args[0]));var out=new PrintWriter(Files.newBufferedWriter(Path.of(args[1])))){
             String line;int index=0;

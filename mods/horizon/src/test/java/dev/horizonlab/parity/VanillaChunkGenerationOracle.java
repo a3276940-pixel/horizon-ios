@@ -408,7 +408,7 @@ public final class VanillaChunkGenerationOracle {
                 for (int qy = height.getMinY() >> 2; qy <= height.getMaxY() >> 2; qy++) {
                     StringBuilder line = new StringBuilder("q " + qy);
                     for (int qz = 0; qz < 4; qz++) for (int qx = 0; qx < 4; qx++)
-                        line.append(' ').append(target.getNoiseBiome((x << 2) + qx, qy, (z << 2) + qz).unwrapKey().orElseThrow().identifier());
+                        line.append(' ').append(target.getNoiseBiome((x << 2) + qx, qy, (z << 2) + qz).unwrapKey().orElseThrow().location());
                     w.println(line);
                 }
                 for (int y = height.getMinY(); y <= height.getMaxY(); y++) {

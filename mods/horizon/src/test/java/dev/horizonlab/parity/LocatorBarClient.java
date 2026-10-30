@@ -359,7 +359,7 @@ public final class LocatorBarClient {
                             if (who != null && players) record("remove " + who);
                         });
                     } else if (p instanceof net.minecraft.network.protocol.game.ClientboundRespawnPacket rs) {
-                        if (players) record("respawn " + rs.commonPlayerSpawnInfo().dimension().identifier());
+                        if (players) record("respawn " + rs.commonPlayerSpawnInfo().dimension().location());
                         seen.clear();
                     } else if (p instanceof ClientboundTrackedWaypointPacket) {
                         record(waypoint(r.payload));

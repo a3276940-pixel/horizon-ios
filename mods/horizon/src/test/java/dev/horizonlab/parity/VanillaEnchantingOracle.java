@@ -8,7 +8,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.RegistryLayer;
@@ -32,7 +32,7 @@ import net.minecraft.world.item.enchantment.EnchantmentInstance;
  */
 public final class VanillaEnchantingOracle {
     private static String name(EnchantmentInstance e) {
-        return e.enchantment().unwrapKey().get().identifier() + ":" + e.level();
+        return e.enchantment().unwrapKey().get().location() + ":" + e.level();
     }
 
     private static List<EnchantmentInstance> list(RandomSource random, int seed, int slot, int cost, ItemStack stack, HolderSet.Named<Enchantment> table) {
@@ -66,7 +66,7 @@ public final class VanillaEnchantingOracle {
             for (String line : Files.readAllLines(in, StandardCharsets.UTF_8)) {
                 String[] f = line.split(" ");
                 int seed = Integer.parseInt(f[0]), bookcases = Integer.parseInt(f[1]);
-                ItemStack stack = new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.parse(f[2])));
+                ItemStack stack = new ItemStack(BuiltInRegistries.ITEM.getValue(ResourceLocation.parse(f[2])));
                 int[] costs = new int[3];
                 random.setSeed(seed);
                 for (int i = 0; i < 3; i++) {
