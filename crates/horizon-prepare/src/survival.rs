@@ -142,6 +142,11 @@ pub fn bind_definitions(
                 .and_then(Value::as_str)
             {
                 Some(tag) => format!("TagBelow:{tag}"),
+                // 1.21.5's StemBlock and AttachedStemBlock.mayPlaceOn: farmland, which the
+                // compat tag supports_stem_crops (supports_crops) is.
+                None if matches!(method, "StemBlock" | "AttachedStemBlock") => {
+                    "TagBelow:minecraft:supports_stem_crops".to_owned()
+                }
                 None => format!("Unported1215:{method}"),
             };
             definitions.insert(name, Value::Str(rule));

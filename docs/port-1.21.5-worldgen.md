@@ -65,3 +65,29 @@ Two kinds of difference:
 - `tools/worldgen_diff.py 1.21.5/data/minecraft/worldgen 26.3/...`: structural differences of
   same-named files, by type.
 - `tools/worldgen_types.py DIR`: every `type`/`predicate_type`/`processor_type` by field.
+
+## Status (2026-10-31)
+
+- **Terrain is 26.3's data**: vanilla 1.21.5 and vanilla 26.3 generate the same terrain. Seed
+  12345, 81 chunks around (96, -32): 97.5% of blocks equal, and only 1,962 of 5.27 million differ
+  between stone/deepslate/air/water/lava/bedrock, all at features. So horizon-prepare
+  (`worldgen1215.rs`) takes noises, density functions, noise settings, material rules and
+  conditions and carvers from 26.3's `server-game.jar` (sha1 cc396445..., at
+  `.local/minecraft/26.3/jars/`), with 26.x's biomes (sulfur_caves, dappled_forest) dropped from
+  `biome_is` and their blocks (sulfur, cinnabar) made air. Still to confirm bit for bit with the
+  1.21.5 oracle (e.g. the weird scaled sampler divides in 1.21.5, multiplies by 1/r in 26.3).
+- **The generator loads**: `examples/worldgen_bundles.rs` rewrites a resource folder's bundle;
+  `chunkgen_bench` and the game load it; the user's kind of world (the vanilla 1.21.5 test
+  server's) opens in single player with player, inventory, boss bar and scoreboard.
+- **Features are not translated**: 158 placed features are skipped (1.21.5's configured
+  features have `config`, inline providers, `{Name}` states, and 16 types 26.3 lacks).
+
+## Next
+
+1. Features: translate the codec-only forms; write the 1.21.5-only types (`random_patch`,
+   `flower`, `seagrass`, `kelp`, ... see above) from 1.21.5's classes.
+2. Port `VanillaChunkGenerationOracle` to 1.21.5 and run `test_chunk_generation_parity.py`.
+3. Bugs seen on opening the world: the player drowns while the world loads (the client's player
+   waits at the placeholder (0, -1, 0), underground, with its air running out, for ~25 s before
+   the server's position arrives); the integrated server sends `recipe_book_add` (slot display
+   851) and `update_advancements` (bad UTF-8) the 1.21.5 client cannot read.

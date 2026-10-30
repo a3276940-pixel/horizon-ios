@@ -20,6 +20,7 @@ mod remap;
 mod sounds;
 mod survival;
 mod worker;
+pub mod worldgen1215;
 
 pub use files::clone_or_copy;
 pub use sounds::{fonts, languages, packs, panorama, sounds, BUILT_IN_PACKS};
@@ -1133,7 +1134,6 @@ const BLOCK_BEHAVIOR_FILES: [&str; 6] = [
 fn prepare_worldgen(run: &Run) -> Result<(), String> {
     (run.log)("Writing the world generator's bundle");
     let root = &run.resources;
-    let local = &run.local;
     let out = root.join("worldgen");
     mkdir(&out)?;
     // Structure templates: gzip NBT files under structure/<namespace>/<path>.nbt.
@@ -1146,12 +1146,39 @@ fn prepare_worldgen(run: &Run) -> Result<(), String> {
             write_if_changed(&out.join("structure/minecraft").join(relative), &data)?;
         }
     }
-    let mut client = open_zip(&run.client)?;
+    let reference = run
+        .local
+        .join("minecraft")
+        .join(worldgen1215::REFERENCE_VERSION)
+        .join("jars/server-game.jar");
+    let facts = read_json(&root.join("facts.json"))?;
+    write_worldgen_bundles(&run.server, &run.client, &reference, &facts, &out)?;
+    prepare_worldgen_tables(run, &out)
+}
+
+/// The bundles of [`WORLDGEN_BUNDLES`] in `out`: 1.21.5's world generation data, in the forms
+/// the generator reads ([`worldgen1215`]). Its terrain registries come from `reference`, 26.3's
+/// server jar, whose terrain is 1.21.5's (docs/port-1.21.5-worldgen.md).
+pub fn write_worldgen_bundles(
+    server: &Path,
+    client: &Path,
+    reference: &Path,
+    facts: &Value,
+    out: &Path,
+) -> Result<(), String> {
+    mkdir(out)?;
+    let mut server = open_zip(server)?;
+    let mut client = open_zip(client)?;
+    let mut reference = worldgen1215::open_reference(reference)?;
+    let mut bundles = Vec::new();
     for (name, path) in WORLDGEN_BUNDLES {
-        // 1.21.5 keeps configured carvers and features under their old folder names, and has no
-        // material rule, material condition or block state provider registries nor feature tags (surface rules
-        // are inline in noise_settings, providers inline in features): those bundles are empty
-        // until the generator reads 1.21.5's formats.
+        if worldgen1215::TERRAIN.contains(&name) {
+            let prefix = format!("data/minecraft/{path}/");
+            bundles.push((name, json_resources(&mut reference, &prefix)?));
+            continue;
+        }
+        // 1.21.5 keeps configured carvers and features under their old folder names, and has
+        // no block state provider registry nor feature tags (providers are inline in features).
         let path = match path {
             "worldgen/carver"
                 if !zip_names(&server)
@@ -1187,11 +1214,23 @@ fn prepare_worldgen(run: &Run) -> Result<(), String> {
         if name == "block_tags" {
             add_compat_tags(&mut resources)?;
         }
+        bundles.push((name, resources));
+    }
+    worldgen1215::translate(&mut bundles, facts)?;
+    for (name, resources) in bundles {
         write_text(
             &out.join(format!("{name}.json")),
             &pyjson::dumps(&resources, &pyjson::COMPACT),
         )?;
     }
+    Ok(())
+}
+
+/// The rest of the generator's bundle: block flags, biome parameter tables, block behaviour.
+fn prepare_worldgen_tables(run: &Run, out: &Path) -> Result<(), String> {
+    let root = &run.resources;
+    let local = &run.local;
+    let out = out.to_path_buf();
     let facts = read_json(&root.join("facts.json"))?;
     let short = || "A block state in facts.json is short".to_string();
     let flags = facts
