@@ -222,19 +222,21 @@ impl EntityMoveWorld for World<'_> {
         state: BlockStateId,
         x: bool,
         z: bool,
+        vertical: bool,
+        can_simulate: bool,
         resolved: Vec3,
     ) -> io::Result<()> {
         let input = RestitutionInput {
             block: state,
             collided_x: x,
             collided_z: z,
-            vertical_collision: self.flags.vertical,
+            vertical_collision: vertical,
             collision_below: self.flags.below,
             living: false,
             resolved_movement: resolved,
             fall_distance: self.fall,
         };
-        restitute_movement(&mut Bounce(self), input)
+        restitute_movement(&mut Bounce(self), input, can_simulate)
     }
     fn client_side(&mut self) -> io::Result<bool> {
         self.query("client".into())?;

@@ -2117,18 +2117,26 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     fn can_simulate(&mut self) -> Result<bool> {
         Ok(true)
     }
-    fn restitute(&mut self, state: BlockStateId, x: bool, z: bool, resolved: Vec3) -> Result<()> {
+    fn restitute(
+        &mut self,
+        state: BlockStateId,
+        x: bool,
+        z: bool,
+        vertical: bool,
+        can_simulate: bool,
+        resolved: Vec3,
+    ) -> Result<()> {
         let input = RestitutionInput {
             block: state,
             collided_x: x,
             collided_z: z,
-            vertical_collision: self.player.collision.vertical,
+            vertical_collision: vertical,
             collision_below: self.player.collision.below,
             living: true,
             resolved_movement: resolved,
             fall_distance: self.player.fall_distance,
         };
-        movement_restitution::restitute_movement(self, input)
+        movement_restitution::restitute_movement(self, input, can_simulate)
     }
     fn client_side(&mut self) -> Result<bool> {
         Ok(false)

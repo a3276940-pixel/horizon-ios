@@ -142,6 +142,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 resolved_movement: vector(&f["resolved"]),
                 fall_distance: number(&f["fall"]),
             },
+            true,
         );
         writeln!(
             world.out,

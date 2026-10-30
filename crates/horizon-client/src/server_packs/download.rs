@@ -28,7 +28,8 @@ pub fn headers(name: &str, uuid: u128) -> Vec<(&'static str, String)> {
         ("X-Minecraft-Version-ID", VERSION_ID.to_owned()),
         (
             "X-Minecraft-Pack-Format",
-            format!("{}.{}", RESOURCE_PACK_FORMAT.0, RESOURCE_PACK_FORMAT.1),
+            // 1.21.5's pack version is one int (String.valueOf); 26.x's has a minor part.
+            RESOURCE_PACK_FORMAT.0.to_string(),
         ),
         ("User-Agent", format!("Minecraft Java/{VANILLA_VERSION}")),
     ]
@@ -419,7 +420,11 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), body);
         let sent = server.join().unwrap();
         assert!(sent.contains("X-Minecraft-Username: Alex"), "{sent}");
-        assert!(sent.contains("X-Minecraft-Pack-Format: 97.1"), "{sent}");
+        let format = format!(
+            "X-Minecraft-Pack-Format: {}\r\n",
+            horizon_core::version::RESOURCE_PACK_FORMAT.0
+        );
+        assert!(sent.contains(&format), "{sent}");
         // Cached: no server this time.
         let cached = Request {
             url: "http://127.0.0.1:9/gone.zip".into(),

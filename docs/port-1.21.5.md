@@ -106,16 +106,20 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
    `#blocks_motion` + signs; 1.21.5 `FlowingFluid.canHoldFluid` checks doors, signs, ladders,
    sugar cane, bubble columns, portals, structure void and `blocksMotion()`), then replace
    approximations by exact 1.21.5 logic.
-6. **Physics and block behaviour**: bounce (1.21.5 `SlimeBlock`/`BedBlock`
-   `updateEntityMovementAfterFallOn`, not 26.x's restitution), fall damage, the survival rules
-   marked `Unported1215:` in survival-rules.json, every `tools/test_*_parity.py` harness run on
-   1.21.5 (their oracles now compile against 1.21.5 for the prepare set; the rest need the same
-   API port).
+6. **Physics and block behaviour**: bounce is 1.21.5's (`movement_restitution`: a horizontal
+   collision stops that axis; on a vertical one the block under the feet acts, slime and beds
+   throwing a falling entity back up unless it sneaks: `SlimeBlock`/`BedBlock`
+   `updateEntityMovementAfterFallOn`). Left: fall damage, the survival rules marked
+   `Unported1215:` in survival-rules.json, every `tools/test_*_parity.py` harness run on 1.21.5
+   (their oracles compile against 1.21.5 for the prepare set; the rest need the same API port),
+   and compat tags with other meanings in 1.21.5 (e.g. `can_glide_through`: 1.21.5's
+   `onClimbable` has no gliding exception, so its 1.21.5 value is empty).
 7. **World generation** on 1.21.5's data formats and algorithms (the class diff shows changes in
    density functions, aquifers, noise settings, features, structures): Singleplayer and the
    dedicated server need it.
 8. **Saves**: chunk, entity and level.dat formats of data version 4325; reading the user's
-   existing world without upgrading it.
+   existing world without upgrading it. 26.x's FileFixerUpper (the new folder layout) treats
+   every 1.21.5 world as one to back up and move; 1.21.5 has no such step.
 9. **Server-side mods** of the user's Fabric server (Carpet, Lithium, Alternate Current,
    WorldEdit, Axiom, Servux, Distant Horizons, Fastback, ShulkerFix) as Horizon mods.
 10. **iPad**: the amethyst-shell IPA from this branch (CI), resources prepared from 1.21.5.

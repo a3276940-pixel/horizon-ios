@@ -92,11 +92,16 @@ pub trait EntityMoveWorld {
     ) -> Result<(), Self::Error>;
     fn removed(&mut self) -> Result<bool, Self::Error>;
     fn can_simulate(&mut self) -> Result<bool, Self::Error>;
+    /// `movement_restitution::restitute_movement`: `vertical` is whether the move hit
+    /// something vertically (the movement's y isn't the resolved one), `can_simulate`
+    /// `Entity.canSimulateMovement`.
     fn restitute(
         &mut self,
         state: BlockStateId,
         collided_x: bool,
         collided_z: bool,
+        vertical: bool,
+        can_simulate: bool,
         resolved: Vec3,
     ) -> Result<(), Self::Error>;
     fn client_side(&mut self) -> Result<bool, Self::Error>;
@@ -197,11 +202,17 @@ pub fn move_entity<W: EntityMoveWorld>(
     if world.removed()? {
         return Ok(());
     }
-    if world.can_simulate()?
-        && (nonzero_y && world.collision_flags().vertical || world.collision_flags().horizontal)
-    {
-        world.restitute(state, x, z, resolved)?;
-    }
+    // 1.21.5: the horizontal stop, then the block's after-fall-on when the entity can
+    // simulate and the move hit something vertically.
+    let can_simulate = world.can_simulate()?;
+    world.restitute(
+        state,
+        x,
+        z,
+        movement.y != resolved.y,
+        can_simulate,
+        resolved,
+    )?;
     if !world.client_side()? || world.locally_authoritative()? {
         let emission = world.movement_emission()?;
         if emission.anything() && !world.passenger()? {

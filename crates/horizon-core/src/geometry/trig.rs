@@ -354,7 +354,10 @@ mod tests {
         // 1.21.5's Mth.sin/cos under HotSpot: a float index, where 26.x's double one
         // lands on the next entry.
         let yaw = 37.4f32 * DEG_TO_RAD;
-        assert_eq!(sin(f64::from(yaw)).to_bits(), sine_table()[(yaw * 10430.378) as usize].to_bits());
+        assert_eq!(
+            sin(f64::from(yaw)).to_bits(),
+            sine_table()[(yaw * 10430.378) as usize].to_bits()
+        );
     }
 
     #[test]
