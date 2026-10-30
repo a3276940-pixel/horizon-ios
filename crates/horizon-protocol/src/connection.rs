@@ -354,6 +354,10 @@ impl ConnReader {
 impl ConnWriter {
     /// Send one packet body (VarInt id + payload).
     pub fn send(&mut self, body: &[u8]) -> Result<()> {
+        // A packet of a newer version than the pinned one (ids.rs gives those negative ids).
+        if crate::buf::Reader::new(body).varint().is_ok_and(|id| id < 0) {
+            return Ok(());
+        }
         self.send_contents(&frame::contents(body, self.threshold)?)
     }
     /// Send a frame whose contents [`frame::contents`] made with this

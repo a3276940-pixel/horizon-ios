@@ -319,7 +319,8 @@ pub fn classpath<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
     let separator = if cfg!(windows) { ";" } else { ":" };
     paths
         .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        // Java does not open `\?` (verbatim) paths, which canonicalized roots have on Windows.
+        .map(|p| without_verbatim(p.to_path_buf()).to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(separator)
 }

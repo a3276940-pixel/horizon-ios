@@ -78,6 +78,14 @@ pub mod configuration {
         pub const SELECT_KNOWN_PACKS: i32 = 14;
         pub const CUSTOM_REPORT_DETAILS: i32 = 15;
         pub const SERVER_LINKS: i32 = 16;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const CLEAR_DIALOG: i32 = -1;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const CODE_OF_CONDUCT: i32 = -2;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const POST_EFFECTS: i32 = -3;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const SHOW_DIALOG: i32 = -4;
         /// Packet names indexed by id.
         pub const NAMES: &[&str] = &[
             "cookie_request",
@@ -108,6 +116,10 @@ pub mod configuration {
         pub const PONG: i32 = 5;
         pub const RESOURCE_PACK: i32 = 6;
         pub const SELECT_KNOWN_PACKS: i32 = 7;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const ACCEPT_CODE_OF_CONDUCT: i32 = -1;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const CUSTOM_CLICK_ACTION: i32 = -2;
         /// Packet names indexed by id.
         pub const NAMES: &[&str] = &[
             "client_information",
@@ -254,6 +266,20 @@ pub mod play {
         pub const PROJECTILE_POWER: i32 = 128;
         pub const CUSTOM_REPORT_DETAILS: i32 = 129;
         pub const SERVER_LINKS: i32 = 130;
+        /// `mount_screen_open`: the same packet under its 1.21.5 name.
+        pub const MOUNT_SCREEN_OPEN: i32 = HORSE_SCREEN_OPEN;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const CLEAR_DIALOG: i32 = -1;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const GAME_RULE_VALUES: i32 = -2;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const POST_EFFECTS: i32 = -3;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const SHOW_DIALOG: i32 = -4;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const SWING_ANIMATION: i32 = -5;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const WAYPOINT: i32 = -6;
         /// Packet names indexed by id.
         pub const NAMES: &[&str] = &[
             "bundle_delimiter",
@@ -454,6 +480,16 @@ pub mod play {
         pub const TEST_INSTANCE_BLOCK_ACTION: i32 = 61;
         pub const USE_ITEM_ON: i32 = 62;
         pub const USE_ITEM: i32 = 63;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const ATTACK: i32 = -1;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const CHANGE_GAME_MODE: i32 = -2;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const CUSTOM_CLICK_ACTION: i32 = -3;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const PUNCH: i32 = -4;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const SET_GAME_RULE: i32 = -5;
         /// Packet names indexed by id.
         pub const NAMES: &[&str] = &[
             "accept_teleportation",

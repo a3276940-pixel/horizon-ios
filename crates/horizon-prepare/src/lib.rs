@@ -1022,7 +1022,28 @@ fn install_datagen_reports(root: &Path, reports: &Path) -> Result<(), String> {
         copy(&reports.join(name), &root.join(name))?;
     }
     let mut components = Value::Object(Vec::new());
-    for file in json_files(&reports.join("minecraft/components/item"))? {
+    // 1.21.5 and older report every item in one items.json ({"minecraft:stone": {"components":
+    // ...}}); 26.x writes one file per item.
+    let combined = reports.join("items.json");
+    let per_item = reports.join("minecraft/components/item");
+    if !per_item.is_dir() && combined.is_file() {
+        let report = read_json(&combined)?;
+        let mut entries: Vec<(String, Value)> = report
+            .as_object()
+            .ok_or("items.json is not an object")?
+            .iter()
+            .map(|(name, item)| {
+                item.get("components")
+                    .map(|c| (name.clone(), c.clone()))
+                    .ok_or_else(|| format!("items.json: {name} has no components"))
+            })
+            .collect::<Result<_, String>>()?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, component) in entries {
+            components.insert(&name, component);
+        }
+    }
+    for file in json_files(&per_item).unwrap_or_default() {
         let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
         let report = read_json(&file)?;
         let component = report
@@ -1107,10 +1128,26 @@ fn prepare_worldgen(run: &Run) -> Result<(), String> {
     }
     let mut client = open_zip(&run.client)?;
     for (name, path) in WORLDGEN_BUNDLES {
+        // 1.21.5 keeps configured carvers and features under their old folder names, and has no
+        // material rule, material condition or block state provider registries nor feature tags (surface rules
+        // are inline in noise_settings, providers inline in features): those bundles are empty
+        // until the generator reads 1.21.5's formats.
+        let path = match path {
+            "worldgen/carver" if !zip_names(&server).iter().any(|n| n.starts_with("data/minecraft/worldgen/carver/")) => "worldgen/configured_carver",
+            "worldgen/feature" if !zip_names(&server).iter().any(|n| n.starts_with("data/minecraft/worldgen/feature/")) => "worldgen/configured_feature",
+            other => other,
+        };
         let prefix = format!("data/minecraft/{path}/");
         let resources = json_resources(&mut server, &prefix)?;
-        if resources.as_object().is_none_or(<[_]>::is_empty)
-            || resources != json_resources(&mut client, &prefix)?
+        let absent = matches!(
+            path,
+            "worldgen/material_rule"
+                | "worldgen/material_condition"
+                | "worldgen/block_state_provider"
+                | "tags/worldgen/feature"
+        ) && resources.as_object().is_none_or(<[_]>::is_empty);
+        if !absent && (resources.as_object().is_none_or(<[_]>::is_empty)
+            || resources != json_resources(&mut client, &prefix)?)
         {
             return Err(format!("Reference worldgen resources disagree: {path}"));
         }

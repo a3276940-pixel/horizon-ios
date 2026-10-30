@@ -134,12 +134,13 @@ pub fn bind_definitions(
             } else {
                 "supportBlocks"
             };
-            let tag = support_tags
-                .get(name)
-                .and_then(|t| t.get(field))
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("No {field} support tag for {name}"))?;
-            definitions.insert(name, Value::Str(format!("TagBelow:{tag}")));
+            // 1.21.5 hard-codes these checks (farmland, nylium, soul soil...) where 26.3 reads a
+            // support tag: the generator does not port them yet.
+            let rule = match support_tags.get(name).and_then(|t| t.get(field)).and_then(Value::as_str) {
+                Some(tag) => format!("TagBelow:{tag}"),
+                None => format!("Unported1215:{method}"),
+            };
+            definitions.insert(name, Value::Str(rule));
         }
     }
     Ok(definitions)
