@@ -1216,7 +1216,8 @@ pub fn write_worldgen_bundles(
         }
         bundles.push((name, resources));
     }
-    worldgen1215::translate(&mut bundles, facts)?;
+    let carvers = json_resources(&mut server, "data/minecraft/worldgen/configured_carver/")?;
+    worldgen1215::translate(&mut bundles, facts, &carvers)?;
     for (name, resources) in bundles {
         write_text(
             &out.join(format!("{name}.json")),

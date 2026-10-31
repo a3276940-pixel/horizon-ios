@@ -82,6 +82,10 @@ const VEGETATION_RULES: &[(&str, &str)] = &[
     ),
     ("NetherWartBlock", "TagBelow:minecraft:supports_nether_wart"),
     ("WitherRoseBlock", "TagBelow:minecraft:supports_wither_rose"),
+    // 1.21.5's names for NetherFungusBlock and NetherRootsBlock: nylium, soul soil (fungi also
+    // mycelium) or VegetationBlock's dirt and farmland, which the compat tags are.
+    ("FungusBlock", "TagBelow:minecraft:supports_warped_fungus"),
+    ("RootsBlock", "TagBelow:minecraft:supports_warped_roots"),
     ("CactusFlowerBlock", "CactusFlower"),
     ("SeagrassBlock", "Seagrass"),
 ];

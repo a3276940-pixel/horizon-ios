@@ -176,6 +176,10 @@ pub struct GeneratorData {
     temperatures: Vec<BiomeTemperatureSettings>,
     biome_carvers: Vec<Vec<Arc<WorldCarver>>>,
     carving_blocks: CarvingBlocks,
+    /// 1.21.5's carving rules (blocks carved, carved air) by BiomeId, as indices into
+    /// `carving_variants`.
+    biome_carving: Vec<Option<usize>>,
+    carving_variants: Vec<CarvingBlocks>,
     pub(super) block_tags: BTreeMap<String, Vec<String>>,
     pub(super) biome_tags: BTreeMap<String, Vec<String>>,
     pub(super) feature_resources: Option<FeatureResources>,
@@ -428,12 +432,20 @@ impl GeneratorData {
         let mut biome_json = Vec::new();
         let mut temperatures = Vec::new();
         let mut biome_carvers = Vec::new();
+        let mut rules = Vec::<super::carver::CarveRule>::new();
+        let mut biome_carving = Vec::new();
         for (name, json) in &biomes {
             biome_ids.insert(name.clone(), BiomeId(biome_names.len() as u32));
             biome_names.push(Arc::<str>::from(name.as_str()));
             temperatures.push(BiomeTemperatureSettings::from_json(json)?);
             let value: Value = serde_json::from_str(json)?;
             biome_carvers.push(carvers.decode_set(&value["carvers"].to_string())?);
+            biome_carving.push(carvers.rule(&value["carvers"].to_string())?.map(|rule| {
+                rules.iter().position(|r| *r == rule).unwrap_or_else(|| {
+                    rules.push(rule);
+                    rules.len() - 1
+                })
+            }));
             biome_json.push(json.clone());
         }
         let carving_blocks = CarvingBlocks::from_registry(
@@ -444,6 +456,31 @@ impl GeneratorData {
                 .collect(),
         )
         .map_err(|e| resource(format!("carving blocks: {e}")))?;
+        let mut carving_variants = Vec::new();
+        for rule in &rules {
+            let replaceable: BTreeSet<&str> = match rule.replaceable.strip_prefix('#') {
+                Some(tag) => tag_set(tag)?,
+                None => BTreeSet::from([rule.replaceable.as_str()]),
+            };
+            let uncarvable = (0..registry.len())
+                .filter_map(|i| registry.state(BlockStateId(i as u32)))
+                .map(|state| state.name.as_str())
+                .filter(|name| !replaceable.contains(name))
+                .map(str::to_owned)
+                .collect();
+            let mut blocks = CarvingBlocks::from_registry(registry, &uncarvable)
+                .map_err(|e| resource(format!("carving blocks: {e}")))?;
+            if rule.cave_air {
+                let state = |name| {
+                    registry
+                        .default_state(name)
+                        .ok_or_else(|| resource(format!("carving block {name}")))
+                };
+                blocks =
+                    blocks.with_carved_air(state("minecraft:air")?, state("minecraft:cave_air")?);
+            }
+            carving_variants.push(blocks);
+        }
         let feature_resources = match (
             read_optional_bundle(dir, "features")?,
             read_optional_bundle(dir, "placed_features")?,
@@ -493,6 +530,8 @@ impl GeneratorData {
             temperatures,
             biome_carvers,
             carving_blocks,
+            biome_carving,
+            carving_variants,
             block_tags,
             biome_tags,
             feature_resources,
@@ -744,6 +783,8 @@ struct Pipeline<R: RandomSource> {
     biome_cache: BiomeCache,
     biome_work: ChunkWork,
     carver_cache: Mutex<HashMap<(i32, i32), BiomeId>>,
+    /// The dimension's 1.21.5 carving rule (an index of `GeneratorData::carving_variants`).
+    carving: Option<usize>,
     pub(super) decoration: Option<Arc<super::generator_decoration::Decoration>>,
     pub(super) structures: Option<super::generator_structures::StructureState>,
     /// The noise settings' `spawn_target` points.
@@ -898,6 +939,20 @@ where
             .decode(&source_json)?
             .resolve(&data.presets)
             .map_err(|e| resource(format!("biome source: {e}")))?;
+        // Every biome of a dimension carves the same blocks (1.21.5's carvers of the overworld
+        // and of the nether each share one rule).
+        let mut carving = None;
+        for name in source.possible_biomes() {
+            let Some(id) = data.biome_id(name) else {
+                continue;
+            };
+            if let Some(rule) = data.biome_carving[id.0 as usize] {
+                if carving.is_some_and(|c| c != rule) {
+                    return Err(resource("a dimension's biomes carve different blocks"));
+                }
+                carving = Some(rule);
+            }
+        }
         let climate = router.climate_sampler();
         let mut noises = BTreeMap::new();
         for (name, json) in &data.noises {
@@ -969,6 +1024,7 @@ where
             biome_cache: Mutex::new(HashMap::new()),
             biome_work: ChunkWork::new(),
             carver_cache: Mutex::new(HashMap::new()),
+            carving,
             decoration: None,
             structures: None,
             spawn_target,
@@ -1301,7 +1357,8 @@ where
                     density_context: context,
                 },
                 aquifer.as_mut(),
-                &data.carving_blocks,
+                self.carving
+                    .map_or(&data.carving_blocks, |i| &data.carving_variants[i]),
                 |_| true,
             )
             .map_err(stage("carvers"))?;
@@ -2417,6 +2474,8 @@ pub struct DecorateStats {
     pub failed: usize,
     /// Identifiers of skipped or failed roots, for diagnostics.
     pub skipped: BTreeSet<String>,
+    /// The first error of each failed root.
+    pub errors: BTreeMap<String, String>,
 }
 
 /// A seed-bound generator for one dimension, shareable across worker threads.

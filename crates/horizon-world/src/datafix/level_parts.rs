@@ -315,10 +315,8 @@ fn write_game_rules(rules: &mut Tag, value: &Tag) {
         "allowFireTicksAwayFromPlayer",
         string(&(radius < 0).to_string()),
     );
-    for (rule, default) in [("spawnChunkRadius", "2")] {
-        if rules.get(rule).is_none() {
-            set(rules, rule, string(default));
-        }
+    if rules.get("spawnChunkRadius").is_none() {
+        set(rules, "spawnChunkRadius", string("2"));
     }
 }
 

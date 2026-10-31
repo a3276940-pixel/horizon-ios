@@ -36,6 +36,7 @@ pub mod feature_catalog;
 pub mod feature_graph;
 pub mod feature_region;
 pub mod feature_sort;
+pub mod features_1215;
 pub mod fluid_predicate;
 pub mod fungus;
 pub mod generator;

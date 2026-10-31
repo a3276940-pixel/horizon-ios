@@ -7,6 +7,8 @@
 //! biomes. Everything else is 1.21.5's data with 26.3's field names and value forms, where
 //! the two mean the same.
 
+mod features;
+
 use crate::pyjson::{self, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -46,8 +48,13 @@ pub fn open_reference(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, Str
     zip::ZipArchive::new(file).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Rewrites the bundles (name, `{id: json text}`) in place.
-pub fn translate(bundles: &mut [(&str, Value)], facts: &Value) -> Result<(), String> {
+/// Rewrites the bundles (name, `{id: json text}`) in place. `carvers` are 1.21.5's configured
+/// carvers (`{id: json text}`).
+pub fn translate(
+    bundles: &mut [(&str, Value)],
+    facts: &Value,
+    carvers: &Value,
+) -> Result<(), String> {
     let biomes: BTreeSet<String> = bundle(bundles, "biomes")
         .and_then(Value::as_object)
         .map(|entries| entries.iter().map(|(id, _)| id.clone()).collect())
@@ -58,6 +65,16 @@ pub fn translate(bundles: &mut [(&str, Value)], facts: &Value) -> Result<(), Str
         .map(|entries| entries.iter().map(|(id, _)| id.clone()).collect())
         .unwrap_or_default();
     let known = Known { biomes, blocks };
+    let mut lakes = BTreeSet::new();
+    for (id, text) in bundle(bundles, "features")
+        .and_then(Value::as_object)
+        .unwrap_or_default()
+    {
+        let feature = text.as_str().map(pyjson::loads).transpose()?;
+        if feature.as_ref().is_some_and(features::is_lake) {
+            lakes.insert(id.clone());
+        }
+    }
     for (name, resources) in bundles.iter_mut() {
         let Value::Object(entries) = resources else {
             continue;
@@ -72,10 +89,35 @@ pub fn translate(bundles: &mut [(&str, Value)], facts: &Value) -> Result<(), Str
                     known.filter_biomes(&mut value);
                     known.filter_blocks(&mut value);
                 }
+                "carvers" => carver(&mut value, id, carvers)?,
+                "features" => features::configured(&mut value),
+                "placed_features" => features::placed(&mut value, &lakes),
                 _ => {}
             }
             *json = pyjson::dumps(&value, &pyjson::COMPACT);
         }
+    }
+    Ok(())
+}
+
+/// 26.x carves every block but `#uncarvable` and fills with what the aquifer gives; 1.21.5's
+/// carvers replace only their `replaceable` blocks, and its NetherWorldCarver fills with cave air
+/// (lava below its lava level, which the nether's aquifer gives too). Both go on 26.3's carver.
+fn carver(value: &mut Value, id: &str, carvers: &Value) -> Result<(), String> {
+    let old = carvers
+        .get(id)
+        .and_then(Value::as_str)
+        .map(pyjson::loads)
+        .transpose()?
+        .ok_or_else(|| format!("carver {id} is not one of 1.21.5's"))?;
+    let replaceable = old
+        .get("config")
+        .and_then(|c| c.get("replaceable"))
+        .cloned()
+        .ok_or_else(|| format!("1.21.5's carver {id} has no replaceable blocks"))?;
+    value.insert("replaceable", replaceable);
+    if old.get("type").and_then(Value::as_str) == Some("minecraft:nether_cave") {
+        value.insert("cave_air", Value::Bool(true));
     }
     Ok(())
 }

@@ -29,8 +29,11 @@ pub struct FeatureBlockBindings<'r> {
     pub(crate) codec: BlockStateJsonCodec<'r>,
     pub(crate) blocks: BTreeMap<String, Arc<BTreeSet<BlockStateId>>>,
     pub(crate) tags: BTreeMap<String, Arc<BTreeSet<BlockStateId>>>,
+    /// Each tag's blocks in its order (`getRandomElementOf` draws an index into it).
+    pub(crate) ordered_tags: BTreeMap<String, Vec<String>>,
     pub(crate) air: [BlockStateId; 3],
     tree_blocks: std::sync::OnceLock<Arc<super::tree_blocks::TreeBlocks>>,
+    blocks_1215: std::sync::OnceLock<Arc<super::features_1215::Blocks>>,
     pub(crate) structures: Option<Arc<super::structure::StructureResources>>,
 }
 impl<'r> FeatureBlockBindings<'r> {
@@ -50,6 +53,14 @@ impl<'r> FeatureBlockBindings<'r> {
         }
         let blocks = Arc::new(super::tree_blocks::TreeBlocks::build(self)?);
         Ok(self.tree_blocks.get_or_init(|| blocks).clone())
+    }
+    /// The blocks of `features_1215`, built on first use.
+    pub(crate) fn blocks_1215(&self) -> Result<Arc<super::features_1215::Blocks>, DecodeError> {
+        if let Some(blocks) = self.blocks_1215.get() {
+            return Ok(blocks.clone());
+        }
+        let blocks = Arc::new(super::features_1215::Blocks::new(self)?);
+        Ok(self.blocks_1215.get_or_init(|| blocks).clone())
     }
     pub fn registry(&self) -> &'r BlockRegistry {
         self.registry
@@ -137,7 +148,9 @@ impl<'r> FeatureBlockBindings<'r> {
                 .insert(id);
         }
         let mut bound_tags = BTreeMap::new();
+        let mut ordered_tags = BTreeMap::new();
         for (name, entries) in tags {
+            ordered_tags.insert(super::tags::identifier(name)?, entries.clone());
             let mut states = BTreeSet::new();
             for name in entries {
                 states.extend(
@@ -172,7 +185,9 @@ impl<'r> FeatureBlockBindings<'r> {
                 .map(|(name, states)| (name, Arc::new(states)))
                 .collect(),
             tags: bound_tags,
+            ordered_tags,
             tree_blocks: std::sync::OnceLock::new(),
+            blocks_1215: std::sync::OnceLock::new(),
             structures: None,
             air: [
                 get("minecraft:air")?,

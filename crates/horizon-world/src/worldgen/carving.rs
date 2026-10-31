@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 /// `minecraft:uncarvable` tag. Keep these bound to the same registry as the chunk.
 pub struct CarvingBlocks {
     flags: Vec<u8>,
+    /// The aquifer's air and what carving writes instead (1.21.5's nether carver: cave air).
+    carved_air: Option<(BlockStateId, BlockStateId)>,
 }
 impl CarvingBlocks {
     pub fn from_registry(
@@ -41,7 +43,15 @@ impl CarvingBlocks {
                     | (u8::from(name == "minecraft:dirt") << 2)
             })
             .collect();
-        Ok(Self { flags })
+        Ok(Self {
+            flags,
+            carved_air: None,
+        })
+    }
+    /// Carving writes `with` where the aquifer gives `air`.
+    pub fn with_carved_air(mut self, air: BlockStateId, with: BlockStateId) -> Self {
+        self.carved_air = Some((air, with));
+        self
     }
     fn flags(&self, state: BlockStateId) -> Result<u8, TerrainError> {
         self.flags
@@ -88,6 +98,10 @@ where
                 .map_err(TerrainError::from)?
             else {
                 continue;
+            };
+            let state = match blocks.carved_air {
+                Some((air, with)) if state == air => with,
+                _ => state,
             };
             chunk.set_block_worldgen(x, y, z, state)?;
             if aquifer.should_schedule_fluid_update() && chunk.block_properties(state).has_fluid() {

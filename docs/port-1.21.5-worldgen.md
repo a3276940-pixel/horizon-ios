@@ -68,25 +68,56 @@ Two kinds of difference:
 
 ## Status (2026-10-31)
 
-- **Terrain is 26.3's data**: vanilla 1.21.5 and vanilla 26.3 generate the same terrain. Seed
-  12345, 81 chunks around (96, -32): 97.5% of blocks equal, and only 1,962 of 5.27 million differ
-  between stone/deepslate/air/water/lava/bedrock, all at features. So horizon-prepare
-  (`worldgen1215.rs`) takes noises, density functions, noise settings, material rules and
-  conditions and carvers from 26.3's `server-game.jar` (sha1 cc396445..., at
-  `.local/minecraft/26.3/jars/`), with 26.x's biomes (sulfur_caves, dappled_forest) dropped from
-  `biome_is` and their blocks (sulfur, cinnabar) made air. Still to confirm bit for bit with the
-  1.21.5 oracle (e.g. the weird scaled sampler divides in 1.21.5, multiplies by 1/r in 26.3).
-- **The generator loads**: `examples/worldgen_bundles.rs` rewrites a resource folder's bundle;
-  `chunkgen_bench` and the game load it; the user's kind of world (the vanilla 1.21.5 test
-  server's) opens in single player with player, inventory, boss bar and scoreboard.
-- **Features are not translated**: 158 placed features are skipped (1.21.5's configured
-  features have `config`, inline providers, `{Name}` states, and 16 types 26.3 lacks).
+- **Terrain is 26.3's data**: horizon-prepare (`worldgen1215/mod.rs`) takes noises, density
+  functions, noise settings, material rules and conditions and carvers from 26.3's
+  `server-game.jar` (sha1 cc396445..., at `.local/minecraft/26.3/jars/`), with 26.x's biomes
+  (sulfur_caves, dappled_forest) dropped from `biome_is` and their blocks (sulfur, cinnabar) made
+  air. The carvers get 1.21.5's `replaceable` tag (26.x carves all but `#uncarvable`) and the
+  nether's a `cave_air` flag (NetherWorldCarver fills with cave air); Horizon builds each
+  dimension's carvable blocks from them (`CarveRule`).
+- **Features are 1.21.5's** (`worldgen1215/features.rs`): `config` unwrapped, `{Name}` states as
+  `{id}`, the `*_state_provider` types renamed, `{firstOctave, amplitudes}` noises as 26.3's legacy
+  normalization, `random_offset` as `offset`, tree `dirt_provider`/`force_dirt` as a rule-based
+  `below_trunk_provider`, lakes moved 8 blocks (1.21.5 builds from the origin, 26.3 around it),
+  `alter_ground` limited to dirt, forest rocks, ice spikes and dripstone as 26.3's general types
+  with 1.21.5's checks as predicates. 1.21.5-only types are Rust ports of 1.21.5's classes
+  (`features_1215.rs`: seagrass, kelp, sea pickles, coral tree/claw/mushroom, twisting and weeping
+  vines, nether forest vegetation, glowstone, basalt columns and pillars, desert wells;
+  `random_patch`/`flower`/`no_bonemeal_flower` in `feature_graph`). Shared types changed back to
+  1.21.5's code: simple-block double plants (air above only), large dripstone (radius to 60,
+  unclamped wind), root systems (no surface check), underwater magma (water/air test), sculk
+  patches (catalyst and shriekers), place-on-ground (no heightmap test), rotated providers (a
+  random axis). Nether fungi and roots survive on 1.21.5's blocks (`survival.rs`).
+- **Compared with vanilla 1.21.5** (seed 12345, chunks 100..111 of a frozen world, see below):
+  overworld 99.954% of 14.2 M blocks equal, nether 99.996%, end 99.999%. Nearly all of the rest
+  depends on the order chunks are decorated (Horizon against itself with the phases reversed
+  differs by 21 k blocks of the same kinds: ore blobs, sand/gravel disks across chunk borders).
+  Order-independent differences: overworld 166 blocks (61 grass/dirt at a lake edge, 25 single
+  water blocks on aquifer surfaces at y=16, a dripstone cluster at a chunk border, a few
+  others), nether 18 (gravel/magma), end 0.
+- **Noise precision**: 26.x samples Perlin noise in float (Horizon too: `horizon-core::noise`
+  returns `f32`), 1.21.5 in double. The aquifer and surface differences above fit that; the
+  noise state providers (flower patterns) also compare noise in double in 1.21.5.
+
+## Comparing with vanilla
+
+A live vanilla world is no reference: fluids flow, grass spreads, leaves change. Make one that
+was decorated but never ticked: a fresh 1.21.5 server (seed, `pause-when-empty-seconds=-1`),
+`tick freeze`, `forceload add 1600 1600 1791 1791` (and `execute in minecraft:the_nether run
+...`, `the_end`), `save-all flush`. Then
+
+    chunkgen_bench RES --size 16 --center 106 106 --seed 12345 --dimension D --dump-blocks a.dump
+    HORIZON_REVERSE_PHASES=1 chunkgen_bench ... --dump-blocks b.dump
+    tools/worldgen_compare.py WORLD/region a.dump b.dump 100 100 111 111
+
+`HORIZON_FEATURE_ERRORS=1` (and `HORIZON_LIST_UNSUPPORTED=1`) make chunkgen_bench list feature
+roots that fail or cannot be decoded.
 
 ## Next
 
-1. Features: translate the codec-only forms; write the 1.21.5-only types (`random_patch`,
-   `flower`, `seagrass`, `kelp`, ... see above) from 1.21.5's classes.
-2. Port `VanillaChunkGenerationOracle` to 1.21.5 and run `test_chunk_generation_parity.py`.
+1. The order-independent differences above: double-precision noise (aquifers, surface,
+   noise providers) is the likely cause of most; check the dripstone and nether gravel ones.
+2. Port `VanillaChunkGenerationOracle` to 1.21.5 for structure and per-stage checks.
 3. Bugs seen on opening the world: the player drowns while the world loads (the client's player
    waits at the placeholder (0, -1, 0), underground, with its air running out, for ~25 s before
    the server's position arrives); the integrated server sends `recipe_book_add` (slot display

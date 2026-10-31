@@ -519,7 +519,6 @@ struct LargeDripstone {
 struct Wind {
     origin_y: i32,
     speed: Option<[f64; 3]>,
-    max_offset: i32,
 }
 impl Wind {
     fn offset(&self, p: [i32; 3]) -> [i32; 3] {
@@ -527,15 +526,13 @@ impl Wind {
             return p;
         };
         let dy = f64::from(self.origin_y.wrapping_sub(p[1]));
-        let clamp = |v: f64| {
-            let v = v.floor() as i32;
-            if v < -self.max_offset {
-                -self.max_offset
-            } else {
-                v.min(self.max_offset)
-            }
-        };
-        tb::offset(p, clamp(speed[0] * dy), 0, clamp(speed[2] * dy))
+        // 1.21.5's WindOffsetter does not clamp the offset (26.x: to 16 - radius).
+        tb::offset(
+            p,
+            (speed[0] * dy).floor() as i32,
+            0,
+            (speed[2] * dy).floor() as i32,
+        )
     }
 }
 fn speleothem_height(distance: f64, radius: f64, scale: f64, bluntness: f64) -> f64 {
@@ -595,7 +592,7 @@ impl LargeDripstoneFeature {
                 .map(|raw| int_range(raw, "floor_to_ceiling_search_range", 1, 512))
                 .transpose()?
                 .unwrap_or(30),
-            column_radius: decoder.int_provider(required(&object, "column_radius")?, 1, 16)?,
+            column_radius: decoder.int_provider(required(&object, "column_radius")?, 1, 60)?,
             height_scale: float_provider(required(&object, "height_scale")?, 0.0, 20.0)?,
             max_radius_ratio: float_range(
                 required(&object, "max_column_radius_to_cave_height_ratio")?,
@@ -687,13 +684,11 @@ impl LargeDripstoneFeature {
                     0.0,
                     f64::from(trig::sin(f64::from(direction)) * speed),
                 ]),
-                max_offset: 16 - radius,
             }
         } else {
             Wind {
                 origin_y: 0,
                 speed: None,
-                max_offset: 0,
             }
         };
         let top = self.move_back(world, &mut stalactite, wind)?;

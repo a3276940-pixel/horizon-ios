@@ -485,10 +485,12 @@ impl BlockStateProvider {
                 direction,
                 rotations,
             } => {
-                // Native orientation selection precedes the nested state draw.
+                // Native orientation selection precedes the nested state draw. 1.21.5's
+                // RotatedBlockProvider draws an axis (Axis.getRandom: X, Y, Z), 26.x a direction;
+                // east, up and south carry those axes.
                 let direction = match direction {
                     Some(value) => *value,
-                    None => random.next_int_bound(6)? as usize,
+                    None => [5, 1, 3][random.next_int_bound(3)? as usize],
                 };
                 let state = source.get_state(world, random, position)?;
                 Some(
