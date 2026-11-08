@@ -2,7 +2,6 @@
 use crate::{
     block_properties::{BlockPropertiesRegistry, BlockProperty, BoundBlockProperty},
     compression::invalid,
-    fluid::FluidStateTable,
     registry::{BlockRegistry, BlockStateId},
     worldgen::{
         feature::FeatureWorld,
@@ -75,7 +74,6 @@ pub struct BlockPlacement {
     kinds: Vec<Placement>,
     doubles: Vec<DoublePlant>,
     replaceable: BoundBlockProperty,
-    fluids: FluidStateTable,
     air: [BlockStateId; 3],
     defaults: Vec<BlockStateId>,
     moss: Vec<Option<Moss>>,
@@ -181,7 +179,6 @@ impl<'r> BlockPlacementBindings<'r> {
                 kinds,
                 doubles,
                 replaceable: properties.bind(BlockProperty::Replaceable),
-                fluids: FluidStateTable::new(registry)?,
                 air: [
                     default("minecraft:air")?,
                     default("minecraft:cave_air")?,
@@ -319,11 +316,10 @@ impl BlockPlacement {
             }
             Placement::Double(index) => {
                 let above = relative(position, Direction::Up);
+                // 1.21.5's SimpleBlockFeature: `isEmptyBlock(above)`, air only (26.x also takes a
+                // replaceable block of the plant's fluid).
                 let current = self.read(world, above)?;
-                if !self.air.contains(&current)
-                    && (self.fluids.get(state) != self.fluids.get(current)
-                        || !self.replaceable.contains(current))
-                {
+                if !self.air.contains(&current) {
                     return Ok(false);
                 }
                 let plant = self.doubles[index];

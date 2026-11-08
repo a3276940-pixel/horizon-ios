@@ -8,7 +8,7 @@ use super::{
     int_range,
     placement::{PlacementContext, PlacementQueryError},
     required,
-    tree::{TreeResult, kind, read, write},
+    tree::{TreeResult, kind, read, world_error, write},
     tree_blocks::{self as tb, TreeBlocks},
 };
 use crate::registry::BlockStateId;
@@ -55,6 +55,11 @@ pub struct SculkPatchFeature {
     spread_attempts: i32,
     growth_rounds: i32,
     spread_rounds: i32,
+    /// 1.21.5's SculkPatchConfiguration grows its catalyst and shriekers itself (26.x: other
+    /// features in a sequence).
+    catalyst_chance: f32,
+    extra_rare_growths: super::value_provider::IntProvider,
+    catalyst: BlockStateId,
     sculk: BlockStateId,
     vein: BlockStateId,
     shrieker: BlockStateId,
@@ -97,6 +102,22 @@ impl SculkPatchFeature {
             spread_attempts: int("spread_attempts", 1, 64)?,
             growth_rounds: int("growth_rounds", 0, 8)?,
             spread_rounds: int("spread_rounds", 0, 8)?,
+            catalyst_chance: match super::optional(&object, "catalyst_chance") {
+                Some(raw) => super::number_text(raw)?
+                    .parse::<f64>()
+                    .map_err(|_| DecodeError::Field("catalyst_chance"))?
+                    as f32,
+                None => 0.0,
+            },
+            extra_rare_growths: match super::optional(&object, "extra_rare_growths") {
+                Some(raw) => super::value_provider::IntProvider::decode(raw, 1, &mut 65536)?,
+                None => super::value_provider::IntProvider::decode(
+                    &serde_json::value::RawValue::from_string("0".into())?,
+                    1,
+                    &mut 65536,
+                )?,
+            },
+            catalyst: default("minecraft:sculk_catalyst")?,
             sculk: default("minecraft:sculk")?,
             vein: default("minecraft:sculk_vein")?,
             shrieker,
@@ -159,6 +180,30 @@ impl SculkPatchFeature {
                 cursors = self.update_cursors(world, random, origin, cursors, spread_veins)?;
             }
             cursors.clear();
+        }
+        let below = [origin[0], origin[1] - 1, origin[2]];
+        let below_state = world.block(below).map_err(world_error)?;
+        if random.next_float() <= self.catalyst_chance
+            && world
+                .collision_full_block(below_state, below)
+                .map_err(query)?
+        {
+            world
+                .set_block(origin, self.catalyst, 3)
+                .map_err(world_error)?;
+        }
+        let growths = self.extra_rare_growths.sample(random)?;
+        for _ in 0..growths {
+            let dx = random.next_int_bound(5)? - 2;
+            let dz = random.next_int_bound(5)? - 2;
+            let at = [origin[0] + dx, origin[1], origin[2] + dz];
+            let state = world.block(at).map_err(world_error)?;
+            let under = [at[0], at[1] - 1, at[2]];
+            if self.blocks.is_air(state)
+                && world.face_sturdy(under, Direction::Up).map_err(query)?
+            {
+                world.set_block(at, self.shrieker, 3).map_err(world_error)?;
+            }
         }
         Ok(true)
     }

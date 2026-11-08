@@ -30,8 +30,8 @@ ALIASES = {
 ABSENT = {
     ("configuration", "clientbound"): ["clear_dialog", "code_of_conduct", "post_effects", "show_dialog"],
     ("configuration", "serverbound"): ["accept_code_of_conduct", "custom_click_action"],
-    ("play", "clientbound"): ["clear_dialog", "game_rule_values", "post_effects", "show_dialog", "swing_animation", "waypoint"],
-    ("play", "serverbound"): ["attack", "change_game_mode", "custom_click_action", "set_game_rule"],
+    ("play", "clientbound"): ["clear_dialog", "game_rule_values", "post_effects", "show_dialog", "swing_animation", "waypoint", "low_disk_space_warning", "game_test_highlight_pos", "add_transient_block"],
+    ("play", "serverbound"): ["attack", "change_game_mode", "custom_click_action", "set_game_rule", "spectator_action"],
 }
 DIRECTIONS = ["clientbound", "serverbound"]
 

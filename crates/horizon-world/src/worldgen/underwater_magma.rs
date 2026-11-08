@@ -4,7 +4,7 @@ use super::{
     block_predicate::PredicateBlockResolver, feature::FeatureWorld, int_range, number_text,
     required,
 };
-use crate::{block_properties::BoundOcclusionFaces, registry::BlockStateId};
+use crate::registry::BlockStateId;
 use horizon_core::{geometry::Direction, random::RandomSource};
 use std::{collections::BTreeSet, sync::Arc};
 #[derive(Clone, Debug)]
@@ -15,7 +15,6 @@ pub struct UnderwaterMagmaFeature {
     water: Arc<BTreeSet<BlockStateId>>,
     air: [BlockStateId; 3],
     magma: BlockStateId,
-    faces: BoundOcclusionFaces,
 }
 #[derive(Debug)]
 pub enum UnderwaterMagmaError<E> {
@@ -67,10 +66,6 @@ impl UnderwaterMagmaFeature {
                 .registry()
                 .default_state("minecraft:magma_block")
                 .ok_or(DecodeError::Field("magma block"))?,
-            faces: bindings
-                .occlusion_faces
-                .clone()
-                .ok_or(DecodeError::Field("magma occlusion bindings"))?,
         })
     }
     pub fn place<W: FeatureWorld>(
@@ -147,16 +142,16 @@ impl UnderwaterMagmaFeature {
             .contains(&world.block(p).map_err(UnderwaterMagmaError::World)?))
         .then_some(p[1]))
     }
+    /// 1.21.5's UnderwaterMagmaFeature.isValidPlacement: neither the position, the block below
+    /// nor a horizontal neighbour is water or air (26.x tests faces visible from outside).
     fn valid<W: FeatureWorld>(
         &self,
         world: &mut W,
         p: [i32; 3],
     ) -> Result<bool, UnderwaterMagmaError<W::Error>> {
-        let state = world.block(p).map_err(UnderwaterMagmaError::World)?;
-        if self.water.contains(&state) || self.air.contains(&state) {
-            return Ok(false);
-        }
-        if !self.occluded(world, [p[0], p[1].wrapping_sub(1), p[2]], Direction::Up)? {
+        if self.water_or_air(world, p)?
+            || self.water_or_air(world, [p[0], p[1].wrapping_sub(1), p[2]])?
+        {
             return Ok(false);
         }
         for direction in [
@@ -167,21 +162,18 @@ impl UnderwaterMagmaFeature {
         ] {
             let step = direction.normal();
             let at = std::array::from_fn(|i| p[i].wrapping_add(step[i]));
-            if !self.occluded(world, at, direction.opposite())? {
+            if self.water_or_air(world, at)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
-    fn occluded<W: FeatureWorld>(
+    fn water_or_air<W: FeatureWorld>(
         &self,
         world: &mut W,
         p: [i32; 3],
-        direction: Direction,
     ) -> Result<bool, UnderwaterMagmaError<W::Error>> {
         let state = world.block(p).map_err(UnderwaterMagmaError::World)?;
-        self.faces
-            .is_full(state, direction)
-            .map_err(UnderwaterMagmaError::Registry)
+        Ok(self.water.contains(&state) || self.air.contains(&state))
     }
 }

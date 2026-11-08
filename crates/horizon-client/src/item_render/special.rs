@@ -11,7 +11,9 @@ use serde_json::Value;
 use std::{collections::HashMap, f32::consts::PI, path::Path};
 
 /// Entity model layers the special renderers bake (`ModelLayers`).
-const LAYERS: [(&str, &str); 22] = [
+const LAYERS: [(&str, &str); 24] = [
+    ("bed_head", "minecraft:bed_head#main"),
+    ("bed_foot", "minecraft:bed_foot#main"),
     ("chest", "minecraft:chest#main"),
     ("double_chest_left", "minecraft:double_chest_left#main"),
     ("double_chest_right", "minecraft:double_chest_right#main"),
@@ -76,6 +78,15 @@ impl ItemSink for CullBack<'_> {
     }
 }
 
+/// Marks every quad passed on as drawn with a render type that has an `OitPipelineSet`
+/// (`RenderTypes.entityTranslucent`).
+struct OitEntity<'a>(&'a mut dyn ItemSink);
+impl ItemSink for OitEntity<'_> {
+    fn quad(&mut self, quad: ItemQuad) {
+        self.0.quad(ItemQuad { oit: true, ..quad });
+    }
+}
+
 /// A pose override for a named part (`setupAnim`).
 type Adjust<'a> = &'a dyn Fn(&str, &mut [f32; 9]);
 fn none(_: &str, _: &mut [f32; 9]) {}
@@ -127,12 +138,14 @@ fn draw(
                 ]
             }),
             foil_uv: poly.map(|v| [v[3], v[4]]),
+            gui_glint_uv: None,
             normal,
             color,
             foil,
             light_emission: 0,
             cull_back: false,
             translucent: false,
+            oit: false,
         });
     }
     for (child_name, child) in &part.children {
@@ -175,6 +188,11 @@ fn mapped(directory: &str, id: &str) -> String {
         "entity/{directory}/{}",
         id.strip_prefix("minecraft:").unwrap_or(id)
     )
+}
+/// `BedRenderer.renderPiece` for a bed facing north.
+fn bed_piece(foot: bool) -> Mat4 {
+    Mat4::from_translation(Vec3::new(0.0, 0.5625, if foot { -1.0 } else { 0.0 }))
+        * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
 }
 /// `DyeColor.getTextureDiffuseColor` as ARGB.
 fn dye(name: &str) -> u32 {
@@ -339,6 +357,13 @@ pub(super) fn extents(renderer: &ItemRenderer, model: &SpecialModel) -> Vec<Vec3
         } => add(skull_layer(kind), &skull_pose(kind, *animation)),
         SpecialKind::PlayerHead => add("player", &none),
         SpecialKind::ShulkerBox { openness, .. } => add("shulker_box", &shulker_pose(*openness)),
+        SpecialKind::Bed { .. } => {
+            for (layer, foot) in [("bed_head", false), ("bed_foot", true)] {
+                if let Some(part) = renderer.part(layer) {
+                    extents_of(part, "root", id * bed_piece(foot), &none, &mut out);
+                }
+            }
+        }
         SpecialKind::Shield => add("shield", &none),
         SpecialKind::Trident => add("trident", &none),
     }
@@ -426,6 +451,30 @@ pub(super) fn submit_banner_result(
     }
 }
 
+/// `GuiBookModelRenderer.renderToTexture`'s book under `pose`: `BookModel`
+/// set up for `BookModel.State.forAnimation(0, page1, page2, open)`.
+pub(super) fn submit_book(
+    renderer: &ItemRenderer,
+    pose: Mat4,
+    open: f32,
+    page1: f32,
+    page2: f32,
+    sprites: &HashMap<String, Rect>,
+    sink: &mut dyn ItemSink,
+) {
+    let (Some(book), Some(r)) = (
+        renderer.part("book"),
+        sprites
+            .get("entity/enchantment/enchanting_table_book")
+            .copied(),
+    ) else {
+        return;
+    };
+    // forAnimation at time 0: (sin(0) * 0.1 + 1.25) * open.
+    let pose_for = book_pose(1.25 * open, page1, page2);
+    draw(book, "root", pose, &pose_for, r, argb(-1), Foil::None, sink);
+}
+
 /// `SpecialModelRenderer.submit`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
@@ -477,6 +526,15 @@ pub(super) fn submit(
             white,
             Foil::None,
         ),
+        // BedRenderer.renderInHand: the head and the foot, facing north.
+        SpecialKind::Bed { texture } => {
+            let sprite = mapped("bed", texture);
+            for (layer, foot) in [("bed_head", false), ("bed_foot", true)] {
+                if let (Some(p), Some(r)) = (renderer.part(layer), sprites.get(&sprite).copied()) {
+                    draw(p, "root", pose * bed_piece(foot), &none, r, white, Foil::None, sink);
+                }
+            }
+        }
         SpecialKind::ShulkerBox { texture, openness } => part(
             "shulker_box",
             &shulker_pose(*openness),
@@ -513,7 +571,19 @@ pub(super) fn submit(
                 .then(|| host.player_skin(argument))
                 .flatten()
                 .unwrap_or_else(|| "entity/player/slim/steve".to_owned());
-            part("player", &none, &skin, white, Foil::None);
+            // `PlayerHeadSpecialRenderer`: the skin's `entityTranslucent` render type.
+            if let (Some(p), Some(r)) = (renderer.part("player"), sprites.get(&skin).copied()) {
+                draw(
+                    p,
+                    "root",
+                    pose,
+                    &none,
+                    r,
+                    white,
+                    Foil::None,
+                    &mut OitEntity(sink),
+                );
+            }
         }
         SpecialKind::Trident => {
             let foil = if has_foil { Foil::Standard } else { Foil::None };
@@ -556,11 +626,14 @@ pub(super) fn submit(
             } else {
                 "entity/shield/shield_base_nopattern"
             };
-            let foil = if has_foil && !has_patterns {
-                Foil::Standard
-            } else {
-                Foil::None
-            };
+            // Without patterns: `entitySolidGlint`. With them, vanilla draws
+            // `patternedShieldGlint` last, the glint alone over the finished
+            // plate. A foil quad here is its texture with the glint over it
+            // (the GUI adds the glint masked by the layer's alpha, the world
+            // shader composites it), so every layer carries the foil: each
+            // pixel ends with the glint once, over the layers below it.
+            // Redrawing the base with the foil would cover the patterns.
+            let foil = if has_foil { Foil::Standard } else { Foil::None };
             part("shield", &none, base, white, foil);
             if has_patterns {
                 part(
@@ -568,16 +641,12 @@ pub(super) fn submit(
                     &none,
                     "entity/shield/base",
                     dye(base_color.unwrap_or("white")),
-                    Foil::None,
+                    foil,
                 );
                 for (pattern, color) in patterns.into_iter().take(16) {
                     if let Some(t) = pattern_texture(host, false, &pattern) {
-                        part("shield", &none, &t, dye(&color), Foil::None);
+                        part("shield", &none, &t, dye(&color), foil);
                     }
-                }
-                if has_foil {
-                    // `patternedShieldGlint`: the glint alone over the model.
-                    part("shield", &none, base, white, Foil::Standard);
                 }
             }
         }
@@ -687,6 +756,105 @@ mod tests {
                 quads[0].normal
             );
         }
+    }
+    /// `ShieldSpecialRenderer.submit` of an enchanted shield with a banner:
+    /// the glint goes over the patterns, and nothing covers them after.
+    #[test]
+    fn an_enchanted_banner_shield_keeps_its_patterns_under_the_glint() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-shield-glint-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("entity-models.json"),
+            serde_json::json!({"minecraft:shield#main": {
+                "pose": [0, 0, 0, 0, 0, 0, 1, 1, 1],
+                "polygons": [[[0, 0, 0, 0, 0], [1, 0, 0, 1, 0],
+                              [1, 1, 0, 1, 1], [0, 1, 0, 0, 1]]],
+                "children": {}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let library = crate::model_library::ParsedModels::default().into_item_library();
+        let renderer = ItemRenderer::load_with_library(&root, library).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let textures = [
+            "entity/shield/shield_base",
+            "entity/shield/shield_base_nopattern",
+            "entity/shield/base",
+            "entity/shield/stripe_bottom",
+        ];
+        // A sprite per texture, told apart by its u0.
+        let sprites: HashMap<String, Rect> = textures
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let u0 = i as f32 / 8.0;
+                let rect = Rect {
+                    u0,
+                    v0: 0.0,
+                    u1: u0 + 0.1,
+                    v1: 0.1,
+                    w: 16,
+                    h: 16,
+                };
+                ((*t).to_owned(), rect)
+            })
+            .collect();
+        let drawn = |argument: Value, has_foil: bool| {
+            let mut quads: Vec<ItemQuad> = Vec::new();
+            submit(
+                &renderer,
+                &SpecialModel {
+                    kind: SpecialKind::Shield,
+                },
+                &argument,
+                has_foil,
+                Mat4::IDENTITY,
+                &sprites,
+                &super::super::NoHost,
+                &mut quads,
+            );
+            quads
+                .iter()
+                .map(|q| {
+                    let texture = textures
+                        .iter()
+                        .find(|t| sprites[**t].u0 == q.uv[0][0].min(q.uv[1][0]))
+                        .unwrap();
+                    (*texture, q.foil)
+                })
+                .collect::<Vec<_>>()
+        };
+        let banner = serde_json::json!({
+            "minecraft:base_color": "red",
+            "minecraft:banner_patterns": [{
+                "pattern": {"asset_id": "minecraft:stripe_bottom",
+                            "translation_key": "block.minecraft.banner.stripe_bottom"},
+                "color": "blue"
+            }]
+        });
+        assert_eq!(
+            drawn(banner.clone(), true),
+            [
+                ("entity/shield/shield_base", Foil::Standard),
+                ("entity/shield/base", Foil::Standard),
+                ("entity/shield/stripe_bottom", Foil::Standard),
+            ]
+        );
+        assert_eq!(
+            drawn(banner, false),
+            [
+                ("entity/shield/shield_base", Foil::None),
+                ("entity/shield/base", Foil::None),
+                ("entity/shield/stripe_bottom", Foil::None),
+            ]
+        );
+        assert_eq!(
+            drawn(Value::Null, true),
+            [("entity/shield/shield_base_nopattern", Foil::Standard)]
+        );
     }
     /// `DecoratedPotRenderer` draws every part with `RenderTypes.entitySolid`,
     /// whose pipeline culls back faces: the pot's flat `top` and `bottom`

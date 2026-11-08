@@ -25,7 +25,9 @@ impl HolderSet {
             return Err(crate::Error::new("holder set larger than the packet"));
         }
         Ok(Self::Items(
-            (0..n).map(|_| r.varint()).collect::<Result<_>>()?,
+            (0..n)
+                .map(|_| r.varint().map(crate::adapter::ids::item))
+                .collect::<Result<_>>()?,
         ))
     }
     pub fn write(&self, w: &mut Writer) {
@@ -491,6 +493,23 @@ impl Codec<RecipeBookSettings> for RecipeBookSettings {
             w.bool(open);
             w.bool(filtering);
         }
+    }
+}
+
+/// ServerboundRecipeBookSeenRecipePacket: the `RecipeDisplayId` the player
+/// has looked at, so the server stops treating it as a new one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecipeBookSeenRecipe {
+    pub recipe: i32,
+}
+impl Codec<RecipeBookSeenRecipe> for RecipeBookSeenRecipe {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            recipe: r.varint()?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        w.varint(v.recipe);
     }
 }
 

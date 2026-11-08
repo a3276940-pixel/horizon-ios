@@ -179,7 +179,7 @@ fn scale_rgb(c: [i32; 3], f: f32) -> [i32; 3] {
 fn lerp_rgb(t: f32, a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
     std::array::from_fn(|i| a[i] + (t * (b[i] - a[i]) as f32).floor() as i32)
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Sky {
     pub sky_color: [f32; 3],
     pub fog_color: [f32; 3],
@@ -202,6 +202,8 @@ pub struct Sky {
     pub fog_end: f32,
     /// `visual/cloud_fog_end_distance`.
     pub cloud_fog_end: f32,
+    /// `visual/cloud_height`.
+    pub cloud_height: f32,
 }
 impl Environment {
     pub fn load(root: &Path) -> Result<Self> {
@@ -334,6 +336,8 @@ impl Environment {
             star_brightness: star * star * 0.5,
             sunrise_color: sunrise,
             cloud_color: [cloud[0], cloud[1], cloud[2], 1.0],
+            // CloudRenderer: the effects' cloud level 192 and its 0.33 offset.
+            cloud_height: 192.33,
             sky_light_level: 1.0,
             legacy: Some((day, darken)),
             fog_start: 0.0,
@@ -440,6 +444,10 @@ impl Environment {
                 .base
                 .get("minecraft:visual/cloud_fog_end_distance")
                 .map_or(2048.0, |v| v[0]),
+            cloud_height: self
+                .base
+                .get("minecraft:visual/cloud_height")
+                .map_or(crate::clouds::CLOUD_HEIGHT as f32, |v| v[0]),
         }
     }
 }

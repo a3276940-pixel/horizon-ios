@@ -42,6 +42,15 @@ pub enum Window {
     Embedded(std::sync::Arc<EmbeddedWindow>),
 }
 
+impl std::fmt::Debug for Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Window::Winit(window) => window.fmt(f),
+            Window::Embedded(_) => f.write_str("Window::Embedded"),
+        }
+    }
+}
+
 /// A view of the embedding app (a `UIView`), its size kept current by the app.
 pub struct EmbeddedWindow {
     /// The `UIView*`, as an address (the view outlives the game).
@@ -198,6 +207,47 @@ impl Window {
     pub fn pre_present_notify(&self) {
         if let Window::Winit(w) = self {
             w.pre_present_notify();
+        }
+    }
+    pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, winit::error::NotSupportedError> {
+        match self {
+            Window::Winit(w) => w.outer_position(),
+            Window::Embedded(_) => Ok(PhysicalPosition::new(0, 0)),
+        }
+    }
+    pub fn set_outer_position<P: Into<Position>>(&self, position: P) {
+        if let Window::Winit(w) = self {
+            w.set_outer_position(position);
+        }
+    }
+    pub fn request_inner_size<S: Into<winit::dpi::Size>>(&self, size: S) -> Option<PhysicalSize<u32>> {
+        match self {
+            Window::Winit(w) => w.request_inner_size(size),
+            Window::Embedded(_) => None,
+        }
+    }
+    pub fn focus_window(&self) {
+        if let Window::Winit(w) = self {
+            w.focus_window();
+        }
+    }
+    pub fn set_title(&self, title: &str) {
+        if let Window::Winit(w) = self {
+            w.set_title(title);
+        }
+    }
+    pub fn set_visible(&self, visible: bool) {
+        if let Window::Winit(w) = self {
+            w.set_visible(visible);
+        }
+    }
+    pub fn set_ime_cursor_area<P: Into<Position>, S: Into<winit::dpi::Size>>(
+        &self,
+        position: P,
+        size: S,
+    ) {
+        if let Window::Winit(w) = self {
+            w.set_ime_cursor_area(position, size);
         }
     }
     pub fn set_ime_allowed(&self, allowed: bool) {

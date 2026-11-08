@@ -280,6 +280,12 @@ pub mod play {
         pub const SWING_ANIMATION: i32 = -5;
         /// Not in 1.21.5: never received, dropped when sent.
         pub const WAYPOINT: i32 = -6;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const LOW_DISK_SPACE_WARNING: i32 = -7;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const GAME_TEST_HIGHLIGHT_POS: i32 = -8;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const ADD_TRANSIENT_BLOCK: i32 = -9;
         /// Packet names indexed by id.
         pub const NAMES: &[&str] = &[
             "bundle_delimiter",
@@ -490,6 +496,8 @@ pub mod play {
         pub const CUSTOM_CLICK_ACTION: i32 = -3;
         /// Not in 1.21.5: never received, dropped when sent.
         pub const SET_GAME_RULE: i32 = -4;
+        /// Not in 1.21.5: never received, dropped when sent.
+        pub const SPECTATOR_ACTION: i32 = -5;
         /// Packet names indexed by id.
         pub const NAMES: &[&str] = &[
             "accept_teleportation",

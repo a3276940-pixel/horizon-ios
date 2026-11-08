@@ -2,8 +2,8 @@
 //! iOS app, `horizon_ios::embed`): the app starts the game with a command line and its view,
 //! calls `frame` from its display link and forwards Pojav's controls as keys and mouse.
 
-use super::{App, Event, Game, launch};
-use horizon_client_input::events::{KeyInput, glfw_key};
+use super::{App, Game, launch};
+use horizon_client_input::events::{Event, KeyInput, glfw_key};
 use horizon_ios::embed::Engine;
 use horizon_ios::host::{EmbeddedHost, EmbeddedWindow};
 use std::collections::HashSet;
@@ -52,7 +52,7 @@ impl Embedded {
     fn event(&mut self, event: Event) {
         match &mut self.app {
             App::Loading(loading) => loading.loading_event(&self.host, event),
-            App::Ready(game) => game.game_event(&self.host, event),
+            App::Ready(split) => split.host.game_event(&self.host, event),
             App::Launcher(_) => {}
         }
     }
@@ -86,13 +86,11 @@ impl Engine for Embedded {
         let mut press = KeyInput::typed(&text, true);
         if self.held.contains(&press.physical_key) {
             press.repeat = true;
-            self.event(Event::KeyboardInput { event: press });
+            self.event(Event::typed(press));
             return;
         }
-        self.event(Event::KeyboardInput { event: press });
-        self.event(Event::KeyboardInput {
-            event: KeyInput::typed(&text, false),
-        });
+        self.event(Event::typed(press));
+        self.event(Event::typed(KeyInput::typed(&text, false)));
     }
 
     fn mouse_button(&mut self, button: i32, pressed: bool) {
@@ -101,22 +99,17 @@ impl Engine for Embedded {
             2 => MouseButton::Middle,
             _ => MouseButton::Left,
         };
-        self.event(Event::MouseInput {
-            state: state(pressed),
-            button,
-        });
+        self.event(Event::button(state(pressed), button));
     }
 
     fn cursor(&mut self, x: f64, y: f64) {
-        self.event(Event::CursorMoved {
-            position: PhysicalPosition::new(x, y),
-        });
+        self.event(Event::moved(PhysicalPosition::new(x, y)));
     }
 
     fn motion(&mut self, dx: f64, dy: f64) {
-        if let App::Ready(game) = &mut self.app {
+        if let App::Ready(split) = &mut self.app {
             Game::device_event(
-                game,
+                &mut split.host,
                 &self.host,
                 DeviceId::dummy(),
                 DeviceEvent::MouseMotion { delta: (dx, dy) },
@@ -125,9 +118,9 @@ impl Engine for Embedded {
     }
 
     fn scroll(&mut self, dx: f64, dy: f64) {
-        self.event(Event::MouseWheel {
-            delta: MouseScrollDelta::LineDelta(dx as f32, dy as f32),
-        });
+        self.event(Event::wheel(MouseScrollDelta::LineDelta(
+            dx as f32, dy as f32,
+        )));
     }
 
     fn resize(&mut self, width: u32, height: u32) {

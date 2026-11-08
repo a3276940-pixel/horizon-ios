@@ -3,7 +3,6 @@ use super::{
     Layer, NestedPlacer, Run, TreeDecoder, TreeResult, kind, read, sample_optional, sample_state,
     unit_float,
 };
-use crate::heightmap::HeightmapType;
 use crate::registry::BlockStateId;
 use crate::worldgen::{
     DecodeError, Object,
@@ -456,15 +455,9 @@ impl TreeDecorator {
                     if !blocks.has(read(d.run.world, p)?, tb::SOLID_RENDER) {
                         continue;
                     }
-                    let surface = d
-                        .run
-                        .world
-                        .height(HeightmapType::MotionBlockingNoLeaves, p[0], p[2])
-                        .map_err(FeatureExecutionError::Query)?;
-                    if surface <= above[1] {
-                        let state = sample_state(provider, d.run.world, d.run.random, above)?;
-                        d.set(above, state)?;
-                    }
+                    // 1.21.5 has no MOTION_BLOCKING_NO_LEAVES test (26.x: only at the surface).
+                    let state = sample_state(provider, d.run.world, d.run.random, above)?;
+                    d.set(above, state)?;
                 }
             }
             Self::ShelfMushroom(probability) => d.shelf_mushroom(lists, *probability)?,

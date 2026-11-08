@@ -32,7 +32,7 @@ pub struct Stopwatches {
     dirty: bool,
 }
 fn file(root: &Path) -> PathBuf {
-    root.join("data/minecraft/stopwatches.dat")
+    save::saved_file(root, save::SavedFile::Stopwatches)
 }
 impl Stopwatches {
     pub fn load(root: &Path) -> Self {
@@ -67,13 +67,15 @@ impl Stopwatches {
             .iter()
             .map(|(k, w)| (k.as_str().into(), Tag::Long(w.elapsed_ms(now))))
             .collect();
-        let _ = save::write_dat(
+        if let Err(e) = save::write_dat(
             &file(root),
             Tag::compound([
                 ("data", Tag::compound([("stopwatches", Tag::Compound(map))])),
                 ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
             ]),
-        );
+        ) {
+            log::warn!("Horizon: the stopwatches are not saved: {e}");
+        }
     }
     pub fn ids(&self) -> Vec<String> {
         self.watches.keys().cloned().collect()

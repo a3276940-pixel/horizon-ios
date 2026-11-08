@@ -8,7 +8,7 @@ use super::{
     int_range, number_text, optional,
     placement::{PlacementContext, PlacementQueryError},
     required,
-    tree::{TreeDecoder, TreeResult, kind, read, unit_float, write},
+    tree::{TreeDecoder, TreeResult, kind, read, scan_column, unit_float, write},
     tree_blocks::{self as tb, TreeBlocks},
     value_provider::{FloatProvider, IntProvider},
 };
@@ -85,14 +85,11 @@ impl Speleothem {
         if !self.empty_or_water(read(world, pos)?) {
             return Ok(None);
         }
+        // Column.scan: up to range - 1 empty blocks from pos, then the edge.
         let mut scan = |step: i32| -> TreeResult<Option<i32>, W::Error> {
-            let mut p = pos;
-            let mut i = 1;
-            while i < range && self.empty_or_water(read(world, p)?) {
-                p[1] = p[1].wrapping_add(step);
-                i += 1;
-            }
-            Ok(edge(self, read(world, p)?).then_some(p[1]))
+            let y = scan_column(world, pos, step, range - 1, |s| self.empty_or_water(s))?;
+            let p = [pos[0], y, pos[2]];
+            Ok(edge(self, read(world, p)?).then_some(y))
         };
         let ceiling = scan(1)?;
         let floor = scan(-1)?;
@@ -519,7 +516,6 @@ struct LargeDripstone {
 struct Wind {
     origin_y: i32,
     speed: Option<[f64; 3]>,
-    max_offset: i32,
 }
 impl Wind {
     fn offset(&self, p: [i32; 3]) -> [i32; 3] {
@@ -527,15 +523,13 @@ impl Wind {
             return p;
         };
         let dy = f64::from(self.origin_y.wrapping_sub(p[1]));
-        let clamp = |v: f64| {
-            let v = v.floor() as i32;
-            if v < -self.max_offset {
-                -self.max_offset
-            } else {
-                v.min(self.max_offset)
-            }
-        };
-        tb::offset(p, clamp(speed[0] * dy), 0, clamp(speed[2] * dy))
+        // 1.21.5's WindOffsetter does not clamp the offset (26.x: to 16 - radius).
+        tb::offset(
+            p,
+            (speed[0] * dy).floor() as i32,
+            0,
+            (speed[2] * dy).floor() as i32,
+        )
     }
 }
 fn speleothem_height(distance: f64, radius: f64, scale: f64, bluntness: f64) -> f64 {
@@ -595,7 +589,7 @@ impl LargeDripstoneFeature {
                 .map(|raw| int_range(raw, "floor_to_ceiling_search_range", 1, 512))
                 .transpose()?
                 .unwrap_or(30),
-            column_radius: decoder.int_provider(required(&object, "column_radius")?, 1, 16)?,
+            column_radius: decoder.int_provider(required(&object, "column_radius")?, 1, 60)?,
             height_scale: float_provider(required(&object, "height_scale")?, 0.0, 20.0)?,
             max_radius_ratio: float_range(
                 required(&object, "max_column_radius_to_cave_height_ratio")?,
@@ -687,13 +681,11 @@ impl LargeDripstoneFeature {
                     0.0,
                     f64::from(trig::sin(f64::from(direction)) * speed),
                 ]),
-                max_offset: 16 - radius,
             }
         } else {
             Wind {
                 origin_y: 0,
                 speed: None,
-                max_offset: 0,
             }
         };
         let top = self.move_back(world, &mut stalactite, wind)?;

@@ -2,13 +2,13 @@
 //! the first time (`EndPortalBlock.entityInside` -> `ServerPlayer.showEndCredits`,
 //! or a server's `WIN_GAME` event), and the credits from Credits &
 //! Attribution.
+use horizon_client_input::events::KeyInput as KeyEvent;
 use super::{Game, Screen};
 use horizon_client::{
     Result,
     hud::{EndPortalFill, HudBatch},
     win_screen::{Key, WinScreen},
 };
-use horizon_client_input::events::KeyInput;
 use std::time::Instant;
 use winit::{
     event::ElementState,
@@ -18,9 +18,6 @@ use winit::{
 /// What closing the screen does (`WinScreen.onFinished`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Finish {
-    /// `PERFORM_RESPAWN` in single player: the player, out of the End since
-    /// the credits began, arrives in the Overworld.
-    Respawn,
     /// `PERFORM_RESPAWN` sent to the server.
     RemoteRespawn,
     /// Back to Credits & Attribution.
@@ -51,16 +48,6 @@ impl Game<'_> {
         self.screen = Screen::Win;
         self.capture(false);
     }
-    /// `ServerPlayer.showEndCredits`: the player leaves the End now (no
-    /// longer in any level until the credits end) and has seen the credits.
-    pub(super) fn show_end_credits(&mut self) -> Result<()> {
-        self.level.seen_credits = true;
-        self.open_win_screen(true, Finish::Respawn);
-        self.end_portal_travel = true;
-        let result = self.enter_dimension(super::Dim::Overworld);
-        self.end_portal_travel = false;
-        result
-    }
     /// Stop the scroll `scroll` pixels in (`horizon-ctl credits ... SCROLL`).
     pub(super) fn hold_win_screen(&mut self, scroll: f32) {
         if let Some(win) = self.win.as_mut() {
@@ -71,16 +58,11 @@ impl Game<'_> {
     pub(super) fn win_screen_pauses(&self) -> bool {
         self.win.as_ref().is_some_and(|w| !w.screen.poem)
     }
-    /// The player waits out of the world while the poem rolls.
-    pub(super) fn win_screen_holds_arrival(&self) -> bool {
-        self.win
-            .as_ref()
-            .is_some_and(|w| w.finish == Finish::Respawn)
-    }
     pub(super) fn draw_win_screen(&mut self, batch: &mut HudBatch) {
         let Some(win) = self.win.as_mut() else {
             return;
         };
+        horizon_client::widgets::begin_screen(|| win.screen.screen_info());
         let now = Instant::now();
         // DeltaTracker.getGameTimeDeltaTicks: the frame's length in ticks.
         let delta_ticks =
@@ -103,7 +85,7 @@ impl Game<'_> {
         win.screen.draw(batch, &self.gui.atlas, delta_ticks, fill);
     }
     /// `WinScreen.keyPressed` / `keyReleased`; Escape closes it (`onClose`).
-    pub(super) fn win_key(&mut self, event: &KeyInput) -> Result<()> {
+    pub(super) fn win_key(&mut self, event: &KeyEvent) -> Result<()> {
         let PhysicalKey::Code(code) = event.physical_key else {
             return Ok(());
         };
@@ -138,7 +120,7 @@ impl Game<'_> {
         match win.finish {
             Finish::Options => self.screen = Screen::Options,
             Finish::Closed if self.title.is_some() => self.screen = Screen::Playing,
-            Finish::Respawn | Finish::RemoteRespawn | Finish::Closed => {
+            Finish::RemoteRespawn | Finish::Closed => {
                 if win.finish == Finish::RemoteRespawn {
                     self.remote_respawn();
                 }

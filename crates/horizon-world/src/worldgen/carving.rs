@@ -1,20 +1,28 @@
 //! Apply ordered carving-mask intervals to pre-lighting terrain.
 use super::{
-    material_condition::{MaterialRule, MaterialSurfaceQueries},
-    material_stage::{SurfaceError, TopMaterialInputs, top_material},
+    material_condition::{
+        CompiledSurfaceRule, MaterialConditions, MaterialDensitySources, MaterialRule,
+        MaterialSurfaceQueries,
+    },
+    material_stage::{SurfaceError, TopMaterialInputs, top_material_cell},
     terrain::{TerrainAquifer, TerrainBlockStates, TerrainChunk, TerrainError},
 };
 use crate::{
     heightmap::HeightmapState,
     registry::{BlockRegistry, BlockStateId},
 };
-use horizon_core::{carving::CarvingMask, position::BlockPos, random::RandomSource};
+use horizon_core::{
+    carving::CarvingMask, density::SamplerContext, noise::DensityVolume, position::BlockPos,
+    random::RandomSource,
+};
 use std::collections::BTreeSet;
 
 /// Per-state predicates resolved once from the world's block registry and
 /// `minecraft:uncarvable` tag. Keep these bound to the same registry as the chunk.
 pub struct CarvingBlocks {
     flags: Vec<u8>,
+    /// The aquifer's air and what carving writes instead (1.21.5's nether carver: cave air).
+    carved_air: Option<(BlockStateId, BlockStateId)>,
 }
 impl CarvingBlocks {
     pub fn from_registry(
@@ -41,7 +49,15 @@ impl CarvingBlocks {
                     | (u8::from(name == "minecraft:dirt") << 2)
             })
             .collect();
-        Ok(Self { flags })
+        Ok(Self {
+            flags,
+            carved_air: None,
+        })
+    }
+    /// Carving writes `with` where the aquifer gives `air`.
+    pub fn with_carved_air(mut self, air: BlockStateId, with: BlockStateId) -> Self {
+        self.carved_air = Some((air, with));
+        self
     }
     fn flags(&self, state: BlockStateId) -> Result<u8, TerrainError> {
         self.flags
@@ -60,7 +76,30 @@ pub fn apply_carving_mask<R: RandomSource, S: MaterialSurfaceQueries, B: Terrain
     chunk: &mut TerrainChunk<'_, B>,
     mask: &CarvingMask,
     rule: MaterialRule,
-    mut inputs: TopMaterialInputs<'_, R, S>,
+    inputs: TopMaterialInputs<'_, R, S>,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    blocks: &CarvingBlocks,
+    filter: impl FnMut([i32; 3]) -> bool,
+) -> Result<(), SurfaceError>
+where
+    R::Positional: Clone,
+{
+    apply_carving_mask_shared(
+        chunk, mask, &rule, &mut None, inputs, aquifer, blocks, filter,
+    )
+}
+/// `apply_carving_mask` with the rule compiled once for the chunks `shared`
+/// serves (`MaterialConditions::add_shared_rule`).
+pub fn apply_carving_mask_shared<
+    R: RandomSource,
+    S: MaterialSurfaceQueries,
+    B: TerrainBlockStates,
+>(
+    chunk: &mut TerrainChunk<'_, B>,
+    mask: &CarvingMask,
+    rule: &MaterialRule,
+    shared: &mut Option<CompiledSurfaceRule<R>>,
+    inputs: TopMaterialInputs<'_, R, S>,
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     blocks: &CarvingBlocks,
     mut filter: impl FnMut([i32; 3]) -> bool,
@@ -68,6 +107,30 @@ pub fn apply_carving_mask<R: RandomSource, S: MaterialSurfaceQueries, B: Terrain
 where
     R::Positional: Clone,
 {
+    if mask.is_empty() {
+        return Ok(());
+    }
+    // Restoring the dirt under a carved cell used to build a fresh material
+    // worker, compile the whole surface rule and allocate its bindings for every
+    // cell. One worker now serves the pass; only the 1x1x1 bindings move.
+    let TopMaterialInputs {
+        generation,
+        root,
+        surface,
+        preliminary_surface,
+        density_context,
+    } = inputs;
+    let volume =
+        DensityVolume::new([1; 3], [0; 3], [1; 3]).map_err(|_| SurfaceError::InvalidVolume)?;
+    let sources = MaterialDensitySources::new(
+        surface,
+        volume,
+        preliminary_surface,
+        SamplerContext::default(),
+    )?;
+    let mut worker =
+        MaterialConditions::<R, _>::with_possible_biomes(generation, root, sources, None);
+    let rule = worker.add_shared_rule(rule, shared)?;
     let cx = chunk.position().x.wrapping_shl(4);
     let cz = chunk.position().z.wrapping_shl(4);
     for column in mask.columns() {
@@ -84,10 +147,14 @@ where
             }
             found_surface |= flags & 2 != 0;
             let Some(state) = aquifer
-                .compute_substance(inputs.density_context, [x, y, z], 0.)
+                .compute_substance(density_context, [x, y, z], 0.)
                 .map_err(TerrainError::from)?
             else {
                 continue;
+            };
+            let state = match blocks.carved_air {
+                Some((air, with)) if state == air => with,
+                _ => state,
             };
             chunk.set_block_worldgen(x, y, z, state)?;
             if aquifer.should_schedule_fluid_update() && chunk.block_properties(state).has_fluid() {
@@ -96,16 +163,11 @@ where
             let below = y.wrapping_sub(1);
             if found_surface && blocks.flags(chunk.block(x, below, z))? & 4 != 0 {
                 let submerged = chunk.block_properties(state).has_fluid();
-                let replacement = top_material(
+                worker.retarget_surface_densities([x, below, z])?;
+                let replacement = top_material_cell(
+                    &mut worker,
                     chunk,
-                    rule.clone(),
-                    TopMaterialInputs::<R, _> {
-                        generation: inputs.generation,
-                        root: inputs.root.clone(),
-                        surface: &mut inputs.surface,
-                        preliminary_surface: inputs.preliminary_surface.clone(),
-                        density_context: inputs.density_context,
-                    },
+                    rule,
                     BlockPos::new(x, below, z),
                     submerged,
                 )?;

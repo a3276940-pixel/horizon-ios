@@ -145,17 +145,8 @@ impl RootSystemFeature {
     ) -> TreeResult<bool, W::Error> {
         let mut working = origin;
         for y in 0..self.root_column_max_height {
+            // 1.21.5 has no WORLD_SURFACE check here (26.x stops above the surface).
             working = tb::offset(working, 0, 1, 0);
-            let surface = world
-                .height(
-                    crate::heightmap::HeightmapType::WorldSurface,
-                    working[0],
-                    working[2],
-                )
-                .map_err(query)?;
-            if surface < working[1] {
-                return Ok(false);
-            }
             if self
                 .allowed_tree_position
                 .test(world, working)

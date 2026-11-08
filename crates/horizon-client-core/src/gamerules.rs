@@ -1,9 +1,10 @@
 //! Game rules (26.3 `GameRules`): the registered rules with their category,
 //! type, default and bounds, a value map, and persistence in the world's
-//! `data/minecraft/game_rules.dat` saved-data file.
+//! level.dat (1.21.5's `GameRules`, converted by `level_parts`).
 use horizon_world::{
     DATA_VERSION,
     compression::Compression,
+    datafix::level_parts,
     nbt::{self, Limits, NamedTag, Tag},
 };
 use std::{collections::BTreeMap, fs, path::Path};
@@ -125,19 +126,51 @@ pub const RULES: &[Rule] = &[
     b("universal_anger", "mobs", false),
     b("water_source_conversion", "updates", true),
 ];
+/// GameRules.MAX_MINECART_SPEED (26.3), available with minecart improvements.
+pub const MAX_MINECART_SPEED: Rule = i("max_minecart_speed", "misc", 8, 1, 1000);
+pub const MINECART_IMPROVEMENTS: &str = "minecraft:minecart_improvements";
+
+pub fn available_rules(minecart_improvements: bool) -> impl Iterator<Item = &'static Rule> {
+    RULES
+        .iter()
+        .chain(minecart_improvements.then_some(&MAX_MINECART_SPEED))
+}
+
 pub fn rule(name: &str) -> Option<&'static Rule> {
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    RULES.iter().find(|r| r.name == name)
+    available_rules(true).find(|r| r.name == name)
 }
 
 /// Current values (defaults unless set).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GameRules {
     values: BTreeMap<&'static str, Value>,
+    minecart_improvements: bool,
 }
 impl GameRules {
+    pub fn with_features(features: &[String]) -> Self {
+        Self {
+            minecart_improvements: features.iter().any(|f| f == MINECART_IMPROVEMENTS),
+            ..Self::default()
+        }
+    }
+    /// GameRules.copy(enabledFeatures): keep available values, add defaults for
+    /// newly enabled rules and discard rules absent from the target feature set.
+    pub fn copy_with_features(&self, features: &[String]) -> Self {
+        let mut rules = Self::with_features(features);
+        for (&name, &value) in &self.values {
+            rules.set(name, value);
+        }
+        rules
+    }
+    pub fn available_rules(&self) -> impl Iterator<Item = &'static Rule> + use<> {
+        available_rules(self.minecart_improvements)
+    }
     pub fn get(&self, name: &str) -> Option<Value> {
         let r = rule(name)?;
+        if r.name == MAX_MINECART_SPEED.name && !self.minecart_improvements {
+            return None;
+        }
         Some(self.values.get(r.name).copied().unwrap_or(r.default))
     }
     pub fn bool(&self, name: &str) -> bool {
@@ -160,7 +193,9 @@ impl GameRules {
     }
     /// Set a rule; false if the name or value type is wrong.
     pub fn set(&mut self, name: &str, value: Value) -> bool {
-        let Some(r) = rule(name) else { return false };
+        let Some(r) = rule(name).filter(|r| self.get(r.name).is_some()) else {
+            return false;
+        };
         let ok = match (r.default, value) {
             (Value::Bool(_), Value::Bool(_)) => true,
             (Value::Int(_), Value::Int(v)) => (r.min..=r.max).contains(&v),
@@ -176,8 +211,7 @@ impl GameRules {
     /// Every rule's value by name without namespace, as `save::Level` holds
     /// them (booleans as 0 or 1).
     pub fn by_name(&self) -> BTreeMap<String, i32> {
-        RULES
-            .iter()
+        self.available_rules()
             .map(|r| {
                 let v = match self.values.get(r.name).copied().unwrap_or(r.default) {
                     Value::Bool(b) => i32::from(b),
@@ -189,8 +223,8 @@ impl GameRules {
     }
     /// GameRuleMap codec: `{data: {"minecraft:<rule>": value...}, DataVersion}`.
     pub fn to_nbt(&self) -> NamedTag {
-        let data: Vec<(horizon_world::nbt::JavaString, Tag)> = RULES
-            .iter()
+        let data: Vec<(horizon_world::nbt::JavaString, Tag)> = self
+            .available_rules()
             .map(|r| {
                 let v = self.values.get(r.name).copied().unwrap_or(r.default);
                 let tag = match v {
@@ -212,11 +246,14 @@ impl GameRules {
         }
     }
     pub fn from_nbt(root: &Tag) -> Self {
-        let mut rules = Self::default();
+        Self::from_nbt_with_features(root, &[])
+    }
+    pub fn from_nbt_with_features(root: &Tag, features: &[String]) -> Self {
+        let mut rules = Self::with_features(features);
         let Some(data) = root.get("data") else {
             return rules;
         };
-        for r in RULES {
+        for r in rules.available_rules() {
             let key = format!("minecraft:{}", r.name);
             let value = data.get(&key).or_else(|| data.get(r.name));
             match (r.default, value) {
@@ -231,29 +268,57 @@ impl GameRules {
         }
         rules
     }
+    /// The world's level.dat `GameRules` (1.21.5's string values), in 26.3's rules.
     pub fn load(world: &Path) -> Self {
-        let Ok(bytes) = fs::read(world.join("data/minecraft/game_rules.dat")) else {
-            return Self::default();
-        };
-        let Ok(raw) = Compression::Gzip.decode(&bytes, 16 << 20) else {
-            return Self::default();
-        };
-        match nbt::read_named(&raw, Limits::default()) {
-            Ok((root, _)) => Self::from_nbt(&root.tag),
-            Err(_) => Self::default(),
-        }
+        Self::load_with_features(world, &[])
     }
+    pub fn load_with_features(world: &Path, features: &[String]) -> Self {
+        let Some(level) = read_level(world) else {
+            return Self::with_features(features);
+        };
+        let Some(rules) = level
+            .get("Data")
+            .and_then(|d| level_parts::read(d, level_parts::Part::GameRules))
+        else {
+            return Self::with_features(features);
+        };
+        Self::from_nbt_with_features(&Tag::compound([("data", rules)]), features)
+    }
+    /// Writes the rules into the world's level.dat (keeping its other keys and
+    /// 1.21.5's rules 26.3 has no counterpart for).
     pub fn save(&self, world: &Path) -> crate::Result<()> {
-        let dir = world.join("data/minecraft");
-        fs::create_dir_all(&dir)?;
-        let bytes =
-            nbt::write_named(&self.to_nbt(), Limits::default()).map_err(|e| e.to_string())?;
-        fs::write(
-            dir.join("game_rules.dat"),
-            Compression::Gzip.encode(&bytes)?,
-        )?;
+        let mut level = read_level(world)
+            .unwrap_or_else(|| Tag::compound([("Data", Tag::Compound(Default::default()))]));
+        let rules = self
+            .to_nbt()
+            .tag
+            .get("data")
+            .cloned()
+            .unwrap_or(Tag::Compound(Default::default()));
+        if let Tag::Compound(root) = &mut level {
+            let data = root
+                .entry("Data".into())
+                .or_insert_with(|| Tag::Compound(Default::default()));
+            level_parts::write(data, level_parts::Part::GameRules, &rules);
+        }
+        fs::create_dir_all(world)?;
+        let bytes = nbt::write_named(
+            &NamedTag {
+                name: "".into(),
+                tag: level,
+            },
+            Limits::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(world.join("level.dat"), Compression::Gzip.encode(&bytes)?)?;
         Ok(())
     }
+}
+
+fn read_level(world: &Path) -> Option<Tag> {
+    let bytes = fs::read(world.join("level.dat")).ok()?;
+    let raw = Compression::Gzip.decode(&bytes, 64 << 20).ok()?;
+    Some(nbt::read_named(&raw, Limits::default()).ok()?.0.tag)
 }
 
 #[cfg(test)]

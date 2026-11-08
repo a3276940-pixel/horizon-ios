@@ -75,6 +75,20 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
   single player.
 - **Block states** are saved as 1.21.5's `{Name, Properties}` (26.x writes `{id, properties}`);
   both are read.
+- **World layout** is 1.21.5's (`save.rs`): the Overworld in the world folder, `DIM-1`, `DIM1`;
+  `playerdata/`, `stats/`, `advancements/`; each dimension's saved data in `data/<id>.dat`
+  (`chunks`, `raids`/`raids_end`, `scoreboard`, `map_<id>`, `idcounts`,
+  `command_storage_<ns>`, `random_sequences`). What 26.x split out of level.dat (weather, day
+  time, game rules, generator settings, world border, dragon fight, boss bars, scheduled
+  events, wandering trader) is in level.dat again: Horizon's code keeps 26.3's forms and
+  `horizon_world::datafix::level_parts` converts (reading runs 26.x's own fixes, writing is
+  their inverse; the border's warning time is seconds in 1.21.5, ticks in 26.3). A
+  single-player world's player is in `Data.Player` and `playerdata/`; respawn points use
+  `angle`; chunk status `terrain` is saved as 1.21.5's `carvers` (`noise`/`surface` read as
+  `biomes`, as 26.x's 5013 does). No FileFixerUpper: an older world is upgraded to 4325 in
+  place, in its layout; the backup prompt is 1.21.5's, for a world from a newer version only.
+- **Resources of another version** stop the client at start with what to copy
+  (`check_resource_version`), instead of a crash while the title screen loads.
 - **Biomes** read 1.21.5's `spawners`, `spawn_costs`, `creature_spawn_probability` and the
   `effects` colours (group sizes always drawn, as 1.21.5 does).
 - **Sky**: 1.21.5 has no timelines; `environment.rs` computes the sky, fog, clouds, stars,
@@ -114,12 +128,16 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
    (their oracles compile against 1.21.5 for the prepare set; the rest need the same API port),
    and compat tags with other meanings in 1.21.5 (e.g. `can_glide_through`: 1.21.5's
    `onClimbable` has no gliding exception, so its 1.21.5 value is empty).
-7. **World generation** on 1.21.5's data formats and algorithms (the class diff shows changes in
-   density functions, aquifers, noise settings, features, structures): Singleplayer and the
-   dedicated server need it.
-8. **Saves**: chunk, entity and level.dat formats of data version 4325; reading the user's
-   existing world without upgrading it. 26.x's FileFixerUpper (the new folder layout) treats
-   every 1.21.5 world as one to back up and move; 1.21.5 has no such step.
+7. **World generation**: 1.21.5's features and carving on 26.3's terrain data; chunks match a
+   frozen vanilla 1.21.5 world to 99.95% (overworld), 99.996% (nether), 99.999% (end), the rest
+   mostly chunk decoration order. Status, the remaining differences (float vs double noise) and
+   how to compare: docs/port-1.21.5-worldgen.md.
+8. **Saves**: the layout and level.dat are 1.21.5's (above). Left: a round trip of the user's
+   world through Horizon and back into vanilla 1.21.5 (chunk, entity and item formats where
+   26.x's fixes 4402..5023 changed them, e.g. 4420 area effect cloud particles, 4885 bed block
+   entities: 1.21.5 has one per bed half, which its client draws beds from, in saves and in chunk
+   packets; 4996 pot decorations, 5002 signs' `allow_op_features`), and a respawn in progress
+   (1.21.5 keeps only `IsRespawning`).
 9. **Server-side mods** of the user's Fabric server (Carpet, Lithium, Alternate Current,
    WorldEdit, Axiom, Servux, Distant Horizons, Fastback, ShulkerFix) as Horizon mods.
 10. **iPad**: the amethyst-shell IPA from this branch (CI), resources prepared from 1.21.5.
@@ -129,6 +147,17 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
     markers: `/time set noon` answers `no_time_marker_found`), `gamerule`, `spawnpoint`,
     `setworldspawn` and `publish` are restructured; about 60 commands differ in details.
     `tools/version_port.py`'s `diff_commands` lists every node.
+    Work list (26.3 report vs 1.21.5 report, 2026-11-08; the tree sent to players already
+    comes from 1.21.5's commands.json, the parser/executor in horizon-command is 26.3's):
+    remove compute, dialog, fetchprofile, posteffect, stopwatch, swing, unpublish, version,
+    waypoint; `gamerule` takes 1.21.5's camelCase names (doDaylightCycle, ...) mapped to the
+    26.x rules Horizon keeps; `time` is `add|set <time>` (min 0), `set day|noon|night|midnight`,
+    `query daytime|gametime|day`, no clocks; `worldborder` times are seconds (integer);
+    `setworldspawn`/`spawnpoint` take `angle`, not `rotation`; `publish allowCommands gamemode
+    port`; `function ... with block sourcePos`; no `playsound/stopsound ... ui`, no `datapack
+    create`, no `team ... color reset` (colour parser `minecraft:color`); `place feature` takes
+    a configured feature key; `schedule clear` a greedy string; then `data` (700 nodes),
+    `item` (130) and `execute` (108) node by node.
 12. **Screens**: the menus are 26.3's where 1.21.5's differ, e.g. 26.3's WorldOptionsScreen
     (game rules, restrictions; its game rules ask a server with ClientCommand 2) where 1.21.5
     has ShareToLanScreen.
@@ -139,3 +168,21 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
 - `tools/generate_packet_ids.py --report <1.21.5 packets.json>`: `ALIASES` and `ABSENT` list
   the 26.x packets Horizon models.
 - Class diffs: `tools/class_index.py` on both versions' named jars, then compare per package.
+
+## After merging upstream (3d9ad52, 2026-11-05)
+
+Branch `merge/upstream-2026-11-05`. Checked on it: the dedicated server opens a copy of the user's world and
+a Horizon client joins it; the client joins vanilla 1.21.5 and mines, opens menus, chats and fights there; a new
+singleplayer world loads without drowning; chunks compare with vanilla as before. Beds and filled maps draw.
+Since then (2026-11-08): spectator post effects run 1.21.5's own post shaders (loose uniforms as one
+block, `Position` from the vertex index); item component hashes (container clicks) match vanilla 1.21.5 on
+all 3197 vectors of `VanillaItemHashOracle` (every default component of every item plus fixtures:
+`cargo run -p horizon-protocol --example item_hash_parity -- corpus.tsv registries.tsv`; a sample is
+vendored in `crates/horizon-protocol/tests/data` and checked by `tests/item_hash.rs`); player-head
+profiles, goat horn instruments and `enable-command-block` are 1.21.5's. `horizon-protocol` and
+`horizon-server-files` tests pass; the older-server adapter's tests and four 26.3 hash-vector tests are
+ignored with a reason.
+Left: the iOS target only passed `cargo check`, not a real build; `destroy_oit_stage_*` sprites (26.x)
+are missing from 1.21.5's resources (logged at startup); WebAssembly mods are gone upstream, server mods
+have to be native mods (ChatGPT drafts of WorldEdit's core, Alternate Current-style wire and
+Fastback-style backups: horizon-1.21.5-data/chatgpt-tasks).

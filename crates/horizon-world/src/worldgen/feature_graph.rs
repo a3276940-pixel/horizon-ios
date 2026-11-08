@@ -29,6 +29,14 @@ pub struct PlacedFeatureDefinition {
 #[derive(Clone, Debug)]
 pub enum FeatureDefinition {
     Basic(BasicFeature),
+    /// RandomPatchFeature (1.21.5's random_patch, flower, no_bonemeal_flower).
+    RandomPatch {
+        tries: i32,
+        xz_spread: i32,
+        y_spread: i32,
+        feature: Box<PlacedFeatureDefinition>,
+    },
+    Legacy(Box<super::features_1215::LegacyFeature>),
     NeighborSpread {
         provider: super::state_provider::BlockStateProvider,
         neighbors: std::sync::Arc<std::collections::BTreeSet<crate::registry::BlockStateId>>,
@@ -312,8 +320,34 @@ impl FeatureDefinition {
         let kind = identifier(&serde_json::from_str::<String>(
             required(&object, "type")?.get(),
         )?)?;
+        if let Some(bindings) = blocks {
+            if let Some(feature) =
+                super::features_1215::LegacyFeature::decode(&kind, json, depth, remaining, bindings)
+            {
+                return feature.map(|f| Self::Legacy(Box::new(f)));
+            }
+        }
         match kind.as_str() {
             "minecraft:no_op" => Ok(Self::NoOp),
+            "minecraft:random_patch" | "minecraft:flower" | "minecraft:no_bonemeal_flower" => {
+                let int = |name, default, low, high| {
+                    super::optional(&object, name)
+                        .map(|raw| super::int_range(raw, name, low, high))
+                        .unwrap_or(Ok(default))
+                };
+                Ok(Self::RandomPatch {
+                    tries: int("tries", 128, 1, i32::MAX)?,
+                    xz_spread: int("xz_spread", 7, 0, i32::MAX)?,
+                    y_spread: int("y_spread", 3, 0, i32::MAX)?,
+                    feature: Box::new(PlacedFeatureDefinition::decode(
+                        required(&object, "feature")?.get(),
+                        depth + 1,
+                        remaining,
+                        empty_tags,
+                        blocks,
+                    )?),
+                })
+            }
             "minecraft:template" => super::structure::features::TemplateFeature::decode(
                 json,
                 blocks.ok_or(DecodeError::Field("template bindings"))?,
@@ -854,6 +888,30 @@ impl FeatureDefinition {
             Self::Basic(feature) => feature
                 .place(world, random, origin, run.blocks)
                 .map_err(FeatureExecutionError::Basic),
+            Self::RandomPatch {
+                tries,
+                xz_spread,
+                y_spread,
+                feature,
+            } => {
+                let (xz, y) = (xz_spread + 1, y_spread + 1);
+                let mut placed = 0;
+                for _ in 0..*tries {
+                    let dx = random.next_int_bound(xz)? - random.next_int_bound(xz)?;
+                    let dy = random.next_int_bound(y)? - random.next_int_bound(y)?;
+                    let dz = random.next_int_bound(xz)? - random.next_int_bound(xz)?;
+                    let position = [
+                        origin[0].wrapping_add(dx),
+                        origin[1].wrapping_add(dy),
+                        origin[2].wrapping_add(dz),
+                    ];
+                    if feature.place_in(&mut placer, world, random, position, run)? {
+                        placed += 1;
+                    }
+                }
+                Ok(placed > 0)
+            }
+            Self::Legacy(feature) => feature.place(world, random, origin),
             Self::NoOp => Ok(true),
             Self::Template(feature) => feature
                 .place(world, random, origin)

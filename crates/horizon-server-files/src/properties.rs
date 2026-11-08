@@ -79,6 +79,12 @@ pub struct ServerProperties {
     pub text_filtering_version: i32,
     pub player_idle_timeout: i32,
     pub status_heartbeat_interval: i32,
+    /// 1.21.5's `allow-nether`, `pvp`, `spawn-monsters` and `enable-command-block` (game
+    /// rules in 26.x).
+    pub allow_nether: bool,
+    pub pvp: bool,
+    pub spawn_monsters: bool,
+    pub enable_command_block: bool,
     pub white_list: bool,
     pub enforce_secure_profile: bool,
     pub log_ips: bool,
@@ -183,6 +189,23 @@ fn java_bool(s: &str) -> bool {
     s.eq_ignore_ascii_case("true")
 }
 
+/// Keys 1.21.5's server.properties doesn't have (26.x's and Horizon's): read, and written back
+/// only when the file already has them.
+const NOT_1_21_5: [&str; 12] = [
+    "enable-code-of-conduct",
+    "management-server-enabled",
+    "management-server-host",
+    "management-server-port",
+    "management-server-secret",
+    "management-server-tls-enabled",
+    "management-server-tls-keystore",
+    "management-server-tls-keystore-password",
+    "management-server-allowed-origins",
+    "command-spam-threshold-seconds",
+    "chat-spam-threshold-seconds",
+    "status-heartbeat-interval",
+];
+
 struct Reader {
     p: Properties,
 }
@@ -246,6 +269,11 @@ impl ServerProperties {
     pub fn new(properties: Properties, entropy: &mut dyn Entropy) -> Result<Self, String> {
         let mut r = Reader { p: properties };
         let mut warnings = Vec::new();
+        let unset: Vec<&str> = NOT_1_21_5
+            .iter()
+            .copied()
+            .filter(|key| r.p.get(key).is_none())
+            .collect();
         let online_mode = r.boolean("online-mode", true);
         let prevent_proxy_connections = r.boolean("prevent-proxy-connections", false);
         let server_ip = r.string("server-ip", "");
@@ -335,7 +363,11 @@ impl ServerProperties {
         let text_filtering_version = r.int("text-filtering-version", 0);
         let player_idle_timeout = r.int("player-idle-timeout", 0);
         let status_heartbeat_interval = r.int("status-heartbeat-interval", 0);
-        let white_list = r.boolean("white-list", true);
+        let white_list = r.boolean("white-list", false);
+        let allow_nether = r.boolean("allow-nether", true);
+        let pvp = r.boolean("pvp", true);
+        let spawn_monsters = r.boolean("spawn-monsters", true);
+        let enable_command_block = r.boolean("enable-command-block", false);
         let enforce_secure_profile = r.boolean("enforce-secure-profile", true);
         let log_ips = r.boolean("log-ips", true);
         let pause_when_empty_seconds = r.int("pause-when-empty-seconds", 60);
@@ -387,6 +419,9 @@ impl ServerProperties {
                 .map(|p| p.trim().to_owned())
                 .collect::<Vec<_>>()
         };
+        for key in unset {
+            r.p.remove(key);
+        }
         Ok(Self {
             online_mode,
             prevent_proxy_connections,
@@ -443,6 +478,10 @@ impl ServerProperties {
             player_idle_timeout,
             status_heartbeat_interval,
             white_list,
+            allow_nether,
+            pvp,
+            spawn_monsters,
+            enable_command_block,
             enforce_secure_profile,
             log_ips,
             pause_when_empty_seconds,
@@ -592,6 +631,7 @@ fn is_component(v: &Json) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::java_properties::line_separator;
     struct Fixed;
     impl Entropy for Fixed {
         fn next_long(&mut self) -> i64 {
@@ -604,17 +644,76 @@ mod tests {
     #[test]
     fn defaults_match_vanilla_init_settings() {
         let p = ServerProperties::new(Properties::default(), &mut Fixed).unwrap();
-        let stored = p.stored(0);
-        assert!(stored.starts_with(
-            "#Minecraft server properties\n#Thu Jan 01 00:00:00 UTC 1970\naccepts-transfers=false\n"
-        ));
-        assert!(stored.contains("\nlevel-type=minecraft\\:normal\n"));
-        assert!(
-            stored
-                .contains("\nmanagement-server-secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+        // Lines end in System.lineSeparator() (java_properties checks that): read them as "\n".
+        let stored = p.stored(0).replace(line_separator(), "\n");
+        // A vanilla 1.21.5 server's first server.properties, past its two comment lines.
+        let vanilla = concat!(
+            "accepts-transfers=false\n",
+            "allow-flight=false\n",
+            "allow-nether=true\n",
+            "broadcast-console-to-ops=true\n",
+            "broadcast-rcon-to-ops=true\n",
+            "bug-report-link=\n",
+            "difficulty=easy\n",
+            "enable-command-block=false\n",
+            "enable-jmx-monitoring=false\n",
+            "enable-query=false\n",
+            "enable-rcon=false\n",
+            "enable-status=true\n",
+            "enforce-secure-profile=true\n",
+            "enforce-whitelist=false\n",
+            "entity-broadcast-range-percentage=100\n",
+            "force-gamemode=false\n",
+            "function-permission-level=2\n",
+            "gamemode=survival\n",
+            "generate-structures=true\n",
+            "generator-settings={}\n",
+            "hardcore=false\n",
+            "hide-online-players=false\n",
+            "initial-disabled-packs=\n",
+            "initial-enabled-packs=vanilla\n",
+            "level-name=world\n",
+            "level-seed=\n",
+            "level-type=minecraft\\:normal\n",
+            "log-ips=true\n",
+            "max-chained-neighbor-updates=1000000\n",
+            "max-players=20\n",
+            "max-tick-time=60000\n",
+            "max-world-size=29999984\n",
+            "motd=A Minecraft Server\n",
+            "network-compression-threshold=256\n",
+            "online-mode=true\n",
+            "op-permission-level=4\n",
+            "pause-when-empty-seconds=60\n",
+            "player-idle-timeout=0\n",
+            "prevent-proxy-connections=false\n",
+            "pvp=true\n",
+            "query.port=25565\n",
+            "rate-limit=0\n",
+            "rcon.password=\n",
+            "rcon.port=25575\n",
+            "region-file-compression=deflate\n",
+            "require-resource-pack=false\n",
+            "resource-pack=\n",
+            "resource-pack-id=\n",
+            "resource-pack-prompt=\n",
+            "resource-pack-sha1=\n",
+            "server-ip=\n",
+            "server-port=25565\n",
+            "simulation-distance=10\n",
+            "spawn-monsters=true\n",
+            "spawn-protection=16\n",
+            "sync-chunk-writes=true\n",
+            "text-filtering-config=\n",
+            "text-filtering-version=0\n",
+            "use-native-transport=true\n",
+            "view-distance=10\n",
+            "white-list=false\n",
         );
-        assert!(stored.ends_with("\nview-distance=10\nwhite-list=true\n"));
-        assert_eq!(stored.lines().count(), 71);
+        assert_eq!(
+            stored,
+            format!("#Minecraft server properties\n#Thu Jan 01 00:00:00 UTC 1970\n{vanilla}")
+        );
         assert!(p.random_seed);
         assert_eq!(p.seed, 7);
     }
