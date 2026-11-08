@@ -2,7 +2,7 @@ name: iOS
 
 on:
   push:
-    branches: [ios]
+    branches: [ios, 'port/1.21.5-merged']
   workflow_dispatch:
 
 jobs:
