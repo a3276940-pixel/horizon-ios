@@ -229,6 +229,8 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         def("tutorialStep", Tutorial, V::Int(0)),
         def("mouseWheelSensitivity", O(WheelSensitivity), V::Double(1.0)),
         b("allowCursorChanges", true),
+        b("touchscreen", false),
+        b("rawMouseInput", true),
         b("quitShortcuts", true),
         b("ctrlClickEmulatesRightClick", false),
         def("glDebugVerbosity", PI, V::Int(1)),

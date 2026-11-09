@@ -737,6 +737,9 @@ impl Settings {
 /// One option instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opt {
+    /// MouseSettingsScreen (1.21.5): Touchscreen Mode and Raw Input (options.txt).
+    Touchscreen,
+    RawMouseInput,
     /// 1.21.5's Graphics (Fast, Fancy, Fabulous!): `Settings::graphics_mode`.
     GraphicsMode,
     Fov,

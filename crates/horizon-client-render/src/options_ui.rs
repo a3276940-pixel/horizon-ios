@@ -60,12 +60,12 @@ const MODEL_PART_KEYS: [&str; 7] = [
     "modelPart_right_pants_leg",
     "modelPart_hat",
 ];
-/// The Accessibility Settings page:
-/// `AccessibilityOptionsScreen.options`, with the Controls link inserted separately.
+/// The Accessibility Settings page: `AccessibilityOptionsScreen.options` (1.21.5).
 pub(crate) const ACCESSIBILITY_OPTIONS: &[Opt] = &[
     Opt::Narrator,
     Opt::ShowSubtitles,
     Opt::HighContrast,
+    Opt::AutoJump,
     Opt::MenuBlur,
     Opt::TextBackgroundOpacity,
     Opt::TextBackground,
@@ -74,6 +74,8 @@ pub(crate) const ACCESSIBILITY_OPTIONS: &[Opt] = &[
     Opt::ChatDelay,
     Opt::NotificationDisplayTime,
     Opt::ViewBobbing,
+    Opt::ToggleCrouch,
+    Opt::ToggleSprint,
     Opt::DistortionEffects,
     Opt::FovEffects,
     Opt::DarknessPulsing,
@@ -89,35 +91,24 @@ pub(crate) const ACCESSIBILITY_OPTIONS: &[Opt] = &[
     Opt::HighContrastBlockOutlines,
 ];
 
-/// `ControlsScreen.options`: the controls added by Java Edition 26.3, in
-/// their vanilla order. The macOS-only Control-click switch is omitted on
-/// other platforms just as `InputQuirks.EMULATE_RIGHT_CLICK_WITH_CTRL_KEY`
-/// does in Java.
+/// `ControlsScreen.options` (1.21.5), in its order.
 pub(crate) fn vanilla_control_options() -> Vec<Opt> {
-    let mut options = vec![
+    vec![
         Opt::ToggleCrouch,
         Opt::ToggleSprint,
-        Opt::ToggleAttack,
-        Opt::ToggleUse,
         Opt::AutoJump,
-        Opt::SprintWindow,
-        Opt::QuitShortcuts,
-    ];
-    if cfg!(target_os = "macos") {
-        options.push(Opt::CtrlClickEmulatesRightClick);
-    }
-    options.push(Opt::OperatorItemsTab);
-    options
+        Opt::OperatorItemsTab,
+    ]
 }
 
-/// `MouseSettingsScreen.options` in Java Edition 26.3, in vanilla order.
+/// `MouseSettingsScreen.options` (1.21.5), in its order; Raw Input follows
+/// where `InputConstants.isRawMouseInputSupported` (GLFW: not on macOS).
 pub(crate) const MOUSE_OPTIONS: &[Opt] = &[
     Opt::Sensitivity,
+    Opt::InvertY,
     Opt::WheelSensitivity,
     Opt::DiscreteScroll,
-    Opt::InvertX,
-    Opt::InvertY,
-    Opt::AllowCursorChanges,
+    Opt::Touchscreen,
 ];
 
 impl Opt {
@@ -136,6 +127,9 @@ impl Opt {
                 | Opt::DirectionalAudio
                 // Saved, but nothing in rendering reads it yet.
                 | Opt::ChunkBuilder
+                // Saved, but the input layer has no touchscreen mode or raw input switch.
+                | Opt::Touchscreen
+                | Opt::RawMouseInput
         )
     }
     fn file_key(self) -> Option<&'static str> {
@@ -157,6 +151,8 @@ impl Opt {
             Opt::PanoramaSpeed => "panoramaScrollSpeed",
             Opt::HideSplashTexts => "hideSplashTexts",
             Opt::NarratorHotkey => "narratorHotkey",
+            Opt::Touchscreen => "touchscreen",
+            Opt::RawMouseInput => "rawMouseInput",
             Opt::RotateWithMinecarts => "rotateWithMinecart",
             Opt::HighContrastBlockOutlines => "highContrastBlockOutline",
             Opt::MusicFrequency => "musicFrequency",
@@ -183,7 +179,10 @@ impl Opt {
             Opt::Sensitivity => "options.sensitivity",
             Opt::WheelSensitivity => "options.mouseWheelSensitivity",
             Opt::InvertX => "options.invertMouseX",
-            Opt::InvertY => "options.invertMouseY",
+            // 1.21.5 has one Invert Mouse (vertical).
+            Opt::InvertY => "options.invertMouse",
+            Opt::Touchscreen => "options.touchscreen",
+            Opt::RawMouseInput => "options.rawMouseInput",
             Opt::DiscreteScroll => "options.discrete_mouse_scroll",
             Opt::AllowCursorChanges => "options.allowCursorChanges",
             Opt::Volume(_) => "soundCategory.master",
@@ -700,6 +699,8 @@ impl Opt {
                 "options.musicToast.pauseMenuAndToast",
             ][s.file.int("musicToast").clamp(0, 2) as usize]),
             Opt::NarratorHotkey => on_off(s.file.bool("narratorHotkey")),
+            Opt::Touchscreen => on_off(s.file.bool("touchscreen")),
+            Opt::RawMouseInput => on_off(s.file.bool("rawMouseInput")),
             Opt::RotateWithMinecarts => on_off(s.file.bool("rotateWithMinecart")),
             Opt::HighContrastBlockOutlines => on_off(s.file.bool("highContrastBlockOutline")),
             Opt::InvertX => on_off(s.invert_x),
@@ -978,6 +979,8 @@ impl Opt {
             | Opt::InGameNotification
             | Opt::DirectionalAudio
             | Opt::RotateWithMinecarts
+            | Opt::Touchscreen
+            | Opt::RawMouseInput
             | Opt::NarratorHotkey => {
                 let key = self.file_key().unwrap();
                 s.file
@@ -2691,14 +2694,16 @@ impl OptionsUi {
                 self.filter_option_rows(rows)
             }
             Page::Sound => {
-                // SoundOptionsScreen, without Audio Device: Horizon opens the
-                // output device itself and cannot switch it.
+                // SoundOptionsScreen (1.21.5): Master Volume, the other sources (1.21.5
+                // has no UI source), the device, then Subtitles and Directional Audio.
                 let mut rows = vec![Row::Big(Opt::Volume(0))];
-                let others: Vec<Opt> = (1..SOUND_SOURCES.len()).map(Opt::Volume).collect();
+                let others: Vec<Opt> = (1..SOUND_SOURCES.len())
+                    .filter(|&i| SOUND_SOURCES[i] != "ui")
+                    .map(Opt::Volume)
+                    .collect();
                 rows.extend(pairs(&others));
-                rows.extend(pairs(&[Opt::ShowSubtitles, Opt::DirectionalAudio]));
-                rows.extend(pairs(&[Opt::MusicFrequency, Opt::MusicToast]));
                 rows.push(Row::Big(Opt::SoundDevice));
+                rows.extend(pairs(&[Opt::ShowSubtitles, Opt::DirectionalAudio]));
                 // Horizon's music page (an extra): the built-in tracks, by
                 // situation, once it is on in Horizon Extras.
                 if s.extras.music_page {
@@ -2753,16 +2758,8 @@ impl OptionsUi {
                 opts.push(Opt::MainHand);
                 pairs(&opts)
             }
-            Page::Online => {
-                // OnlineOptionsScreen without the Xbox and friends-list parts.
-                let mut rows = vec![Row::Header("options.online.friends.header")];
-                rows.extend(pairs(&[Opt::InGameNotification, Opt::SharePresence]));
-                rows.push(Row::Header("options.online.servers.header"));
-                rows.push(Row::Big(Opt::AllowServerListing));
-                rows.push(Row::Header("options.online.realms.header"));
-                rows.push(Row::Big(Opt::RealmsNotifications));
-                rows
-            }
+            // OnlineOptionsScreen (1.21.5): Realms notifications and server listing.
+            Page::Online => pairs(&[Opt::RealmsNotifications, Opt::AllowServerListing]),
             Page::Controls => {
                 let mut rows = vec![Row::Buttons(
                     button(
@@ -2826,7 +2823,13 @@ impl OptionsUi {
                 ]));
                 rows
             }
-            Page::Mouse => pairs(MOUSE_OPTIONS),
+            Page::Mouse => {
+                let mut opts = MOUSE_OPTIONS.to_vec();
+                if !cfg!(any(target_os = "macos", target_os = "ios")) {
+                    opts.push(Opt::RawMouseInput);
+                }
+                pairs(&opts)
+            }
             Page::Chat => pairs(&[
                 Opt::ChatVisibility,
                 Opt::ChatColors,
@@ -2836,6 +2839,7 @@ impl OptionsUi {
                 Opt::TextBackgroundOpacity,
                 Opt::ChatScale,
                 Opt::ChatLineSpacing,
+                Opt::ChatDelay,
                 Opt::ChatWidth,
                 Opt::ChatHeightFocused,
                 Opt::ChatHeightUnfocused,
@@ -2844,22 +2848,9 @@ impl OptionsUi {
                 Opt::HideMatchedNames,
                 Opt::ReducedDebugInfo,
                 Opt::OnlySecureChat,
-                Opt::SaveChatDrafts,
             ]),
-            Page::Accessibility => {
-                let mut rows = vec![Row::Buttons(
-                    option_widget(s, Opt::Narrator, 0.0, 0.0, 150.0),
-                    Some(button(
-                        0.0,
-                        0.0,
-                        150.0,
-                        tr("options.controls"),
-                        Act::Push(Page::Controls),
-                    )),
-                )];
-                rows.extend(pairs(&ACCESSIBILITY_OPTIONS[1..]));
-                rows
-            }
+            // AccessibilityOptionsScreen (1.21.5): its options, in pairs.
+            Page::Accessibility => pairs(ACCESSIBILITY_OPTIONS),
             Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),
             Page::Mods => {
                 if s.mods.installed.is_empty() {
@@ -5484,7 +5475,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_settings_match_java_26_3_option_order() {
+    fn mouse_settings_match_1_21_5_option_order() {
         let mut ui = OptionsUi::default();
         ui.show(Page::Mouse);
         let mut options = Vec::new();
@@ -5498,14 +5489,18 @@ mod tests {
         }
         assert_eq!(
             options,
-            vec![
-                Opt::Sensitivity,
-                Opt::WheelSensitivity,
-                Opt::DiscreteScroll,
-                Opt::InvertX,
-                Opt::InvertY,
-                Opt::AllowCursorChanges,
-            ]
+            if cfg!(any(target_os = "macos", target_os = "ios")) {
+                MOUSE_OPTIONS.to_vec()
+            } else {
+                vec![
+                    Opt::Sensitivity,
+                    Opt::InvertY,
+                    Opt::WheelSensitivity,
+                    Opt::DiscreteScroll,
+                    Opt::Touchscreen,
+                    Opt::RawMouseInput,
+                ]
+            }
         );
     }
 
@@ -5559,11 +5554,11 @@ mod tests {
                 assert_eq!(s.serialize(), before);
             }
         }
-        assert!(widgets.iter().any(|w| matches!(
+        // 1.21.5's list has no Controls link (26.x put one beside the narrator).
+        assert!(!widgets.iter().any(|w| matches!(
             w.kind,
             WKind::Button {
                 act: Act::Push(Page::Controls),
-                active: true,
                 ..
             }
         )));
