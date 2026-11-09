@@ -172,8 +172,17 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
     Blend, then Graphics Fast/Fancy/Fabulous! ... View Bobbing); Graphics sets the leaves,
     weather radius, vignette and improved transparency 26.x split it into (`Settings::
     graphics_mode`); the 26.x-only video options live on Horizon Graphics. Left: the other
-    option screens against 1.21.5's, the options search box (Horizon's), EditServerScreen
-    (26.x ManageServerScreen), ReceivingLevelScreen, ServerLinksScreen (26.x shows a dialog).
+    option screens against 1.21.5's, the options search box (Horizon's), ReceivingLevelScreen,
+    ServerLinksScreen (26.x shows a dialog). Edit Server Info is EditServerScreen's (addServer.*).
+    Translation keys the client still uses that 1.21.5's lang lacks (a scan of the sources,
+    2026-11-09; sound event ids aside) point at the rest of 26.x's UI: options_ui (40: Graphics
+    API, presets, texture filtering, chunk fade, music frequency and toast, Invert Mouse X/Y,
+    chat drafts, in-game notifications, Ctrl-click emulation...), the F3 debug options screen
+    and entries (debug.options.*, key.debug.debugOptions/fpsCharts/networkCharts...,
+    debug.improvedTransparency), server dialogs (gui.waitingForResponse, menu.custom_screen_info),
+    remote command confirmations (multiplayer.confirm_command.*), the code of conduct, Realms
+    join codes (mco.selectServer.joinCode*), BookSignScreen (book.sign.*), book and recipe book
+    page button narrations, gui.stats.none_found, the pack and buffet search boxes.
 
 ## Tools
 
