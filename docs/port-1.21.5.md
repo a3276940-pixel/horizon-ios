@@ -182,7 +182,12 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
     debug.improvedTransparency), server dialogs (gui.waitingForResponse, menu.custom_screen_info),
     remote command confirmations (multiplayer.confirm_command.*), the code of conduct, Realms
     join codes (mco.selectServer.joinCode*), BookSignScreen (book.sign.*), book and recipe book
-    page button narrations, gui.stats.none_found, the pack and buffet search boxes.
+    page button narrations, the pack and buffet search boxes. StatsScreen is 26.x's (tabs at the
+    top; 1.21.5 has General/Items/Mobs buttons, 120 wide, over Done in a 58 pixel footer). The
+    singleplayer loading map keeps 26.x's radius (1.21.5: spawnChunkRadius + 1 + the generation
+    pyramid's radius). Since 2026-11-09 also done: Server Links (ServerLinksScreen), clicked
+    commands (no confirmation; the prompt plumbing is dead code to remove), Sound/Chat/
+    Accessibility/Mouse/Controls/Online option lists, loading screen texts.
 
 ## Tools
 
