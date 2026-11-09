@@ -492,11 +492,11 @@ fn entry_address(servers: &[ServerEntry], lan: &Scanner, index: usize) -> Option
 /// The Server Resource Packs button's label: `CommonComponents.optionNameValue`.
 fn pack_setting_label(packs: Option<bool>) -> String {
     let (key, fallback) = match packs {
-        Some(true) => ("manageServer.resourcePack.enabled", "Enabled"),
-        Some(false) => ("manageServer.resourcePack.disabled", "Disabled"),
-        None => ("manageServer.resourcePack.prompt", "Prompt"),
+        Some(true) => ("addServer.resourcePack.enabled", "Enabled"),
+        Some(false) => ("addServer.resourcePack.disabled", "Disabled"),
+        None => ("addServer.resourcePack.prompt", "Prompt"),
     };
-    let name = crate::lang::get_or("manageServer.resourcePack", "Server Resource Packs");
+    let name = crate::lang::get_or("addServer.resourcePack", "Server Resource Packs");
     crate::lang::get_or("options.generic_value", "%s: %s")
         .replacen("%s", &name, 1)
         .replacen("%s", &crate::lang::get_or(key, fallback), 1)
@@ -790,8 +790,13 @@ impl Screen {
                     ),
                 ]
             }
-            Self::Edit { address, packs, .. } => vec![
-                // ManageServerScreen's CycleButton, above Done.
+            Self::Edit {
+                name,
+                address,
+                packs,
+                ..
+            } => vec![
+                // EditServerScreen's CycleButton, above Done.
                 b(
                     half(w) - 100.0,
                     quarter(h) + 72.0,
@@ -804,8 +809,9 @@ impl Screen {
                     half(w) - 100.0,
                     quarter(h) + 96.0 + 18.0,
                     200.0,
-                    &crate::lang::get_or("gui.done", "Done"),
-                    servers::parse_address(address).is_some(),
+                    &crate::lang::get_or("addServer.add", "Done"),
+                    // updateAddButtonStatus: a valid address and a name.
+                    servers::parse_address(address).is_some() && !name.is_empty(),
                     50,
                 ),
                 b(
@@ -947,10 +953,10 @@ impl Screen {
             }
             Self::Edit { index, .. } => ScreenInfo::new(
                 "multiplayer/edit",
-                if index.is_some() {
-                    get("manageServer.edit.title", "Edit Server Info")
-                } else {
-                    get("manageServer.add.title", "Add Server")
+                // EditServerScreen (1.21.5): one title for adding and editing.
+                {
+                    let _ = index;
+                    get("addServer.title", "Edit Server Info")
                 },
             ),
             Self::Direct { .. } => ScreenInfo::new(
@@ -1001,9 +1007,9 @@ impl Screen {
         match self {
             Self::Edit { packs, .. } if id == 60 => {
                 let (key, fallback) = match packs {
-                    Some(true) => ("manageServer.resourcePack.disabled", "Disabled"),
-                    Some(false) => ("manageServer.resourcePack.prompt", "Prompt"),
-                    None => ("manageServer.resourcePack.enabled", "Enabled"),
+                    Some(true) => ("addServer.resourcePack.disabled", "Disabled"),
+                    Some(false) => ("addServer.resourcePack.prompt", "Prompt"),
+                    None => ("addServer.resourcePack.enabled", "Enabled"),
                 };
                 Narratable::cycle(label, crate::lang::get_or(key, fallback), rect, enabled)
             }
@@ -1340,10 +1346,9 @@ impl Screen {
             } => {
                 centered(
                     batch,
-                    &if index.is_some() {
-                        crate::lang::get_or("manageServer.edit.title", "Edit Server Info")
-                    } else {
-                        crate::lang::get_or("manageServer.add.title", "Add Server")
+                    &{
+                        let _ = index;
+                        crate::lang::get_or("addServer.title", "Edit Server Info")
                     },
                     17.0,
                     u32::MAX,
@@ -1354,7 +1359,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
-                    &crate::lang::get_or("manageServer.enterName", "Server Name"),
+                    &crate::lang::get_or("addServer.enterName", "Server Name"),
                     name,
                     SERVER_NAME,
                     max,
@@ -1366,7 +1371,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
-                    &crate::lang::get_or("manageServer.enterIp", "Server Address"),
+                    &crate::lang::get_or("addServer.enterIp", "Server Address"),
                     address,
                     SERVER_ADDRESS,
                     max,
@@ -1388,7 +1393,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
-                    &crate::lang::get_or("manageServer.enterIp", "Server Address"),
+                    &crate::lang::get_or("addServer.enterIp", "Server Address"),
                     address,
                     SERVER_DIRECT,
                     max,
@@ -1684,7 +1689,8 @@ impl Screen {
                 Some(50),
             ) => {
                 let mut list = servers::load(&servers_file(saves));
-                let mut entry = ServerEntry::new(name.trim(), address.trim());
+                // EditServerScreen.onAdd: the name and address as typed.
+                let mut entry = ServerEntry::new(name, address);
                 entry.accept_textures = *packs;
                 match index.and_then(|i| list.get_mut(i)) {
                     Some(e) => {
