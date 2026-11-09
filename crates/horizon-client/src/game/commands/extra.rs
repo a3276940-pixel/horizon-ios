@@ -939,6 +939,11 @@ impl Game<'_> {
     // ---- /publish, /unpublish -------------------------------------------
 
     /// `PublishCommand.publish` with `IntegratedServer.publishServer`.
+    /// PublishCommand.getSuccessMessage: "Local game hosted on port [N]", the port
+    /// green and copied on click (ComponentUtils.copyOnClickText).
+    pub(in crate::game) fn publish_started_text(port: i32) -> Text {
+        publish_started(port)
+    }
     pub(super) fn cmd_publish(&mut self, ctx: &Context) -> R<i32> {
         let allow = matches!(ctx.get("allowCommands"), Some(Arg::Bool(true)));
         let port = match ctx.get("port") {
@@ -972,16 +977,7 @@ impl Game<'_> {
         if !started {
             return Err(err("commands.publish.failed", &[]));
         }
-        let port_text = port.to_string();
-        let link = Text::literal(port_text.clone()).with_style(&Style {
-            color: Some(text::GREEN),
-            hover: Some(Box::new(Text::translate("chat.copy.click", &[]))),
-            ..Style::default()
-        });
-        self.feedback(Text::translate(
-            "commands.publish.started",
-            &[Text::translate("chat.square_brackets", &[link])],
-        ));
+        self.feedback(publish_started(port));
         Ok(port)
     }
     pub(super) fn cmd_unpublish(&mut self) -> R<i32> {
@@ -1304,3 +1300,16 @@ impl Game<'_> {
     }
 }
 impl Game<'_> {}
+
+/// PublishCommand.getSuccessMessage.
+fn publish_started(port: i32) -> Text {
+    let link = Text::literal(port.to_string()).with_style(&Style {
+        color: Some(text::GREEN),
+        hover: Some(Box::new(Text::translate("chat.copy.click", &[]))),
+        ..Style::default()
+    });
+    Text::translate(
+        "commands.publish.started",
+        &[Text::translate("chat.square_brackets", &[link])],
+    )
+}

@@ -876,9 +876,6 @@ enum Screen {
     Advancements,
     /// WorldOptionsScreen (game/lan_screen.rs).
     WorldOptions,
-    /// Play with Friends, from the pause menu's Friends button
-    /// (`friends_screen`, game/friends.rs).
-    Friends,
     /// `SocialInteractionsScreen` (`social_screen`, game/social.rs).
     Social,
     /// CommandBlockEditScreen (game/command_blocks.rs).
@@ -916,7 +913,6 @@ impl Screen {
             Screen::Stats => "stats",
             Screen::Advancements => "advancements",
             Screen::WorldOptions => "world_options",
-            Screen::Friends => "friends",
             Screen::Social => "social",
             Screen::CommandBlock => "command_block",
             Screen::BlockEditor => "block_editor",
@@ -3166,6 +3162,8 @@ struct Game<'a> {
     /// PauseScreen.showPauseMenu (false after F3+Escape).
     pause_menu: bool,
     pause_focus: Option<u8>,
+    /// PauseScreen.FeedbackSubScreen over the pause menu.
+    pause_feedback: bool,
     death_focus: Option<u8>,
     /// MultiPlayerGameMode.previousLocalPlayerMode (F3+N goes back to it).
     previous_mode: Option<horizon_client::command::args::GameMode>,
@@ -8301,7 +8299,6 @@ impl Game<'_> {
                     | Screen::Stats
                     | Screen::Advancements
                     | Screen::WorldOptions
-                    | Screen::Friends
                     | Screen::Social
                     | Screen::ServerLinks
                     | Screen::ConfirmLink
@@ -9113,7 +9110,6 @@ impl Game<'_> {
             Screen::Advancements => self.draw_advancements(&mut batch),
             Screen::Mod => {}
             Screen::WorldOptions => self.draw_world_options(&mut batch),
-            Screen::Friends => self.draw_friends_screen(&mut batch),
             Screen::Social => self.draw_social_screen(&mut batch),
             Screen::ServerLinks => self.draw_server_links(&mut batch),
             Screen::ConfirmLink => self.draw_confirm_link(&mut batch),
@@ -16797,6 +16793,7 @@ impl Game<'_> {
                 Screen::Options => self.options_key(KeyCode::Escape, None)?,
                 Screen::Playing => {
                     self.pause_focus = None;
+                    self.pause_feedback = false;
                     self.screen = Screen::Paused;
                     self.pause_menu = true;
                     self.capture(false);
@@ -16806,6 +16803,11 @@ impl Game<'_> {
                     self.carried = None;
                     self.screen = Screen::Playing;
                     self.capture(true);
+                }
+                // FeedbackSubScreen.onClose: back to the pause menu.
+                Screen::Paused if self.pause_feedback => {
+                    self.pause_feedback = false;
+                    self.pause_focus = None;
                 }
                 Screen::Paused | Screen::Inventory => {
                     self.close_container();
@@ -16820,7 +16822,7 @@ impl Game<'_> {
                         self.death_confirm_answer(false)?;
                     }
                 }
-                Screen::Stats | Screen::Friends => self.screen = Screen::Paused,
+                Screen::Stats => self.screen = Screen::Paused,
                 Screen::Social => self.close_social(),
                 Screen::ServerLinks => self.screen = Screen::Paused,
                 // ConfirmScreen.keyPressed: Escape answers no; both return to
@@ -18564,9 +18566,6 @@ impl Game<'_> {
                         Screen::WorldOptions if button == MouseButton::Left => {
                             self.world_options_release()
                         }
-                        Screen::Friends if pressed && button == MouseButton::Left => {
-                            self.friends_screen_click()
-                        }
                         Screen::Social if pressed && button == MouseButton::Left => {
                             self.social_click()
                         }
@@ -19764,6 +19763,7 @@ impl<'a> Game<'a> {
             spawn_counts: HashMap::new(),
             pause_menu: true,
             pause_focus: None,
+            pause_feedback: false,
             death_focus: None,
             previous_mode: None,
             gamemode_switcher: None,
@@ -22861,7 +22861,6 @@ mod tests {
             Screen::Stats,
             Screen::Advancements,
             Screen::WorldOptions,
-            Screen::Friends,
             Screen::Social,
             Screen::CommandBlock,
             Screen::BlockEditor,

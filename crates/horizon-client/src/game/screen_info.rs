@@ -101,7 +101,9 @@ pub(super) fn confirm(id: &str, title: &str, message: &str) -> ScreenInfo {
     ScreenInfo::new(id, join_for_narration(&[title, message]))
 }
 
+
 /// `PopupScreen.getNarrationMessage`: the title and the messages, a line each.
+#[cfg(test)]
 pub(super) fn popup(id: &str, title: &str, messages: &[&str]) -> ScreenInfo {
     ScreenInfo::new(id, join_for_narration(&[title, &join_lines(messages)]))
 }

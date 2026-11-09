@@ -161,9 +161,16 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
     clear` a greedy string. The child order (`vanilla_order.rs`, and `lan/command_order.rs`
     for the packet) is 1.21.5's registration order, written from the named jar by a small
     oracle (`Commands(ALL)` + `ArgumentUtils.serializeNodeToJson`).
-12. **Screens**: the menus are 26.3's where 1.21.5's differ, e.g. 26.3's WorldOptionsScreen
-    (game rules, restrictions; its game rules ask a server with ClientCommand 2) where 1.21.5
-    has ShareToLanScreen.
+12. **Screens** (2026-11-09, in progress): the pause menu is 1.21.5's PauseScreen (Give
+    Feedback and Report Bugs, or Feedback... and Server Links; Open to LAN while a singleplayer
+    world is unpublished, else Player Reporting; FeedbackSubScreen), Open to LAN is
+    ShareToLanScreen (game mode guests are forced into, Allow Commands for everyone, port; in
+    `lan_screen.rs`, shown as `Screen::WorldOptions`), and Create World's Game Rules is
+    EditGameRulesScreen over 1.21.5's rules (no search box, `gamerule.<id>` names,
+    categories in enum order). 26.x's friends button and dialog additions are gone from the
+    pause menu. Left: VideoSettingsScreen (1.21.5's graphics mode Fast/Fancy/Fabulous instead
+    of 26.x's presets and improved transparency) and the other option screens, EditServerScreen
+    (26.x ManageServerScreen), ReceivingLevelScreen, ServerLinksScreen (26.x shows a dialog).
 
 ## Tools
 

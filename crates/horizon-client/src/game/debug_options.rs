@@ -514,7 +514,6 @@ fn debug_options_interrupts(screen: Screen, playing_overlay: bool) -> bool {
         | Screen::GameModeSwitcher
         | Screen::Stats
         | Screen::Advancements
-        | Screen::Friends
         | Screen::Social
         | Screen::ServerLinks
         | Screen::ConfirmLink
@@ -573,7 +572,6 @@ mod tests {
             Screen::GameModeSwitcher,
             Screen::Stats,
             Screen::Advancements,
-            Screen::Friends,
             Screen::Social,
             Screen::ServerLinks,
             Screen::ConfirmLink,

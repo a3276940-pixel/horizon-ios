@@ -452,7 +452,9 @@ impl Game<'_> {
     pub(super) fn allow_commands(&self) -> bool {
         self.level.allow_commands == Some(true)
     }
-    /// `IntegratedServer.setWorldAllowCommands`, then `updatePermissions`.
+    /// `IntegratedServer.setWorldAllowCommands`, then `updatePermissions` (tests
+    /// open worlds with and without commands).
+    #[cfg(test)]
     pub(super) fn set_allow_commands(&mut self, allow: bool) {
         self.level.allow_commands = Some(allow);
         self.ui.registries.permission = owner_permission(allow);
