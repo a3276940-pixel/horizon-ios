@@ -340,9 +340,13 @@ pub fn brand_background(dark: bool) -> u32 {
     }
 }
 
-/// `LevelLoadingScreen.extractRenderState` over its background: the text,
-/// the progress bar and the chunk map, `status(x, z)` for x and z in
-/// `0..=2 * STATUS_RADIUS` from the map's north-west corner.
+/// 1.21.5's loading screens over their background. With the chunk map
+/// (`status(x, z)` for x and z in `0..=2 * STATUS_RADIUS` from its north-west
+/// corner): LevelLoadingScreen.render, the map centred (renderChunks, size 2,
+/// margin 0) under the progress, `loading.progress` ("N%", the listener's
+/// floored percentage), `getDiameter() + 9 + 2` above the centre. Without it:
+/// ReceivingLevelScreen, "Loading terrain..." 50 above the centre. Neither has
+/// a progress bar (26.x's LevelLoadingScreen added one).
 pub fn draw(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -350,9 +354,8 @@ pub fn draw(
     progress: Option<f32>,
 ) {
     let (x_center, y_center) = ((batch.width as i32) / 2, (batch.height as i32) / 2);
-    let text_top = match status {
+    let (text, text_top) = match status {
         Some(status) => {
-            // extractChunksForRendering(size 2, margin 0).
             let diameter = STATUS_RADIUS * 2 + 1;
             let start = (x_center - diameter, y_center - diameter);
             for x in 0..diameter {
@@ -362,11 +365,18 @@ pub fn draw(
                     batch.fill(atlas, cx as f32, cy as f32, 2.0, 2.0, color);
                 }
             }
-            y_center - STATUS_RADIUS * 2 - 9 * 3
+            // LoggerChunkProgressListener.getProgress, clamped to 0..=100.
+            let percent = (progress.unwrap_or(0.0) * 100.0).floor().clamp(0.0, 100.0) as i32;
+            (
+                Text::translate("loading.progress", &[Text::literal(percent.to_string())]),
+                y_center - (diameter + 9 + 2),
+            )
         }
-        None => y_center - 50,
+        None => (
+            Text::translate("multiplayer.downloadingTerrain", &[]),
+            y_center - 50,
+        ),
     };
-    let text = Text::translate("multiplayer.downloadingTerrain", &[]);
     let tw = atlas.font.width_text(&text) as i32;
     batch.text_styled(
         atlas,
@@ -376,13 +386,6 @@ pub fn draw(
         u32::MAX,
         true,
     );
-    if let Some(progress) = progress {
-        // drawProgressBar(xCenter - 100, textTop + 12, 200, 2).
-        let (left, top) = ((x_center - 100) as f32, (text_top + 9 + 3) as f32);
-        batch.fill(atlas, left, top, 200.0, 2.0, opaque(0));
-        let done = (progress * 200.0).round();
-        batch.fill(atlas, left, top, done, 2.0, opaque(0x00FF00));
-    }
 }
 
 /// `LoadingOverlay.MOJANG_STUDIOS_LOGO_LOCATION`, from the player's own resources.
