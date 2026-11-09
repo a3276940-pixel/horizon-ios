@@ -168,8 +168,11 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
     `lan_screen.rs`, shown as `Screen::WorldOptions`), and Create World's Game Rules is
     EditGameRulesScreen over 1.21.5's rules (no search box, `gamerule.<id>` names,
     categories in enum order). 26.x's friends button and dialog additions are gone from the
-    pause menu. Left: VideoSettingsScreen (1.21.5's graphics mode Fast/Fancy/Fabulous instead
-    of 26.x's presets and improved transparency) and the other option screens, EditServerScreen
+    pause menu. Video Settings is VideoSettingsScreen's list (Fullscreen Resolution, Biome
+    Blend, then Graphics Fast/Fancy/Fabulous! ... View Bobbing); Graphics sets the leaves,
+    weather radius, vignette and improved transparency 26.x split it into (`Settings::
+    graphics_mode`); the 26.x-only video options live on Horizon Graphics. Left: the other
+    option screens against 1.21.5's, the options search box (Horizon's), EditServerScreen
     (26.x ManageServerScreen), ReceivingLevelScreen, ServerLinksScreen (26.x shows a dialog).
 
 ## Tools

@@ -317,6 +317,27 @@ fn put_s(f: &mut OptionsFile, key: &str, v: &str) {
     }
 }
 impl Settings {
+    /// 1.21.5's `graphicsMode` (0 Fast, 1 Fancy, 2 Fabulous) over the settings
+    /// 26.x split it into (the options fix 4651 maps it the same way).
+    pub fn graphics_mode(&self) -> u8 {
+        if self.improved_transparency {
+            2
+        } else if self.cutout_leaves {
+            1
+        } else {
+            0
+        }
+    }
+    /// Options.graphicsMode's setter: leaves, weather radius, vignette and
+    /// improved transparency as Fast, Fancy or Fabulous has them.
+    pub fn set_graphics_mode(&mut self, mode: u8) {
+        let mode = mode.min(2);
+        self.cutout_leaves = mode >= 1;
+        self.vignette = mode >= 1;
+        self.weather_radius = if mode >= 1 { 10 } else { 5 };
+        self.improved_transparency = mode == 2;
+    }
+
     /// The index in `video_modes` of the preferred fullscreen mode, -1 (the desktop's own mode)
     /// when none is set or the monitor lacks it: `Monitor.indexOfMode`.
     pub fn video_mode_index(&self) -> i32 {
@@ -716,6 +737,8 @@ impl Settings {
 /// One option instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opt {
+    /// 1.21.5's Graphics (Fast, Fancy, Fabulous!): `Settings::graphics_mode`.
+    GraphicsMode,
     Fov,
     RenderDistance,
     SimulationDistance,

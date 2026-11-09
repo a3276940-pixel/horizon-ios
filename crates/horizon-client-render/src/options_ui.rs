@@ -195,7 +195,9 @@ impl Opt {
             Opt::Vsync => "options.vsync",
             Opt::Fullscreen => "options.fullscreen",
             Opt::ExclusiveFullscreen => "options.exclusiveFullscreen",
-            Opt::ExclusiveMode => "options.fullscreen.exclusive.mode",
+            Opt::GraphicsMode => "options.graphics",
+            // VideoSettingsScreen (1.21.5): the preferred fullscreen video mode.
+            Opt::ExclusiveMode => "options.fullscreen.resolution",
             Opt::GraphicsBackend => "options.graphicsApi",
             Opt::TextureFiltering => "options.textureFiltering",
             Opt::MaxAnisotropy => "options.maxAnisotropy",
@@ -375,6 +377,11 @@ impl Opt {
                     "options.inactivityFpsLimit.afk"
                 }
             }
+            Opt::GraphicsMode => [
+                "options.graphics.fast",
+                "options.graphics.fancy",
+                "options.graphics.fabulous",
+            ][usize::from(s.graphics_mode())],
             Opt::ChunkBuilder => [
                 "options.prioritizeChunkUpdates.none",
                 "options.prioritizeChunkUpdates.byPlayer",
@@ -729,6 +736,12 @@ impl Opt {
             Opt::Autosave => on_off(s.autosave_indicator),
             Opt::CutoutLeaves => on_off(s.cutout_leaves),
             Opt::ImprovedTransparency => on_off(s.improved_transparency),
+            // GraphicsStatus.getCaption: Fabulous! in italics.
+            Opt::GraphicsMode => match s.graphics_mode() {
+                0 => tr("options.graphics.fast"),
+                1 => tr("options.graphics.fancy"),
+                _ => tr("options.graphics.fabulous").italic(),
+            },
             Opt::AttackIndicator => tr([
                 "options.off",
                 "options.attack.crosshair",
@@ -920,6 +933,7 @@ impl Opt {
                 | Opt::WeatherRadius
                 | Opt::CutoutLeaves
                 | Opt::ImprovedTransparency
+                | Opt::GraphicsMode
                 | Opt::MenuBlur
                 | Opt::ChunkBuilder
                 | Opt::TextureFiltering
@@ -1032,6 +1046,10 @@ impl Opt {
             Opt::Autosave => s.autosave_indicator = !s.autosave_indicator,
             Opt::CutoutLeaves => s.cutout_leaves = !s.cutout_leaves,
             Opt::ImprovedTransparency => s.improved_transparency = !s.improved_transparency,
+            Opt::GraphicsMode => {
+                let mode = s.graphics_mode();
+                s.set_graphics_mode(if back { (mode + 2) % 3 } else { (mode + 1) % 3 });
+            }
             Opt::AttackIndicator => s.attack_indicator = next(s.attack_indicator, 3),
             Opt::InactivityFps => {
                 s.inactivity_fps_limit = if s.inactivity_fps_limit == "afk" {
@@ -1956,7 +1974,11 @@ fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
         _ => None,
     };
     if let Some(key) = key.filter(|key| lang::has(key)) {
-        tip = Some(tr(&key));
+        tip = Some(if key == "options.graphics.fabulous.tooltip" {
+            Text::translate(&key, &[tr("options.graphics.fabulous").italic()])
+        } else {
+            tr(&key)
+        });
     }
     if let Act::Cycle(Opt::GraphicsBackend) = act {
         tip = Some(graphics_api_tooltip(s));
@@ -2636,45 +2658,35 @@ impl OptionsUi {
                         Act::Push(Page::GraphicsAdvanced),
                     )),
                 )];
-                rows.push(Row::Header("options.video.display.header"));
+                // VideoSettingsScreen.addOptions (1.21.5): Fullscreen Resolution and Biome
+                // Blend at full width, then `options(...)` in pairs.
                 rows.push(Row::Big(Opt::ExclusiveMode));
+                rows.push(Row::Big(Opt::BiomeBlend));
                 rows.extend(pairs(&[
-                    Opt::MaxFps,
-                    Opt::Vsync,
-                    Opt::InactivityFps,
-                    Opt::GuiScale,
-                    Opt::Fullscreen,
-                    Opt::ExclusiveFullscreen,
-                    Opt::Gamma,
-                    Opt::GraphicsBackend,
-                ]));
-                rows.push(Row::Header("options.video.quality.header"));
-                rows.push(Row::Big(Opt::Preset));
-                rows.extend(pairs(&[
-                    Opt::BiomeBlend,
+                    Opt::GraphicsMode,
                     Opt::RenderDistance,
                     Opt::ChunkBuilder,
                     Opt::SimulationDistance,
                     Opt::SmoothLighting,
+                    Opt::MaxFps,
+                    Opt::Vsync,
+                    Opt::InactivityFps,
+                    Opt::GuiScale,
+                    Opt::AttackIndicator,
+                    Opt::Gamma,
                     Opt::Clouds,
+                    Opt::Fullscreen,
                     Opt::Particles,
                     Opt::Mipmaps,
                     Opt::EntityShadows,
+                    Opt::DistortionEffects,
                     Opt::EntityDistance,
-                    Opt::MenuBlur,
-                    Opt::CloudRange,
-                    Opt::CutoutLeaves,
-                    Opt::ImprovedTransparency,
-                    Opt::TextureFiltering,
-                    Opt::MaxAnisotropy,
-                    Opt::WeatherRadius,
-                ]));
-                rows.push(Row::Header("options.video.preferences.header"));
-                rows.extend(pairs(&[
+                    Opt::FovEffects,
                     Opt::Autosave,
-                    Opt::Vignette,
-                    Opt::AttackIndicator,
-                    Opt::ChunkFade,
+                    Opt::GlintSpeed,
+                    Opt::GlintStrength,
+                    Opt::MenuBlur,
+                    Opt::ViewBobbing,
                 ]));
                 self.filter_option_rows(rows)
             }
@@ -6320,7 +6332,7 @@ mod tests {
     }
 
     #[test]
-    fn video_page_lists_vanilla_display_and_quality_options_in_order() {
+    fn video_page_lists_1_21_5_options_in_order() {
         let mut ui = OptionsUi::default();
         ui.show(Page::Video);
         let rows = ui.list_rows(&Settings::default());
@@ -6332,26 +6344,39 @@ mod tests {
                 _ => Vec::new(),
             })
             .collect();
-        // VideoSettingsScreen.addOptions: the exclusive mode row, displayOptions, the preset,
-        // qualityOptions, then the preferences.
+        // VideoSettingsScreen.addOptions: the resolution, biome blend, then options().
         assert_eq!(
-            opts[..9],
+            opts[..6],
             [
                 Opt::ExclusiveMode,
-                Opt::MaxFps,
-                Opt::Vsync,
-                Opt::InactivityFps,
-                Opt::GuiScale,
-                Opt::Fullscreen,
-                Opt::ExclusiveFullscreen,
-                Opt::Gamma,
-                Opt::GraphicsBackend,
+                Opt::BiomeBlend,
+                Opt::GraphicsMode,
+                Opt::RenderDistance,
+                Opt::ChunkBuilder,
+                Opt::SimulationDistance,
             ]
         );
-        let at = |o| opts.iter().position(|x| *x == o).unwrap();
-        assert_eq!(at(Opt::ImprovedTransparency) + 1, at(Opt::TextureFiltering));
-        assert_eq!(at(Opt::TextureFiltering) + 1, at(Opt::MaxAnisotropy));
-        assert_eq!(at(Opt::MaxAnisotropy) + 1, at(Opt::WeatherRadius));
+        assert_eq!(opts.last(), Some(&Opt::ViewBobbing));
+        assert_eq!(opts.len(), 26);
+        for gone in [Opt::Preset, Opt::ImprovedTransparency, Opt::GraphicsBackend] {
+            assert!(!opts.contains(&gone), "{gone:?}");
+        }
+    }
+
+    #[test]
+    fn graphics_mode_sets_what_fast_fancy_and_fabulous_did() {
+        let mut s = Settings::default();
+        for mode in 0..3 {
+            s.set_graphics_mode(mode);
+            assert_eq!(s.graphics_mode(), mode);
+            assert_eq!(s.cutout_leaves, mode >= 1);
+            assert_eq!(s.improved_transparency, mode == 2);
+        }
+        s.set_graphics_mode(1);
+        Opt::GraphicsMode.cycle(&mut s, false, [1, 1]);
+        assert_eq!(s.graphics_mode(), 2);
+        Opt::GraphicsMode.cycle(&mut s, false, [1, 1]);
+        assert_eq!(s.graphics_mode(), 0);
     }
 
     #[test]
@@ -6445,10 +6470,10 @@ mod tests {
             Opt::ExclusiveFullscreen.tooltip_key(&s),
             "options.exclusiveFullscreen.on.tooltip"
         );
-        // The mode row's own tooltip says it only matters with Exclusive Fullscreen.
+        // 1.21.5's Fullscreen Resolution has no tooltip (OptionInstance.noTooltip).
         assert_eq!(
             Opt::ExclusiveMode.tooltip_key(&s),
-            "options.fullscreen.exclusive.mode.tooltip"
+            "options.fullscreen.resolution.tooltip"
         );
     }
 
@@ -6629,50 +6654,6 @@ mod tests {
     }
 
     #[test]
-    fn classic_video_search_keeps_only_headings_with_matching_options() {
-        let mut ui = OptionsUi::default();
-        ui.show(Page::Video);
-        let settings = Settings::default();
-        let headers = |rows: Vec<Row>| {
-            rows.into_iter()
-                .filter_map(|row| match row {
-                    Row::Header(key) => Some(key),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let all_headers = vec![
-            "options.video.display.header",
-            "options.video.quality.header",
-            "options.video.preferences.header",
-        ];
-        assert_eq!(headers(ui.list_rows(&settings)), all_headers);
-        for (opt, header) in [
-            (Opt::Fullscreen, all_headers[0]),
-            (Opt::RenderDistance, all_headers[1]),
-            (Opt::Preset, all_headers[1]),
-            (Opt::Autosave, all_headers[2]),
-        ] {
-            ui.settings_search
-                .set_value(&lang::get(opt.caption()).to_uppercase());
-            let rows = ui.list_rows(&settings);
-            assert_eq!(headers(ui.list_rows(&settings)), vec![header]);
-            assert!(rows.iter().any(|row| match row {
-                Row::Big(found) => *found == opt,
-                Row::Pair(a, b) => *a == opt || *b == Some(opt),
-                _ => false,
-            }));
-            assert!(rows.iter().any(|row| matches!(row, Row::Buttons(..))));
-        }
-        ui.settings_search.set_value("no matching video setting");
-        let rows = ui.list_rows(&settings);
-        assert!(headers(ui.list_rows(&settings)).is_empty());
-        assert!(rows.iter().all(|row| matches!(row, Row::Buttons(..))));
-        ui.settings_search.set_value("");
-        assert_eq!(headers(ui.list_rows(&settings)), all_headers);
-    }
-
-    #[test]
     fn classic_search_emits_each_matching_heading_once_in_section_order() {
         let mut ui = OptionsUi::default();
         ui.settings_search
@@ -6817,63 +6798,6 @@ mod tests {
             vec![Event::Changed]
         );
         assert_eq!(ui.page(), Page::Horizon);
-    }
-
-    #[test]
-    fn classic_graphics_presets_set_the_distances() {
-        let atlas = atlas();
-        let mut s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::Video);
-        let size = (480.0, 480.0);
-        let (widgets, _, _, _) = ui.layout(&s, size.0, size.1);
-        let preset = widgets
-            .iter()
-            .find(|wd| {
-                matches!(
-                    wd.kind,
-                    WKind::Slider {
-                        opt: Opt::Preset,
-                        ..
-                    }
-                )
-            })
-            .expect("the Graphics preset slider is in classic Video Settings");
-        // Dragging the slider across its range (GraphicsPreset.apply on each change).
-        let y = preset.y + 1.0;
-        let mut seen = Vec::new();
-        ui.click(
-            &mut s,
-            &atlas,
-            preset.x + 1.0,
-            y,
-            size,
-            [854, 480],
-            false,
-            false,
-        );
-        for step in 0..=20 {
-            let x = preset.x + preset.w * step as f32 / 20.0;
-            ui.click(&mut s, &atlas, x, y, size, [854, 480], true, false);
-            seen.push((
-                s.graphics_preset.clone(),
-                s.render_distance,
-                s.simulation_distance,
-                s.cloud_range,
-            ));
-        }
-        ui.release();
-        for expected in [
-            ("fast", 8, 6, 32),
-            ("fancy", 16, 12, 64),
-            ("fabulous", 32, 12, 128),
-        ] {
-            assert!(
-                seen.iter()
-                    .any(|(p, r, d, c)| (p.as_str(), *r, *d, *c) == expected),
-                "{expected:?} in {seen:?}"
-            );
-        }
     }
 
     #[test]
