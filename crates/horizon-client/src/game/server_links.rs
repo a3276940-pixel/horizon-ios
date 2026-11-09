@@ -1,27 +1,17 @@
-//! `ServerLinksDialogScreen`: the pause menu's "Server Links..." button opens
-//! the `minecraft:server_links` dialog (the `pause_screen_additions` tag's
-//! fallback when a server sent ClientboundServerLinksPacket): a scrollable
-//! list of the server's links, each opened through `ConfirmLinkScreen`
-//! (Screen.clickUrlAction), and the `dialog/warning_button`'s
-//! DialogScreen.WarningScreen ("Note about custom screens").
-//! https://mcsrc.dev/2/26.3/net/minecraft/client/gui/screens/dialog/ServerLinksDialogScreen
+//! ServerLinksScreen (1.21.5): the pause menu's "Server Links..." button, when
+//! a server sent ClientboundServerLinksPacket: a list of the server's links, each
+//! asking ConfirmLinkScreen first (`confirmLink(this, link, false)`), and Back.
+//! ConfirmLinkScreen lives here too.
 use super::{Game, Screen, packs::open_uri};
 use horizon_client::{Result, clipboard::Clipboard, hud::HudBatch, text::Text, ui};
 use horizon_protocol::packets::configuration::{ServerLink, ServerLinkKind};
 
-/// HeaderAndFooterLayout's header and footer heights; the content wants to
-/// start 30 pixels under the header (its `CONTENTS_MARGIN_TOP`).
+/// HeaderAndFooterLayout's header and footer heights.
 const HEADER: f32 = 33.0;
 const FOOTER: f32 = 33.0;
-const CONTENT_TOP: f32 = HEADER + 30.0;
-/// `server_links.json`: `columns` 1, `button_width` 310, `exit_action`'s 200.
+/// LinkList: 310 wide buttons in 25 pixel rows (DEFAULT_ITEM_HEIGHT).
 const LINK_WIDTH: f32 = 310.0;
-/// packControlsIntoColumns: rowSpacing 2 under the 20-pixel buttons.
-const ROW: f32 = 22.0;
-/// ScrollableLayout's BOTH reserve (scrollbarSpacing 4 + SCROLLBAR_WIDTH 6).
-const SCROLL_RESERVE: f32 = 10.0;
-/// DialogScreen's `dialog/warning_button` ImageButton.
-const WARNING_BUTTON: f32 = 20.0;
+const ROW: f32 = 25.0;
 
 /// The ServerLinks screen's state: ScrollableLayout's scroll and the link
 /// ConfirmLinkScreen is asking about (`Screen::ConfirmLink`).
@@ -97,34 +87,17 @@ fn link_label(link: &ServerLink) -> Text {
     }
 }
 
-/// The scrolled column of link buttons: content height and, for a list that
-/// fits, the `HeaderAndFooterLayout` contents frame's top.
-fn list_height(n: usize) -> f32 {
-    n as f32 * ROW - 2.0
-}
-fn list_top(h: f32, n: usize) -> f32 {
-    CONTENT_TOP.min(h - FOOTER - list_height(n).min(h - HEADER - FOOTER))
-}
+/// AbstractSelectionList.maxScrollAmount: the rows, 4 below the list's top.
 fn scroll_limit(h: f32, n: usize) -> f32 {
-    (list_height(n) - (h - HEADER - FOOTER)).max(0.0)
+    (n as f32 * ROW + 4.0 - (h - HEADER - FOOTER)).max(0.0)
 }
-
-/// `ServerLinksScreen`'s buttons as (x, y) over the scrolled content, and the
-/// footer `Back` button's corner. `top` includes the scroll.
-fn link_buttons(w: f32, top: f32, n: usize) -> Vec<(f32, f32)> {
-    let x = ((w - LINK_WIDTH - 2.0 * SCROLL_RESERVE) / 2.0 + SCROLL_RESERVE).floor();
-    (0..n).map(|i| (x, top + i as f32 * ROW)).collect()
-}
-/// The warning button beside the title (DialogScreen's title row: 10 pixels
-/// apart), clamped onto the screen (makeSureWarningButtonIsInBounds).
-fn warning_button(w: f32, h: f32, title_width: f32) -> (f32, f32) {
-    let x = ((w - title_width - 30.0) / 2.0).floor() + title_width + 10.0;
-    let y = ((HEADER - WARNING_BUTTON) / 2.0).floor();
-    if x < 0.0 || y < 0.0 || x > w - WARNING_BUTTON || y > h - WARNING_BUTTON {
-        (0.0f32.max(w - 40.0), 5.0f32.min(h))
-    } else {
-        (x, y)
-    }
+/// The link buttons' corners: LinkList.updateSize puts them at `width / 2 - 155`,
+/// each at its row's top (getRowTop: the list's top + 4 - scroll + 25 * i).
+fn link_buttons(w: f32, scroll: f32, n: usize) -> Vec<(f32, f32)> {
+    let x = (w / 2.0).floor() - 155.0;
+    (0..n)
+        .map(|i| (x, HEADER + 4.0 - scroll + i as f32 * ROW))
+        .collect()
 }
 fn back_button(w: f32, h: f32) -> (f32, f32) {
     (
@@ -141,10 +114,8 @@ impl Game<'_> {
             .as_ref()
             .map_or(&[], |r| r.server_links.as_slice())
     }
-    /// DialogScreen over the pause menu: `menu.server_links.title`, the
-    /// scrollable link buttons and `gui.back` in the footer.
+    /// ServerLinksScreen: the title in the header, the LinkList, Back in the footer.
     pub(super) fn draw_server_links(&mut self, batch: &mut HudBatch) {
-        // ServerLinksDialogScreen: the dialog's title.
         horizon_client::widgets::begin_screen(|| {
             horizon_client::widgets::ScreenInfo::new(
                 "server_links",
@@ -159,49 +130,14 @@ impl Game<'_> {
             .links_ui
             .scroll
             .clamp(0.0, scroll_limit(h, links.len()));
-        let top = list_top(h, links.len()) - self.links_ui.scroll.trunc();
-        // The title row: the title, then 10 pixels on the warning button.
+        let scroll = self.links_ui.scroll.trunc();
         let title = Text::translate("menu.server_links.title", &[]);
         let tw = atlas.font.width_text(&title);
-        let tx = ((w - tw - 30.0) / 2.0).floor();
-        batch.text_styled(atlas, &title, tx, 12.0, u32::MAX, true);
-        let (wx, wy) = warning_button(w, h, tw);
-        let wh = ui::hovered(self.cursor, wx, wy, WARNING_BUTTON, WARNING_BUTTON);
-        // DialogScreen.createWarningButton: an ImageButton with its own
-        // message and its tooltip.
-        horizon_client::widgets::narratable(|| {
-            horizon_client::widgets::Narratable::button(
-                super::screen_info::tr("menu.custom_screen_info.button_narration", &[]),
-                [wx, wy, WARNING_BUTTON, WARNING_BUTTON],
-                true,
-            )
-            .hovered(wh)
-            .hint(super::screen_info::tr(
-                "menu.custom_screen_info.tooltip",
-                &[],
-            ))
-        });
-        horizon_client::widgets::record(
-            "menu.custom_screen_info.tooltip",
-            [wx, wy, WARNING_BUTTON, WARNING_BUTTON],
-            true,
-        );
-        batch.sprite_scaled(
-            atlas,
-            if wh {
-                "gui/sprites/dialog/warning_button_highlighted"
-            } else {
-                "gui/sprites/dialog/warning_button"
-            },
-            wx,
-            wy,
-            WARNING_BUTTON,
-            WARNING_BUTTON,
-            u32::MAX,
-        );
+        batch.text_styled(atlas, &title, ((w - tw) / 2.0).floor(), 12.0, u32::MAX, true);
+        ui::list_background(batch, atlas, HEADER, h - FOOTER, true);
         let first = batch.vertices.len();
         let inside = self.cursor.1 >= HEADER && self.cursor.1 < h - FOOTER;
-        for (link, (x, y)) in links.iter().zip(link_buttons(w, top, links.len())) {
+        for (link, (x, y)) in links.iter().zip(link_buttons(w, scroll, links.len())) {
             let hover = inside && ui::hovered(self.cursor, x, y, LINK_WIDTH, 20.0);
             ui::button(
                 batch,
@@ -216,14 +152,16 @@ impl Game<'_> {
             );
         }
         batch.clip_since(first, 0.0, HEADER, w, h - FOOTER);
+        ui::separators(batch, atlas, HEADER, h - FOOTER, true);
+        // getScrollbarPosition: the row's right (left 2 in from width / 2 - 155) + 8.
         ui::scrollbar(
             batch,
             atlas,
-            (w / 2.0).floor() + 155.0 + 4.0,
+            (w / 2.0).floor() - 153.0 + LINK_WIDTH + 8.0,
             HEADER,
             h - FOOTER,
-            list_height(links.len()),
-            self.links_ui.scroll.trunc(),
+            links.len() as f32 * ROW + 4.0,
+            scroll,
         );
         let (bx, by) = back_button(w, h);
         let hover = ui::hovered(self.cursor, bx, by, 200.0, 20.0);
@@ -239,36 +177,24 @@ impl Game<'_> {
             true,
             hover,
         );
-        if wh {
-            ui::tooltip(
-                batch,
-                atlas,
-                &[Text::translate("menu.custom_screen_info.tooltip", &[])],
-                self.cursor,
-            );
-        }
     }
-    /// A click on `Screen::ServerLinks`: a link, the warning button or Back.
+    /// A click on `Screen::ServerLinks`: a link (ConfirmLinkScreen, untrusted) or Back.
     pub(super) fn server_links_click(&mut self) -> Result<()> {
         let (w, h) = self.gui_size();
         let links = self.server_links().to_vec();
-        let top = list_top(h, links.len()) - self.links_ui.scroll.trunc();
+        let scroll = self.links_ui.scroll.trunc();
         let inside = self.cursor.1 >= HEADER && self.cursor.1 < h - FOOTER;
         if inside
-            && let Some(i) = link_buttons(w, top, links.len())
+            && let Some(i) = link_buttons(w, scroll, links.len())
                 .iter()
                 .position(|(x, y)| ui::hovered(self.cursor, *x, *y, LINK_WIDTH, 20.0))
         {
             self.audio.play_button_click();
-            self.click_link(&links[i].link);
-            return Ok(());
-        }
-        let title = Text::translate("menu.server_links.title", &[]);
-        let tw = self.gui.atlas.font.width_text(&title);
-        let (wx, wy) = warning_button(w, h, tw);
-        if ui::hovered(self.cursor, wx, wy, WARNING_BUTTON, WARNING_BUTTON) {
-            self.audio.play_button_click();
-            self.screen = Screen::DialogWarning;
+            // ConfirmLinkScreen.confirmLink(this, link, false): always asks.
+            self.links_ui.confirm = Some(links[i].link.clone());
+            self.links_ui.trusted = false;
+            self.links_ui.back = None;
+            self.screen = Screen::ConfirmLink;
             return Ok(());
         }
         let (bx, by) = back_button(w, h);
@@ -277,21 +203,6 @@ impl Game<'_> {
             self.screen = Screen::Paused;
         }
         Ok(())
-    }
-    /// `Screen.clickUrlAction`: "Web Links" off ignores the click; "Prompt on
-    /// Links" asks with ConfirmLinkScreen, else the browser opens directly.
-    fn click_link(&mut self, url: &str) {
-        if !self.settings.chat_links {
-            return;
-        }
-        if self.settings.chat_links_prompt {
-            self.links_ui.confirm = Some(url.to_owned());
-            self.links_ui.trusted = false;
-            self.links_ui.back = None;
-            self.screen = Screen::ConfirmLink;
-        } else {
-            open_uri(url);
-        }
     }
     /// `ConfirmLinkScreen.confirmLinkNow(parent, uri, true)`: ask about a link
     /// Mojang's own button names, whatever the "Web Links" options say.
@@ -305,10 +216,10 @@ impl Game<'_> {
     pub(super) fn confirm_link_back(&self) -> Screen {
         self.links_ui.back.unwrap_or(Screen::ServerLinks)
     }
-    /// `ScrollableLayout`'s mouse wheel over the links.
+    /// AbstractSelectionList.mouseScrolled: half a row a notch.
     pub(super) fn server_links_scroll(&mut self, delta: f32) {
         let (_, h) = self.gui_size();
-        self.links_ui.scroll = (self.links_ui.scroll - delta * 10.0)
+        self.links_ui.scroll = (self.links_ui.scroll - delta * ROW / 2.0)
             .clamp(0.0, scroll_limit(h, self.server_links().len()));
     }
     /// `ConfirmLinkScreen` (untrusted): "Are you sure you want to open the
@@ -381,74 +292,6 @@ impl Game<'_> {
             self.screen = self.confirm_link_back();
             return;
         }
-    }
-    /// `DialogScreen.WarningScreen`: the custom-screens note, a disconnect
-    /// button ("Custom screen rejected" is the shown reason) and Back.
-    pub(super) fn draw_dialog_warning(&mut self, batch: &mut HudBatch) {
-        horizon_client::widgets::begin_screen(|| {
-            super::screen_info::confirm(
-                "dialog_warning",
-                &super::screen_info::tr("menu.custom_screen_info.title", &[]),
-                &super::screen_info::tr("menu.custom_screen_info.contents", &[]),
-            )
-        });
-        let atlas = &self.gui.atlas;
-        let (w, h) = (batch.width, batch.height);
-        ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
-        let layout = dialog_warning_layout(atlas, (w, h));
-        for (line, x, y) in &layout.lines {
-            batch.text_styled(atlas, line, *x, *y, u32::MAX, true);
-        }
-        let quit = if self.external_server() {
-            "menu.disconnect"
-        } else {
-            "menu.returnToMenu"
-        };
-        for ((x, y), key) in layout.buttons.into_iter().zip([quit, "gui.back"]) {
-            let hover = ui::hovered(self.cursor, x, y, 150.0, 20.0);
-            if key == "gui.back" {
-                horizon_client::widgets::declare_action(
-                    horizon_client::widgets::Action::Back,
-                    [x, y, 150.0, 20.0],
-                    true,
-                );
-            }
-            ui::button(
-                batch,
-                atlas,
-                x,
-                y,
-                150.0,
-                20.0,
-                &Text::translate(key, &[]),
-                true,
-                hover,
-            );
-        }
-    }
-    /// WarningScreen's answer: disconnect, or back to Server Links.
-    pub(super) fn dialog_warning_click(&mut self) -> Result<()> {
-        let (w, h) = self.gui_size();
-        let layout = dialog_warning_layout(&self.gui.atlas, (w, h));
-        for (i, (x, y)) in layout.buttons.iter().enumerate() {
-            if !ui::hovered(self.cursor, *x, *y, 150.0, 20.0) {
-                continue;
-            }
-            self.audio.play_button_click();
-            if i == 0 {
-                // DialogConnectionAccess.disconnect: leave with the custom
-                // screens' reason.
-                let reason = self.translate(
-                    "menu.custom_screen_info.disconnect",
-                    "Custom screen rejected",
-                );
-                self.leave_server(Some(reason))?;
-            } else {
-                self.screen = Screen::ServerLinks;
-            }
-            return Ok(());
-        }
-        Ok(())
     }
 }
 
@@ -542,16 +385,6 @@ fn confirm_link_labels(trusted: bool) -> [&'static str; 3] {
     } else {
         ["gui.yes", "gui.copy_link_to_clipboard", "gui.no"]
     }
-}
-fn dialog_warning_layout(atlas: &horizon_client::hud::HudAtlas, size: (f32, f32)) -> ConfirmLayout {
-    confirm_layout(
-        &atlas.font,
-        size,
-        &Text::translate("menu.custom_screen_info.title", &[]),
-        &Text::translate("menu.custom_screen_info.contents", &[]),
-        &[],
-        &[150.0; 2],
-    )
 }
 
 #[cfg(test)]

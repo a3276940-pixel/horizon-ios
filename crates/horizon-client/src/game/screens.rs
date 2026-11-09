@@ -24,7 +24,6 @@ impl Screen {
             | Self::Social
             | Self::ServerLinks
             | Self::ConfirmLink
-            | Self::DialogWarning
             | Self::DebugOptions => true,
             Self::Playing
             | Self::GameModeSwitcher

@@ -886,8 +886,6 @@ enum Screen {
     ServerLinks,
     /// ConfirmLinkScreen for a server link (game/server_links.rs).
     ConfirmLink,
-    /// DialogScreen.WarningScreen: the note about custom screens.
-    DialogWarning,
     /// WinScreen: the end poem and the credits (game/win.rs).
     Win,
     /// DebugOptionsScreen, F3+F6 (game/debug_options.rs).
@@ -918,7 +916,6 @@ impl Screen {
             Screen::BlockEditor => "block_editor",
             Screen::ServerLinks => "server_links",
             Screen::ConfirmLink => "confirm_link",
-            Screen::DialogWarning => "dialog_warning",
             Screen::Win => "win",
             Screen::DebugOptions => "debug_options",
             Screen::Mod => "mod",
@@ -8302,7 +8299,6 @@ impl Game<'_> {
                     | Screen::Social
                     | Screen::ServerLinks
                     | Screen::ConfirmLink
-                    | Screen::DialogWarning
                     | Screen::CommandBlock
                     | Screen::DebugOptions
             ) || self.book.is_some()
@@ -9113,7 +9109,6 @@ impl Game<'_> {
             Screen::Social => self.draw_social_screen(&mut batch),
             Screen::ServerLinks => self.draw_server_links(&mut batch),
             Screen::ConfirmLink => self.draw_confirm_link(&mut batch),
-            Screen::DialogWarning => self.draw_dialog_warning(&mut batch),
             Screen::CommandBlock => self.draw_command_block(&mut batch),
             Screen::BlockEditor => self.draw_block_editor(&mut batch),
             Screen::DebugOptions => self.draw_debug_options(&mut batch),
@@ -16828,7 +16823,6 @@ impl Game<'_> {
                 // ConfirmScreen.keyPressed: Escape answers no; both return to
                 // the Server Links screen they came from.
                 Screen::ConfirmLink => self.screen = self.confirm_link_back(),
-                Screen::DialogWarning => self.screen = Screen::ServerLinks,
                 Screen::Advancements => self.close_advancements(),
                 Screen::WorldOptions => self.world_options_escape(),
                 Screen::CommandBlock => self.close_command_block(),
@@ -18559,9 +18553,6 @@ impl Game<'_> {
                         }
                         Screen::ConfirmLink if pressed && button == MouseButton::Left => {
                             self.confirm_link_click()
-                        }
-                        Screen::DialogWarning if pressed && button == MouseButton::Left => {
-                            self.dialog_warning_click()?
                         }
                         Screen::WorldOptions if button == MouseButton::Left => {
                             self.world_options_release()
@@ -22866,7 +22857,6 @@ mod tests {
             Screen::BlockEditor,
             Screen::ServerLinks,
             Screen::ConfirmLink,
-            Screen::DialogWarning,
             Screen::Win,
             Screen::DebugOptions,
         ];
