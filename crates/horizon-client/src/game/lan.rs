@@ -220,6 +220,9 @@ pub struct LanSettings {
     pub port: u16,
     pub guest_commands: bool,
     pub force_game_mode: bool,
+    /// IntegratedServer.publishedGameType (`/publish <allowCommands> <gamemode>`): the mode
+    /// guests are put in instead of the world's default.
+    pub game_mode: Option<i32>,
 }
 
 pub(super) struct LanHost {
@@ -1227,7 +1230,10 @@ fn enforce_guest_game_mode(
     if !host.hub.config.force_game_mode {
         return;
     }
-    let mode = host.hub.config.default_game_mode;
+    let mode = host
+        .settings
+        .game_mode
+        .unwrap_or(host.hub.config.default_game_mode);
     let spares_operators = host.hub.config.integrated;
     let stale: Vec<u32> = host
         .hub
@@ -1271,6 +1277,7 @@ impl Game<'_> {
                     },
                     guest_commands: words.contains(&"commands"),
                     force_game_mode: words.contains(&"force"),
+                    game_mode: None,
                 })?;
                 Ok(Some(json!({ "ok": true, "port": self.lan_port() })))
             }
@@ -2672,7 +2679,11 @@ impl Game<'_> {
         entities: &[EntityState],
         spawn: [f64; 3],
     ) {
-        let default_mode = host.hub.config.default_game_mode;
+        // MinecraftServer.getForcedGameType: the published mode, else the world's.
+        let default_mode = host
+            .settings
+            .game_mode
+            .unwrap_or(host.hub.config.default_game_mode);
         let force = host.hub.config.force_game_mode;
         let root = self.world_root.clone();
         let in_place = host.hub.config.dimension.clone();

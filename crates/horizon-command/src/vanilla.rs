@@ -5,7 +5,7 @@ use super::{
     Dispatcher,
     args::{ArgType, Resource, integer},
 };
-use horizon_client_core::gamerules::{MINECART_IMPROVEMENTS, Value, available_rules};
+use horizon_client_core::gamerules::{MINECART_IMPROVEMENTS, rules_1215};
 
 /// Permission levels (Commands.LEVEL_*).
 pub const ALL: u8 = 0;
@@ -57,16 +57,14 @@ fn build_for_features(dev: bool, dedicated: bool, minecart_improvements: bool) -
 /// `unpublish` are not registered (`includeIntegrated`), and the dedicated
 /// commands are (`includeDedicated`: `/op`, `/ban`, `/whitelist`...).
 fn dedicated_selection(d: &mut Dispatcher) {
-    for name in ["seed", "version"] {
-        if let Some(n) = d.find(name) {
-            d.requires(n, GAMEMASTERS);
-        }
+    if let Some(n) = d.find("seed") {
+        d.requires(n, GAMEMASTERS);
     }
     let kept: Vec<usize> = d.nodes[0]
         .children
         .iter()
         .copied()
-        .filter(|&c| !matches!(d.nodes[c].name(), "publish" | "unpublish"))
+        .filter(|&c| d.nodes[c].name() != "publish")
         .collect();
     d.nodes[0].children = kept;
     super::tree_extra::register_dedicated(d, 0);
@@ -137,16 +135,33 @@ fn registered_with_features(dev: bool, minecart_improvements: bool) -> Dispatche
     d.requires(alias, GAMEMASTERS);
     d.redirect(alias, tp);
 
-    // time: clock nodes for the dimension's default clock, plus `of <clock>`.
+    // time set (day|noon|night|midnight|<time>) | add <time> | query (daytime|gametime|day)
     let time = d.literal(root, "time");
     d.requires(time, GAMEMASTERS);
-    clock_nodes(&mut d, time);
+    let set = d.literal(time, "set");
+    for (word, id) in [
+        ("day", "time.set.day"),
+        ("noon", "time.set.noon"),
+        ("night", "time.set.night"),
+        ("midnight", "time.set.midnight"),
+    ] {
+        let l = d.literal(set, word);
+        d.executes(l, id);
+    }
+    let t = d.argument(set, "time", ArgType::Time { min: 0 });
+    d.executes(t, "time.set");
+    let add = d.literal(time, "add");
+    let t = d.argument(add, "time", ArgType::Time { min: 0 });
+    d.executes(t, "time.add");
     let query = d.literal(time, "query");
-    let gt = d.literal(query, "gametime");
-    d.executes(gt, "time.query.gametime");
-    let of = d.literal(time, "of");
-    let clock = d.argument(of, "clock", ArgType::Resource(Resource::Clock));
-    clock_nodes(&mut d, clock);
+    for (word, id) in [
+        ("daytime", "time.query.daytime"),
+        ("gametime", "time.query.gametime"),
+        ("day", "time.query.day"),
+    ] {
+        let l = d.literal(query, word);
+        d.executes(l, id);
+    }
 
     // weather (clear|rain|thunder) [<duration>]
     let weather = d.literal(root, "weather");
@@ -295,23 +310,22 @@ fn registered_with_features(dev: bool, minecart_improvements: bool) -> Dispatche
     d.requires(alias, GAMEMASTERS);
     d.redirect(alias, xp);
 
-    // gamerule <rule> [<value>] (short and namespaced names)
+    // gamerule <rule> [<value>] (GameRuleCommand 1.21.5: the camelCase ids)
     let gr = d.literal(root, "gamerule");
     d.requires(gr, GAMEMASTERS);
-    for rule in available_rules(minecart_improvements) {
-        for name in [rule.name.to_owned(), format!("minecraft:{}", rule.name)] {
-            let r = d.literal(gr, &name);
-            d.executes(r, "gamerule");
-            let ty = match rule.default {
-                Value::Bool(_) => ArgType::Bool,
-                Value::Int(_) => ArgType::Integer {
-                    min: rule.min,
-                    max: rule.max,
-                },
-            };
-            let v = d.argument(r, "value", ty);
-            d.executes(v, "gamerule");
-        }
+    for rule in rules_1215(minecart_improvements) {
+        let r = d.literal(gr, rule.name);
+        d.executes(r, "gamerule");
+        let ty = if rule.bool {
+            ArgType::Bool
+        } else {
+            ArgType::Integer {
+                min: rule.min,
+                max: rule.max,
+            }
+        };
+        let v = d.argument(r, "value", ty);
+        d.executes(v, "gamerule");
     }
 
     // difficulty [<difficulty>]
@@ -323,14 +337,12 @@ fn registered_with_features(dev: bool, minecart_improvements: bool) -> Dispatche
         d.executes(l, "difficulty");
     }
 
-    // seed and version: everyone in the integrated server, game masters on a
-    // dedicated one (`dedicated_selection`).
+    // seed: everyone in the integrated server, game masters on a dedicated one
+    // (`dedicated_selection`).
     let seed = d.literal(root, "seed");
     d.executes(seed, "seed");
-    let version = d.literal(root, "version");
-    d.executes(version, "version");
 
-    // spawnpoint [<targets>] [<pos>] [<rotation>]
+    // spawnpoint [<targets>] [<pos>] [<angle>]
     let sp = d.literal(root, "spawnpoint");
     d.requires(sp, GAMEMASTERS);
     d.executes(sp, "spawnpoint");
@@ -338,17 +350,17 @@ fn registered_with_features(dev: bool, minecart_improvements: bool) -> Dispatche
     d.executes(t, "spawnpoint");
     let pos = d.argument(t, "pos", ArgType::BlockPos);
     d.executes(pos, "spawnpoint");
-    let rot = d.argument(pos, "rotation", ArgType::Rotation);
-    d.executes(rot, "spawnpoint");
+    let angle = d.argument(pos, "angle", ArgType::Angle);
+    d.executes(angle, "spawnpoint");
 
-    // setworldspawn [<pos>] [<rotation>]
+    // setworldspawn [<pos>] [<angle>]
     let ws = d.literal(root, "setworldspawn");
     d.requires(ws, GAMEMASTERS);
     d.executes(ws, "setworldspawn");
     let pos = d.argument(ws, "pos", ArgType::BlockPos);
     d.executes(pos, "setworldspawn");
-    let rot = d.argument(pos, "rotation", ArgType::Rotation);
-    d.executes(rot, "setworldspawn");
+    let angle = d.argument(pos, "angle", ArgType::Angle);
+    d.executes(angle, "setworldspawn");
 
     // clear [<targets>] [<item>] [<maxCount>]
     let clear = d.literal(root, "clear");
@@ -472,39 +484,6 @@ fn advancement(d: &mut Dispatcher, root: usize) {
     }
 }
 
-/// TimeCommand.addClockNodes.
-fn clock_nodes(d: &mut Dispatcher, node: usize) {
-    let set = d.literal(node, "set");
-    let t = d.argument(set, "time", ArgType::Time { min: 0 });
-    d.executes(t, "time.set");
-    let marker = d.argument(set, "timemarker", ArgType::Id("time_markers"));
-    d.suggests(marker, super::Suggests::TimeMarkers);
-    d.executes(marker, "time.set.marker");
-    let add = d.literal(node, "add");
-    let t = d.argument(add, "time", ArgType::Time { min: i32::MIN });
-    d.executes(t, "time.add");
-    let pause = d.literal(node, "pause");
-    d.executes(pause, "time.pause");
-    let resume = d.literal(node, "resume");
-    d.executes(resume, "time.resume");
-    let rate = d.literal(node, "rate");
-    let r = d.argument(
-        rate,
-        "rate",
-        ArgType::Float {
-            min: 1.0e-5,
-            max: 1000.0,
-        },
-    );
-    d.executes(r, "time.rate");
-    let query = d.literal(node, "query");
-    let time = d.literal(query, "time");
-    d.executes(time, "time.query.time");
-    let tl = d.argument(query, "timeline", ArgType::Resource(Resource::Timeline));
-    d.executes(tl, "time.query.timeline");
-    let rep = d.literal(tl, "repetition");
-    d.executes(rep, "time.query.repetition");
-}
 /// FillCommand.wrapWithMode.
 fn fill_modes(d: &mut Dispatcher, node: usize) {
     d.executes(node, "fill");

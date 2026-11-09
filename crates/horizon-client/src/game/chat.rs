@@ -1,6 +1,5 @@
 //! Chat, the command registries and the per-world state behind commands
 //! (game rules, the world clock, difficulty), bound to the game.
-use horizon_client_input::events::KeyInput as KeyEvent;
 use super::{Game, Screen};
 use horizon_client::{
     chat::{
@@ -13,6 +12,7 @@ use horizon_client::{
     screen_draw::Measure,
     text::{ClickEvent, Style, Text},
 };
+use horizon_client_input::events::KeyInput as KeyEvent;
 use horizon_world::registry::{BlockRegistry, BlockStateId};
 use std::{
     collections::BTreeMap,
@@ -90,30 +90,6 @@ impl Default for WorldClock {
         }
     }
 }
-/// A clock time marker from the timelines (ClockTimeMarker).
-#[derive(Clone, Copy, Debug)]
-pub struct TimeMarker {
-    pub ticks: i64,
-    pub period: Option<i64>,
-    pub show: bool,
-}
-impl TimeMarker {
-    pub fn occurs_at(&self, total: i64) -> bool {
-        match self.period {
-            Some(p) => self.ticks == total.rem_euclid(p),
-            None => self.ticks == total,
-        }
-    }
-    pub fn resolve(&self, total: i64) -> i64 {
-        match self.period {
-            Some(p) => {
-                let d = self.ticks - total.rem_euclid(p);
-                total + if d > 0 { d } else { p + d }
-            }
-            None => self.ticks,
-        }
-    }
-}
 /// `ChatComponent.Draft`: the text the chat box kept, and whether it was a command.
 pub struct ChatDraft {
     pub text: String,
@@ -149,12 +125,6 @@ pub struct UiState {
     pub registries: Registries,
     pub rules: GameRules,
     pub clock: WorldClock,
-    /// Command state for registered clocks other than Overworld. Overworld's
-    /// canonical ticks stay in World.day_time and its state stays in clock.
-    pub command_clocks: BTreeMap<String, (i64, WorldClock)>,
-    /// Time markers and timelines of the overworld clock.
-    pub markers: BTreeMap<String, TimeMarker>,
-    pub timelines: BTreeMap<String, Option<i64>>,
     /// 0 peaceful .. 3 hard.
     pub difficulty: u8,
     /// F1: hide the HUD.
@@ -202,9 +172,6 @@ struct ResourceIds {
     structures: Vec<String>,
     biomes: Vec<String>,
     clocks: Vec<String>,
-    /// The overworld clock's timelines, their periods and time markers.
-    timelines: Vec<(String, Option<i64>)>,
-    markers: Vec<(String, TimeMarker)>,
 }
 static RESOURCE_IDS: Mutex<Vec<(PathBuf, Arc<ResourceIds>)>> = Mutex::new(Vec::new());
 
@@ -223,44 +190,6 @@ fn json_ids_in(dir: &Path) -> Vec<String> {
         .collect();
     out.sort();
     out
-}
-
-/// The overworld clock's timelines (with their periods) and their time
-/// markers, read from `data/minecraft/timeline`.
-fn overworld_timelines(root: &Path) -> (Vec<(String, Option<i64>)>, Vec<(String, TimeMarker)>) {
-    let dir = root.join("data/minecraft/timeline");
-    let (mut timelines, mut markers) = (Vec::new(), Vec::new());
-    for name in json_ids_in(&dir) {
-        let path = dir.join(format!("{}.json", name.trim_start_matches("minecraft:")));
-        let Ok(v) =
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap_or_default())
-        else {
-            continue;
-        };
-        if v["clock"].as_str() != Some("minecraft:overworld") {
-            continue;
-        }
-        let period = v["period_ticks"].as_i64();
-        timelines.push((name.clone(), period));
-        for (marker, def) in v["time_markers"].as_object().into_iter().flatten() {
-            let (ticks, show) = match def {
-                serde_json::Value::Number(n) => (n.as_i64().unwrap_or(0), false),
-                other => (
-                    other["ticks"].as_i64().unwrap_or(0),
-                    other["show_in_commands"].as_bool().unwrap_or(false),
-                ),
-            };
-            markers.push((
-                marker.clone(),
-                TimeMarker {
-                    ticks,
-                    period,
-                    show,
-                },
-            ));
-        }
-    }
-    (timelines, markers)
 }
 
 fn resource_ids(root: &Path) -> Arc<ResourceIds> {
@@ -282,7 +211,6 @@ fn resource_ids(root: &Path) -> Arc<ResourceIds> {
     })
     .unwrap_or_default();
     entity_types.sort();
-    let (timelines, markers) = overworld_timelines(root);
     let ids = Arc::new(ResourceIds {
         recipes: ids_under(&data.join("recipe"), "json"),
         // `/loot ... loot <id>` must find a content mod's tables too.
@@ -293,8 +221,6 @@ fn resource_ids(root: &Path) -> Arc<ResourceIds> {
         structures: json_ids_in(&data.join("worldgen/structure")),
         biomes: json_ids_in(&data.join("worldgen/biome")),
         clocks: json_ids_in(&data.join("world_clock")),
-        timelines,
-        markers,
     });
     cache.push((root.to_owned(), ids.clone()));
     ids
@@ -644,9 +570,6 @@ impl Game<'_> {
             "minecraft:the_end".into(),
         ];
         reg.players = vec![PLAYER_NAME.into()];
-        // Timelines of the overworld clock and their time markers.
-        self.ui.timelines = ids.timelines.iter().cloned().collect();
-        self.ui.markers = ids.markers.iter().cloned().collect();
         // Vanilla's built-in registries (mob effects, components, dialogs...).
         for dir in [&self.options.resources, &self.ui.vanilla_root] {
             if let Some(export) = command_export(dir, self.options.dedicated.is_none()) {
@@ -654,15 +577,6 @@ impl Game<'_> {
                 break;
             }
         }
-        let reg = &mut self.ui.registries;
-        reg.timelines = self.ui.timelines.keys().cloned().collect();
-        reg.time_markers = self
-            .ui
-            .markers
-            .iter()
-            .filter(|(_, m)| m.show)
-            .map(|(k, _)| k.clone())
-            .collect();
     }
     /// The block the player is looking at, for coordinate suggestions, and
     /// the entity, for entity arguments (ClientSuggestionProvider).
@@ -1522,7 +1436,6 @@ impl Game<'_> {
         self.ui.rules =
             GameRules::load_with_features(&self.world_root, &self.level.enabled_features);
         self.ui.clock = WorldClock::default();
-        self.ui.command_clocks.clear();
         // PrimaryLevelData: the difficulty comes back from level.dat's Difficulty.
         self.ui.difficulty = self.level.difficulty_id();
         // 1.21.5 has no world clocks: its one day time is level.dat's DayTime
@@ -1700,43 +1613,6 @@ mod tests {
         assert_eq!(
             resource_ids(&root).loot_tables,
             ["minecraft:chests/a", "mymod:rooms/b"]
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Only the overworld clock's timelines count; a marker is a bare tick
-    /// count (hidden from commands) or an object that may show itself.
-    #[test]
-    fn overworld_timelines_and_markers() {
-        let root = std::env::temp_dir().join(format!("horizon-timelines-{}", std::process::id()));
-        let dir = root.join("data/minecraft/timeline");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("day.json"),
-            r#"{"clock":"minecraft:overworld","period_ticks":24000,
-                "time_markers":{"minecraft:noon":6000,
-                "minecraft:night":{"ticks":13000,"show_in_commands":true}}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("other.json"),
-            r#"{"clock":"minecraft:the_end","time_markers":{"minecraft:x":1}}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.join("broken.json"), "{").unwrap();
-        let (timelines, markers) = overworld_timelines(&root);
-        assert_eq!(timelines, [("minecraft:day".to_owned(), Some(24000))]);
-        let mut markers: Vec<_> = markers
-            .iter()
-            .map(|(name, m)| (name.as_str(), m.ticks, m.period, m.show))
-            .collect();
-        markers.sort();
-        assert_eq!(
-            markers,
-            [
-                ("minecraft:night", 13000, Some(24000), true),
-                ("minecraft:noon", 6000, Some(24000), false),
-            ]
         );
         let _ = std::fs::remove_dir_all(&root);
     }

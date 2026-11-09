@@ -22,9 +22,6 @@ fn holder(text: Text) -> Holder {
         display: None,
     }
 }
-fn ticks_to_seconds(ticks: i64) -> String {
-    super::percent_f(ticks as f64 / 20.0, 2)
-}
 /// `WorldBorderCommand.ERROR_TOO_BIG`'s argument: vanilla hands the message the
 /// double `5.9999968E7` (the value `setSize` compares against too), and a `%s`
 /// substitution prints a double with `Double.toString`.
@@ -331,10 +328,12 @@ impl Game<'_> {
             Some(Arg::Double(d)) => *d,
             _ => 0.0,
         };
-        let time = match ctx.get("time") {
+        // WorldBorderCommand (1.21.5): `time` is whole seconds (`time * 1000L` milliseconds).
+        let seconds = match ctx.get("time") {
             Some(Arg::Int(t)) => i64::from(*t),
             _ => 0,
         };
+        let time = seconds * 20;
         match id {
             "worldborder.get" => {
                 let size = self.border.size();
@@ -373,7 +372,7 @@ impl Game<'_> {
                     };
                     self.feedback(Text::translate(
                         key,
-                        &[shown, Text::literal(ticks_to_seconds(time))],
+                        &[shown, Text::literal(seconds.to_string())],
                     ));
                 } else {
                     self.border.set_size(distance);
@@ -455,19 +454,17 @@ impl Game<'_> {
                 Ok(d)
             }
             _ => {
-                let ticks = match ctx.get("time") {
-                    Some(Arg::Int(v)) => *v,
-                    _ => 0,
-                };
+                let seconds = seconds as i32;
+                let ticks = horizon_client::worldborder::warning_seconds_to_ticks(seconds);
                 if self.border.warning_time == ticks {
                     return Err(err("commands.worldborder.warning.time.failed", &[]));
                 }
                 self.border.warning_time = ticks;
                 self.feedback(Text::translate(
                     "commands.worldborder.warning.time.success",
-                    &[Text::literal(ticks_to_seconds(i64::from(ticks)))],
+                    &[num(seconds)],
                 ));
-                Ok(ticks)
+                Ok(seconds)
             }
         }
     }

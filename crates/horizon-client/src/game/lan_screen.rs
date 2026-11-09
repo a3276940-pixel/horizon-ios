@@ -5,7 +5,6 @@
 //! forcing the game mode. Its difficulty lock asks first (PopupScreen), and
 //! Restrictions opens RestrictionsScreen.
 //! Parity reference: https://mcsrc.dev/2/26.3/net/minecraft/client/gui/screens/WorldOptionsScreen
-use horizon_client_input::events::KeyInput as KeyEvent;
 use super::{Game, Screen, integrated::ServerOptions, lan::LanSettings};
 use horizon_client::{
     font::Font,
@@ -15,6 +14,7 @@ use horizon_client::{
     ui::{self, EditBox},
     widgets::{self, Narratable, join_for_narration},
 };
+use horizon_client_input::events::KeyInput as KeyEvent;
 use horizon_protocol::packets::play::{self, Serverbound as S};
 use winit::keyboard::PhysicalKey;
 
@@ -1654,6 +1654,7 @@ impl Game<'_> {
                     port: wanted.port,
                     guest_commands: wanted.guest_commands,
                     force_game_mode: wanted.force,
+                    game_mode: None,
                 });
                 if opened.is_err() {
                     self.send_publish_message(Text::translate("commands.publish.failed", &[]));

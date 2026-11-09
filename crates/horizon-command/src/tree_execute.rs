@@ -190,11 +190,6 @@ fn conditionals(d: &mut Dispatcher, m: usize, ex: usize) {
     );
     conditional(d, p, ex);
 
-    let stopwatch = d.literal(m, "stopwatch");
-    let id = d.argument(stopwatch, "id", ArgType::Id("stopwatches"));
-    let range = d.argument(id, "range", ArgType::FloatRange);
-    conditional(d, range, ex);
-
     let function = d.literal(m, "function");
     let name = d.argument(function, "name", ArgType::Function);
     d.suggests(name, super::Suggests::Functions);
@@ -220,30 +215,24 @@ fn conditionals(d: &mut Dispatcher, m: usize, ex: usize) {
         conditional(d, path, ex);
     }
 
-    // items / slots (entity|block) <slots> [<predicate>]
-    for kind in ["items", "slots"] {
-        let k = d.literal(m, kind);
-        for provider in ["entity", "block"] {
-            let p = d.literal(k, provider);
-            let a = if provider == "entity" {
-                d.argument(
-                    p,
-                    "source",
-                    ArgType::Entity {
-                        single: false,
-                        players: false,
-                    },
-                )
-            } else {
-                d.argument(p, "sourcePos", ArgType::BlockPos)
-            };
-            let slots = d.argument(a, "slots", ArgType::SlotSource);
-            if kind == "items" {
-                let item = d.argument(slots, "item_predicate", ArgType::ItemPredicate);
-                conditional(d, item, ex);
-            } else {
-                conditional(d, slots, ex);
-            }
-        }
+    // items (entity <entities> | block <pos>) <slots> <item_predicate> (1.21.5)
+    let k = d.literal(m, "items");
+    for provider in ["entity", "block"] {
+        let p = d.literal(k, provider);
+        let a = if provider == "entity" {
+            d.argument(
+                p,
+                "entities",
+                ArgType::Entity {
+                    single: false,
+                    players: false,
+                },
+            )
+        } else {
+            d.argument(p, "pos", ArgType::BlockPos)
+        };
+        let slots = d.argument(a, "slots", ArgType::Slots);
+        let item = d.argument(slots, "item_predicate", ArgType::ItemPredicate);
+        conditional(d, item, ex);
     }
 }

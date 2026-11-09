@@ -299,6 +299,8 @@ pub enum Suggests {
     Functions,
     /// A fixed list (SharedSuggestionProvider.suggest).
     Fixed(&'static [&'static str]),
+    /// ScheduleCommand.SUGGEST_SCHEDULE: the scheduled events' ids.
+    Schedules,
     /// No candidates (providers over state an empty world lacks).
     Nothing,
     /// AdvancementCommands: the criteria of the parsed `advancement`.
@@ -675,6 +677,9 @@ impl Suggests {
                 args::suggest_resources(builder, &reg.functions, "");
             }
             Suggests::Fixed(values) => builder.suggest_matching(values.iter().copied()),
+            Suggests::Schedules => {
+                builder.suggest_matching(reg.schedules.iter().map(String::as_str))
+            }
             Suggests::SummonableEntities => {
                 let contents = builder.remaining_lower();
                 for id in &reg.summonable {

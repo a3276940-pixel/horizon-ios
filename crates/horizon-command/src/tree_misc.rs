@@ -3,7 +3,7 @@
 use super::{
     Dispatcher,
     args::ArgType,
-    vanilla::{ENTITIES, GAMEMASTERS, PLAYERS},
+    vanilla::{ENTITIES, ENTITY, GAMEMASTERS, PLAYERS},
 };
 
 fn int() -> ArgType {
@@ -21,7 +21,6 @@ pub fn register(d: &mut Dispatcher, root: usize) {
     item(d, root);
     bossbar(d, root);
     function(d, root);
-    stopwatch(d, root);
 
     // return <value> | fail | run <command>
     let ret = d.literal(root, "return");
@@ -46,7 +45,8 @@ pub fn register(d: &mut Dispatcher, root: usize) {
         d.executes(m, "schedule.function");
     }
     let clear = d.literal(schedule, "clear");
-    let id = d.argument(clear, "function", ArgType::Id("schedules"));
+    let id = d.argument(clear, "function", ArgType::Greedy);
+    d.suggests(id, super::Suggests::Schedules);
     d.executes(id, "schedule.clear");
 
     // random (value|roll) <range> [<sequence>] | reset (*|<sequence>) ...
@@ -146,69 +146,61 @@ pub fn register(d: &mut Dispatcher, root: usize) {
         let other = d.argument(l, "existing", ArgType::Name("datapacks_enabled"));
         d.executes(other, "datapack.enable");
     }
-    let create = d.literal(datapack, "create");
-    d.requires(create, 4);
-    let id = d.argument(create, "id", ArgType::Str);
-    let description = d.argument(id, "description", ArgType::Component);
-    d.executes(description, "datapack.create");
     let disable = d.literal(datapack, "disable");
     let name = d.argument(disable, "name", ArgType::Name("datapacks_enabled"));
     d.executes(name, "datapack.disable");
 }
 
-/// `item (replace|fill|override) (entity|block) <target> <slots> (with <item> [<count>] | from ...)`.
+/// ItemCommands (1.21.5): `item modify (block <pos> | entity <targets>) <slot> <modifier>` and
+/// `item replace (block <pos> | entity <targets>) <slot> (with <item> [<count>] |
+/// from (block <source> | entity <source>) <sourceSlot> [<modifier>])`.
 fn item(d: &mut Dispatcher, root: usize) {
     let item = d.literal(root, "item");
     d.requires(item, GAMEMASTERS);
-    let modify = d.literal(item, "modify");
-    for provider in ["entity", "block"] {
-        let p = d.literal(modify, provider);
-        let target = if provider == "entity" {
-            d.argument(p, "target", ENTITIES)
+    let target = |d: &mut Dispatcher, node: usize, provider: &str| {
+        let p = d.literal(node, provider);
+        let t = if provider == "entity" {
+            d.argument(p, "targets", ENTITIES)
         } else {
-            d.argument(p, "targetPos", ArgType::BlockPos)
+            d.argument(p, "pos", ArgType::BlockPos)
         };
-        let slot = d.argument(target, "slot", ArgType::SlotSource);
+        d.argument(t, "slot", ArgType::Slot)
+    };
+    let replace = d.literal(item, "replace");
+    for provider in ["block", "entity"] {
+        let slot = target(d, replace, provider);
+        let with = d.literal(slot, "with");
+        let it = d.argument(with, "item", ArgType::Item);
+        d.executes(it, "item");
+        let count = d.argument(it, "count", ArgType::Integer { min: 1, max: 99 });
+        d.executes(count, "item");
+        let from = d.literal(slot, "from");
+        for src in ["block", "entity"] {
+            let s = d.literal(from, src);
+            let source = if src == "entity" {
+                d.argument(s, "source", ENTITY)
+            } else {
+                d.argument(s, "source", ArgType::BlockPos)
+            };
+            let source_slot = d.argument(source, "sourceSlot", ArgType::Slot);
+            d.executes(source_slot, "item");
+            let modifier = d.argument(
+                source_slot,
+                "modifier",
+                ArgType::ResourceOrId("minecraft:item_modifier"),
+            );
+            d.executes(modifier, "item");
+        }
+    }
+    let modify = d.literal(item, "modify");
+    for provider in ["block", "entity"] {
+        let slot = target(d, modify, provider);
         let modifier = d.argument(
             slot,
             "modifier",
             ArgType::ResourceOrId("minecraft:item_modifier"),
         );
         d.executes(modifier, "item.modify");
-    }
-    for mode in ["replace", "fill", "override"] {
-        let m = d.literal(item, mode);
-        for provider in ["entity", "block"] {
-            let p = d.literal(m, provider);
-            let target = if provider == "entity" {
-                d.argument(p, "target", ENTITIES)
-            } else {
-                d.argument(p, "targetPos", ArgType::BlockPos)
-            };
-            let slots = d.argument(target, "slots", ArgType::SlotSource);
-            let with = d.literal(slots, "with");
-            let it = d.argument(with, "item", ArgType::Item);
-            d.executes(it, "item");
-            let count = d.argument(it, "count", ArgType::Integer { min: 1, max: 99 });
-            d.executes(count, "item");
-            let from = d.literal(slots, "from");
-            for src in ["entity", "block"] {
-                let s = d.literal(from, src);
-                let source = if src == "entity" {
-                    d.argument(s, "source", ENTITIES)
-                } else {
-                    d.argument(s, "sourcePos", ArgType::BlockPos)
-                };
-                let source_slots = d.argument(source, "sourceSlots", ArgType::SlotSource);
-                d.executes(source_slots, "item");
-                let modifier = d.argument(
-                    source_slots,
-                    "modifier",
-                    ArgType::ResourceOrId("minecraft:item_modifier"),
-                );
-                d.executes(modifier, "item");
-            }
-        }
     }
 }
 
@@ -286,34 +278,5 @@ fn function(d: &mut Dispatcher, root: usize) {
         d.executes(a, "function");
         let path = d.argument(a, "path", ArgType::NbtPath);
         d.executes(path, "function");
-    }
-}
-
-/// stopwatch create <id> | query <id> [<scale>] | restart <id> | remove <id>
-fn stopwatch(d: &mut Dispatcher, root: usize) {
-    let sw = d.literal(root, "stopwatch");
-    d.requires(sw, GAMEMASTERS);
-    let create = d.literal(sw, "create");
-    let id = d.argument(create, "id", ArgType::Id("none"));
-    d.executes(id, "stopwatch.create");
-    let query = d.literal(sw, "query");
-    let id = d.argument(query, "id", ArgType::Id("stopwatches"));
-    d.executes(id, "stopwatch.query");
-    let scale = d.argument(
-        id,
-        "scale",
-        ArgType::Double {
-            min: f64::MIN,
-            max: f64::MAX,
-        },
-    );
-    d.executes(scale, "stopwatch.query");
-    for (name, command) in [
-        ("restart", "stopwatch.restart"),
-        ("remove", "stopwatch.remove"),
-    ] {
-        let l = d.literal(sw, name);
-        let id = d.argument(l, "id", ArgType::Id("stopwatches"));
-        d.executes(id, command);
     }
 }

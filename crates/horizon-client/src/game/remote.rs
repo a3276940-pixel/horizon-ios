@@ -5011,21 +5011,30 @@ impl Game<'_> {
                 let b = &mut self.border;
                 b.set_center([p.center_x, p.center_z]);
                 if p.lerp_time > 0 {
-                    b.lerp_between(p.old_size, p.new_size, p.lerp_time);
+                    b.lerp_between(
+                        p.old_size,
+                        p.new_size,
+                        horizon_client::worldborder::lerp_ms_to_ticks(p.lerp_time),
+                    );
                 } else {
                     b.set_size(p.new_size);
                 }
                 b.set_absolute_max_size(p.absolute_max_size);
                 b.warning_distance = p.warning_blocks;
-                b.warning_time = p.warning_time;
+                b.warning_time =
+                    horizon_client::worldborder::warning_seconds_to_ticks(p.warning_time);
             }
             C::SetBorderCenter(p) => self.border.set_center([p.x, p.z]),
-            C::SetBorderLerpSize(p) => {
-                self.border
-                    .lerp_between(p.old_size, p.new_size, p.lerp_time)
-            }
+            C::SetBorderLerpSize(p) => self.border.lerp_between(
+                p.old_size,
+                p.new_size,
+                horizon_client::worldborder::lerp_ms_to_ticks(p.lerp_time),
+            ),
             C::SetBorderSize(p) => self.border.set_size(p.size),
-            C::SetBorderWarningDelay(p) => self.border.warning_time = p.delay,
+            C::SetBorderWarningDelay(p) => {
+                self.border.warning_time =
+                    horizon_client::worldborder::warning_seconds_to_ticks(p.delay)
+            }
             C::SetBorderWarningDistance(p) => self.border.warning_distance = p.blocks,
             C::SetObjective(p) => self.remote_objective(p),
             C::SetDisplayObjective(p) => {

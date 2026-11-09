@@ -39,13 +39,13 @@ const DEDICATED_ONLY: &[&str] = &[
     "whitelist",
 ];
 /// Registered only on integrated servers.
-const INTEGRATED_ONLY: &[&str] = &["publish", "unpublish"];
+const INTEGRATED_ONLY: &[&str] = &["publish"];
 /// Commands that check permissions only on dedicated servers
-/// (`checkPermissions` in SeedCommand and VersionCommand).
-const OPEN_WHEN_INTEGRATED: &[&str] = &["seed", "version"];
+/// (`checkPermissions` in SeedCommand).
+const OPEN_WHEN_INTEGRATED: &[&str] = &["seed"];
 /// Game rules of experimental features (minecart improvements), which the
 /// report lists but a vanilla-features world does not register.
-const EXPERIMENTAL_RULES: &[&str] = &["max_minecart_speed", "minecraft:max_minecart_speed"];
+const EXPERIMENTAL_RULES: &[&str] = &["minecartMaxSpeed"];
 
 pub struct CommandTree {
     root: Value,

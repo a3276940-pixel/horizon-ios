@@ -1,4 +1,4 @@
-//! `/item` (ItemCommands) and `if items`/`if slots`: addressing the item
+//! `/item` (ItemCommands) and `if items`: addressing the item
 //! slots of the player, mobs, armor stands, item frames and containers.
 use super::{Arg, Context, Game, R, Target, err};
 use horizon_client::{
@@ -6,13 +6,10 @@ use horizon_client::{
     containers::BlockEntity,
     furnace::FurnaceCooking,
     items::ItemStack,
-    scoreboard_cmd::{Holder, Tracker},
+    scoreboard_cmd::Holder,
     text::Text,
 };
 use horizon_world::nbt::Tag;
-
-mod contents;
-use contents::Component;
 
 /// One addressable slot.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,14 +33,6 @@ pub(in crate::game) enum Slot {
     Block([i32; 3], usize),
     /// A slot of another player (`for_player`): reached with their state in place.
     Guest(u32, Box<Slot>),
-    /// A component collection for writes, or an indexed component item for reads.
-    Contents(Box<Slot>, Component),
-    ContentItem(Box<Slot>, Component, usize),
-}
-struct SlotCandidate {
-    slot: Slot,
-    filters: Vec<serde_json::Value>,
-    limit: usize,
 }
 /// Whose slots a command addresses.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,22 +64,6 @@ fn matches_name(pattern: &str, name: &str) -> bool {
 }
 
 impl Game<'_> {
-    fn owner_of(&mut self, ctx: &Context, prefix: &str, many: bool) -> R<Vec<Owner>> {
-        let kind = ctx
-            .literals
-            .iter()
-            .filter(|l| matches!(l.as_str(), "entity" | "block"))
-            .nth(usize::from(prefix == "source" && ctx.has("from")))
-            .cloned()
-            .unwrap_or_default();
-        if kind == "block" {
-            let p = self.block_pos_arg(ctx, &format!("{prefix}Pos"))?;
-            return Ok(vec![Owner::Block(p)]);
-        }
-        let targets = self.entities(ctx, prefix, false)?;
-        let _ = many;
-        Ok(targets.into_iter().map(Owner::Entity).collect())
-    }
     /// The slots a name (or wildcard group) addresses on an owner.
     pub(in crate::game) fn slots_named(&mut self, owner: &Owner, name: &str) -> Vec<Slot> {
         if let Owner::Entity(Target::Guest(conn)) = *owner {
@@ -197,186 +170,8 @@ impl Game<'_> {
         }
         out
     }
-    /// `ItemCommands.getSlotsFromProvider`: evaluate inline sources against
-    /// the accessor's live owner. Named ranges retain their existing adapter.
-    fn command_slots(&mut self, owner: &Owner, raw: &str) -> Vec<Slot> {
-        if raw.starts_with('{') || raw.starts_with('[') {
-            let Ok((tag, _)) = horizon_world::nbt::parse_snbt(raw) else {
-                return Vec::new();
-            };
-            self.inline_slots(owner, &horizon_client::scoreboard::tag_to_json(&tag))
-        } else {
-            self.slots_named(owner, raw)
-        }
-    }
-    /// `SlotCollection.itemCopies` / `size`: transforms apply to the
-    /// collection, before a command's item predicate or item modifier.
-    fn inline_slots(&mut self, owner: &Owner, source: &serde_json::Value) -> Vec<Slot> {
-        if let Some(terms) = source.as_array() {
-            return terms
-                .iter()
-                .flat_map(|s| self.inline_slots(owner, s))
-                .collect();
-        }
-        match source["type"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("minecraft:")
-        {
-            "group" => source["terms"].as_array().map_or_else(Vec::new, |terms| {
-                terms
-                    .iter()
-                    .flat_map(|s| self.inline_slots(owner, s))
-                    .collect()
-            }),
-            "slot_range" => self.slots_named(owner, source["slots"].as_str().unwrap_or_default()),
-            "contents" => {
-                let Some(component) = source["component"].as_str().and_then(Component::named)
-                else {
-                    return Vec::new();
-                };
-                let parents = self.inline_slots(owner, &source["slot_source"]);
-                parents
-                    .into_iter()
-                    .flat_map(|p| self.contents_slots(p, component))
-                    .collect()
-            }
-            "limit_slots" => {
-                let mut slots = self.inline_slots(owner, &source["slot_source"]);
-                slots.truncate(source["limit"].as_u64().unwrap_or(0) as usize);
-                slots
-            }
-            "filtered" => {
-                let slots = self.inline_slots(owner, &source["slot_source"]);
-                slots
-                    .into_iter()
-                    .filter(|slot| self.slot_filter(slot, &source["item_filter"]))
-                    .collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-    fn slot_filter(&mut self, slot: &Slot, filter: &serde_json::Value) -> bool {
-        let stack = self
-            .slot_get(slot)
-            .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
-        self.loot_item_filter(filter, &stack)
-    }
-    /// `SlotCollection.modifySlots` / `replaceSlotItems`: filters inspect the
-    /// live stack when visited. Limits share the command's TrackingSelector
-    /// count across owners and group terms, and count selected empty slots
-    /// only for replacement (not modification).
-    fn command_slot_candidates(&mut self, owner: &Owner, raw: &str) -> Vec<SlotCandidate> {
-        let source = horizon_world::nbt::parse_snbt(raw)
-            .ok()
-            .map(|(tag, _)| horizon_client::scoreboard::tag_to_json(&tag));
-        if raw.starts_with('{') || raw.starts_with('[') {
-            let mut out = Vec::new();
-            if let Some(source) = source {
-                self.slot_candidates(owner, &source, &[], usize::MAX, &mut out);
-            }
-            out
-        } else {
-            self.slots_named(owner, raw)
-                .into_iter()
-                .map(|slot| SlotCandidate {
-                    slot,
-                    filters: Vec::new(),
-                    limit: usize::MAX,
-                })
-                .collect()
-        }
-    }
-    /// `CompositeSlotSource.provide` and `TransformedSlotSource.provide`:
-    /// carry each leaf's filters and selection bound into live writes.
-    fn slot_candidates(
-        &mut self,
-        owner: &Owner,
-        source: &serde_json::Value,
-        filters: &[serde_json::Value],
-        limit: usize,
-        out: &mut Vec<SlotCandidate>,
-    ) {
-        if let Some(terms) = source.as_array() {
-            for term in terms {
-                self.slot_candidates(owner, term, filters, limit, out);
-            }
-            return;
-        }
-        match source["type"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("minecraft:")
-        {
-            "group" => {
-                if let Some(terms) = source["terms"].as_array() {
-                    for term in terms {
-                        self.slot_candidates(owner, term, filters, limit, out);
-                    }
-                }
-            }
-            "slot_range" => {
-                for slot in self.slots_named(owner, source["slots"].as_str().unwrap_or_default()) {
-                    out.push(SlotCandidate {
-                        slot,
-                        filters: filters.to_vec(),
-                        limit,
-                    });
-                }
-            }
-            "contents" => {
-                if let Some(component) = source["component"].as_str().and_then(Component::named) {
-                    for parent in self.inline_slots(owner, &source["slot_source"]) {
-                        out.push(SlotCandidate {
-                            slot: Slot::Contents(Box::new(parent), component),
-                            filters: filters.to_vec(),
-                            limit,
-                        });
-                    }
-                }
-            }
-            "filtered" => {
-                let mut filters = filters.to_vec();
-                filters.push(source["item_filter"].clone());
-                self.slot_candidates(owner, &source["slot_source"], &filters, limit, out);
-            }
-            "limit_slots" => self.slot_candidates(
-                owner,
-                &source["slot_source"],
-                filters,
-                limit.min(source["limit"].as_u64().unwrap_or(0) as usize),
-                out,
-            ),
-            _ => {}
-        }
-    }
-    /// `SlotSelector.TrackingSelector.trySelectSlot`: count only slots that
-    /// pass the predicate, before attempting the setter.
-    fn select_slot(
-        &mut self,
-        candidate: &SlotCandidate,
-        selected: &mut usize,
-        nonempty: bool,
-    ) -> bool {
-        if *selected >= candidate.limit
-            || (nonempty && self.slot_get(&candidate.slot).is_none())
-            || !candidate
-                .filters
-                .iter()
-                .all(|f| self.slot_filter(&candidate.slot, f))
-        {
-            return false;
-        }
-        *selected += 1;
-        true
-    }
     pub(in crate::game) fn slot_get(&mut self, s: &Slot) -> Option<ItemStack> {
         match s {
-            Slot::Contents(..) => None,
-            Slot::ContentItem(parent, component, index) => {
-                let stack = self.slot_get(parent)?;
-                component.items(&stack).get(*index).cloned().flatten()
-            }
             Slot::Guest(conn, slot) => self
                 .for_player(Target::Guest(*conn), |g| g.slot_get(slot))
                 .flatten(),
@@ -509,19 +304,6 @@ impl Game<'_> {
     /// Put a stack (or nothing) in a slot; false when the slot cannot take it.
     pub(in crate::game) fn slot_set(&mut self, s: &Slot, stack: Option<ItemStack>) -> bool {
         match s {
-            Slot::Contents(..) => false,
-            Slot::ContentItem(parent, component, index) => {
-                let Some(mut outer) = self.slot_get(parent) else {
-                    return false;
-                };
-                let mut slots = component.items(&outer);
-                let Some(slot) = slots.get_mut(*index) else {
-                    return false;
-                };
-                *slot = stack;
-                component.store(&mut outer, slots);
-                self.slot_set(parent, Some(outer))
-            }
             Slot::Guest(conn, slot) => self
                 .for_player(Target::Guest(*conn), |g| g.slot_set(slot, stack))
                 .unwrap_or(false),
@@ -974,356 +756,250 @@ impl Game<'_> {
             .cloned()
             .ok_or_else(|| err("argument.item_modifier.unknown", &[&id]))
     }
-    /// `/item modify (entity|block) <target> <slot> <modifier>`.
-    pub(super) fn cmd_item_modify(&mut self, ctx: &Context) -> R<i32> {
-        self.ensure_datapacks();
-        let targets = self.owner_of(ctx, "target", true)?;
-        let Some(Arg::Str(slot_name)) = ctx.get("slot").cloned() else {
-            return Ok(0);
-        };
-        let modifier = self.item_modifier_arg(ctx, "modifier")?;
+    /// Entity.getSlot / a container's slot for one 1.21.5 slot id (`SlotRanges`): a block's
+    /// container takes any id below its size; an entity the slot its names give that id.
+    fn command_slot_at(&mut self, owner: &Owner, id: i32) -> Option<Slot> {
+        if let Owner::Block(p) = owner {
+            let size = self.block_container_size(*p)?;
+            return (id >= 0 && (id as usize) < size).then_some(Slot::Block(*p, id as usize));
+        }
+        let names = horizon_client::command::args::slot_names_for_id(id);
+        names
+            .iter()
+            .find_map(|n| self.slots_named(owner, n).into_iter().next())
+    }
+    /// ItemCommands.getContainer: the block entity must be a Container.
+    fn item_container(&self, p: [i32; 3], key: &str) -> R<()> {
+        match self.block_container_size(p) {
+            Some(_) => Ok(()),
+            None => Err(err(key, &[&p[0], &p[1], &p[2]])),
+        }
+    }
+    /// The one slot id an `item_slot` argument names.
+    fn item_slot_arg(ctx: &Context, name: &str) -> i32 {
+        match ctx.get(name) {
+            Some(Arg::Str(s)) => horizon_client::command::args::slot_ids(s)
+                .and_then(|ids| ids.first().copied())
+                .unwrap_or(-1),
+            _ => -1,
+        }
+    }
+    /// ItemCommands.applyModifier: the modifier in a COMMAND loot context, then `limitSize`.
+    fn item_command_modifier(
+        &mut self,
+        modifier: &serde_json::Value,
+        stack: Option<ItemStack>,
+    ) -> Option<ItemStack> {
+        let stack = stack?;
         let source = self.command_source.unwrap_or_else(|| self.player_source());
-        let view = source.entity.map(|t| self.entity_view_asked(t, &modifier));
+        let view = source.entity.map(|t| self.entity_view_asked(t, modifier));
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as i64);
         let mut rng = horizon_core::random::LegacyRandom::new(seed);
-        let mut tracker = Tracker::default();
-        let mut selected = 0;
-        for o in &targets {
-            let slots = self.command_slot_candidates(o, &slot_name);
-            if slots.is_empty() {
-                if let Owner::Block(p) = o
-                    && self.block_container_size(*p).is_none()
-                {
-                    return Err(err(
-                        "commands.item.target.not_a_container",
-                        &[&p[0], &p[1], &p[2]],
-                    ));
-                }
-                continue;
-            }
-            let mut changed = 0;
-            for candidate in &slots {
-                if let Slot::Contents(parent, component) = &candidate.slot {
-                    changed += self.modify_contents(
-                        parent,
-                        *component,
-                        candidate,
-                        &mut selected,
-                        |g, current| {
-                            g.apply_item_modifier(
-                                &modifier,
-                                Some(current),
-                                &mut rng,
-                                view.as_ref(),
-                                source.pos,
-                                0,
-                            )
-                            .map(|mut s| {
-                                s.count = s.count.min(g.stack_max_size(&s));
-                                s
-                            })
-                        },
-                    );
-                    continue;
-                }
-                if !self.select_slot(candidate, &mut selected, true) {
-                    continue;
-                }
-                let slot = &candidate.slot;
-                // SlotSelector.NON_EMPTY_SLOTS
-                let Some(current) = self.slot_get(slot) else {
-                    continue;
-                };
-                let new = self.apply_item_modifier(
-                    &modifier,
-                    Some(current.clone()),
-                    &mut rng,
-                    view.as_ref(),
-                    source.pos,
-                    0,
-                );
-                // CountingModifier: every slot set counts, changed or not;
-                // ItemStack.limitSize to the (new) max stack size.
-                let new = new.map(|mut s| {
-                    let max = self.stack_max_size(&s);
-                    s.count = s.count.min(max);
-                    s
-                });
-                if self.equipment_slot_accepts(slot, new.as_ref()) && self.slot_set(slot, new) {
-                    changed += 1;
-                }
-            }
-            let h = self.owner_holder(o);
-            tracker.track(&h, changed);
-        }
-        if selected == 0 {
-            return Err(
-                if slot_name.starts_with('{') || slot_name.starts_with('[') {
-                    err("commands.item.target.no_such_slot.unnamed", &[])
-                } else {
-                    err("commands.item.target.no_such_slot", &[&slot_name])
-                },
-            );
-        }
-        let pos = match targets.first() {
-            Some(Owner::Block(p)) => Some(*p),
-            _ => None,
-        };
-        let (message, total) = tracker.message(
-            false,
-            Some(err("commands.item.target.failed", &[])),
-            |h, count| {
-                let n = Text::literal(count.to_string());
-                match pos {
-                    Some(p) => Text::translate(
-                        "commands.item.block.modify.success",
-                        &[
-                            n,
-                            Text::literal(p[0].to_string()),
-                            Text::literal(p[1].to_string()),
-                            Text::literal(p[2].to_string()),
-                        ],
-                    ),
-                    None => Text::translate(
-                        "commands.item.entity.modify.success.single",
-                        &[n, h.text.clone()],
-                    ),
-                }
-            },
-            |c, _| {
-                Text::translate(
-                    "commands.item.entity.modify.success.multiple",
-                    &[Text::literal(c.to_string())],
-                )
-            },
-        )?;
-        self.feedback(message);
-        Ok(total)
+        self.apply_item_modifier(
+            modifier,
+            Some(stack),
+            &mut rng,
+            view.as_ref(),
+            source.pos,
+            0,
+        )
+        .map(|mut s| {
+            s.count = s.count.min(self.stack_max_size(&s));
+            s
+        })
+        .filter(|s| &*s.item != "minecraft:air" && s.count > 0)
     }
-    /// `/item replace|fill|override <target> <slots> (with <item> [count] | from <source> <slots>)`.
+    fn item_display(&self, stack: &Option<ItemStack>) -> Text {
+        self.stack_name(
+            &stack
+                .clone()
+                .unwrap_or_else(|| ItemStack::new("minecraft:air", 0)),
+        )
+    }
+    /// `/item modify (block <pos> | entity <targets>) <slot> <modifier>` (ItemCommands 1.21.5).
+    pub(super) fn cmd_item_modify(&mut self, ctx: &Context) -> R<i32> {
+        self.ensure_datapacks();
+        let slot = Self::item_slot_arg(ctx, "slot");
+        let modifier = self.item_modifier_arg(ctx, "modifier")?;
+        if ctx.has("block") {
+            let p = self.block_pos_arg(ctx, "pos")?;
+            self.item_container(p, "commands.item.target.not_a_container")?;
+            let Some(s) = self.command_slot_at(&Owner::Block(p), slot) else {
+                return Err(err("commands.item.target.no_such_slot", &[&slot]));
+            };
+            let current = self.slot_get(&s);
+            let new = self.item_command_modifier(&modifier, current);
+            self.slot_set(&s, new.clone());
+            let name = self.item_display(&new);
+            self.feedback(Text::translate(
+                "commands.item.block.set.success",
+                &[
+                    Text::literal(p[0].to_string()),
+                    Text::literal(p[1].to_string()),
+                    Text::literal(p[2].to_string()),
+                    name,
+                ],
+            ));
+            return Ok(1);
+        }
+        let targets = self.entities(ctx, "targets", false)?;
+        let mut changed: Vec<(Owner, Option<ItemStack>)> = Vec::new();
+        for t in targets {
+            let o = Owner::Entity(t);
+            let Some(s) = self.command_slot_at(&o, slot) else {
+                continue;
+            };
+            let current = self.slot_get(&s);
+            let new = self.item_command_modifier(&modifier, current);
+            if self.equipment_slot_accepts(&s, new.as_ref()) && self.slot_set(&s, new.clone()) {
+                changed.push((o, new));
+            }
+        }
+        match &changed[..] {
+            [] => Err(err("commands.item.target.no_changes", &[&slot])),
+            [(o, new)] => {
+                let who = self.owner_holder(o).text;
+                let name = self.item_display(new);
+                self.feedback(Text::translate(
+                    "commands.item.entity.set.success.single",
+                    &[who, name],
+                ));
+                Ok(1)
+            }
+            many => {
+                let n = many.len();
+                self.feedback(Text::translate(
+                    "commands.item.entity.set.success.multiple",
+                    &[Text::literal(n.to_string())],
+                ));
+                Ok(n as i32)
+            }
+        }
+    }
+    /// `/item replace (block <pos> | entity <targets>) <slot> (with <item> [<count>] |
+    /// from (block <source> | entity <source>) <sourceSlot> [<modifier>])` (ItemCommands 1.21.5).
     pub(super) fn cmd_item(&mut self, ctx: &Context) -> R<i32> {
-        let mode = ctx
+        let slot = Self::item_slot_arg(ctx, "slot");
+        let to_block = ctx
             .literals
             .iter()
-            .find(|l| matches!(l.as_str(), "replace" | "fill" | "override"))
-            .cloned()
-            .unwrap_or_default();
-        let targets = self.owner_of(ctx, "target", true)?;
-        let Some(Arg::Str(slot_name)) = ctx.get("slots").cloned() else {
-            return Ok(0);
-        };
-        // The items to place.
-        let (items, known): (Vec<Option<ItemStack>>, Option<ItemStack>) = if ctx.has("with") {
-            let stack = self.item_from_input(ctx)?;
-            (vec![stack.clone()], stack)
+            .find(|l| matches!(l.as_str(), "entity" | "block"))
+            .is_some_and(|l| l == "block");
+        // The stack to put in: the item argument, or a copy of the source's slot.
+        let stack = if ctx.has("with") {
+            self.item_from_input(ctx)?
+                .filter(|s| &*s.item != "minecraft:air" && s.count > 0)
         } else {
-            let sources = self.owner_of(ctx, "source", true)?;
-            let Some(Arg::Str(source_slots)) = ctx.get("sourceSlots").cloned() else {
-                return Ok(0);
+            let source_slot = Self::item_slot_arg(ctx, "sourceSlot");
+            let from_block = ctx
+                .literals
+                .iter()
+                .filter(|l| matches!(l.as_str(), "entity" | "block"))
+                .nth(1)
+                .is_some_and(|l| l == "block");
+            let owner = if from_block {
+                let p = self.block_pos_arg(ctx, "source")?;
+                self.item_container(p, "commands.item.source.not_a_container")?;
+                Owner::Block(p)
+            } else {
+                let source = self.entities(ctx, "source", false)?;
+                Owner::Entity(source[0])
             };
-            let mut found = Vec::new();
-            for o in &sources {
-                for s in self.command_slots(o, &source_slots) {
-                    found.push(self.slot_get(&s));
-                }
-            }
-            if found.is_empty() {
-                return Err(match &sources[..] {
-                    // ItemCommands.getContainer: a block entity that is no Container
-                    // (a sign, a lectern, a beacon) is no source either.
-                    [Owner::Block(p)] if self.block_container_size(*p).is_none() => err(
-                        "commands.item.source.not_a_container",
-                        &[&p[0], &p[1], &p[2]],
-                    ),
-                    _ if source_slots.starts_with('{') || source_slots.starts_with('[') => {
-                        err("commands.item.source.no_such_slot.unnamed", &[])
-                    }
-                    _ => err("commands.item.source.no_such_slot", &[&source_slots]),
-                });
-            }
-            // ItemCommands.applyModifier on each source stack.
+            let Some(s) = self.command_slot_at(&owner, source_slot) else {
+                return Err(err("commands.item.source.no_such_slot", &[&source_slot]));
+            };
+            let found = self.slot_get(&s);
             if ctx.get("modifier").is_some() {
                 let modifier = self.item_modifier_arg(ctx, "modifier")?;
-                let source = self.command_source.unwrap_or_else(|| self.player_source());
-                let view = source.entity.map(|t| self.entity_view_asked(t, &modifier));
-                let mut rng = horizon_core::random::LegacyRandom::new(0);
-                found = found
-                    .into_iter()
-                    .map(|s| {
-                        s.and_then(|s| {
-                            self.apply_item_modifier(
-                                &modifier,
-                                Some(s),
-                                &mut rng,
-                                view.as_ref(),
-                                source.pos,
-                                0,
-                            )
-                        })
-                    })
-                    .collect();
+                self.item_command_modifier(&modifier, found)
+            } else {
+                found
             }
-            // A source with nothing in the slot contributes air.
-            (found, None)
         };
-        let mut tracker = Tracker::default();
-        let mut selected = 0;
-        for o in &targets {
-            let slots = self.command_slot_candidates(o, &slot_name);
-            if slots.is_empty() {
-                if let Owner::Block(p) = o
-                    && self.block_container_size(*p).is_none()
-                {
-                    return Err(err(
-                        "commands.item.target.not_a_container",
-                        &[&p[0], &p[1], &p[2]],
-                    ));
-                }
+        let name = self.item_display(&stack);
+        if to_block {
+            let p = self.block_pos_arg(ctx, "pos")?;
+            self.item_container(p, "commands.item.target.not_a_container")?;
+            let Some(s) = self.command_slot_at(&Owner::Block(p), slot) else {
+                return Err(err("commands.item.target.no_such_slot", &[&slot]));
+            };
+            self.slot_set(&s, stack);
+            self.feedback(Text::translate(
+                "commands.item.block.set.success",
+                &[
+                    Text::literal(p[0].to_string()),
+                    Text::literal(p[1].to_string()),
+                    Text::literal(p[2].to_string()),
+                    name,
+                ],
+            ));
+            return Ok(1);
+        }
+        let targets = self.entities(ctx, "targets", false)?;
+        let mut changed = Vec::new();
+        for t in targets {
+            let o = Owner::Entity(t);
+            let Some(s) = self.command_slot_at(&o, slot) else {
                 continue;
+            };
+            if self.equipment_slot_accepts(&s, stack.as_ref()) && self.slot_set(&s, stack.clone()) {
+                changed.push(o);
             }
-            let mut changed = 0;
-            let mut i = 0;
-            for candidate in &slots {
-                if let Slot::Contents(parent, component) = &candidate.slot {
-                    changed += self.replace_contents(
-                        parent,
-                        *component,
-                        candidate,
-                        &mut selected,
-                        &mut contents::Provider::new(&items, &mut i, &mode),
-                    );
-                    continue;
-                }
-                if !self.select_slot(candidate, &mut selected, false) {
-                    continue;
-                }
-                let slot = &candidate.slot;
-                // `fill` cycles through the items; `replace` stops when they
-                // run out; `override` empties the rest.
-                let item = match mode.as_str() {
-                    "fill" => items.get(i % items.len()).cloned().flatten(),
-                    "override" => items.get(i).cloned().flatten(),
-                    _ => match items.get(i) {
-                        Some(x) => x.clone(),
-                        None => break,
-                    },
-                };
-                i += 1;
-                // ItemStack.isEmpty: air (or a count of 0) is an empty slot.
-                // SlotAccess.set counts every slot it sets, the same item too.
-                let item = item.filter(|s| &*s.item != "minecraft:air" && s.count > 0);
-                if self.equipment_slot_accepts(slot, item.as_ref()) && self.slot_set(slot, item) {
-                    changed += 1;
-                }
+        }
+        match &changed[..] {
+            [] => Err(CommandError::new(Text::translate(
+                "commands.item.target.no_changed.known_item",
+                &[name, Text::literal(slot.to_string())],
+            ))),
+            [o] => {
+                let who = self.owner_holder(o).text;
+                self.feedback(Text::translate(
+                    "commands.item.entity.set.success.single",
+                    &[who, name],
+                ));
+                Ok(1)
             }
-            let h = self.owner_holder(o);
-            tracker.track(&h, changed);
+            many => {
+                let n = many.len();
+                self.feedback(Text::translate(
+                    "commands.item.entity.set.success.multiple",
+                    &[Text::literal(n.to_string()), name],
+                ));
+                Ok(n as i32)
+            }
         }
-        if selected == 0 {
-            return Err(
-                if slot_name.starts_with('{') || slot_name.starts_with('[') {
-                    err("commands.item.target.no_such_slot.unnamed", &[])
-                } else {
-                    err("commands.item.target.no_such_slot", &[&slot_name])
-                },
-            );
-        }
-        let block = matches!(targets.first(), Some(Owner::Block(_)));
-        let pos = match targets.first() {
-            Some(Owner::Block(p)) => *p,
-            _ => [0; 3],
-        };
-        let zero = match &known {
-            Some(k) => err(
-                "commands.item.target.failed.known_item",
-                // The ItemStack itself is the argument: ItemStack.toString.
-                &[&format!("{} {}", k.count, k.item)],
-            ),
-            None => err("commands.item.target.failed", &[]),
-        };
-        let name = known.as_ref().map(|k| self.stack_name(k));
-        let (message, total) = tracker.message(
-            false,
-            Some(zero),
-            |h, count| {
-                let n = Text::literal(count.to_string());
-                match (&name, block) {
-                    (Some(item), true) => Text::translate(
-                        "commands.item.block.replace.success.known_item",
-                        &[
-                            n,
-                            Text::literal(pos[0].to_string()),
-                            Text::literal(pos[1].to_string()),
-                            Text::literal(pos[2].to_string()),
-                            item.clone(),
-                        ],
-                    ),
-                    (None, true) => Text::translate(
-                        "commands.item.block.replace.success",
-                        &[
-                            n,
-                            Text::literal(pos[0].to_string()),
-                            Text::literal(pos[1].to_string()),
-                            Text::literal(pos[2].to_string()),
-                        ],
-                    ),
-                    (Some(item), false) => Text::translate(
-                        "commands.item.entity.replace.success.single.known_item",
-                        &[n, h.text.clone(), item.clone()],
-                    ),
-                    (None, false) => Text::translate(
-                        "commands.item.entity.replace.success.single",
-                        &[n, h.text.clone()],
-                    ),
-                }
-            },
-            |c, _| match &name {
-                Some(item) => Text::translate(
-                    "commands.item.entity.replace.success.multiple.known_item",
-                    &[Text::literal(c.to_string()), item.clone()],
-                ),
-                None => Text::translate(
-                    "commands.item.entity.replace.success.multiple",
-                    &[Text::literal(c.to_string())],
-                ),
-            },
-        )?;
-        self.feedback(message);
-        Ok(total)
     }
-    /// `if items` and `if slots`: how many items match / how many slots.
+    /// `if items (block <pos> | entity <entities>) <slots> <item_predicate>`
+    /// (ExecuteCommand.countItems 1.21.5): the summed count of the matching stacks.
     pub(super) fn condition_items(&mut self, c: &Context) -> R<(bool, i32)> {
-        let owners = self.owner_of(c, "source", true)?;
-        let Some(Arg::Str(slot_name)) = c.get("slots").cloned() else {
-            return Ok((false, 0));
+        let ids = match c.get("slots") {
+            Some(Arg::Str(s)) => horizon_client::command::args::slot_ids(s).unwrap_or_default(),
+            _ => Vec::new(),
         };
         let predicate = match c.get("item_predicate") {
-            Some(Arg::Item(p)) => Some(p.clone()),
-            _ => None,
+            Some(Arg::Item(p)) => p.clone(),
+            _ => return Ok((false, 0)),
         };
-        let mut count = 0;
+        let owners = if c.has("block") {
+            let p = self.block_pos_arg(c, "pos")?;
+            self.item_container(p, "commands.item.source.not_a_container")?;
+            vec![Owner::Block(p)]
+        } else {
+            self.entities(c, "entities", false)?
+                .into_iter()
+                .map(Owner::Entity)
+                .collect()
+        };
+        let mut count = 0i32;
         for o in owners {
-            if let Owner::Block(p) = o
-                && self.block_container_size(p).is_none()
-            {
-                return Err(err(
-                    "commands.item.source.not_a_container",
-                    &[&p[0], &p[1], &p[2]],
-                ));
-            }
-            let slots = self.command_slots(&o, &slot_name);
-            if predicate.is_none() {
-                count += slots.len() as i32;
-                continue;
-            }
-            for s in slots {
-                if let Some(stack) = self.slot_get(&s)
-                    && predicate
-                        .as_ref()
-                        .is_some_and(|p| self.stack_matches(p, &stack))
-                {
+            for &id in &ids {
+                let stack = self
+                    .command_slot_at(&o, id)
+                    .and_then(|s| self.slot_get(&s))
+                    .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
+                if self.stack_matches(&predicate, &stack) {
                     count += stack.count as i32;
                 }
             }

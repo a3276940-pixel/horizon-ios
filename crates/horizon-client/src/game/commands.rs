@@ -2008,188 +2008,52 @@ impl Game<'_> {
     }
     /// `ServerClockManager.getInstance`: commands address clock-keyed state.
     /// Keep the existing Overworld clock tied to the world's canonical day time.
-    fn command_clock_time(&self, clock: &str) -> i64 {
-        if clock == "minecraft:overworld" {
-            self.world.day_time
-        } else {
-            self.ui.command_clocks.get(clock).map_or(0, |c| c.0)
-        }
-    }
-    fn set_command_clock_time(&mut self, clock: &str, total: i64) {
-        if clock == "minecraft:overworld" {
-            self.world.day_time = total;
-        } else {
-            self.ui
-                .command_clocks
-                .entry(clock.to_owned())
-                .or_default()
-                .0 = total;
-        }
-    }
-    fn command_clock_state(&mut self, clock: &str) -> &mut super::chat::WorldClock {
-        if clock == "minecraft:overworld" {
-            &mut self.ui.clock
-        } else {
-            &mut self
-                .ui
-                .command_clocks
-                .entry(clock.to_owned())
-                .or_default()
-                .1
-        }
-    }
-    /// `TimeCommand.getDefaultClock`: explicit registered clocks and dimension defaults are
-    /// separate; built-in timelines and markers belong only to Overworld.
+    /// TimeCommand (1.21.5): `set day|noon|night|midnight|<time>` and `add <time>` set every
+    /// level's day time (the Nether and the End share the Overworld's); `query daytime|gametime|day`
+    /// answer "The time is %s". `set` and `add` return the new day time modulo 24000.
     fn cmd_time(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        if id == "time.query.gametime" {
-            let t = self.world.game_time;
-            self.system_message(Text::tr("commands.time.query.gametime", &[&t]));
-            return Ok((t % i64::from(i32::MAX)) as i32);
-        }
-        // `time of <clock>` names the clock; otherwise the dimension's default clock.
-        let clock = match ctx.get("clock") {
-            Some(Arg::Resource(c)) => c.clone(),
-            _ => match self.dim {
-                Dim::Overworld => "minecraft:overworld".to_owned(),
-                Dim::End => "minecraft:the_end".to_owned(),
-                Dim::Nether => {
-                    return Err(err("commands.time.no_default_clock", &[&self.dim.id()]));
-                }
-            },
-        };
-        let total = self.command_clock_time(&clock);
+        let day_time = |t: i64| (t % 24000) as i32;
         match id {
-            "time.set" => {
+            "time.set" | "time.add" => {
+                let total = self.world.day_time;
                 let t = i64::from(Self::int(ctx, "time").unwrap_or(0));
-                if total == t {
-                    return Err(err("commands.time.set.already_at_time", &[&clock, &t]));
+                let target = if id == "time.add" { total + t } else { t };
+                let mut cancel = false;
+                self.native_time_skip(self.dim.id(), total, target, "command", &mut cancel);
+                if !cancel {
+                    self.world.day_time = target;
+                    self.ui.clock.partial = 0.0;
                 }
+                let now = day_time(self.world.day_time);
+                let shown = if id == "time.add" { i64::from(now) } else { t };
+                self.feedback(Text::tr("commands.time.set", &[&shown]));
+                Ok(now)
+            }
+            "time.set.day" | "time.set.noon" | "time.set.night" | "time.set.midnight" => {
+                let t = match id {
+                    "time.set.day" => 1000,
+                    "time.set.noon" => 6000,
+                    "time.set.night" => 13000,
+                    _ => 18000,
+                };
+                let total = self.world.day_time;
                 let mut cancel = false;
                 self.native_time_skip(self.dim.id(), total, t, "command", &mut cancel);
                 if !cancel {
-                    self.set_command_clock_time(&clock, t);
-                    self.command_clock_state(&clock).partial = 0.0;
+                    self.world.day_time = t;
+                    self.ui.clock.partial = 0.0;
                 }
-                self.feedback(Text::tr("commands.time.set.absolute", &[&clock, &t]));
-                Ok(t as i32)
+                self.feedback(Text::tr("commands.time.set", &[&t]));
+                Ok(day_time(self.world.day_time))
             }
-            "time.set.marker" => {
-                let Some(Arg::Resource(marker)) = ctx.get("timemarker").cloned() else {
-                    return Ok(0);
+            "time.query.daytime" | "time.query.gametime" | "time.query.day" => {
+                let t = match id {
+                    "time.query.daytime" => day_time(self.world.day_time),
+                    "time.query.gametime" => (self.world.game_time % i64::from(i32::MAX)) as i32,
+                    _ => (self.world.day_time / 24000 % i64::from(i32::MAX)) as i32,
                 };
-                let Some(m) = (clock == "minecraft:overworld")
-                    .then(|| self.ui.markers.get(&marker).copied())
-                    .flatten()
-                else {
-                    return Err(err(
-                        "commands.time.no_time_marker_found",
-                        &[&marker, &clock],
-                    ));
-                };
-                if m.occurs_at(total) {
-                    return Err(err(
-                        "commands.time.set.already_at_time_marker",
-                        &[&clock, &marker],
-                    ));
-                }
-                let target = m.resolve(total);
-                let mut cancel = false;
-                self.native_time_skip(self.dim.id(), total, target, "command", &mut cancel);
-                if !cancel {
-                    self.set_command_clock_time(&clock, target);
-                    self.command_clock_state(&clock).partial = 0.0;
-                }
-                self.feedback(Text::tr(
-                    "commands.time.set.time_marker",
-                    &[&clock, &marker],
-                ));
-                Ok((self.command_clock_time(&clock) % i64::from(i32::MAX)) as i32)
-            }
-            "time.add" => {
-                let t = i64::from(Self::int(ctx, "time").unwrap_or(0));
-                let target = (total + t).max(0);
-                let mut cancel = false;
-                self.native_time_skip(self.dim.id(), total, target, "command", &mut cancel);
-                if !cancel {
-                    self.set_command_clock_time(&clock, target);
-                }
-                let now = self.command_clock_time(&clock);
-                self.feedback(Text::tr("commands.time.set.absolute", &[&clock, &now]));
-                Ok((now % i64::from(i32::MAX)) as i32)
-            }
-            "time.pause" | "time.resume" => {
-                let pause = id == "time.pause";
-                if self.command_clock_state(&clock).paused == pause {
-                    return Err(err(
-                        if pause {
-                            "commands.time.pause.already_paused"
-                        } else {
-                            "commands.time.pause.already_running"
-                        },
-                        &[&clock],
-                    ));
-                }
-                self.command_clock_state(&clock).paused = pause;
-                self.feedback(Text::tr(
-                    if pause {
-                        "commands.time.pause"
-                    } else {
-                        "commands.time.resume"
-                    },
-                    &[&clock],
-                ));
-                Ok(1)
-            }
-            "time.rate" => {
-                let rate = match ctx.get("rate") {
-                    Some(Arg::Float(r)) => *r,
-                    _ => 1.0,
-                };
-                if self.command_clock_state(&clock).rate == rate {
-                    return Err(err(
-                        "commands.time.rate.already_same",
-                        &[&clock, &java_float(f64::from(rate))],
-                    ));
-                }
-                self.command_clock_state(&clock).rate = rate;
-                self.feedback(Text::tr(
-                    "commands.time.rate",
-                    &[&clock, &java_float(f64::from(rate))],
-                ));
-                Ok(1)
-            }
-            "time.query.time" => {
-                self.system_message(Text::tr("commands.time.query.absolute", &[&clock, &total]));
-                Ok((total % i64::from(i32::MAX)) as i32)
-            }
-            "time.query.timeline" | "time.query.repetition" => {
-                let Some(Arg::Resource(timeline)) = ctx.get("timeline").cloned() else {
-                    return Ok(0);
-                };
-                let Some(period) = (clock == "minecraft:overworld")
-                    .then(|| self.ui.timelines.get(&timeline).copied())
-                    .flatten()
-                else {
-                    return Err(err(
-                        "commands.time.wrong_timeline_for_clock",
-                        &[&timeline, &clock],
-                    ));
-                };
-                if id == "time.query.timeline" {
-                    let ticks = period.map_or(total, |p| total.rem_euclid(p));
-                    self.system_message(Text::tr(
-                        "commands.time.query.timeline",
-                        &[&timeline, &ticks],
-                    ));
-                    Ok(ticks as i32)
-                } else {
-                    let reps = period.map_or(0, |p| total / p);
-                    self.system_message(Text::tr(
-                        "commands.time.query.timeline.repetitions",
-                        &[&timeline, &reps],
-                    ));
-                    Ok(reps as i32)
-                }
+                self.feedback_unbroadcast(Text::tr("commands.time.query", &[&t]));
+                Ok(t)
             }
             _ => Ok(0),
         }
@@ -3264,7 +3128,7 @@ impl Game<'_> {
     /// world follows it, and a dedicated server tells the event stream (`MinecraftServer.onGameRuleChanged`
     /// tells the management protocol's clients).
     pub(super) fn set_game_rule(&mut self, rule: &gamerules::Rule, value: Value) {
-        self.ui.rules.set(rule.name, value);
+        self.ui.rules.set_unchecked(rule.name, value);
         self.sync_rules();
         if self.options.dedicated.is_some() {
             let (value_type, json) = match value {
@@ -3285,30 +3149,28 @@ impl Game<'_> {
         let Some(name) = ctx.literals.get(1).cloned() else {
             return Ok(0);
         };
-        let Some(rule) = gamerules::rule(&name) else {
+        // GameRuleCommand (1.21.5): no check that the value changes.
+        let Some(current) = self.ui.rules.get_1215(&name) else {
             return Ok(0);
         };
-        let current = self.ui.rules.get(rule.name).unwrap_or(rule.default);
+        let result = |v: Value| match v {
+            Value::Bool(b) => i32::from(b),
+            Value::Int(i) => i,
+        };
         let value = match ctx.get("value") {
             Some(Arg::Bool(b)) => Value::Bool(*b),
             Some(Arg::Int(i)) => Value::Int(*i),
             _ => {
-                self.system_message(Text::tr("commands.gamerule.query", &[&rule.name, &current]));
-                return Ok(match current {
-                    Value::Bool(b) => i32::from(b),
-                    Value::Int(i) => i,
-                });
+                self.feedback_unbroadcast(Text::tr("commands.gamerule.query", &[&name, &current]));
+                return Ok(result(current));
             }
         };
-        if current == value {
-            return Err(err("commands.gamerule.not_set", &[&rule.name, &value]));
+        if let Some(rule) = self.ui.rules.set_1215(&name, value) {
+            let now = self.ui.rules.get(rule.name).unwrap_or(rule.default);
+            self.set_game_rule(rule, now);
         }
-        self.set_game_rule(rule, value);
-        self.feedback(Text::tr("commands.gamerule.set", &[&rule.name, &value]));
-        Ok(match value {
-            Value::Bool(b) => i32::from(b),
-            Value::Int(i) => i,
-        })
+        self.feedback(Text::tr("commands.gamerule.set", &[&name, &value]));
+        Ok(result(value))
     }
     fn cmd_difficulty(&mut self, ctx: &Context) -> R<i32> {
         let name = |d: u8| {
@@ -3358,6 +3220,26 @@ impl Game<'_> {
             self.native_difficulty_changed(from, to);
         }
     }
+    /// AngleArgument.getAngle: `Mth.wrapDegrees` of the angle, `~` relative to the source's yaw;
+    /// 0 when the argument is absent.
+    fn angle_arg(&self, ctx: &Context, name: &str) -> f32 {
+        let Some(Arg::Angle(c)) = ctx.get(name) else {
+            return 0.0;
+        };
+        let mut a = c.value as f32;
+        if c.relative {
+            a += self.source_rotation()[0];
+        }
+        // Mth.wrapDegrees(float).
+        let mut w = a % 360.0;
+        if w >= 180.0 {
+            w -= 360.0;
+        }
+        if w < -180.0 {
+            w += 360.0;
+        }
+        w
+    }
     fn cmd_spawnpoint(&mut self, ctx: &Context) -> R<i32> {
         let targets = if ctx.get("targets").is_some() {
             self.entities(ctx, "targets", true)?
@@ -3374,12 +3256,7 @@ impl Game<'_> {
                 p[2].floor() as i32,
             ]
         };
-        let rot = match ctx.get("rotation") {
-            Some(Arg::Coords(c)) => c.rotation(self.source_rotation()),
-            _ => [0.0, 0.0],
-        };
-        let yaw = ((rot[0] + 180.0).rem_euclid(360.0)) - 180.0;
-        let pitch = rot[1].clamp(-90.0, 90.0);
+        let yaw = self.angle_arg(ctx, "angle");
         // SetSpawnCommand: a forced point in the source's level, for each target.
         let level = self.dim;
         for &t in &targets {
@@ -3423,7 +3300,6 @@ impl Game<'_> {
             p[1].clone(),
             p[2].clone(),
             Text::literal(java_float(f64::from(yaw))),
-            Text::literal(java_float(f64::from(pitch))),
             dim,
         ];
         let key = if targets.len() == 1 {
@@ -3447,11 +3323,17 @@ impl Game<'_> {
                 p[2].floor() as i32,
             ]
         };
-        let rot = match ctx.get("rotation") {
-            Some(Arg::Coords(c)) => c.rotation(self.source_rotation()),
-            _ => [0.0, 0.0],
-        };
-        // LevelData.setRespawnData: the world's spawn (level.dat `spawn`).
+        let angle = self.angle_arg(ctx, "angle");
+        // SetWorldSpawnCommand (1.21.5): only the Overworld has a world spawn.
+        if self.dim != Dim::Overworld {
+            self.command_failure(Text::translate(
+                "commands.setworldspawn.failure.not_overworld",
+                &[],
+            ));
+            return Ok(0);
+        }
+        let rot = [angle, 0.0];
+        // ServerLevel.setDefaultSpawnPos: level.dat's SpawnX/Y/Z and SpawnAngle.
         let old = self.level.world_spawn.replace(pos);
         self.level.world_spawn_angle = rot;
         self.native_spawn_change(pos, rot);
@@ -3470,9 +3352,7 @@ impl Game<'_> {
             Text::literal(pos[0].to_string()),
             Text::literal(pos[1].to_string()),
             Text::literal(pos[2].to_string()),
-            Text::literal(java_float(f64::from(rot[0]))),
-            Text::literal(java_float(f64::from(rot[1]))),
-            Text::literal(self.dim.id()),
+            Text::literal(java_float(f64::from(angle))),
         ];
         self.feedback(Text::translate("commands.setworldspawn.success", &args));
         Ok(1)

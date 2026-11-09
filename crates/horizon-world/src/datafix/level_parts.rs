@@ -5,7 +5,7 @@
 //! (the Level fixes up to 4771, then the saved data's to 26.3); [`write`] undoes
 //! it, field by field, into 1.21.5's keys (PrimaryLevelData.setTagData).
 use super::dynamic::{
-    as_bool, as_double, as_int, as_long, boolean, remove, rename, set, stream, string,
+    as_bool, as_double, as_int, as_long, as_str, boolean, remove, rename, set, stream, string,
 };
 use super::fixes_c::{Conv, GAME_RULES};
 use super::schema::Ty;
@@ -99,6 +99,28 @@ pub fn read(data: &Tag, part: Part) -> Option<Tag> {
     let mut file = Tag::compound([("data", value), ("DataVersion", Tag::Int(SPLIT))]);
     update(ty, &mut file, SPLIT, HORIZON);
     let mut value = remove(&mut file, "data")?;
+    if part == Part::GameRules
+        && let Some(rules) = data.get("GameRules")
+    {
+        // 1.21.5's rules 26.3 lacks (GameRules keeps them for the game rule command).
+        // (the default 2 stays implicit).
+        let radius = rules.get("spawnChunkRadius").and_then(|t| as_str(Some(t)));
+        if let Some(r) = radius.and_then(|r| r.parse::<i32>().ok()).filter(|r| *r != 2) {
+            set(&mut value, "spawnChunkRadius", Tag::Int(r));
+        }
+        let fire = rules.get("doFireTick").and_then(|t| as_str(Some(t)));
+        if fire.as_deref() == Some("false")
+            && let Some(away) = rules
+                .get("allowFireTicksAwayFromPlayer")
+                .and_then(|t| as_str(Some(t)))
+        {
+            set(
+                &mut value,
+                "allowFireTicksAwayFromPlayer",
+                Tag::Byte(i8::from(away == "true")),
+            );
+        }
+    }
     if part == Part::WorldBorder {
         // 1.21.5 counts the warning in seconds (an int read from a double), 26.3 in
         // ticks: 26.x's own conversion (4657) predates the file and never sees it.
@@ -307,16 +329,29 @@ fn write_game_rules(rules: &mut Tag, value: &Tag) {
         };
         set(rules, old, string(&text));
     }
-    // 26.x's fire spread radius: 0 is no fire tick, -1 any distance, else near players.
+    // 26.x's fire spread radius: 0 is no fire tick, -1 any distance, else near players
+    // (with fire ticks off, `allowFireTicksAwayFromPlayer` as the game rule command left it).
     let radius = as_int(value.get("minecraft:fire_spread_radius_around_player"), 128);
     set(rules, "doFireTick", string(&(radius != 0).to_string()));
+    let away = match value.get("allowFireTicksAwayFromPlayer") {
+        Some(t) if radius == 0 => as_bool(Some(t), false),
+        _ => radius < 0,
+    };
     set(
         rules,
         "allowFireTicksAwayFromPlayer",
-        string(&(radius < 0).to_string()),
+        string(&away.to_string()),
     );
-    if rules.get("spawnChunkRadius").is_none() {
-        set(rules, "spawnChunkRadius", string("2"));
+    match value.get("spawnChunkRadius") {
+        Some(t) => set(
+            rules,
+            "spawnChunkRadius",
+            string(&as_int(Some(t), 2).to_string()),
+        ),
+        None if rules.get("spawnChunkRadius").is_none() => {
+            set(rules, "spawnChunkRadius", string("2"))
+        }
+        None => {}
     }
 }
 

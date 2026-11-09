@@ -110,7 +110,7 @@ pub enum ArgType {
     ScoreboardSlot,
     /// OperationArgument.
     Operation,
-    /// TeamColorArgument.
+    /// ColorArgument (`minecraft:color`): the 16 colours and `reset`.
     TeamColor,
     /// RangeArgument.Ints (`1`, `1..`, `..5`, `1..5`).
     IntRange,
@@ -196,7 +196,7 @@ pub fn slot_ranges() -> Vec<(String, usize)> {
     range(&mut v, "hotbar.", 9);
     range(&mut v, "inventory.", 27);
     range(&mut v, "enderchest.", 27);
-    range(&mut v, "mob.inventory.", 8);
+    range(&mut v, "villager.", 8);
     range(&mut v, "horse.", 15);
     for (name, n) in [
         ("weapon", 1),
@@ -217,6 +217,49 @@ pub fn slot_ranges() -> Vec<(String, usize)> {
     }
     range(&mut v, "player.crafting.", 4);
     v
+}
+/// SlotRanges.nameToIds (1.21.5): the slot ids a name (or `*` group) addresses.
+pub fn slot_ids(name: &str) -> Option<Vec<i32>> {
+    let range = |prefix: &str, base: i32, n: i32| -> Option<Vec<i32>> {
+        let rest = name.strip_prefix(prefix)?;
+        if rest == "*" {
+            return Some((base..base + n).collect());
+        }
+        // SlotRanges lists `prefix` + `i` as written by Integer.toString.
+        let i: i32 = rest.parse().ok()?;
+        (rest == i.to_string() && (0..n).contains(&i)).then(|| vec![base + i])
+    };
+    let single = |id: i32| Some(vec![id]);
+    match name {
+        "contents" => single(0),
+        "weapon" | "weapon.mainhand" => single(98),
+        "weapon.offhand" => single(99),
+        "weapon.*" => Some(vec![98, 99]),
+        "armor.head" => single(103),
+        "armor.chest" => single(102),
+        "armor.legs" => single(101),
+        "armor.feet" => single(100),
+        "armor.body" => single(105),
+        "armor.*" => Some(vec![103, 102, 101, 100, 105]),
+        "saddle" => single(106),
+        "horse.chest" | "player.cursor" => single(499),
+        _ => range("container.", 0, 54)
+            .or_else(|| range("hotbar.", 0, 9))
+            .or_else(|| range("inventory.", 9, 27))
+            .or_else(|| range("enderchest.", 200, 27))
+            .or_else(|| range("villager.", 300, 8))
+            .or_else(|| range("horse.", 500, 15))
+            .or_else(|| range("player.crafting.", 500, 4)),
+    }
+}
+/// The single-slot names whose id is `id`, `container.N` first.
+pub fn slot_names_for_id(id: i32) -> Vec<String> {
+    let mut names: Vec<String> = slot_names()
+        .into_iter()
+        .filter(|n| slot_ids(n).as_deref() == Some(&[id][..]))
+        .collect();
+    names.sort_by_key(|n| !n.starts_with("container."));
+    names
 }
 /// Single-slot names (SlotRanges.singleSlotNames).
 pub fn slot_names() -> Vec<String> {
@@ -1522,8 +1565,11 @@ impl ArgType {
                 Arg::Str(op.to_owned())
             }
             ArgType::TeamColor => {
+                // ColorArgument (1.21.5): a colour or `reset`.
                 let name = reader.read_unquoted_string();
-                if horizon_client_core::scoreboard::team_color_rgb(name).is_none() {
+                if name != "reset"
+                    && horizon_client_core::scoreboard::team_color_rgb(name).is_none()
+                {
                     return Err(CommandError::tr_at(
                         "argument.color.invalid",
                         &[&name],
@@ -1833,9 +1879,8 @@ impl ArgType {
                 suggest_resources(builder, reg.ids("minecraft:slot_source"), "");
             }
             ArgType::ResourceOrId(registry) => suggest_resources(builder, reg.ids(registry), ""),
-            ArgType::TeamColor => {
-                builder.suggest_matching(horizon_client_core::scoreboard::team_colors())
-            }
+            ArgType::TeamColor => builder
+                .suggest_matching(horizon_client_core::scoreboard::team_colors().chain(["reset"])),
             ArgType::Anchor => builder.suggest_matching(["eyes", "feet"]),
             ArgType::Component | ArgType::Style | ArgType::NbtTag => super::snbt::suggest(builder),
             ArgType::Swizzle | ArgType::Message | ArgType::Nbt => {}

@@ -1070,7 +1070,7 @@ packet!(
     SetBorderSize { size: f64 => Double }
 );
 packet!(
-    /// ClientboundSetBorderWarningDelayPacket (ticks).
+    /// ClientboundSetBorderWarningDelayPacket (seconds in 1.21.5).
     SetBorderWarningDelay { delay: i32 => VarInt }
 );
 packet!(

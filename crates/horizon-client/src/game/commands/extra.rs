@@ -954,12 +954,18 @@ impl Game<'_> {
             self.lan.as_ref().map(|l| l.settings.port)
         };
         if let Some(port) = published {
-            return Err(err("commands.publish.alreadyPublished.lan", &[&port]));
+            return Err(err("commands.publish.alreadyPublished", &[&port]));
         }
         let settings = super::super::lan::LanSettings {
             port: port as u16,
             guest_commands: allow,
-            force_game_mode: false,
+            // IntegratedServer.getForcedGameType: a published world that isn't hardcore puts
+            // its guests in the published mode, or the world's.
+            force_game_mode: !self.level.hardcore,
+            game_mode: match ctx.get("gamemode") {
+                Some(Arg::GameMode(m)) => Some(*m as i32),
+                _ => None,
+            },
         };
         // A dedicated server is open from the start (`published` above).
         let started = self.serving() && self.publish(settings).is_ok();
@@ -973,7 +979,7 @@ impl Game<'_> {
             ..Style::default()
         });
         self.feedback(Text::translate(
-            "commands.publish.started.lan",
+            "commands.publish.started",
             &[Text::translate("chat.square_brackets", &[link])],
         ));
         Ok(port)

@@ -141,23 +141,26 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
 9. **Server-side mods** of the user's Fabric server (Carpet, Lithium, Alternate Current,
    WorldEdit, Axiom, Servux, Distant Horizons, Fastback, ShulkerFix) as Horizon mods.
 10. **iPad**: the amethyst-shell IPA from this branch (CI), resources prepared from 1.21.5.
-11. **Command tree** (single player, LAN, the dedicated server): `horizon-command`'s tree is
-    26.3's. Against 1.21.5's commands report: 26.3 adds compute, dialog, fetchprofile,
-    posteffect, stopwatch, swing, unpublish, version, waypoint (and more); `time` (clocks and
-    markers: `/time set noon` answers `no_time_marker_found`), `gamerule`, `spawnpoint`,
-    `setworldspawn` and `publish` are restructured; about 60 commands differ in details.
-    `tools/version_port.py`'s `diff_commands` lists every node.
-    Work list (26.3 report vs 1.21.5 report, 2026-11-08; the tree sent to players already
-    comes from 1.21.5's commands.json, the parser/executor in horizon-command is 26.3's):
-    remove compute, dialog, fetchprofile, posteffect, stopwatch, swing, unpublish, version,
-    waypoint; `gamerule` takes 1.21.5's camelCase names (doDaylightCycle, ...) mapped to the
-    26.x rules Horizon keeps; `time` is `add|set <time>` (min 0), `set day|noon|night|midnight`,
-    `query daytime|gametime|day`, no clocks; `worldborder` times are seconds (integer);
-    `setworldspawn`/`spawnpoint` take `angle`, not `rotation`; `publish allowCommands gamemode
-    port`; `function ... with block sourcePos`; no `playsound/stopsound ... ui`, no `datapack
-    create`, no `team ... color reset` (colour parser `minecraft:color`); `place feature` takes
-    a configured feature key; `schedule clear` a greedy string; then `data` (700 nodes),
-    `item` (130) and `execute` (108) node by node.
+11. **Command tree** (single player, LAN, the dedicated server): done 2026-11-09. Horizon's tree
+    (`horizon-command`) matches 1.21.5's commands report node for node (names, kinds, parsers,
+    executable nodes; checked with the probe's `command_parse_fixture tree` dump against
+    `commands.json`), and the executors follow 1.21.5's command classes: no compute, dialog,
+    fetchprofile, posteffect, stopwatch, swing, unpublish, version, waypoint, `datapack create`,
+    `execute if slots|stopwatch`, `data modify ... compute`, `item fill|override` or the `ui`
+    sound source; `time set day|noon|night|midnight|<time>`, `add`, `query daytime|gametime|day`
+    ("Set the time to %s", "The time is %s"); `gamerule` by 1.21.5's ids
+    (`gamerules::RULES_1215`, mapped onto the 26.x rules Horizon keeps; `doFireTick` and
+    `allowFireTicksAwayFromPlayer` onto the fire spread radius, `spawnChunkRadius` kept for
+    level.dat; unbounded integers, no "already set" error); `worldborder` times in whole
+    seconds (and the border packets in 1.21.5's units: lerp milliseconds, warning seconds);
+    `spawnpoint`/`setworldspawn` with an `angle` (the latter Overworld only); `publish
+    [allowCommands [gamemode [port]]]` (the published mode is forced on joining guests, as
+    `getForcedGameType`); `item` is ItemCommands 1.21.5 (one `item_slot`, 1.21.5's slot ids
+    with `villager.N`); `execute if items` counts with `item_slots`; team colours are
+    ColorArgument with `reset`; `place feature` takes a configured feature key; `schedule
+    clear` a greedy string. The child order (`vanilla_order.rs`, and `lan/command_order.rs`
+    for the packet) is 1.21.5's registration order, written from the named jar by a small
+    oracle (`Commands(ALL)` + `ArgumentUtils.serializeNodeToJson`).
 12. **Screens**: the menus are 26.3's where 1.21.5's differ, e.g. 26.3's WorldOptionsScreen
     (game rules, restrictions; its game rules ask a server with ClientCommand 2) where 1.21.5
     has ShareToLanScreen.

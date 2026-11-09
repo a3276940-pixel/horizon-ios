@@ -129,15 +129,31 @@ fn parses_vanilla_commands() {
     );
     assert_eq!(run("time set 1000").unwrap().0, "time.set");
     assert_eq!(run("time set 1d").unwrap().0, "time.set");
-    assert_eq!(run("time set day").unwrap().0, "time.set.marker");
+    assert_eq!(run("time set day").unwrap().0, "time.set.day");
+    assert_eq!(run("time set midnight").unwrap().0, "time.set.midnight");
+    assert_eq!(run("time add 20").unwrap().0, "time.add");
     assert_eq!(run("time query gametime").unwrap().0, "time.query.gametime");
+    assert_eq!(run("time query daytime").unwrap().0, "time.query.daytime");
+    assert_eq!(run("time query day").unwrap().0, "time.query.day");
+    // 1.21.5's time has no clocks, markers or rates.
+    for gone in [
+        "time of minecraft:overworld set 0",
+        "time pause",
+        "time rate 2",
+        "time query time",
+    ] {
+        assert!(run(gone).is_err(), "{gone}");
+    }
     assert_eq!(run("weather rain 10s").unwrap().0, "weather");
     assert_eq!(run("xp add @s 5 levels").unwrap().0, "experience");
-    assert_eq!(run("gamerule keep_inventory true").unwrap().0, "gamerule");
-    assert_eq!(
-        run("gamerule minecraft:random_tick_speed 10").unwrap().0,
-        "gamerule"
-    );
+    assert_eq!(run("gamerule keepInventory true").unwrap().0, "gamerule");
+    assert_eq!(run("gamerule randomTickSpeed 10").unwrap().0, "gamerule");
+    // IntegerValue's argument is unbounded in 1.21.5, but spawnChunkRadius' (0..=32).
+    assert_eq!(run("gamerule randomTickSpeed -5").unwrap().0, "gamerule");
+    assert!(run("gamerule spawnChunkRadius 33").is_err());
+    // 26.x's snake_case and namespaced names are not 1.21.5's.
+    assert!(run("gamerule keep_inventory true").is_err());
+    assert!(run("gamerule minecraft:random_tick_speed 10").is_err());
     assert_eq!(run("fill ~ ~ ~ ~1 ~1 ~1 stone hollow").unwrap().0, "fill");
     assert_eq!(
         run("fill 0 0 0 1 1 1 minecraft:oak_stairs[facing=north] replace stone")
@@ -211,13 +227,12 @@ fn commands_need_allow_commands() {
         .into_iter()
         .map(|s| s.text)
         .collect();
-    // Commands.java with CommandSelection.INTEGRATED: seed and version need no
-    // level (a dedicated server's tree: a_dedicated_server_keeps_seed_and_version_for_game_masters).
+    // Commands.java with CommandSelection.INTEGRATED: seed needs no level (a
+    // dedicated server's tree: a_dedicated_server_keeps_seed_for_game_masters).
     assert_eq!(
         root,
         [
-            "help", "list", "me", "msg", "random", "seed", "teammsg", "tell", "tm", "trigger",
-            "version", "w"
+            "help", "list", "me", "msg", "random", "seed", "teammsg", "tell", "tm", "trigger", "w"
         ]
     );
 }
@@ -255,7 +270,17 @@ fn suggestions_like_vanilla() {
         ]
     );
     assert_eq!(suggestions("time set 5"), ["d", "s", "t"]);
-    assert!(suggestions("time set ").contains(&"minecraft:day".to_owned()));
+    assert_eq!(
+        suggestions("time set "),
+        ["day", "midnight", "night", "noon"]
+    );
+    assert_eq!(suggestions("time query "), ["day", "daytime", "gametime"]);
+    assert!(suggestions("gamerule do").contains(&"doDaylightCycle".to_owned()));
+    // ColorArgument: the colours and `reset`, matched after `_` too (matchesSubStr).
+    assert_eq!(
+        suggestions("team modify a color re"),
+        ["dark_red", "red", "reset"]
+    );
 }
 /// ClientSuggestionProvider: block and column positions offer the targeted
 /// block (`getRelevantCoordinates`), `Vec3` and `Vec2` the exact hit point
@@ -521,7 +546,7 @@ fn execute_tree_covers_vanilla_forms() {
         "execute if predicate a:b",
         "execute if function a:b run say hi",
         "execute if items entity @s hotbar.* minecraft:stone",
-        "execute if slots block 0 0 0 container.*",
+        "execute if items block 0 0 0 container.* *",
         "execute positioned over world_surface run say hi",
         "execute summon minecraft:pig run say hi",
         "execute on vehicle run say hi",
@@ -533,6 +558,9 @@ fn execute_tree_covers_vanilla_forms() {
     assert!(run("execute positioned over nothing run say hi").is_err());
     assert!(run("execute on nobody run say hi").is_err());
     assert!(run("execute store result score @s").is_err());
+    // 26.x's conditions.
+    assert!(run("execute if slots block 0 0 0 container.*").is_err());
+    assert!(run("execute if stopwatch a:b 1.. run say hi").is_err());
 }
 
 #[test]
@@ -568,11 +596,18 @@ fn function_and_misc_trees() {
     );
     assert_eq!(run("bossbar get a:b max").unwrap().0, "bossbar.get");
     assert_eq!(
-        run("item fill block 1 2 3 container.* with minecraft:stone 5")
+        run("item replace block 1 2 3 container.5 with minecraft:stone 5")
             .unwrap()
             .0,
         "item"
     );
+    assert_eq!(
+        run("item modify entity @s weapon.mainhand a:b").unwrap().0,
+        "item.modify"
+    );
+    // 1.21.5's ItemCommands: one slot, no fill/override.
+    assert!(run("item fill block 1 2 3 container.* with minecraft:stone 5").is_err());
+    assert!(run("item replace block 1 2 3 container.* with minecraft:stone").is_err());
     assert_eq!(
         run("item replace entity @s armor.head from block 0 0 0 container.3")
             .unwrap()
@@ -606,8 +641,6 @@ fn world_command_trees() {
         ("rotate @s 90 0", "rotate"),
         ("rotate @s facing entity @e[limit=1] eyes", "rotate"),
         ("rotate @s facing 0 64 0", "rotate"),
-        ("swing", "swing"),
-        ("swing @e offhand whack 10", "swing"),
         ("playsound minecraft:entity.cow.ambient", "playsound"),
         (
             "playsound minecraft:block.stone.break block @s ~ ~ ~ 1 1 0.5",
@@ -654,11 +687,11 @@ fn world_command_trees() {
             "fillbiome 0 0 0 10 10 10 minecraft:plains replace minecraft:desert",
             "fillbiome",
         ),
-        ("worldborder set 100 5s", "worldborder.set"),
+        ("worldborder set 100 5", "worldborder.set"),
         ("worldborder add -10", "worldborder.add"),
         ("worldborder center 5 5", "worldborder.center"),
         ("worldborder damage amount 1", "worldborder.damage.amount"),
-        ("worldborder warning time 10s", "worldborder.warning.time"),
+        ("worldborder warning time 10", "worldborder.warning.time"),
         ("worldborder get", "worldborder.get"),
         (
             "loot give @s loot minecraft:chests/simple_dungeon",
@@ -686,6 +719,24 @@ fn world_command_trees() {
     assert!(run("damage @s -1").is_err());
     assert!(run("spreadplayers 0 0 5 0 false @a").is_err());
     assert!(run("worldborder warning distance -1").is_err());
+    // 1.21.5's worldborder times are whole seconds, not TimeArgument.
+    assert!(run("worldborder set 100 5s").is_err());
+    assert!(run("swing").is_err());
+    assert!(run("playsound minecraft:x ui").is_err());
+    for (line, id) in [
+        ("spawnpoint @s 1 2 3 90", "spawnpoint"),
+        ("setworldspawn 1 2 3 ~45", "setworldspawn"),
+        ("team modify a color reset", "team.modify.color"),
+        ("schedule clear a:b c", "schedule.clear"),
+        ("publish true creative 25565", "publish"),
+    ] {
+        assert_eq!(
+            run(line).unwrap_or_else(|e| panic!("{line}: {e:?}")).0,
+            id,
+            "{line}"
+        );
+    }
+    assert!(run("spawnpoint @s 1 2 3 90 0").is_err());
 }
 
 #[test]
@@ -855,15 +906,13 @@ fn only_a_dedicated_server_has_the_dedicated_commands() {
                 assert!(integrated.find(name).is_none(), "{name}");
                 assert!(server.find(name).is_some(), "{name}");
             }
-            // includeIntegrated: /publish and /unpublish are the integrated
-            // server's alone.
-            for name in ["publish", "unpublish"] {
-                assert!(integrated.find(name).is_some(), "{name}");
-                assert!(server.find(name).is_none(), "{name}");
-            }
+            // includeIntegrated: /publish is the integrated server's alone.
+            assert!(integrated.find("publish").is_some());
+            assert!(server.find("publish").is_none());
+            assert!(integrated.find("unpublish").is_none());
             assert_eq!(
                 server.nodes[0].children.len(),
-                integrated.nodes[0].children.len() + dedicated.len() - 2
+                integrated.nodes[0].children.len() + dedicated.len() - 1
             );
         }
     }
@@ -936,18 +985,18 @@ fn root_commands(d: &Dispatcher, level: u8) -> Vec<String> {
         .collect()
 }
 #[test]
-fn a_dedicated_server_keeps_seed_and_version_for_game_masters() {
-    // Commands.java: SeedCommand.register(dispatcher, selection != INTEGRATED)
-    // and VersionCommand likewise; `checkPermissions` makes them require
-    // LEVEL_GAMEMASTERS instead of LEVEL_ALL. A dedicated server's player
-    // without op gets neither (a seed cracker's input on an SMP).
+fn a_dedicated_server_keeps_seed_for_game_masters() {
+    // Commands.java: SeedCommand.register(dispatcher, selection != INTEGRATED);
+    // `checkPermissions` makes it require LEVEL_GAMEMASTERS instead of
+    // LEVEL_ALL. A dedicated server's player without op can't use it (a seed
+    // cracker's input on an SMP). 1.21.5 has no /version.
     for dev in [false, true] {
         for horizon in [false, true] {
             let integrated = vanilla::game_tree(dev, horizon, false);
             let server = vanilla::game_tree(dev, horizon, true);
             let open = root_commands(integrated, 0);
             assert!(open.contains(&"seed".to_owned()), "{open:?}");
-            assert!(open.contains(&"version".to_owned()), "{open:?}");
+            assert!(!open.contains(&"version".to_owned()), "{open:?}");
             assert_eq!(
                 root_commands(server, 0),
                 [
@@ -956,8 +1005,8 @@ fn a_dedicated_server_keeps_seed_and_version_for_game_masters() {
             );
             let gm = root_commands(server, 2);
             assert!(gm.contains(&"seed".to_owned()), "{gm:?}");
-            assert!(gm.contains(&"version".to_owned()), "{gm:?}");
-            for line in ["seed", "version"] {
+            {
+                let line = "seed";
                 let player = Registries {
                     permission: 0,
                     ..reg()
@@ -1040,7 +1089,13 @@ fn time_argument_rounds_like_math_round_float() {
     // 0.49999997 + 0.5 rounds up to 1.0 in f32, but Math.round is exact.
     assert_eq!(ticks("time set 0.49999997t"), 0);
     assert_eq!(ticks("time set 0.5t"), 1);
-    assert_eq!(ticks("time add -2.5t"), -2);
+    assert_eq!(ticks("time add 2.5t"), 3);
+    // TimeArgument.time() (minimum 0) for `add` as well in 1.21.5.
+    let e = vanilla::dispatcher()
+        .parse("time add -2.5t", &reg())
+        .executable()
+        .unwrap_err();
+    assert_eq!(e.message.plain(), "argument.time.tick_count_too_low");
 }
 
 #[test]

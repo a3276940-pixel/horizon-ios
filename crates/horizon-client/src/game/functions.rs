@@ -632,7 +632,8 @@ impl Game<'_> {
     pub(super) fn cmd_schedule(&mut self, id: &str, ctx: &Context) -> R<i32> {
         self.ensure_datapacks();
         if id == "schedule.clear" {
-            let Some(Arg::Resource(name)) = ctx.get("function").cloned() else {
+            // ScheduleCommand.remove (1.21.5): the event id as typed (a greedy string).
+            let Some(Arg::Str(name)) = ctx.get("function").cloned() else {
                 return Ok(0);
             };
             let before = self.fns.schedule.len();

@@ -1115,6 +1115,7 @@ impl Game<'_> {
             port,
             guest_commands: true,
             force_game_mode: props.force_game_mode,
+            game_mode: None,
         };
         if let Some(sync) = sync {
             sync.adopt(&self.pack_files());

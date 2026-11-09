@@ -792,6 +792,7 @@ impl Game<'_> {
             port: 0,
             guest_commands: false,
             force_game_mode: false,
+            game_mode: None,
         };
         startup::time("server.lan_host", || self.lan_host(settings, net, config))?;
         let commands = self.allow_commands();

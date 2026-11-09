@@ -5,6 +5,23 @@
 use horizon_core::geometry::border::BorderGeometry;
 pub use horizon_core::geometry::border::BorderStatus;
 
+/// 1.21.5's border packets: a size change's milliseconds as Horizon's ticks (50 ms each).
+pub fn lerp_ms_to_ticks(ms: i64) -> i64 {
+    ms / 50
+}
+/// Ticks as the milliseconds a 1.21.5 border packet carries.
+pub fn lerp_ticks_to_ms(ticks: i64) -> i64 {
+    ticks.saturating_mul(50)
+}
+/// 1.21.5's warning time (seconds, `BorderWarningTime`) as Horizon's ticks.
+pub fn warning_seconds_to_ticks(seconds: i32) -> i32 {
+    seconds.wrapping_mul(20)
+}
+/// Horizon's warning ticks as 1.21.5's seconds.
+pub fn warning_ticks_to_seconds(ticks: i32) -> i32 {
+    ticks / 20
+}
+
 /// `WorldBorder.MAX_SIZE` (the float 5.999997E7 as a double).
 pub const MAX_SIZE: f64 = 59_999_968.0;
 
