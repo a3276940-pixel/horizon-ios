@@ -1188,7 +1188,13 @@ impl Game<'_> {
     /// first, as `ClientPacketListener.sendUnattendedCommand` lets client
     /// commands take it.
     pub(super) fn click_command(&mut self, command: &str) {
-        let command = command.strip_prefix('/').unwrap_or(command);
+        // Screen.handleComponentClicked (1.21.5): StringUtil.filterText, then a
+        // command without its `/` is refused.
+        let filtered = horizon_client_input::clipboard::filter_text(command, false);
+        let Some(command) = filtered.strip_prefix('/') else {
+            log::error!("Failed to run command without '/' prefix from click event: '{filtered}'");
+            return;
+        };
         if self.client_mod_command(command) {
             return;
         }

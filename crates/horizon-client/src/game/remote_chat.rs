@@ -53,6 +53,9 @@ fn verify_command(tree: &Dispatcher, registries: &Registries, command: &str) -> 
 
 /// What the confirmation's first button does.
 #[derive(Clone, Copy, Debug, PartialEq)]
+// 26.x's ConfirmCommandScreen answers: 1.21.5 never asks (`send_unattended_command`),
+// so nothing makes a prompt any more; the prompt plumbing goes in a later cleanup.
+#[allow(dead_code)]
 enum CommandAccept {
     /// openCommandSendConfirmationWindow: the command goes as it is.
     Run,
@@ -293,62 +296,26 @@ impl Game<'_> {
         }));
     }
 
-    /// ClientPacketListener.sendUnattendedCommand: a command the player
-    /// didn't type (a clicked chat line, a dialog's button, a mod's command)
-    /// goes unsigned when `verify_command` has no issue with it. Any other
-    /// asks first, and one with a message argument is never sent from here:
-    /// the player can only send it themselves, from the chat box. So neither
-    /// a server nor a mod can have the player sign a message they never saw.
+    /// ClientPacketListener.sendUnsignedCommand (1.21.5), for a clicked command
+    /// (`click_command` checked its `/`): it goes
+    /// unless an argument would need a signature (a message argument), which only
+    /// the player can send, from the chat box. No confirmation screen (26.x's).
     pub(super) fn send_unattended_command(&mut self, command: &str) {
-        let command = command.trim();
-        let command = command.strip_prefix('/').unwrap_or(command);
-        if command.is_empty() || !self.chat_abilities().allows(&format!("/{command}")) {
-            return;
-        }
         let Some(r) = self.remote.as_ref() else {
             return;
         };
-        // Vanilla's dispatcher is empty until the server sends its tree.
-        let check = if r.chat_tree_received {
-            verify_command(&r.chat_tree, &self.ui.registries, command)
-        } else {
-            CommandCheck::ParseErrors
-        };
-        // screenAfterCommand: what stays once it has run, a dialog included.
-        let over_screen = self.screen != Screen::Playing || self.dialog_open();
-        let (message, accept) = match check {
-            CommandCheck::NoIssues => {
-                self.send(S::ChatCommand(play::ChatCommand {
-                    command: command.to_owned(),
-                }));
-                return;
-            }
-            CommandCheck::ParseErrors => (
-                "multiplayer.confirm_command.parse_errors",
-                CommandAccept::Run,
-            ),
-            CommandCheck::PermissionsRequired => (
-                "multiplayer.confirm_command.permissions_required",
-                CommandAccept::Run,
-            ),
-            CommandCheck::SignatureRequired => (
-                "multiplayer.confirm_command.signature_required",
-                if over_screen {
-                    CommandAccept::Copy
-                } else {
-                    CommandAccept::Suggest
-                },
-            ),
-        };
-        self.command_prompt = Some(CommandPrompt {
+        if r.chat_tree_received
+            && verify_command(&r.chat_tree, &self.ui.registries, command)
+                == CommandCheck::SignatureRequired
+        {
+            log::error!(
+                "Not allowed to run command with signed argument from click event: '/{command}'"
+            );
+            return;
+        }
+        self.send(S::ChatCommand(play::ChatCommand {
             command: command.to_owned(),
-            message,
-            accept,
-            over_screen,
-            behind: None,
-            focus: None,
-        });
-        self.capture(false);
+        }));
     }
 
     /// The command just clicked left this screen: if it asks, no returns there.
