@@ -1,6 +1,6 @@
-//! The debug keys in the game (26.3 `KeyboardHandler.keyPress`,
+//! The debug keys in the game (1.21.5 `KeyboardHandler.keyPress`,
 //! `handleDebugKeys` and `tick`): F3 combinations, F3+Escape, the held
-//! debug-crash keys, and the debug renderers they switch on.
+//! debug-crash keys, and the hitboxes and chunk borders they switch on.
 use super::{Game, Screen};
 use horizon_client::{
     Result,
@@ -82,11 +82,6 @@ impl Game<'_> {
                 }
             } else if key == KeyCode::Escape {
                 self.close_gamemode_switcher(false);
-            } else if name == self.settings.keys.get("key.debug.debugOptions") {
-                // The debug options screen interrupts the switcher too
-                // (`canInterruptScreen`): it closes, then F6 opens over the game.
-                self.close_gamemode_switcher(false);
-                self.toggle_debug_options();
             } else if matches!(key, KeyCode::F2 | KeyCode::F11) {
                 return false;
             }
@@ -236,291 +231,29 @@ impl Game<'_> {
             self.send(Serverbound::PingRequest(Ping { time }));
         }
     }
-    /// The overlay's chart lines (`DebugScreenOverlay`'s "Debug charts").
-    pub(super) fn debug_chart_lines(&self) -> [String; 3] {
-        let keys = &self.settings.keys;
-        let modifier = keys.get("key.debug.modifier");
-        let key = |mapping: &str| {
-            let prefix = if modifier == "key.keyboard.unknown" {
-                String::new()
-            } else {
-                format!("{}+", keybinds::display_name(modifier).plain())
-            };
-            format!(
-                "[{prefix}{}]",
-                keybinds::display_name(keys.get(mapping)).plain()
-            )
-        };
-        let chart = |mapping: &str, name: &str, on: bool| {
-            format!(
-                "{} {name} {}",
-                key(mapping),
-                if on { "visible" } else { "hidden" }
-            )
-        };
-        // `DebugScreenOverlay`: the single-player variants for a local server.
-        let remote = !self.has_singleplayer_server();
-        let c = &self.debug_charts;
-        [
-            format!(
-                "Debug charts: {}; {};",
-                chart("key.debug.profilingChart", "Profiler", false),
-                chart(
-                    "key.debug.fpsCharts",
-                    if remote { "fps" } else { "fps + tps" },
-                    c.fps
-                ),
-            ),
-            format!(
-                "{}; {}",
-                chart(
-                    "key.debug.networkCharts",
-                    if remote { "Bandwidth + Ping" } else { "Ping" },
-                    c.network
-                ),
-                chart("key.debug.lightmapTexture", "Lightmap", c.lightmap),
-            ),
-            format!("To edit: press {}", key("key.debug.debugOptions")),
-        ]
-    }
-    /// `Gui.extractRenderState`'s debug overlay, over everything the frame
-    /// drew (menus too); the debug options screen draws it under itself.
+    /// `Gui`'s debug layer: `DebugScreenOverlay.render` at the normal GUI scale, the text
+    /// (game/debug_lines.rs) and then the charts. F1 (`hideGui`) hides the whole layer.
     pub(super) fn draw_debug_overlay(&self, batch: &mut HudBatch, size: [u32; 2]) {
-        if self.screen != Screen::DebugOptions {
-            self.draw_debug_overlay_under(batch, size);
-        }
-    }
-    /// `DebugScreenOverlay.extractRenderState`: the enabled entries' lines
-    /// (`debug-profile.json`), at the debug GUI scale, and the charts while
-    /// the overlay is open. F1 hides it unless a screen is open.
-    pub(super) fn draw_debug_overlay_under(&self, batch: &mut HudBatch, size: [u32; 2]) {
-        let screen_open = self.screen != Screen::Playing;
-        let reduced = self.reduced_debug_info();
-        if self.title.is_some()
-            || !self.debug_entries.any_enabled(self.debug, reduced)
-            || (self.ui.hide_gui && !screen_open)
-        {
+        if self.title.is_some() || !self.debug || self.ui.hide_gui || self.player.is_none() {
+            // Nothing shows: the integrated server stops building the lines.
+            self.stop_server_debug();
             return;
         }
         let framebuffer = size.map(|v| v as i32);
-        let (scale, [width, height]) = debug_overlay::scale(
-            framebuffer,
-            batch.scale as i32,
-            self.settings.file.int("debugGuiScale"),
-            self.settings.force_unicode,
-            [batch.width as i32, batch.height as i32],
-        );
-        let mut d = debug_overlay::Displayer::default();
-        self.debug_entry_lines(&mut d, framebuffer);
-        // The chart keys and the charts only while the overlay is open.
-        let footer = if self.debug {
-            self.debug_chart_lines().to_vec()
-        } else {
-            Vec::new()
-        };
-        let (left, right) = d.columns(&footer);
+        let (width, height) = (batch.width as i32, batch.height as i32);
+        let left = self.game_information();
+        let right = self.system_information(framebuffer);
         let atlas = &self.gui.atlas;
-        let mut draws = debug_overlay::draw(&atlas.font, [&left, &right], scale, width);
-        if self.debug {
-            let charts = self.debug_charts.draw(
-                &atlas.font,
-                width,
-                height,
-                self.settings.max_fps,
-                1000.0 / self.clock.rate(),
-                !self.has_singleplayer_server(),
-            );
-            draws.push(hud_layout::GuiDraw::Push(vec![hud_layout::PoseOp::Scale(
-                scale, scale,
-            )]));
-            draws.extend(charts);
-            if self.debug_charts.lightmap
-                && let Some(r) = &self.renderer
-            {
-                draws.extend(horizon_client::debug_chart::lightmap(
-                    &r.lightmap_pixels,
-                    width,
-                    height,
-                ));
-            }
-            draws.push(hud_layout::GuiDraw::Pop);
-        }
+        let mut draws = debug_overlay::draw(&atlas.font, [&left, &right], width);
+        draws.extend(self.debug_charts.draw(
+            &atlas.font,
+            width,
+            height,
+            self.settings.max_fps,
+            1000.0 / self.clock.rate(),
+            !self.has_singleplayer_server(),
+        ));
         hud_layout::paint(batch, atlas, &draws);
-    }
-    /// `DebugEntryFps`.
-    pub(super) fn debug_fps_line(&self, d: &mut debug_overlay::Displayer) {
-        let limit = self.framerate_limit();
-        let present = self
-            .renderer
-            .as_ref()
-            .map_or("", |r| match r.config.present_mode {
-                wgpu::PresentMode::Immediate => " (immediate)",
-                wgpu::PresentMode::Mailbox => " (mailbox)",
-                wgpu::PresentMode::Fifo => " (fifo)",
-                wgpu::PresentMode::FifoRelaxed => " (fifo relaxed)",
-                _ => "",
-            });
-        let refresh = self
-            .window
-            .as_ref()
-            .and_then(|w| w.current_monitor())
-            .and_then(|m| m.refresh_rate_millihertz())
-            .map_or("0".into(), |mhz| {
-                debug_overlay::refresh_rate_label(f64::from(mhz) / 1000.0)
-            });
-        // Horizon: with frame generation running, the frames reaching the screen too.
-        let generated = self
-            .renderer
-            .as_ref()
-            .and_then(|r| r.frame_generation_share())
-            .map_or(String::new(), |share| {
-                format!(
-                    " ({} fps FSR 3.1)",
-                    (self.fps * (1.0 + share)).round() as i32
-                )
-            });
-        d.priority(format!(
-            "{} fps{generated} T: {}{present} @{refresh}Hz",
-            self.fps.round() as i32,
-            if limit == 260 {
-                "inf".into()
-            } else {
-                limit.to_string()
-            },
-        ));
-    }
-    /// `DebugEntrySimplePerformanceImpactors`.
-    pub(super) fn debug_performance_lines(&self, d: &mut debug_overlay::Displayer) {
-        let s = &self.settings;
-        d.line(format!(
-            "{}{}B: {}",
-            if s.improved_transparency {
-                "improved-transparency "
-            } else {
-                ""
-            },
-            match s.clouds.as_str() {
-                "false" => "",
-                "fast" => "fast-clouds ",
-                _ => "fancy-clouds ",
-            },
-            s.biome_blend
-        ));
-        d.line("Filtering: None");
-        d.line(format!(
-            "Terrain Rendering: {}",
-            if self.renderer.as_ref().is_some_and(|r| r.multi_draw) {
-                "multidrawindirect"
-            } else {
-                "naive"
-            }
-        ));
-    }
-    /// `DebugEntrySystemSpecs` (no Java line: Horizon has no JVM).
-    pub(super) fn debug_system_lines(
-        &self,
-        d: &mut debug_overlay::Displayer,
-        framebuffer: [i32; 2],
-    ) {
-        if let Some(r) = self.renderer.as_ref() {
-            static CPU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            d.group(
-                "system",
-                [format!(
-                    "CPU: {}",
-                    CPU.get_or_init(horizon_client::crash::cpu)
-                )],
-            );
-            let info = &r.info;
-            d.group(
-                "system",
-                [format!(
-                    "Display: {}x{} ({})",
-                    framebuffer[0],
-                    framebuffer[1],
-                    // Metal adapters report no PCI vendor.
-                    if info.vendor == 0 && info.backend == wgpu::Backend::Metal {
-                        "Apple".into()
-                    } else {
-                        debug_overlay::vendor_name(info.vendor)
-                    }
-                )],
-            );
-            if let Some(w) = self.window.as_ref() {
-                let density = w.scale_factor();
-                let logical = w.inner_size().to_logical::<f64>(density);
-                d.group(
-                    "system",
-                    [format!(
-                        "Window: {}x{} ({density:.2}x pixel density)",
-                        logical.width.round() as i32,
-                        logical.height.round() as i32
-                    )],
-                );
-            }
-            let kind = match info.device_type {
-                wgpu::DeviceType::IntegratedGpu => " (iGPU)",
-                wgpu::DeviceType::DiscreteGpu => " (dGPU)",
-                wgpu::DeviceType::VirtualGpu => " (vGPU)",
-                wgpu::DeviceType::Cpu => " (software)",
-                wgpu::DeviceType::Other => "",
-            };
-            let driver = format!("{} {}", info.driver, info.driver_info);
-            d.group(
-                "system",
-                [
-                    format!("{}{kind}", info.name),
-                    format!(
-                        "{:?} {}",
-                        info.backend,
-                        driver.trim().lines().next().unwrap_or("")
-                    )
-                    .trim_end()
-                    .to_owned(),
-                ],
-            );
-        }
-        // Horizon's own: HDR's output while the setting is on, under the GPU (a group of its
-        // own would move others to the other column).
-        if self.settings.horizon.hdr
-            && let Some(r) = self.renderer.as_ref()
-        {
-            d.group("system", [r.hdr_line()]);
-        }
-    }
-    /// `DebugEntryTps` for local and remote connections.
-    pub(super) fn debug_tps_line(&self, d: &mut debug_overlay::Displayer) {
-        if self.player.is_some() {
-            let [tx, rx] = self.debug_charts.packet_rates.map(|n| n.round() as i64);
-            let (target, status) = if self.clock.sprinting() {
-                ("-".to_owned(), " (sprinting)")
-            } else if self.clock.stepping() {
-                (
-                    format!("{:.1}", 1000.0 / self.clock.rate()),
-                    " (frozen - stepping)",
-                )
-            } else if self.clock.frozen() {
-                (format!("{:.1}", 1000.0 / self.clock.rate()), " (frozen)")
-            } else {
-                (format!("{:.1}", 1000.0 / self.clock.rate()), "")
-            };
-            if self.remote.is_none() || self.integrated.is_some() {
-                let tick_ms = self
-                    .integrated
-                    .as_ref()
-                    .map_or(self.debug_charts.smoothed_tick_ms, |server| {
-                        server.smoothed_tick_ms()
-                    });
-                d.line(format!(
-                    "Integrated server @ {tick_ms:.1}/{target} ms{status}, {tx} tx, {rx} rx",
-                ));
-            } else if let Some(remote) = &self.remote {
-                d.line(format!(
-                    "\"{}\" server{status}, {tx} tx, {rx} rx",
-                    remote.brand
-                ));
-            }
-        }
     }
     /// `KeyMapping.getTranslatedKeyMessage`.
     fn key_text(&self, mapping: &str) -> Text {
@@ -539,9 +272,9 @@ impl Game<'_> {
                 .append(message),
         );
     }
-    /// `Minecraft.showDebugChat`: a client system message the narrator says.
+    /// `KeyboardHandler.debugComponent` (1.21.5): straight into the chat
+    /// (`ChatComponent.addMessage`), which the narrator does not read.
     fn show_debug_chat(&mut self, message: Text) {
-        self.say_system_queued(&message);
         self.system_message(message);
     }
     fn debug_feedback(&mut self, message: Text) {
@@ -559,14 +292,10 @@ impl Game<'_> {
             || self.ui.rules.bool("reduced_debug_info")
             || self.remote.as_ref().is_some_and(|r| r.reduced_debug_info)
     }
-    /// `DebugScreenEntryList.isCurrentlyEnabled` for an entry's path.
-    pub(super) fn debug_entry(&self, path: &str) -> bool {
-        self.debug_entries
-            .enabled(path, self.debug, self.reduced_debug_info())
-    }
-    /// The `3d_crosshair` entry.
+    /// `Gui.renderCrosshair`'s 3D crosshair: while the debug screen shows and the debug info
+    /// is not reduced.
     pub(super) fn debug_crosshair(&self) -> bool {
-        self.debug_entry("3d_crosshair")
+        self.debug && !self.ui.hide_gui && !self.reduced_debug_info()
     }
     /// `Permissions.COMMANDS_GAMEMASTER` (`GameModeCommand.PERMISSION_CHECK`).
     pub(super) fn gamemaster(&self) -> bool {
@@ -589,10 +318,10 @@ impl Game<'_> {
                 self.debug_translated("debug.reload_chunks.message");
                 true
             }
-            DebugAction::ShowHitboxes if player => {
-                let on = self
-                    .debug_entries
-                    .toggle_status("entity_hitboxes", self.debug);
+            DebugAction::ShowHitboxes => {
+                // `case 66`: no player needed and reduced debug info only hides the boxes.
+                self.show_hitboxes = !self.show_hitboxes;
+                let on = self.show_hitboxes;
                 self.debug_translated(if on {
                     "debug.show_hitboxes.on"
                 } else {
@@ -605,10 +334,10 @@ impl Game<'_> {
                 self.ui.chat.clear();
                 true
             }
-            DebugAction::ShowChunkBorders if player => {
-                let on = self
-                    .debug_entries
-                    .toggle_status("chunk_borders", self.debug);
+            DebugAction::ShowChunkBorders => {
+                // `case 71`: `DebugRenderer.switchRenderChunkborder`.
+                self.show_chunk_borders = !self.show_chunk_borders;
+                let on = self.show_chunk_borders;
                 self.debug_translated(if on {
                     "debug.chunk_boundaries.on"
                 } else {
@@ -709,12 +438,29 @@ impl Game<'_> {
                 self.debug_charts.toggle_network(&mut self.debug);
                 true
             }
-            DebugAction::LightmapTexture => {
-                self.debug_charts.toggle_lightmap(&mut self.debug);
-                true
-            }
-            DebugAction::DebugOptions => {
-                self.toggle_debug_options();
+            DebugAction::Help => {
+                // `case 81`: the heading as debug feedback, then each key's line as a
+                // plain chat message.
+                self.debug_translated("debug.help.message");
+                for key in [
+                    "debug.reload_chunks.help",
+                    "debug.show_hitboxes.help",
+                    "debug.copy_location.help",
+                    "debug.clear_chat.help",
+                    "debug.chunk_boundaries.help",
+                    "debug.advanced_tooltips.help",
+                    "debug.inspect.help",
+                    "debug.profiling.help",
+                    "debug.creative_spectator.help",
+                    "debug.pause_focus.help",
+                    "debug.help.help",
+                    "debug.dump_dynamic_textures.help",
+                    "debug.reload_resourcepacks.help",
+                    "debug.pause.help",
+                    "debug.gamemodes.help",
+                ] {
+                    self.system_message(Text::translate(key, &[]));
+                }
                 true
             }
             // Horizon's own: a repro recording for a bug report (game/repro.rs).
@@ -762,13 +508,15 @@ impl Game<'_> {
                 }
                 true
             }
-            // Screens and overlays Horizon does not draw yet (the profiler and
-            // its chart): the keys are used up as in vanilla.
-            DebugAction::Profiling | DebugAction::ProfilingChart => true,
-            DebugAction::ShowHitboxes
-            | DebugAction::ShowChunkBorders
-            | DebugAction::SwitchGameMode
-            | DebugAction::CopyLocation => false,
+            // The profiler chart is not drawn, but its switch shows in the overlay's text.
+            DebugAction::ProfilingChart => {
+                self.debug_charts.toggle_profiler(&mut self.debug);
+                true
+            }
+            // Screens Horizon does not have (the profiling recorder): the key is used up
+            // as in vanilla.
+            DebugAction::Profiling => true,
+            DebugAction::SwitchGameMode | DebugAction::CopyLocation => false,
         }
     }
     /// `ServerboundChangeGameModePacket` handled by the integrated server:
@@ -943,8 +691,9 @@ impl Game<'_> {
     pub(super) fn debug_gizmos(&self, alpha: f32, camera: [f64; 3]) -> Gizmos {
         let mut g = Gizmos::default();
         self.bounding_box_gizmos(camera, &mut g);
-        self.debug_renderer_gizmos(&mut g);
-        if self.debug_entry("chunk_borders")
+        // `DebugRenderer.render`: the chunk borders unless the debug info is reduced.
+        if self.show_chunk_borders
+            && !self.reduced_debug_info()
             && let Some(p) = &self.player
         {
             let block = [
@@ -955,7 +704,9 @@ impl Game<'_> {
             let min_y = self.world.bottom_y();
             g.chunk_borders(block, min_y, min_y + self.world.layout().height() - 1);
         }
-        if !self.debug_entry("entity_hitboxes") {
+        // `EntityRenderer.extractRenderState`: hitboxes of the visible entities, not with
+        // reduced debug info.
+        if !self.show_hitboxes || self.reduced_debug_info() {
             return g;
         }
         let lerp = |a: f64, b: f64| a + f64::from(alpha) * (b - a);
@@ -1272,39 +1023,6 @@ impl DebugQuery {
     }
 }
 
-/// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled again
-/// only when the feet block or the dimension changes. Vanilla adds the group only inside its
-/// server-level branch, so with no generator (a remote server, a LAN world joined, the server
-/// thread not there yet) nothing is drawn and nothing of the last world is kept.
-#[derive(Default)]
-pub(super) struct DensityCache(Option<(&'static str, [i32; 3], Option<String>)>);
-impl DensityCache {
-    /// The line to draw; `sample` is `None` without a generator.
-    pub(super) fn line(
-        &mut self,
-        dim: &'static str,
-        feet: [i32; 3],
-        sample: Option<impl FnOnce() -> Option<String>>,
-    ) -> Option<&str> {
-        let Some(sample) = sample else {
-            self.0 = None;
-            return None;
-        };
-        if !self
-            .0
-            .as_ref()
-            .is_some_and(|(d, f, _)| *d == dim && *f == feet)
-        {
-            self.0 = Some((dim, feet, sample()));
-        }
-        self.0.as_ref().and_then(|(_, _, line)| line.as_deref())
-    }
-    /// Another world: its generator, not the last one's line.
-    pub(super) fn clear(&mut self) {
-        self.0 = None;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1329,50 +1047,5 @@ mod tests {
         assert_eq!(q.start(block(3)), 2);
         assert_eq!(q.answer(1), None);
         assert_eq!(q.answer(2), Some(block(3)));
-    }
-
-    #[test]
-    fn the_density_line_is_sampled_when_the_block_or_the_dimension_changes() {
-        let mut cache = DensityCache::default();
-        let samples = std::cell::Cell::new(0);
-        let at = |cache: &mut DensityCache, dim, feet, present: bool| {
-            let sample = || {
-                samples.set(samples.get() + 1);
-                Some(format!("Density {}", samples.get()))
-            };
-            cache
-                .line(dim, feet, if present { Some(sample) } else { None })
-                .map(str::to_owned)
-        };
-        // Standing still draws the first sample again and again.
-        assert_eq!(
-            at(&mut cache, "o", [0, 70, 0], true).as_deref(),
-            Some("Density 1")
-        );
-        assert_eq!(
-            at(&mut cache, "o", [0, 70, 0], true).as_deref(),
-            Some("Density 1")
-        );
-        // A new block, then a new dimension at the same block, sample again.
-        assert_eq!(
-            at(&mut cache, "o", [1, 70, 0], true).as_deref(),
-            Some("Density 2")
-        );
-        assert_eq!(
-            at(&mut cache, "n", [1, 70, 0], true).as_deref(),
-            Some("Density 3")
-        );
-        // No generator: nothing is drawn, nothing is kept, even on the same block.
-        assert_eq!(at(&mut cache, "n", [1, 70, 0], false), None);
-        assert_eq!(
-            at(&mut cache, "n", [1, 70, 0], true).as_deref(),
-            Some("Density 4")
-        );
-        // Another world clears it too.
-        cache.clear();
-        assert_eq!(
-            at(&mut cache, "n", [1, 70, 0], true).as_deref(),
-            Some("Density 5")
-        );
     }
 }

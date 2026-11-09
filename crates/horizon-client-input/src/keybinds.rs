@@ -61,7 +61,6 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.debug.copyRecreateCommand", "key.keyboard.i", "debug"),
     ("key.debug.spectate", "key.keyboard.n", "debug"),
     ("key.debug.switchGameMode", "key.keyboard.f4", "debug"),
-    ("key.debug.debugOptions", "key.keyboard.f6", "debug"),
     ("key.debug.focusPause", "key.keyboard.p", "debug"),
     ("key.debug.dumpDynamicTextures", "key.keyboard.s", "debug"),
     ("key.debug.reloadResourcePacks", "key.keyboard.t", "debug"),
@@ -71,7 +70,6 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.debug.profilingChart", "key.keyboard.1", "debug"),
     ("key.debug.fpsCharts", "key.keyboard.2", "debug"),
     ("key.debug.networkCharts", "key.keyboard.3", "debug"),
-    ("key.debug.lightmapTexture", "key.keyboard.4", "debug"),
     ("key.debug.improvedTransparency", "key.keyboard.x", "debug"),
 ];
 /// Mappings Options builds as `ToggleKeyMapping` (hold or toggle by option).

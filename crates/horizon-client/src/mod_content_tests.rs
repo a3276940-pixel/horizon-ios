@@ -1940,11 +1940,11 @@ fn exploration_maps_skip_the_structures_maps_pointed_at() {
     let _ = fs::remove_dir_all(&scratch);
 }
 
-/// `NoiseBasedChunkGenerator.addDebugScreenInfo`: F3's `Density` line lists
-/// the noise settings' `debug_functions` with three decimals.
+/// `NoiseBasedChunkGenerator.addDebugScreenInfo`: F3's `NoiseRouter` line lists the router's
+/// functions with three decimals, then the multi-noise source's `Biome builder` line.
 #[test]
 #[ignore = "full content root: CI and pr_ready run it"]
-fn debug_density_line_lists_the_noise_settings_functions() {
+fn debug_screen_lines_list_the_router_and_the_climate_bands() {
     let Some(base) = prepared() else {
         return;
     };
@@ -1957,24 +1957,24 @@ fn debug_density_line_lists_the_noise_settings_functions() {
         1234,
     )
     .unwrap();
-    let line = terrain.density_debug_line([0, 70, 0]).unwrap();
+    let lines = terrain.debug_screen_lines([0, 70, 0]);
+    let line = lines.first().expect("the router line");
     let labels: Vec<&str> = line
-        .strip_prefix("Density ")
+        .strip_prefix("NoiseRouter ")
         .unwrap()
         .split(' ')
         .step_by(2)
         .collect();
     assert_eq!(
         labels,
-        ["N:", "T:", "V:", "C:", "E:", "D:", "W:", "PV:", "PS:"],
+        ["T:", "V:", "C:", "E:", "D:", "W:", "PV:", "AS:", "N:"],
         "{line}"
     );
     assert!(
-        line.split(' ')
-            .skip(2)
-            .step_by(2)
-            .all(|v| v.split('.').nth(1).is_some_and(|d| d.len() == 3)),
-        "{line}"
+        lines
+            .get(1)
+            .is_some_and(|l| l.starts_with("Biome builder PV: ")),
+        "{lines:?}"
     );
 }
 

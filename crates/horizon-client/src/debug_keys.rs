@@ -16,7 +16,6 @@ pub enum DebugAction {
     CopyRecreateCommand,
     Spectate,
     SwitchGameMode,
-    DebugOptions,
     FocusPause,
     DumpDynamicTextures,
     ReloadResourcePacks,
@@ -26,8 +25,9 @@ pub enum DebugAction {
     ProfilingChart,
     FpsCharts,
     NetworkCharts,
-    LightmapTexture,
     ImprovedTransparency,
+    /// F3+Q: the key bindings in the chat.
+    Help,
     /// F3+R: start a repro recording, or stop it and write its bundle.
     RecordSession,
     /// F3+E: write the bundle now.
@@ -35,7 +35,7 @@ pub enum DebugAction {
 }
 
 /// The mappings `handleDebugKeys` tests, in its order.
-pub const ACTIONS: [(&str, DebugAction); 20] = [
+pub const ACTIONS: [(&str, DebugAction); 18] = [
     ("key.debug.reloadChunk", DebugAction::ReloadChunks),
     ("key.debug.showHitboxes", DebugAction::ShowHitboxes),
     ("key.debug.clearChat", DebugAction::ClearChat),
@@ -50,7 +50,6 @@ pub const ACTIONS: [(&str, DebugAction); 20] = [
     ),
     ("key.debug.spectate", DebugAction::Spectate),
     ("key.debug.switchGameMode", DebugAction::SwitchGameMode),
-    ("key.debug.debugOptions", DebugAction::DebugOptions),
     ("key.debug.focusPause", DebugAction::FocusPause),
     (
         "key.debug.dumpDynamicTextures",
@@ -66,12 +65,14 @@ pub const ACTIONS: [(&str, DebugAction); 20] = [
     ("key.debug.profilingChart", DebugAction::ProfilingChart),
     ("key.debug.fpsCharts", DebugAction::FpsCharts),
     ("key.debug.networkCharts", DebugAction::NetworkCharts),
-    ("key.debug.lightmapTexture", DebugAction::LightmapTexture),
     (
         "key.debug.improvedTransparency",
         DebugAction::ImprovedTransparency,
     ),
 ];
+
+/// 1.21.5 `handleDebugKeys` tests its keys as constants (`case 81`: Q), not as mappings.
+const FIXED_ACTIONS: [(&str, DebugAction); 1] = [("key.keyboard.q", DebugAction::Help)];
 
 /// Horizon's own debug keys: fixed, so they never enter the options table that
 /// vanilla parity compares (`MAPPINGS`). Off until the AI Agent page enables
@@ -224,6 +225,11 @@ impl DebugKeys {
         let mut did = false;
         for (name, action) in ACTIONS {
             if binds.get(name) == key {
+                did |= host.debug_action(action, shift);
+            }
+        }
+        for (name, action) in FIXED_ACTIONS {
+            if key == name {
                 did |= host.debug_action(action, shift);
             }
         }

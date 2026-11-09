@@ -104,8 +104,6 @@ mod crossbow;
 pub(crate) mod cushions;
 mod debug_keys;
 mod debug_lines;
-mod debug_options;
-mod debug_renderers;
 mod debug_stick;
 mod decorated_pot;
 mod dedicated;
@@ -888,8 +886,6 @@ enum Screen {
     ConfirmLink,
     /// WinScreen: the end poem and the credits (game/win.rs).
     Win,
-    /// DebugOptionsScreen, F3+F6 (game/debug_options.rs).
-    DebugOptions,
     /// A screen of a native mod's own (`native_mod_screen_open`): it draws and
     /// takes its input through the screen hooks.
     Mod,
@@ -917,7 +913,6 @@ impl Screen {
             Screen::ServerLinks => "server_links",
             Screen::ConfirmLink => "confirm_link",
             Screen::Win => "win",
-            Screen::DebugOptions => "debug_options",
             Screen::Mod => "mod",
         }
     }
@@ -2412,9 +2407,6 @@ struct Game<'a> {
     res: Arc<Resources>,
     rest_loader: Option<WorldRestLoader>,
     pending_entry: Option<PendingWorldEntry>,
-    /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
-    /// again only when the feet block (or the dimension) changes.
-    debug_density: RefCell<debug_keys::DensityCache>,
     pending_pack_reload: bool,
     /// When `resourcepacks/` was last looked at for the open pack screen, and what it held
     /// (`watch_pack_folder`).
@@ -3141,11 +3133,10 @@ struct Game<'a> {
     debug_keys: horizon_client::debug_keys::DebugKeys,
     /// The F3 overlay's charts (F3+2, F3+3).
     debug_charts: horizon_client::debug_chart::DebugCharts,
-    /// `Minecraft.debugEntries`: what the overlay and the debug renderers
-    /// show (`debug-profile.json`, F3+F6).
-    debug_entries: horizon_client::debug_entries::DebugEntries,
-    /// `DebugOptionsScreen` while it is open (game/debug_options.rs).
-    debug_options: Option<debug_options::DebugOptionsUi>,
+    /// `EntityRenderDispatcher.renderHitBoxes` (F3+B). Not saved.
+    show_hitboxes: bool,
+    /// `DebugRenderer.renderChunkborder` (F3+G). Not saved.
+    show_chunk_borders: bool,
     /// `DebugEntryMemory`'s readings (game/debug_lines.rs).
     memory_meter: std::cell::RefCell<horizon_client::debug_overlay::MemoryMeter>,
     /// `Minecraft.gpuUtilization`: the last timed frame's GPU time over its
@@ -8300,7 +8291,6 @@ impl Game<'_> {
                     | Screen::ServerLinks
                     | Screen::ConfirmLink
                     | Screen::CommandBlock
-                    | Screen::DebugOptions
             ) || self.book.is_some()
                 || self.win_screen_pauses())
     }
@@ -8726,9 +8716,6 @@ impl Game<'_> {
         // The ToastManager draws over every screen, the title and the
         // options included: the narrator's toast follows the player there.
         self.draw_narrator_toast(&mut batch);
-        // Gui.extractRenderState: the debug overlay comes after the screen
-        // and the toasts, so it is over everything, menus included.
-        self.draw_debug_overlay(&mut batch, size);
         self.frame_graph
             .draw(self.settings.horizon.overlay, &mut batch, &self.gui.atlas);
         self.draw_pad_cursor(&mut batch);
@@ -8760,6 +8747,8 @@ impl Game<'_> {
                 self.flush_skin_slots();
                 self.update_remote_skins();
             }
+            // The world's HUD, the debug screen with it, is under the options.
+            self.draw_debug_overlay(&mut batch, size);
             self.draw_options(&mut batch);
             self.fire_screen_render_post(&mut batch);
             self.draw_split_hud(&mut batch, true);
@@ -9040,6 +9029,8 @@ impl Game<'_> {
         self.gui_layer("minecraft:sleep_overlay", &mut batch, |g, batch| {
             hud_layout::paint(batch, &g.gui.atlas, &draws);
         });
+        // Gui: the debug screen is the second layer group's second layer, hidden by F1.
+        self.draw_debug_overlay(&mut batch, size);
         if show_hud {
             self.gui_layer("minecraft:overlay_message", &mut batch, |g, batch| {
                 g.draw_overlay_message(batch, bar_height);
@@ -9111,7 +9102,6 @@ impl Game<'_> {
             Screen::ConfirmLink => self.draw_confirm_link(&mut batch),
             Screen::CommandBlock => self.draw_command_block(&mut batch),
             Screen::BlockEditor => self.draw_block_editor(&mut batch),
-            Screen::DebugOptions => self.draw_debug_options(&mut batch),
             Screen::Inventory => {
                 self.draw_inventory(&mut batch);
                 self.draw_mod_browser(&mut batch);
@@ -11314,7 +11304,6 @@ impl Game<'_> {
         see_through.clear();
         self.name_tag_geometry(camera, alpha, &mut out, &mut see_through);
         self.test_instance_marker_geometry(camera, &mut out, &mut see_through);
-        self.debug_renderer_geometry(camera, &mut out);
         self.text_display_geometry(camera, alpha, &mut out, &mut see_through);
         self.see_through_vertices = see_through;
         laps.lap("eg_name_tags");
@@ -12594,8 +12583,6 @@ impl Game<'_> {
 
     fn finish_open_world(&mut self, prepared: world_loading::PreparedWorld) -> Result<()> {
         self.reset_tutorial();
-        // Another world: its generator, not the last one's Density line.
-        self.debug_density.borrow_mut().clear();
         let world_loading::PreparedWorld {
             save_root,
             shapes,
@@ -16201,7 +16188,7 @@ impl Game<'_> {
         // GameRenderer.render3dHud: the debug crosshair, first person with the HUD shown.
         let mut crosshair = horizon_client::gizmos::Gizmos::default();
         if debug_crosshair_drawn(
-            self.debug_crosshair(),
+            self.debug_crosshair() && (!self.spectator() || self.spectator_crosshair()),
             self.camera_type.first_person(),
             self.ui.hide_gui,
             self.shows_panorama(),
@@ -16829,7 +16816,6 @@ impl Game<'_> {
                 Screen::BlockEditor => self.close_block_editor(),
                 Screen::Chat => self.close_chat(chat::ChatExit::Intentional),
                 Screen::Win => self.close_win_screen()?,
-                Screen::DebugOptions => self.close_debug_options(),
                 Screen::Mod => self.close_mod_screen(),
             },
             // `checkHotbarKeyPressed`: the keys the controls bind to the off
@@ -18148,9 +18134,6 @@ impl Game<'_> {
                         if self.screen == Screen::Stats {
                             self.stats_drag();
                         }
-                        if self.screen == Screen::DebugOptions {
-                            self.debug_options_drag();
-                        }
                         if self.screen == Screen::WorldOptions {
                             self.world_options_drag();
                         }
@@ -18319,9 +18302,6 @@ impl Game<'_> {
                     }
                     if self.screen == Screen::ServerLinks && d != 0.0 {
                         self.server_links_scroll(d);
-                    }
-                    if self.screen == Screen::DebugOptions && d != 0.0 {
-                        self.debug_options_scroll(d);
                     }
                     if self.screen == Screen::Advancements {
                         self.advancements_scroll(scaled(raw_x) as f32, d);
@@ -18545,12 +18525,6 @@ impl Game<'_> {
                         Screen::ServerLinks if pressed && button == MouseButton::Left => {
                             self.server_links_click()?
                         }
-                        Screen::DebugOptions if pressed && button == MouseButton::Left => {
-                            self.debug_options_click()
-                        }
-                        Screen::DebugOptions if button == MouseButton::Left => {
-                            self.debug_options_release()
-                        }
                         Screen::ConfirmLink if pressed && button == MouseButton::Left => {
                             self.confirm_link_click()
                         }
@@ -18727,9 +18701,6 @@ impl Game<'_> {
                 }
                 WindowEvent::KeyboardInput { event, .. } if self.screen == Screen::CommandBlock => {
                     self.command_block_key(&event)
-                }
-                WindowEvent::KeyboardInput { event, .. } if self.screen == Screen::DebugOptions => {
-                    self.debug_options_key(&event)
                 }
                 WindowEvent::KeyboardInput { event, .. } if self.screen == Screen::BlockEditor => {
                     self.block_editor_key(&event)
@@ -19324,7 +19295,6 @@ impl<'a> Game<'a> {
             res: res.clone(),
             rest_loader: None,
             pending_entry: None,
-            debug_density: RefCell::default(),
             pending_pack_reload: false,
             pack_folder: None,
             pack_reload: None,
@@ -19744,10 +19714,8 @@ impl<'a> Game<'a> {
             social: Default::default(),
             debug_keys: Default::default(),
             debug_charts: Default::default(),
-            debug_entries: horizon_client::debug_entries::DebugEntries::load(
-                &std::env::current_dir().unwrap_or_default(),
-            ),
-            debug_options: None,
+            show_hitboxes: false,
+            show_chunk_borders: false,
             memory_meter: Default::default(),
             gpu_utilization: 0.0,
             rendered_mobs: Default::default(),
@@ -22858,7 +22826,6 @@ mod tests {
             Screen::ServerLinks,
             Screen::ConfirmLink,
             Screen::Win,
-            Screen::DebugOptions,
         ];
         let ids: Vec<&'static str> = all.iter().map(|screen| screen.id()).collect();
         let unique: BTreeSet<&'static str> = ids.iter().copied().collect();

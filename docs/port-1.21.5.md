@@ -187,7 +187,13 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
     singleplayer loading map keeps 26.x's radius (1.21.5: spawnChunkRadius + 1 + the generation
     pyramid's radius). Since 2026-11-09 also done: Server Links (ServerLinksScreen), clicked
     commands (no confirmation; the prompt plumbing is dead code to remove), Sound/Chat/
-    Accessibility/Mouse/Controls/Online option lists, loading screen texts.
+    Accessibility/Mouse/Controls/Online option lists, loading screen texts, and the F3 screen:
+    DebugScreenOverlay's fixed lists (game/debug_lines.rs, formats in debug_overlay.rs) at the
+    GUI scale under screens; 26.x's Debug Options screen, entries, profiles and
+    debug-profile.json are gone; hitboxes and chunk borders are plain switches. F3 still
+    differs: no `Java:` line and memory lines only on Linux (no JVM), `AS:` is `??` (26.x noise
+    data), no `Blending: Old`, `pU`/`aB` always 0, no profiler pie, wgpu GPU names; the debug keys are still 26.x's rebindable `key.debug.*` (with F3+V and F3+X
+    extras) and 1.21.5's chunk debug keys are not there.
 
 ## Tools
 

@@ -1,86 +1,446 @@
-//! `DebugScreenOverlay`: the F3 text. The enabled entries
-//! (`debug-profile.json`) report priority lines, regular lines and groups; the overlay splits them into a left and a right column and draws
-//! them last, over any screen, at the debug GUI scale.
+//! `DebugScreenOverlay` (1.21.5): the F3 text. The left column is
+//! `getGameInformation` and the chart keys, the right one `getSystemInformation`;
+//! both are fixed lists, drawn at the normal GUI scale over the world and under
+//! any open screen. This module holds the line formats and the drawing; the game
+//! fills them in (game/debug_lines.rs).
 use crate::{
     font::Font,
-    hud_layout::{GuiDraw, PoseOp, fill},
+    hud_layout::{GuiDraw, fill},
     java_text,
     text::Text,
 };
 
-/// `extractLines`'s background: ARGB 0x90505050.
+/// `renderLines`' background: -1873784752 (ARGB 0x90505050).
 const BACKGROUND: u32 = 0x9050_5050;
-/// `extractLines`'s text colour: ARGB 0xFFE0E0E0.
+/// `COLOR_GREY`: 14737632 (0xE0E0E0), drawn opaque and without a shadow.
 const TEXT: u32 = 0xFFE0_E0E0;
 /// `Font.lineHeight`.
 const LINE_HEIGHT: i32 = 9;
 
-/// What the enabled entries reported (`DebugScreenDisplayer`).
-#[derive(Default, Debug)]
-pub struct Displayer {
-    left: Vec<String>,
-    right: Vec<String>,
-    lines: Vec<String>,
-    groups: Vec<(&'static str, Vec<String>)>,
+/// `renderLines` for both columns: each non-empty line's background first,
+/// then the text, right-aligned in the right column.
+pub fn draw(font: &Font, columns: [&[String]; 2], width: i32) -> Vec<GuiDraw> {
+    let mut out = Vec::new();
+    for (lines, align_left) in [(columns[0], true), (columns[1], false)] {
+        let placed: Vec<(&String, i32, i32, i32)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_empty())
+            .map(|(i, l)| {
+                let w = font.width(l) as i32;
+                let left = if align_left { 2 } else { width - 2 - w };
+                (l, left, 2 + LINE_HEIGHT * i as i32, w)
+            })
+            .collect();
+        for (_, left, top, w) in &placed {
+            out.push(fill(
+                left - 1,
+                top - 1,
+                left + w + 1,
+                top + LINE_HEIGHT - 1,
+                BACKGROUND,
+            ));
+        }
+        for (line, left, top, _) in placed {
+            out.push(GuiDraw::Text {
+                // Lines colour their text with formatting codes.
+                text: if line.contains('§') {
+                    Text::legacy(line)
+                } else {
+                    Text::literal(line.clone())
+                },
+                x: left,
+                y: top,
+                color: TEXT,
+                shadow: false,
+            });
+        }
+    }
+    out
 }
 
-impl Displayer {
-    /// `addPriorityLine`: to the shorter column, the left one first.
-    pub fn priority(&mut self, line: impl Into<String>) {
-        if self.left.len() > self.right.len() {
-            self.right.push(line.into());
+/// `ChatFormatting.UNDERLINE`, `GREEN` and `RED` as formatting codes.
+pub const UNDERLINE: &str = "§n";
+pub const GREEN: &str = "§a";
+pub const RED: &str = "§c";
+
+/// What `Minecraft.fpsString` reads, besides the frame rate.
+pub struct FpsInfo<'a> {
+    pub fps: i32,
+    /// The frame rate limit; 260 is unlimited.
+    pub limit: i32,
+    pub vsync: bool,
+    /// `GraphicsStatus.toString`: `fast`, `fancy` or `fabulous`.
+    pub graphics: &'a str,
+    /// `CloudStatus`: `false` (off), `fast` or anything else (fancy).
+    pub clouds: &'a str,
+    pub biome_blend: i32,
+    /// `gpuUtilization` (percent); 0 when not measured.
+    pub gpu_utilization: f64,
+    /// Horizon's own: the frame rate frame generation reaches, after the frame rate.
+    pub generated_fps: Option<i32>,
+}
+
+/// `Minecraft.fpsString`: `"%d fps T: %s%s%s%s B: %d%s"`.
+pub fn fps_line(info: &FpsInfo) -> String {
+    let gpu = if info.gpu_utilization > 0.0 {
+        format!(
+            " GPU: {}",
+            if info.gpu_utilization > 100.0 {
+                format!("{RED}100%")
+            } else {
+                format!("{}%", info.gpu_utilization.round() as i64)
+            }
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{} fps{} T: {}{}{}{} B: {}{gpu}",
+        info.fps,
+        info.generated_fps
+            .map_or(String::new(), |n| format!(" ({n} fps FSR 3.1)")),
+        if info.limit == 260 {
+            "inf".to_owned()
         } else {
-            self.left.push(line.into());
-        }
-    }
-    /// `addLine`: split between the columns after the priority lines.
-    pub fn line(&mut self, line: impl Into<String>) {
-        self.lines.push(line.into());
-    }
-    /// `addToGroup`: lines kept together, groups in the order first added.
-    pub fn group(&mut self, group: &'static str, lines: impl IntoIterator<Item = String>) {
-        let index = match self.groups.iter().position(|(g, _)| *g == group) {
-            Some(i) => i,
-            None => {
-                self.groups.push((group, Vec::new()));
-                self.groups.len() - 1
+            info.limit.to_string()
+        },
+        if info.vsync { " vsync " } else { " " },
+        info.graphics,
+        match info.clouds {
+            "false" => "",
+            "fast" => " fast-clouds",
+            _ => " fancy-clouds",
+        },
+        info.biome_blend,
+    )
+}
+
+/// The first line of `getGameInformation`: `"Minecraft " + version + " (" +
+/// launchedVersion + "/" + clientModName + type + ")"`, the type (`/snapshot`...)
+/// only unless it is `release` and only in the full list.
+pub fn version_line(
+    version: &str,
+    launched: &str,
+    brand: &str,
+    version_type: &str,
+    reduced: bool,
+) -> String {
+    let kind = if reduced || version_type.eq_ignore_ascii_case("release") {
+        String::new()
+    } else {
+        format!("/{version_type}")
+    };
+    format!("Minecraft {version} ({launched}/{brand}{kind})")
+}
+
+/// How the connection line reports the server (`getGameInformation`).
+pub enum ServerKind<'a> {
+    /// `IntegratedServer.getCurrentSmoothedTickTime`, and whether it sprints.
+    Integrated { smoothed_ms: f32, sprinting: bool },
+    /// `ClientPacketListener.serverBrand`.
+    Remote { brand: &'a str },
+}
+
+/// The server line of `getGameInformation`: `"Integrated server @ %.1f/%s ms%s, %.0f tx,
+/// %.0f rx"` or `"\"%s\" server%s, %.0f tx, %.0f rx"`. `mspt` is the tick rate's
+/// milliseconds per tick; `stepping` and `frozen` the tick rate manager's state.
+pub fn server_line(
+    kind: &ServerKind,
+    mspt: f32,
+    stepping: bool,
+    frozen: bool,
+    packets: [f32; 2],
+) -> String {
+    let mut status = if stepping {
+        " (frozen - stepping)"
+    } else if frozen {
+        " (frozen)"
+    } else {
+        ""
+    };
+    let rates = format!(
+        "{} tx, {} rx",
+        java_text::format_fixed(f64::from(packets[0]), 0),
+        java_text::format_fixed(f64::from(packets[1]), 0),
+    );
+    match kind {
+        ServerKind::Integrated {
+            smoothed_ms,
+            sprinting,
+        } => {
+            if *sprinting {
+                status = " (sprinting)";
             }
-        };
-        self.groups[index].1.extend(lines);
+            let target = if *sprinting {
+                "-".to_owned()
+            } else {
+                java_text::format_fixed(f64::from(mspt), 1)
+            };
+            format!(
+                "Integrated server @ {}/{target} ms{status}, {rates}",
+                java_text::format_fixed(f64::from(*smoothed_ms), 1),
+            )
+        }
+        ServerKind::Remote { brand } => format!("\"{brand}\" server{status}, {rates}"),
     }
-    /// `extractRenderState`: the left and right columns, then `footer` (the
-    /// chart keys, shown while the overlay is open) under the left one.
-    pub fn columns(self, footer: &[String]) -> (Vec<String>, Vec<String>) {
-        let (mut left, mut right) = (self.left, self.right);
-        if !left.is_empty() {
-            left.push(String::new());
-        }
-        if !right.is_empty() {
-            right.push(String::new());
-        }
-        if !self.lines.is_empty() {
-            let mid = self.lines.len().div_ceil(2);
-            left.extend_from_slice(&self.lines[..mid]);
-            right.extend_from_slice(&self.lines[mid..]);
-            left.push(String::new());
-            if mid < self.lines.len() {
-                right.push(String::new());
-            }
-        }
-        let mid = self.groups.len().div_ceil(2);
-        for (i, (_, lines)) in self.groups.into_iter().enumerate() {
-            if lines.is_empty() {
-                continue;
-            }
-            let column = if i < mid { &mut left } else { &mut right };
-            column.extend(lines);
-            column.push(String::new());
-        }
-        if !footer.is_empty() {
-            left.push(String::new());
-            left.extend_from_slice(footer);
-        }
-        (left, right)
+}
+
+/// `LevelRenderer.getSectionStatistics` with `SectionRenderDispatcher.getStats`:
+/// `"C: %d/%d %sD: %d, pC: %03d, pU: %02d, aB: %02d"`.
+pub fn section_statistics(
+    rendered: usize,
+    total: usize,
+    smart_cull: bool,
+    distance: i32,
+    to_batch: usize,
+    to_upload: usize,
+    free_buffers: usize,
+) -> String {
+    format!(
+        "C: {rendered}/{total} {}D: {distance}, pC: {to_batch:03}, pU: {to_upload:02}, aB: {free_buffers:02}",
+        if smart_cull { "(s) " } else { "" },
+    )
+}
+
+/// `LevelRenderer.getEntityStatistics`.
+pub fn entity_statistics(rendered: usize, total: usize, simulation_distance: i32) -> String {
+    format!("E: {rendered}/{total}, SD: {simulation_distance}")
+}
+
+/// `"P: " + countParticles() + ". T: " + level.getEntityCount()`.
+pub fn particles_line(particles: usize, entities: usize) -> String {
+    format!("P: {particles}. T: {entities}")
+}
+
+/// `ClientLevel.gatherChunkSourceStats` with `ClientChunkCache.gatherStats` and
+/// `TransientEntitySectionManager.gatherStats`.
+pub fn client_chunk_stats(
+    storage: usize,
+    loaded: usize,
+    entities: usize,
+    sections: usize,
+    ticking: usize,
+) -> String {
+    format!("Chunks[C] W: {storage}, {loaded} E: {entities},{sections},{ticking}")
+}
+
+/// `ServerLevel.gatherChunkSourceStats` with `ServerChunkCache.gatherStats` and
+/// `PersistentEntitySectionManager.gatherStats` (its seven counts).
+pub fn server_chunk_stats(loaded: usize, entity_stats: [usize; 7]) -> String {
+    let [a, b, c, d, e, f, g] = entity_stats;
+    format!("Chunks[S] W: {loaded} E: {a},{b},{c},{d},{e},{f},{g}")
+}
+
+/// The reduced list's last line: `"Chunk-relative: %d %d %d"`.
+pub fn chunk_relative_line(block: [i32; 3]) -> String {
+    format!(
+        "Chunk-relative: {} {} {}",
+        block[0] & 15,
+        block[1] & 15,
+        block[2] & 15
+    )
+}
+
+/// `drawGameInformation`'s chart keys: `"Debug charts: [F3+1] Profiler ..."`. The keys are
+/// fixed text in 1.21.5. `singleplayer`: `getSingleplayerServer() != null`;
+/// `local_server`: `isLocalServer`.
+pub fn charts_line(
+    profiler: bool,
+    fps: bool,
+    network: bool,
+    singleplayer: bool,
+    local_server: bool,
+) -> String {
+    let state = |on: bool| if on { "visible" } else { "hidden" };
+    format!(
+        "Debug charts: [F3+1] Profiler {}; [F3+2] {}{}; [F3+3] {}{}",
+        state(profiler),
+        if singleplayer { "FPS + TPS " } else { "FPS " },
+        state(fps),
+        if local_server {
+            "Ping"
+        } else {
+            "Bandwidth + Ping"
+        },
+        if network { " visible" } else { " hidden" },
+    )
+}
+
+/// `getGameInformation`'s `"XYZ: %.3f / %.5f / %.3f"`, `"Block: %d %d %d [%d %d %d]"`,
+/// `"Chunk: %d %d %d [%d %d in r.%d.%d.mca]"` and `"Facing: %s (%s) (%.1f / %.1f)"` for a
+/// camera at `pos` looking `yaw`/`pitch`.
+pub fn position_lines(pos: [f64; 3], yaw: f32, pitch: f32) -> [String; 4] {
+    let block = pos.map(|v| v.floor() as i32);
+    let (cx, sy, cz) = (block[0] >> 4, block[1] >> 4, block[2] >> 4);
+    // Direction.fromYRot: floor(yRot / 90 + 0.5) & 3 as a 2D data value.
+    let (direction, towards) = match ((f64::from(yaw) / 90.0 + 0.5).floor() as i32) & 3 {
+        0 => ("south", "Towards positive Z"),
+        1 => ("west", "Towards negative X"),
+        2 => ("north", "Towards negative Z"),
+        _ => ("east", "Towards positive X"),
+    };
+    [
+        format!(
+            "XYZ: {} / {} / {}",
+            java_text::format_fixed(pos[0], 3),
+            java_text::format_fixed(pos[1], 5),
+            java_text::format_fixed(pos[2], 3),
+        ),
+        format!(
+            "Block: {} {} {} [{} {} {}]",
+            block[0],
+            block[1],
+            block[2],
+            block[0] & 15,
+            block[1] & 15,
+            block[2] & 15
+        ),
+        format!(
+            "Chunk: {cx} {sy} {cz} [{} {} in r.{}.{}.mca]",
+            cx & 31,
+            cz & 31,
+            cx >> 5,
+            cz >> 5
+        ),
+        format!(
+            "Facing: {direction} ({towards}) ({} / {})",
+            java_text::format_fixed(f64::from(wrap_degrees(yaw)), 1),
+            java_text::format_fixed(f64::from(wrap_degrees(pitch)), 1),
+        ),
+    ]
+}
+
+/// `dimension().location() + " FC: " + forceLoadedChunks.size()`.
+pub fn dimension_line(dimension: &str, forced: usize) -> String {
+    format!("{dimension} FC: {forced}")
+}
+
+/// `Mth.wrapDegrees`.
+fn wrap_degrees(angle: f32) -> f32 {
+    let wrapped = angle % 360.0;
+    if wrapped >= 180.0 {
+        wrapped - 360.0
+    } else if wrapped < -180.0 {
+        wrapped + 360.0
+    } else {
+        wrapped
+    }
+}
+
+/// `"Client Light: " + raw + " (" + sky + " sky, " + block + " block)"`; the raw
+/// brightness (`getRawBrightness(pos, 0)`) is the brighter of the two.
+pub fn light_line(sky: u8, block: u8) -> String {
+    format!(
+        "Client Light: {} ({sky} sky, {block} block)",
+        sky.max(block)
+    )
+}
+
+/// `HEIGHTMAP_NAMES`.
+fn heightmap_name(kind: horizon_world::heightmap::HeightmapType) -> &'static str {
+    use horizon_world::heightmap::HeightmapType::*;
+    match kind {
+        WorldSurfaceWg => "SW",
+        WorldSurface => "S",
+        OceanFloorWg => "OW",
+        OceanFloor => "O",
+        MotionBlocking => "M",
+        MotionBlockingNoLeaves => "ML",
+    }
+}
+
+/// The `CH` and `SH` lines of `getGameInformation`: the client chunk's heightmaps
+/// (`sendToClient`), then the server chunk's (`keepAfterWorldgen`, `??` without one),
+/// each type's height from `client` and `server`.
+pub fn heightmap_lines(
+    client: impl Fn(horizon_world::heightmap::HeightmapType) -> i32,
+    server: Option<&dyn Fn(horizon_world::heightmap::HeightmapType) -> i32>,
+) -> [String; 2] {
+    use horizon_world::heightmap::HeightmapType;
+    let mut ch = String::from("CH");
+    for kind in HeightmapType::ALL
+        .into_iter()
+        .filter(|k| k.send_to_client())
+    {
+        ch.push_str(&format!(" {}: {}", heightmap_name(kind), client(kind)));
+    }
+    let mut sh = String::from("SH");
+    for kind in HeightmapType::ALL
+        .into_iter()
+        .filter(|k| k.keep_after_worldgen())
+    {
+        let height = server.map_or_else(|| "??".to_owned(), |h| h(kind).to_string());
+        sh.push_str(&format!(" {}: {height}", heightmap_name(kind)));
+    }
+    [ch, sh]
+}
+
+/// `"Local Difficulty: %.2f // %.2f (Day %d)"` with `DifficultyInstance.getSpecialMultiplier`;
+/// `day` is the client level's `getDayTime() / 24000`.
+pub fn local_difficulty_line(effective: f32, day: i64) -> String {
+    let special = if effective < 2.0 {
+        0.0
+    } else if effective > 4.0 {
+        1.0
+    } else {
+        (effective - 2.0) / 2.0
+    };
+    format!(
+        "Local Difficulty: {} // {} (Day {day})",
+        java_text::format_fixed(f64::from(effective), 2),
+        java_text::format_fixed(f64::from(special), 2),
+    )
+}
+
+/// `MobCategory.getName().charAt(0)` in upper case, in `MobCategory.values()` order
+/// (monster, creature, ambient, axolotls, underground_water_creature, water_creature,
+/// water_ambient, misc): the letters repeat.
+const CATEGORY_LETTERS: [char; 8] = ['M', 'C', 'A', 'A', 'U', 'W', 'W', 'M'];
+
+/// `"SC: " + spawnableChunkCount + ", " + each category's count`, or `SC: N/A` without a
+/// spawn state yet.
+pub fn spawn_counts_line(state: Option<(i32, &[i32; 8])>) -> String {
+    let Some((chunks, counts)) = state else {
+        return "SC: N/A".to_owned();
+    };
+    let categories: Vec<String> = CATEGORY_LETTERS
+        .iter()
+        .zip(counts)
+        .map(|(letter, n)| format!("{letter}: {n}"))
+        .collect();
+    format!("SC: {chunks}, {}", categories.join(", "))
+}
+
+/// `SoundManager.getDebugString` and the mood: `"Sounds: %d/%d + %d/%d (Mood %d%%)"`.
+pub fn sound_mood_line(used: [usize; 2], max: [usize; 2], mood: f32) -> String {
+    format!(
+        "Sounds: {}/{} + {}/{} (Mood {}%)",
+        used[0],
+        max[0],
+        used[1],
+        max[1],
+        (mood * 100.0).round() as i32
+    )
+}
+
+/// `"Display: %dx%d (%s)"`.
+pub fn display_line(width: i32, height: i32, vendor: &str) -> String {
+    format!("Display: {width}x{height} ({vendor})")
+}
+
+/// `GpuDevice.getVendor` for a PCI vendor id.
+pub fn vendor_name(id: u32) -> String {
+    match id {
+        0x10de => "NVIDIA Corporation".into(),
+        0x1002 | 0x1022 => "AMD".into(),
+        0x8086 => "Intel".into(),
+        0x106b => "Apple".into(),
+        0x5143 => "Qualcomm".into(),
+        0x13b5 => "ARM".into(),
+        0x10005 => "Mesa".into(),
+        0 => "unknown".into(),
+        other => format!("{other:#06x}"),
     }
 }
 
@@ -113,171 +473,9 @@ pub fn labelled_pass_lines(label: &str, passes: &[(String, f32)]) -> Vec<String>
     lines
 }
 
-/// `Mth.wrapDegrees`.
-fn wrap_degrees(angle: f32) -> f32 {
-    let wrapped = angle % 360.0;
-    if wrapped >= 180.0 {
-        wrapped - 360.0
-    } else if wrapped < -180.0 {
-        wrapped + 360.0
-    } else {
-        wrapped
-    }
-}
-
-/// `DebugEntryPosition` and `DebugEntrySectionPosition` for a camera at
-/// `pos` looking `yaw`/`pitch` in `dimension` with `forced` force-loaded chunks.
-pub fn position(
-    pos: [f64; 3],
-    yaw: f32,
-    pitch: f32,
-    dimension: &str,
-    forced: usize,
-) -> Vec<String> {
-    let block = pos.map(|v| v.floor() as i32);
-    let (cx, sy, cz) = (block[0] >> 4, block[1] >> 4, block[2] >> 4);
-    // Direction.fromYRot: floor(yRot / 90 + 0.5) & 3 as a 2D data value.
-    let (direction, towards) = match ((f64::from(yaw) / 90.0 + 0.5).floor() as i32) & 3 {
-        0 => ("south", "Towards positive Z"),
-        1 => ("west", "Towards negative X"),
-        2 => ("north", "Towards negative Z"),
-        _ => ("east", "Towards positive X"),
-    };
-    vec![
-        format!(
-            "XYZ: {} / {} / {}",
-            java_text::format_fixed(pos[0], 3),
-            java_text::format_fixed(pos[1], 5),
-            java_text::format_fixed(pos[2], 3),
-        ),
-        format!("Block: {} {} {}", block[0], block[1], block[2]),
-        format!(
-            "Chunk: {cx} {sy} {cz} [{} {} in r.{}.{}.mca]",
-            cx & 31,
-            cz & 31,
-            cx >> 5,
-            cz >> 5
-        ),
-        format!(
-            "Facing: {direction} ({towards}) ({} / {})",
-            java_text::format_fixed(wrap_degrees(yaw) as f64, 1),
-            java_text::format_fixed(wrap_degrees(pitch) as f64, 1),
-        ),
-        format!("{dimension} FC: {forced}"),
-        format!(
-            "Section-relative: {:02} {:02} {:02}",
-            block[0] & 15,
-            block[1] & 15,
-            block[2] & 15
-        ),
-    ]
-}
-
-/// `VideoMode.refreshRateLabel`: whole rates without decimals.
-pub fn refresh_rate_label(hz: f64) -> String {
-    if hz == hz.round() {
-        format!("{}", hz as i64)
-    } else {
-        format!("{hz:.2}")
-    }
-}
-
-/// `DeviceInfo.vendorName` for a PCI vendor id.
-pub fn vendor_name(id: u32) -> String {
-    match id {
-        0x10de => "NVIDIA Corporation".into(),
-        0x1002 | 0x1022 => "AMD".into(),
-        0x8086 => "Intel".into(),
-        0x106b => "Apple".into(),
-        0x5143 => "Qualcomm".into(),
-        0x13b5 => "ARM".into(),
-        0x10005 => "Mesa".into(),
-        0 => "unknown".into(),
-        other => format!("{other:#06x}"),
-    }
-}
-
-/// The overlay's scale against the GUI scale and the scaled screen size it
-/// lays out in. `debugGuiScale`: -1 keeps the GUI scale, 0 (the default) is
-/// half the largest automatic scale, n is `calculateScale(n)`; only a scale
-/// below the GUI scale applies.
-pub fn scale(
-    framebuffer: [i32; 2],
-    gui_scale: i32,
-    option: i32,
-    unicode: bool,
-    gui_size: [i32; 2],
-) -> (f32, [i32; 2]) {
-    let scale = match option {
-        -1 => gui_scale,
-        // Half the automatic scale, rounded up: an odd scale has no exact
-        // half, and truncating it put the overlay at a third of the GUI
-        // scale instead of a half on a window whose automatic scale is odd
-        // (1280x720 is 3). Even scales are unchanged.
-        0 => (crate::window::calculate_scale(framebuffer, 0, unicode) + 1) / 2,
-        n => crate::window::calculate_scale(framebuffer, n, unicode),
-    };
-    if scale < gui_scale && scale > 0 {
-        (
-            scale as f32 / gui_scale as f32,
-            [framebuffer[0] / scale, framebuffer[1] / scale],
-        )
-    } else {
-        (1.0, gui_size)
-    }
-}
-
-/// `extractLines` for both columns under the overlay's pose: each line's
-/// background first, then the text, right-aligned in the right column.
-pub fn draw(font: &Font, columns: [&[String]; 2], scale: f32, width: i32) -> Vec<GuiDraw> {
-    let mut out = vec![GuiDraw::Push(vec![PoseOp::Scale(scale, scale)])];
-    for (lines, align_left) in [(columns[0], true), (columns[1], false)] {
-        let placed: Vec<(&String, i32, i32, i32)> = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.is_empty())
-            .map(|(i, l)| {
-                let w = font.width(l) as i32;
-                let left = if align_left { 2 } else { width - 2 - w };
-                (l, left, 2 + LINE_HEIGHT * i as i32, w)
-            })
-            .collect();
-        for (_, left, top, w) in &placed {
-            out.push(fill(
-                left - 1,
-                top - 1,
-                left + w + 1,
-                top + LINE_HEIGHT - 1,
-                BACKGROUND,
-            ));
-        }
-        for (line, left, top, _) in placed {
-            out.push(GuiDraw::Text {
-                // Entries colour their text with legacy codes.
-                text: if line.contains('§') {
-                    Text::legacy(line)
-                } else {
-                    Text::literal(line.clone())
-                },
-                x: left,
-                y: top,
-                color: TEXT,
-                shadow: false,
-            });
-        }
-    }
-    out.push(GuiDraw::Pop);
-    out
-}
-
-/// `ChatFormatting.UNDERLINE`, `GREEN` and `RED` as legacy codes.
-pub const UNDERLINE: &str = "§n";
-pub const GREEN: &str = "§a";
-pub const RED: &str = "§c";
-
-/// `DebugEntryLookingAtState.extractInfo`: the underlined heading with the
-/// position, the state's registered name, then one line per property
-/// (`true` green, `false` red).
+/// `getSystemInformation`'s targeted section: a blank line, the underlined heading with the
+/// position, the registered name, then one line per property (`true` green, `false` red,
+/// `getPropertyValueString`). The heading is `"Targeted Block"` or `"Targeted Fluid"`.
 pub fn state_lines<'a>(
     prefix: &str,
     pos: [i32; 3],
@@ -285,6 +483,7 @@ pub fn state_lines<'a>(
     properties: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<String> {
     let mut out = vec![
+        String::new(),
         format!("{UNDERLINE}{prefix}: {}, {}, {}", pos[0], pos[1], pos[2]),
         name.to_owned(),
     ];
@@ -299,7 +498,7 @@ pub fn state_lines<'a>(
     out
 }
 
-/// `DebugEntryLookingAt.addTagEntries`: `#` and each tag holding `id`.
+/// `getSystemInformation`'s tag lines: `#` and each tag holding `id`.
 /// Vanilla walks a hash set; these are sorted, so the order holds still.
 pub fn tag_lines<'a>(
     tags: impl IntoIterator<Item = (&'a String, &'a std::collections::HashSet<String>)>,
@@ -314,114 +513,17 @@ pub fn tag_lines<'a>(
     out
 }
 
-/// `DebugEntryHeightmap.HEIGHTMAP_NAMES`.
-fn heightmap_name(kind: horizon_world::heightmap::HeightmapType) -> &'static str {
-    use horizon_world::heightmap::HeightmapType::*;
-    match kind {
-        WorldSurfaceWg => "SW",
-        WorldSurface => "S",
-        OceanFloorWg => "OW",
-        OceanFloor => "O",
-        MotionBlocking => "M",
-        MotionBlockingNoLeaves => "ML",
-    }
+/// The targeted entity section: a blank line, `"Targeted Entity"` underlined and the
+/// entity type's registered name.
+pub fn entity_lines(kind: &str) -> [String; 3] {
+    [
+        String::new(),
+        format!("{UNDERLINE}Targeted Entity"),
+        kind.to_owned(),
+    ]
 }
 
-/// `DebugEntryHeightmap`: the client chunk's heightmaps (`sendToClient`),
-/// then the server chunk's (`keepAfterWorldgen`, `??` without one), each
-/// type's height from `height`.
-pub fn heightmap_lines(
-    client: impl Fn(horizon_world::heightmap::HeightmapType) -> i32,
-    server: Option<&dyn Fn(horizon_world::heightmap::HeightmapType) -> i32>,
-) -> [String; 2] {
-    use horizon_world::heightmap::HeightmapType;
-    let mut ch = String::from("CH");
-    for kind in HeightmapType::ALL
-        .into_iter()
-        .filter(|k| k.send_to_client())
-    {
-        ch.push_str(&format!(" {}: {}", heightmap_name(kind), client(kind)));
-    }
-    let mut sh = String::from("SH");
-    for kind in HeightmapType::ALL
-        .into_iter()
-        .filter(|k| k.keep_after_worldgen())
-    {
-        let height = server.map_or_else(|| "??".to_owned(), |h| h(kind).to_string());
-        sh.push_str(&format!(" {}: {height}", heightmap_name(kind)));
-    }
-    [ch, sh]
-}
-
-/// `MobCategory.getDebugAbbreviation`, in `MobCategory.values()` order.
-const CATEGORY_ABBREVIATIONS: [&str; 8] = ["MO", "C", "AM", "AX", "UWC", "WC", "WA", "MI"];
-
-/// `DebugEntrySpawnCounts`: the spawnable chunks of the last spawn state,
-/// then each category's count.
-pub fn spawn_counts_line(chunks: i32, counts: &[i32; 8]) -> String {
-    let categories: Vec<String> = CATEGORY_ABBREVIATIONS
-        .iter()
-        .zip(counts)
-        .map(|(abbreviation, n)| format!("{abbreviation}: {n}"))
-        .collect();
-    format!("SC: {chunks}, {}", categories.join(", "))
-}
-
-/// `DebugEntryLocalDifficulty` with `DifficultyInstance.getSpecialMultiplier`.
-pub fn local_difficulty_line(effective: f32) -> String {
-    let special = if effective < 2.0 {
-        0.0
-    } else if effective > 4.0 {
-        1.0
-    } else {
-        (effective - 2.0) / 2.0
-    };
-    format!(
-        "Local Difficulty: {} // {}",
-        java_text::format_fixed(effective as f64, 2),
-        java_text::format_fixed(special as f64, 2),
-    )
-}
-
-/// `DebugEntryGpuUtilization`: past 100% in red.
-pub fn gpu_line(utilization: f64) -> String {
-    if utilization > 100.0 {
-        format!("GPU: {RED}100%")
-    } else {
-        format!("GPU: {}%", utilization.round() as i64)
-    }
-}
-
-/// `DebugEntrySoundMood`: `Library.getChannelDebugString` and the mood.
-pub fn sound_mood_line(used: [usize; 2], max: [usize; 2], mood: f32) -> String {
-    format!(
-        "Sounds: {}/{} + {}/{} (Mood {}%)",
-        used[0],
-        max[0],
-        used[1],
-        max[1],
-        (mood * 100.0).round() as i32
-    )
-}
-
-/// `DebugEntrySoundCache`: the decoded buffers and their size, in MiB
-/// rounded up.
-pub fn sound_cache_line(buffers: usize, bytes: usize) -> String {
-    let mib = (bytes as f64 / 1024.0 / 1024.0).ceil() as i64;
-    format!("Sound cache: {buffers} buffers, {mib} MiB")
-}
-
-/// `DebugEntryLight` without the server's values
-/// (`DEBUG_SHOW_SERVER_DEBUG_VALUES` is off): the raw brightness is the
-/// brighter of the two at the feet.
-pub fn light_line(sky: u8, block: u8) -> String {
-    format!(
-        "Client Light: {} ({sky} sky, {block} block)",
-        sky.max(block)
-    )
-}
-
-/// What the process holds, for `DebugEntryMemory` (Horizon has no JVM heap):
+/// What the process holds, for the memory lines (Horizon has no JVM heap):
 /// anonymous resident memory for the heap's used part, all resident memory
 /// for its committed part, the machine's memory for its maximum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -454,8 +556,8 @@ impl ProcessMemory {
     }
 }
 
-/// `DebugEntryMemory` and its `AllocationRateCalculator`: read twice a
-/// second; a drop in use (a GC in vanilla) keeps the last rate.
+/// `AllocationRateCalculator`: read twice a second; a drop in use (a GC in
+/// vanilla) keeps the last rate.
 #[derive(Debug, Default)]
 pub struct MemoryMeter {
     last: Option<(std::time::Instant, ProcessMemory)>,
@@ -483,21 +585,22 @@ impl MemoryMeter {
     }
 }
 
-/// `DebugEntryMemory`'s three lines.
+/// `getSystemInformation`'s memory lines: `"Mem: %2d%% %03d/%03dMB"`,
+/// `"Allocation rate: %03dMB/s"` and `"Allocated: %2d%% %03dMB"`.
 pub fn memory_lines(m: ProcessMemory, rate: i64) -> [String; 3] {
-    let mib = |bytes: u64| bytes / 1024 / 1024;
+    let mb = |bytes: u64| bytes / 1024 / 1024;
     [
         format!(
-            "Mem: {:2}% {:03}/{:03}MiB",
+            "Mem: {:2}% {:03}/{:03}MB",
             m.used * 100 / m.max,
-            mib(m.used),
-            mib(m.max)
+            mb(m.used),
+            mb(m.max)
         ),
-        format!("Allocation rate: {:03}MiB/s", rate / 1024 / 1024),
+        format!("Allocation rate: {:03}MB/s", rate / 1024 / 1024),
         format!(
-            "Allocated: {:2}% {:03}MiB",
+            "Allocated: {:2}% {:03}MB",
             m.allocated * 100 / m.max,
-            mib(m.allocated)
+            mb(m.allocated)
         ),
     ]
 }
@@ -511,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn looking_at_lines_match_vanilla() {
+    fn targeted_sections_match_vanilla() {
         let props = [
             ("facing", "north"),
             ("lit", "true"),
@@ -520,12 +623,17 @@ mod tests {
         assert_eq!(
             state_lines("Targeted Block", [1, -2, 3], "minecraft:furnace", props),
             lines(&[
+                "",
                 "§nTargeted Block: 1, -2, 3",
                 "minecraft:furnace",
                 "facing: north",
                 "lit: §atrue",
                 "waterlogged: §cfalse",
             ])
+        );
+        assert_eq!(
+            entity_lines("minecraft:cow").to_vec(),
+            lines(&["", "§nTargeted Entity", "minecraft:cow"])
         );
         let tags: std::collections::HashMap<String, std::collections::HashSet<String>> = [
             ("minecraft:logs", vec!["minecraft:oak_log"]),
@@ -561,31 +669,150 @@ mod tests {
             heightmap_lines(heights, None)[1],
             "SH S: ?? O: ?? M: ?? ML: ??"
         );
+        // The mob categories' first letters repeat (A, A and W, W and M, M).
         assert_eq!(
-            spawn_counts_line(289, &[3, 10, 1, 0, 0, 2, 4, 0]),
-            "SC: 289, MO: 3, C: 10, AM: 1, AX: 0, UWC: 0, WC: 2, WA: 4, MI: 0"
+            spawn_counts_line(Some((289, &[3, 10, 1, 0, 0, 2, 4, 0]))),
+            "SC: 289, M: 3, C: 10, A: 1, A: 0, U: 0, W: 2, W: 4, M: 0"
         );
-        assert_eq!(local_difficulty_line(1.5), "Local Difficulty: 1.50 // 0.00");
+        assert_eq!(spawn_counts_line(None), "SC: N/A");
         assert_eq!(
-            local_difficulty_line(2.25),
-            "Local Difficulty: 2.25 // 0.13"
+            local_difficulty_line(1.5, 0),
+            "Local Difficulty: 1.50 // 0.00 (Day 0)"
         );
-        assert_eq!(local_difficulty_line(3.0), "Local Difficulty: 3.00 // 0.50");
+        assert_eq!(
+            local_difficulty_line(2.25, 12),
+            "Local Difficulty: 2.25 // 0.13 (Day 12)"
+        );
+        assert_eq!(
+            local_difficulty_line(5.0, 3),
+            "Local Difficulty: 5.00 // 1.00 (Day 3)"
+        );
         assert_eq!(light_line(12, 14), "Client Light: 14 (12 sky, 14 block)");
     }
 
     #[test]
-    fn performance_lines_match_vanilla() {
-        assert_eq!(gpu_line(42.4), "GPU: 42%");
-        assert_eq!(gpu_line(130.0), "GPU: §c100%");
+    fn the_fps_line_follows_minecraft_fps_string() {
+        let mut info = FpsInfo {
+            fps: 112,
+            limit: 120,
+            vsync: true,
+            graphics: "fancy",
+            clouds: "true",
+            biome_blend: 2,
+            gpu_utilization: 0.0,
+            generated_fps: None,
+        };
         assert_eq!(
-            sound_mood_line([3, 1], [247, 8], 0.256),
-            "Sounds: 3/247 + 1/8 (Mood 26%)"
+            fps_line(&info),
+            "112 fps T: 120 vsync fancy fancy-clouds B: 2"
+        );
+        info.limit = 260;
+        info.vsync = false;
+        info.graphics = "fast";
+        info.clouds = "fast";
+        info.gpu_utilization = 42.4;
+        assert_eq!(
+            fps_line(&info),
+            "112 fps T: inf fast fast-clouds B: 2 GPU: 42%"
+        );
+        info.clouds = "false";
+        info.gpu_utilization = 130.0;
+        assert_eq!(fps_line(&info), "112 fps T: inf fast B: 2 GPU: §c100%");
+        info.generated_fps = Some(180);
+        assert_eq!(
+            fps_line(&info),
+            "112 fps (180 fps FSR 3.1) T: inf fast B: 2 GPU: §c100%"
+        );
+    }
+
+    #[test]
+    fn game_information_lines_match_vanilla() {
+        assert_eq!(
+            version_line("1.21.5", "1.21.5", "vanilla", "release", false),
+            "Minecraft 1.21.5 (1.21.5/vanilla)"
         );
         assert_eq!(
-            sound_cache_line(12, 3 * 1024 * 1024 + 1),
-            "Sound cache: 12 buffers, 4 MiB"
+            version_line("1.21.6", "1.21.6", "vanilla", "snapshot", false),
+            "Minecraft 1.21.6 (1.21.6/vanilla/snapshot)"
         );
+        // The reduced list leaves the type out.
+        assert_eq!(
+            version_line("1.21.6", "1.21.6", "vanilla", "snapshot", true),
+            "Minecraft 1.21.6 (1.21.6/vanilla)"
+        );
+        let integrated = ServerKind::Integrated {
+            smoothed_ms: 6.64,
+            sprinting: false,
+        };
+        assert_eq!(
+            server_line(&integrated, 50.0, false, false, [28.4, 491.6]),
+            "Integrated server @ 6.6/50.0 ms, 28 tx, 492 rx"
+        );
+        assert_eq!(
+            server_line(&integrated, 50.0, true, true, [0.0, 0.0]),
+            "Integrated server @ 6.6/50.0 ms (frozen - stepping), 0 tx, 0 rx"
+        );
+        assert_eq!(
+            server_line(&integrated, 50.0, false, true, [0.0, 0.0]),
+            "Integrated server @ 6.6/50.0 ms (frozen), 0 tx, 0 rx"
+        );
+        let sprint = ServerKind::Integrated {
+            smoothed_ms: 12.0,
+            sprinting: true,
+        };
+        assert_eq!(
+            server_line(&sprint, 50.0, false, false, [1.0, 2.0]),
+            "Integrated server @ 12.0/- ms (sprinting), 1 tx, 2 rx"
+        );
+        assert_eq!(
+            server_line(
+                &ServerKind::Remote { brand: "paper" },
+                50.0,
+                false,
+                true,
+                [3.0, 4.0]
+            ),
+            "\"paper\" server (frozen), 3 tx, 4 rx"
+        );
+        assert_eq!(
+            section_statistics(120, 6936, true, 12, 7, 3, 0),
+            "C: 120/6936 (s) D: 12, pC: 007, pU: 03, aB: 00"
+        );
+        assert_eq!(
+            section_statistics(1, 2, false, 2, 1234, 12, 5),
+            "C: 1/2 D: 2, pC: 1234, pU: 12, aB: 05"
+        );
+        assert_eq!(entity_statistics(12, 40, 10), "E: 12/40, SD: 10");
+        assert_eq!(particles_line(0, 41), "P: 0. T: 41");
+        assert_eq!(
+            client_chunk_stats(625, 441, 12, 5, 441),
+            "Chunks[C] W: 625, 441 E: 12,5,441"
+        );
+        assert_eq!(
+            server_chunk_stats(441, [12, 12, 5, 441, 441, 0, 0]),
+            "Chunks[S] W: 441 E: 12,12,5,441,441,0,0"
+        );
+        assert_eq!(chunk_relative_line([-1, 70, 17]), "Chunk-relative: 15 6 1");
+        assert_eq!(
+            dimension_line("minecraft:overworld", 0),
+            "minecraft:overworld FC: 0"
+        );
+    }
+
+    #[test]
+    fn the_chart_keys_line_follows_draw_game_information() {
+        assert_eq!(
+            charts_line(false, false, false, true, true),
+            "Debug charts: [F3+1] Profiler hidden; [F3+2] FPS + TPS hidden; [F3+3] Ping hidden"
+        );
+        assert_eq!(
+            charts_line(true, true, true, false, false),
+            "Debug charts: [F3+1] Profiler visible; [F3+2] FPS visible; [F3+3] Bandwidth + Ping visible"
+        );
+    }
+
+    #[test]
+    fn memory_lines_follow_get_system_information() {
         let mib = 1024 * 1024;
         let memory = ProcessMemory {
             used: 512 * mib,
@@ -595,11 +822,17 @@ mod tests {
         assert_eq!(
             memory_lines(memory, 40 * mib as i64),
             [
-                "Mem:  3% 512/16384MiB".to_owned(),
-                "Allocation rate: 040MiB/s".to_owned(),
-                "Allocated:  5% 900MiB".to_owned(),
+                "Mem:  3% 512/16384MB".to_owned(),
+                "Allocation rate: 040MB/s".to_owned(),
+                "Allocated:  5% 900MB".to_owned(),
             ]
         );
+        let small = ProcessMemory {
+            used: 5 * mib,
+            allocated: 7 * mib,
+            max: 100 * mib,
+        };
+        assert_eq!(memory_lines(small, 0)[0], "Mem:  5% 005/100MB");
         let status = "Name:\thorizon\nVmRSS:\t  2048 kB\nRssAnon:\t  1024 kB\n";
         assert_eq!(
             ProcessMemory::parse(status, "MemTotal:       8192 kB\n"),
@@ -609,62 +842,13 @@ mod tests {
                 max: 8192 * 1024,
             })
         );
-    }
-
-    #[test]
-    fn columns_follow_the_vanilla_split() {
-        // The default profile's entries, sorted by identifier as
-        // DebugScreenEntryList.rebuildCurrentList does: fps, game_version,
-        // memory, player_position, player_section_position,
-        // simple_performance_impactors, system_specs, tps.
-        let mut d = Displayer::default();
-        d.priority("112 fps T: 120 (fifo) @165Hz");
-        d.priority("Minecraft 26.3 (26.3/vanilla)");
-        d.group("memory", lines(&["Mem: 25% 1046/4096MiB"]));
-        d.group("position", lines(&["XYZ: 1 / 2 / 3", "Block: 1 2 3"]));
-        d.group("position", lines(&["Section-relative: 01 02 03"]));
-        d.line("fancy-clouds B: 2");
-        d.line("Filtering: RGSS");
-        d.line("Terrain Rendering: multidrawindirect");
-        d.group(
-            "system",
-            lines(&["CPU: 12x Ryzen", "Display: 854x709 (NVIDIA)"]),
-        );
-        d.line("Integrated server @ 6.6/50.0 ms, 28 tx, 492 rx");
-        let footer = lines(&["Debug charts: ...", "To edit: press [F3+F6]"]);
-        let (left, right) = d.columns(&footer);
-        // As the issue's vanilla screenshot (#376) shows them.
         assert_eq!(
-            left,
-            lines(&[
-                "112 fps T: 120 (fifo) @165Hz",
-                "",
-                "fancy-clouds B: 2",
-                "Filtering: RGSS",
-                "",
-                "Mem: 25% 1046/4096MiB",
-                "",
-                "XYZ: 1 / 2 / 3",
-                "Block: 1 2 3",
-                "Section-relative: 01 02 03",
-                "",
-                "",
-                "Debug charts: ...",
-                "To edit: press [F3+F6]",
-            ])
+            display_line(854, 709, "NVIDIA Corporation"),
+            "Display: 854x709 (NVIDIA Corporation)"
         );
         assert_eq!(
-            right,
-            lines(&[
-                "Minecraft 26.3 (26.3/vanilla)",
-                "",
-                "Terrain Rendering: multidrawindirect",
-                "Integrated server @ 6.6/50.0 ms, 28 tx, 492 rx",
-                "",
-                "CPU: 12x Ryzen",
-                "Display: 854x709 (NVIDIA)",
-                "",
-            ])
+            sound_mood_line([3, 1], [247, 8], 0.256),
+            "Sounds: 3/247 + 1/8 (Mood 26%)"
         );
     }
 
@@ -672,56 +856,21 @@ mod tests {
     fn position_lines_match_vanilla() {
         // The issue's vanilla screenshot (#376).
         assert_eq!(
-            position([108.5, 104.0, -51.5], -1.0, 7.1, "minecraft:overworld", 0),
+            position_lines([108.5, 104.0, -51.5], -1.0, 7.1).to_vec(),
             lines(&[
                 "XYZ: 108.500 / 104.00000 / -51.500",
-                "Block: 108 104 -52",
+                "Block: 108 104 -52 [12 8 12]",
                 "Chunk: 6 6 -4 [6 28 in r.0.-1.mca]",
                 "Facing: south (Towards positive Z) (-1.0 / 7.1)",
-                "minecraft:overworld FC: 0",
-                "Section-relative: 12 08 12",
             ])
         );
         assert_eq!(
-            position([1.0005, 64.0, 0.0], 0.0, 0.0, "minecraft:overworld", 0)[0],
+            position_lines([1.0005, 64.0, 0.0], 0.0, 0.0)[0],
             "XYZ: 1.001 / 64.00000 / 0.000"
         );
         assert_eq!(
-            position([0.0, 64.0, 0.0], 450.0, 0.0, "minecraft:the_nether", 2)[3],
+            position_lines([0.0, 64.0, 0.0], 450.0, 0.0)[3],
             "Facing: west (Towards negative X) (90.0 / 0.0)"
-        );
-        assert_eq!(refresh_rate_label(165.0), "165");
-        assert_eq!(refresh_rate_label(59.94), "59.94");
-    }
-
-    #[test]
-    fn debug_scale_is_half_the_automatic_scale() {
-        // The issue's window: 854x709 at GUI scale 2 draws F3 at scale 1.
-        assert_eq!(
-            scale([854, 709], 2, 0, false, [427, 355]),
-            (0.5, [854, 709])
-        );
-        // 1920x1080 at GUI scale 4: auto is 4, so F3 is at 2.
-        assert_eq!(
-            scale([1920, 1080], 4, 0, false, [480, 270]),
-            (0.5, [960, 540])
-        );
-        // A window whose automatic scale is odd: 1280x720 is 3, whose half
-        // rounds to 2. Truncating gave 1, a third of the GUI scale, which is
-        // why a restored-down window drew the overlay smaller than a
-        // maximised one.
-        assert_eq!(
-            scale([1280, 720], 3, 0, false, [427, 240]),
-            (2.0 / 3.0, [640, 360])
-        );
-        // A GUI scale already at or under the debug scale is kept.
-        assert_eq!(
-            scale([1920, 1080], 2, 0, false, [960, 540]),
-            (1.0, [960, 540])
-        );
-        assert_eq!(
-            scale([1920, 1080], 3, -1, false, [640, 360]),
-            (1.0, [640, 360])
         );
     }
 

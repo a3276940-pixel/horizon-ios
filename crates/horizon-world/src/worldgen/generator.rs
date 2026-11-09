@@ -975,8 +975,6 @@ struct Pipeline<R: RandomSource> {
     spawn_target: Vec<SpawnTargetPoint>,
     /// The chunks an older version generated, which new chunks blend with.
     old_world: std::sync::OnceLock<Arc<dyn super::blending::OldWorld>>,
-    /// The noise settings' `debug_functions`: label and sampler.
-    debug_density: Vec<(String, Arc<dyn DensitySampler>)>,
     spawn_position: std::sync::OnceLock<[i32; 2]>,
     /// A superflat world: its layers stand where the noise terrain would.
     flat: Option<FlatLayers>,
@@ -1122,26 +1120,6 @@ where
         let mut densities = DensityRegistry::from_json(&data.noises, &data.densities)?;
         let router =
             NoiseRouter::from_json(&settings_json["noise_router"].to_string(), &mut densities)?;
-        // NoiseGeneratorSettings.debugFunctions: a registered density or an
-        // inline one, each with its label.
-        let debug_functions = settings_json
-            .get("debug_functions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|entry| {
-                let label = entry["label"]
-                    .as_str()
-                    .ok_or_else(|| resource("debug label"))?;
-                let id = match &entry["function"] {
-                    Value::String(name) => densities
-                        .reference(name)
-                        .ok_or_else(|| resource(format!("debug function {name}")))?,
-                    inline => densities.decode_functions(&[&inline.to_string()])?[0],
-                };
-                Ok((label.to_owned(), id))
-            })
-            .collect::<Result<Vec<_>, GeneratorError>>()?;
         let aquifers = settings_json
             .get("aquifers")
             .filter(|v| !v.is_null())
@@ -1156,10 +1134,6 @@ where
             settings.legacy,
         )?;
         let router = library.compile_router(router)?;
-        let debug_density = debug_functions
-            .into_iter()
-            .map(|(label, id)| Ok((label, library.function_sampler(id)?)))
-            .collect::<Result<Vec<_>, GeneratorError>>()?;
         let aquifer = aquifers
             .map(|config| library.compile_aquifer(config))
             .transpose()?
@@ -1287,7 +1261,6 @@ where
             manual_structures: std::sync::OnceLock::new(),
             spawn_target,
             old_world: std::sync::OnceLock::new(),
-            debug_density,
             spawn_position: std::sync::OnceLock::new(),
             flat: None,
         };
@@ -2551,8 +2524,8 @@ trait SeededPipeline: Send + Sync {
     ) -> Option<(String, [i32; 3])>;
     /// The chunks an older version generated, for `Blender.of`.
     fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>);
-    /// `NoiseBasedChunkGenerator.addDebugScreenInfo`.
-    fn debug_density_line(&self, feet: [i32; 3]) -> Option<String>;
+    /// `NoiseBasedChunkGenerator.addDebugScreenInfo` and the biome source's `addDebugInfo`.
+    fn debug_screen_lines(&self, feet: [i32; 3]) -> Vec<String>;
     fn find_closest_biome(
         &self,
         worker: &mut WorkerState,
@@ -2761,20 +2734,47 @@ where
     fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>) {
         let _ = self.old_world.set(world);
     }
-    /// `NoiseBasedChunkGenerator.addDebugScreenInfo`: the labelled values of
-    /// the settings' `debug_functions` at `feet`, three decimals each.
-    fn debug_density_line(&self, feet: [i32; 3]) -> Option<String> {
-        if self.debug_density.is_empty() {
-            return None;
+    /// `NoiseBasedChunkGenerator.addDebugScreenInfo`: the router's functions at `feet`
+    /// (nothing for a superflat world), then `MultiNoiseBiomeSource.addDebugInfo`: the
+    /// climate bands at the feet's quart (only a multi-noise source adds it).
+    fn debug_screen_lines(&self, feet: [i32; 3]) -> Vec<String> {
+        use super::debug_screen::{RouterSample, biome_builder_line, noise_router_line};
+        let mut lines = Vec::new();
+        if self.flat.is_some() {
+            return lines;
         }
         let mut context = SamplerContext::cached();
-        let mut line = String::from("Density ");
-        for (label, sampler) in &self.debug_density {
-            let value = sampler.sample_value(&mut context, feet).ok()?;
-            line.push_str(&format!("{label}: {:.3} ", f64::from(value)));
+        let mut sample =
+            |field: RouterField| self.router.get(field).sample_value(&mut context, feet).ok();
+        if let (Some(t), Some(v), Some(c), Some(e), Some(d), Some(w), Some(n)) = (
+            sample(RouterField::Temperature),
+            sample(RouterField::Vegetation),
+            sample(RouterField::Continents),
+            sample(RouterField::Erosion),
+            sample(RouterField::Depth),
+            sample(RouterField::Ridges),
+            sample(RouterField::FinalDensity),
+        ) {
+            lines.push(noise_router_line(&RouterSample {
+                temperature: t,
+                vegetation: v,
+                continents: c,
+                erosion: e,
+                depth: d,
+                ridges: w,
+                initial_density_without_jaggedness: None,
+                final_density: n,
+            }));
         }
-        line.pop();
-        Some(line)
+        if matches!(self.source, ResolvedBiomeSource::MultiNoise(_)) {
+            // QuartPos.fromBlock.
+            let quart = feet.map(|v| v >> 2);
+            let mut context = SamplerContext::cached();
+            if let Ok(target) = self.climate.sample(&mut context, quart) {
+                lines.push(biome_builder_line(target));
+            }
+        }
+        lines
     }
     fn find_closest_biome(
         &self,
@@ -3683,11 +3683,10 @@ impl OverworldGenerator {
     ) -> Box<dyn super::structure::legacy::PieceRandom> {
         self.pipeline.region_random(center)
     }
-    /// `NoiseBasedChunkGenerator.addDebugScreenInfo`: the `Density` line of
-    /// the noise settings' `debug_functions` at the feet (none without them).
+    /// F3's generator lines at the feet (`addDebugScreenInfo`, `addDebugInfo`).
     /// It reads the pipeline's samplers only, so it needs no worker.
-    pub fn debug_density_line(&self, feet: [i32; 3]) -> Option<String> {
-        self.pipeline.debug_density_line(feet)
+    pub fn debug_screen_lines(&self, feet: [i32; 3]) -> Vec<String> {
+        self.pipeline.debug_screen_lines(feet)
     }
     /// Create per-thread state. Workers are cheap; keep one per thread.
     pub fn worker(&self) -> GeneratorWorker {
@@ -3797,10 +3796,9 @@ impl GeneratorWorker {
     pub fn noise_biomes(&mut self, quarts: &[[i32; 3]]) -> Vec<Option<String>> {
         self.pipeline.noise_biomes(&mut self.state, quarts)
     }
-    /// `NoiseBasedChunkGenerator.addDebugScreenInfo`: the `Density` line of
-    /// the noise settings' `debug_functions` at the feet (none without them).
-    pub fn debug_density_line(&self, feet: [i32; 3]) -> Option<String> {
-        self.pipeline.debug_density_line(feet)
+    /// F3's generator lines at the feet (`addDebugScreenInfo`, `addDebugInfo`).
+    pub fn debug_screen_lines(&self, feet: [i32; 3]) -> Vec<String> {
+        self.pipeline.debug_screen_lines(feet)
     }
     /// `BiomeSource.findClosestBiome3d`: the first sampled position whose
     /// noise biome passes `allowed`, spiralling out from the origin.

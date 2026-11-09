@@ -23,8 +23,7 @@ impl Screen {
             | Self::WorldOptions
             | Self::Social
             | Self::ServerLinks
-            | Self::ConfirmLink
-            | Self::DebugOptions => true,
+            | Self::ConfirmLink => true,
             Self::Playing
             | Self::GameModeSwitcher
             | Self::Chat
