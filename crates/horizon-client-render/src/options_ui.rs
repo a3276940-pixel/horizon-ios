@@ -1423,7 +1423,6 @@ struct Widget {
 /// The keyboard-focused UI target on an options page.
 #[derive(Clone, Debug, PartialEq)]
 enum FocusId {
-    Search,
     Slider(Opt),
     /// A Horizon pack's option slider: (pack, option).
     PackSlider(usize, usize),
@@ -1598,8 +1597,6 @@ pub struct OptionsUi {
     pub pad_by_letter: bool,
     pub languages: Vec<LanguageInfo>,
     language_choice: Option<String>,
-    language_search: ui::EditBox,
-    pub(crate) settings_search: ui::EditBox,
     /// Horizon's `packBrowser` extra: the pack screen's Add button.
     pub pack_browser: bool,
     /// Packs: the packs found and the selection the screen opens with.
@@ -1661,10 +1658,6 @@ pub struct OptionsUi {
 }
 impl Default for OptionsUi {
     fn default() -> Self {
-        let mut search = ui::EditBox::new(0.0, 0.0, 200.0, 15.0);
-        search.max_length = 32;
-        let mut settings_search = ui::EditBox::new(0.0, 0.0, 200.0, 15.0);
-        settings_search.focused = false;
         Self {
             stack: vec![Page::Main],
             scroll: 0.0,
@@ -1681,8 +1674,6 @@ impl Default for OptionsUi {
             pad_by_letter: false,
             languages: Vec::new(),
             language_choice: None,
-            language_search: search,
-            settings_search,
             pack_browser: false,
             pack_infos: Vec::new(),
             pack_selection: Vec::new(),
@@ -2155,10 +2146,6 @@ impl OptionsUi {
         );
         button(0.0, 0.0, 150.0, label, Act::Extra(item))
     }
-    fn settings_search_active(&self) -> bool {
-        self.settings_search.focused
-            && matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds)
-    }
     /// Whether the resource pack screen is open (not Create World's data packs on the same
     /// page).
     pub fn resource_packs_open(&self) -> bool {
@@ -2179,13 +2166,12 @@ impl OptionsUi {
     pub fn page(&self) -> Page {
         *self.stack.last().unwrap_or(&Page::Main)
     }
-    /// Whether the screen's focus is a search box that takes the keys (an
-    /// `EditBox` that `canConsumeInput`): the language list's, the settings
-    /// search, or the pack screen's.
+    /// Whether the screen's focus is a text box that takes the keys (an
+    /// `EditBox` that `canConsumeInput`): the pack browser's or a graphics
+    /// page's field.
     pub fn typing(&self) -> bool {
         self.resource_error.is_none()
             && match self.page() {
-                Page::Language => true,
                 Page::Packs => self
                     .pack_screen
                     .as_ref()
@@ -2193,7 +2179,7 @@ impl OptionsUi {
                 Page::Graphics | Page::GraphicsAdvanced | Page::GraphicsHdr => {
                     self.graphics.typing()
                 }
-                _ => self.settings_search_active(),
+                _ => false,
             }
     }
     /// Jump straight to a page (control socket / tests).
@@ -2297,13 +2283,8 @@ impl OptionsUi {
         self.focus = None;
         self.focus_from_keyboard = false;
         self.can_change_value = false;
-        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
-            self.settings_search.set_value("");
-            self.settings_search.focused = false;
-        }
         if page == Page::Language {
             self.language_choice = None;
-            self.language_search.set_value("");
             self.center_language = true;
         }
         if page == Page::Packs {
@@ -2401,48 +2382,9 @@ impl OptionsUi {
         (width / 2.0).floor()
             + match self.page() {
                 Page::KeyBinds | Page::PadBinds => 178.0,
-                Page::Language => 118.0,
+                Page::Language => 145.0,
                 _ => 163.0,
             }
-    }
-    fn filter_option_rows(&self, rows: Vec<Row>) -> Vec<Row> {
-        let query = self.settings_search.value.to_lowercase();
-        if query.is_empty() {
-            return rows;
-        }
-        let mut filtered = Vec::new();
-        let mut pending_header = None;
-        for row in rows {
-            let matches = |opt: Opt| lang::get(opt.caption()).to_lowercase().contains(&query);
-            let visible = match row {
-                Row::Header(key) => {
-                    pending_header = Some(key);
-                    continue;
-                }
-                Row::Big(opt) if matches(opt) => vec![Row::Big(opt)],
-                Row::Pair(a, b) => pairs(
-                    &[Some(a), b]
-                        .into_iter()
-                        .flatten()
-                        .filter(|opt| matches(*opt))
-                        .collect::<Vec<_>>(),
-                ),
-                // Keep navigation available regardless of the query.
-                Row::Buttons(a, b) => {
-                    filtered.push(Row::Buttons(a, b));
-                    continue;
-                }
-                _ => Vec::new(),
-            };
-            if !visible.is_empty() {
-                // Emit a section heading only when its first matching option is found.
-                if let Some(key) = pending_header.take() {
-                    filtered.push(Row::Header(key));
-                }
-                filtered.extend(visible);
-            }
-        }
-        filtered
     }
 
     /// A native mod's page: its name, its keys as Key Binds rows (the
@@ -2691,7 +2633,7 @@ impl OptionsUi {
                     Opt::MenuBlur,
                     Opt::ViewBobbing,
                 ]));
-                self.filter_option_rows(rows)
+                rows
             }
             Page::Sound => {
                 // SoundOptionsScreen (1.21.5): Master Volume, the other sources (1.21.5
@@ -2790,7 +2732,7 @@ impl OptionsUi {
                     ),
                     None,
                 ));
-                self.filter_option_rows(rows)
+                rows
             }
             Page::Controller => {
                 let mut rows = vec![Row::Buttons(
@@ -2985,10 +2927,6 @@ impl OptionsUi {
         let mut rows = ListRows::default();
         let page = self.page();
         let cx = (w / 2.0).floor();
-        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
-            self.settings_search.x = cx - 100.0;
-            self.settings_search.y = 17.0;
-        }
         let done = |y: f32| button(cx - 100.0, y, 200.0, tr("gui.done"), Act::Done);
         // (list top, list bottom, content height)
         let (mut top, mut bottom, mut content) = (33.0, h - 33.0, 0.0);
@@ -3091,10 +3029,10 @@ impl OptionsUi {
                 bottom = 0.0;
             }
             Page::KeyBinds => {
-                top = 38.0;
+                top = 33.0;
                 out.push(Widget {
                     x: 0.0,
-                    y: 4.0,
+                    y: 12.0,
                     w,
                     h: 9.0,
                     kind: WKind::Text {
@@ -3107,10 +3045,6 @@ impl OptionsUi {
                 });
                 let mut mappings: Vec<(&str, &str)> =
                     MAPPINGS.iter().map(|(n, _, c)| (*n, *c)).collect();
-                let query = self.settings_search.value.to_lowercase();
-                mappings.retain(|(name, _)| {
-                    query.is_empty() || lang::get(name).to_lowercase().contains(&query)
-                });
                 mappings.sort_by(|a, b| {
                     let ca = CATEGORIES.iter().position(|c| *c == a.1).unwrap_or(99);
                     let cb = CATEGORIES.iter().position(|c| *c == b.1).unwrap_or(99);
@@ -3123,7 +3057,7 @@ impl OptionsUi {
                 if page == Page::Video && s.horizon.api != s.startup_api {
                     out.push(Widget {
                         x: 0.0,
-                        y: 15.0,
+                        y: 22.0,
                         w,
                         h: 9.0,
                         kind: WKind::Text {
@@ -3331,11 +3265,11 @@ impl OptionsUi {
                 out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
             }
             Page::Language => {
-                top = 36.0;
+                top = 33.0;
                 bottom = h - 53.0;
                 out.push(Widget {
                     x: 0.0,
-                    y: 4.0,
+                    y: 12.0,
                     w,
                     h: 9.0,
                     kind: WKind::Text {
@@ -3346,9 +3280,6 @@ impl OptionsUi {
                     list: false,
                     row: 0,
                 });
-                self.language_search.x = cx - 100.0;
-                self.language_search.y = 17.0;
-                let query = self.language_search.value.to_lowercase();
                 let current = self
                     .language_choice
                     .clone()
@@ -3362,17 +3293,11 @@ impl OptionsUi {
                 let list_start = out.len();
                 let mut y = top + 2.0 - self.scroll;
                 for l in &self.languages {
-                    if !query.is_empty()
-                        && !l.label().to_lowercase().contains(&query)
-                        && !l.code.contains(&query)
-                    {
-                        continue;
-                    }
                     rows.begin(&out, y);
                     out.push(Widget {
-                        x: cx - 110.0,
+                        x: cx - 135.0,
                         y,
-                        w: 220.0,
+                        w: 270.0,
                         h: 18.0,
                         kind: WKind::LanguageRow {
                             label: Text::literal(l.label()),
@@ -3412,16 +3337,9 @@ impl OptionsUi {
             // Drawn by `pack_screen`.
             Page::Packs => {}
             _ => {
-                if matches!(page, Page::Video | Page::Controls) {
-                    top = 38.0;
-                }
                 out.push(Widget {
                     x: 0.0,
-                    y: if matches!(page, Page::Video | Page::Controls) {
-                        4.0
-                    } else {
-                        12.0
-                    },
+                    y: 12.0,
                     w,
                     h: 9.0,
                     kind: WKind::Text {
@@ -3965,52 +3883,6 @@ impl OptionsUi {
             let sx = self.scrollbar_x(w);
             ui::scrollbar(batch, atlas, sx, top, bottom, content, self.scroll);
         }
-        if self.page() == Page::Language {
-            let mut search = self.language_search.clone();
-            if self.focus == Some(FocusId::Search) {
-                search.focused = true;
-            }
-            search.draw(batch, atlas, None);
-            // LanguageSelectScreen's header search box (no message), added
-            // before the list.
-            crate::widgets::last_narratable(|n| n.order = -1);
-            if search.value.is_empty() && !search.focused {
-                batch.text_styled(
-                    atlas,
-                    &tr("gui.language.search").with_color(text::GRAY).italic(),
-                    search.text_x(),
-                    search.text_y(),
-                    u32::MAX,
-                    true,
-                );
-            }
-            self.language_search = search;
-        }
-        if matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds) {
-            let mut search = self.settings_search.clone();
-            if self.focus == Some(FocusId::Search) {
-                search.focused = true;
-            }
-            search.draw(batch, atlas, None);
-            // Horizon's search box sits in the header, before the list.
-            crate::widgets::last_narratable(|n| {
-                n.order = -1;
-                if let crate::widgets::What::EditBox { message, .. } = &mut n.what {
-                    *message = tr("horizon.options.search").plain();
-                }
-            });
-            if search.value.is_empty() && !search.focused {
-                batch.text_styled(
-                    atlas,
-                    &tr("horizon.options.search").with_color(text::GRAY).italic(),
-                    search.text_x(),
-                    search.text_y(),
-                    u32::MAX,
-                    true,
-                );
-            }
-            self.settings_search = search;
-        }
         if let Some(lines) = tooltip {
             match tooltip_rect {
                 Some(rect) => ui::tooltip_menu(batch, atlas, &lines, cursor, rect),
@@ -4151,31 +4023,6 @@ impl OptionsUi {
         self.size = size;
         self.framebuffer = framebuffer;
         let mut events = Vec::new();
-        if !drag && matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds) {
-            let search = &mut self.settings_search;
-            search.focused = ui::hovered((x, y), search.x, search.y, search.width, search.height);
-            if search.focused {
-                self.focus = Some(FocusId::Search);
-                self.focus_from_keyboard = false;
-                self.can_change_value = false;
-                search.click(atlas, x, false, false);
-                self.scroll = 0.0;
-                events.push(Event::ButtonClick);
-                return events;
-            }
-        }
-        if !drag && self.page() == Page::Language {
-            let search = &mut self.language_search;
-            search.focused = ui::hovered((x, y), search.x, search.y, search.width, search.height);
-            if search.focused {
-                self.focus = Some(FocusId::Search);
-                self.focus_from_keyboard = false;
-                self.can_change_value = false;
-                search.click(atlas, x, false, false);
-                self.scroll = 0.0;
-                return events;
-            }
-        }
         if drag {
             if let Some(previous_y) = self.scrollbar_drag_y {
                 if let Some((_, thumb)) = ui::scrollbar_thumb(top, bottom, content, self.scroll) {
@@ -4799,8 +4646,6 @@ impl OptionsUi {
         self.selected_pad_action = None;
         self.focus = None;
         self.focus_from_keyboard = false;
-        self.settings_search.focused = false;
-        self.language_search.focused = false;
         self.can_change_value = false;
         match page {
             Page::ShaderOptions => {
@@ -4845,7 +4690,8 @@ impl OptionsUi {
         }
         events
     }
-    /// Typed text (the language search box).
+    /// Typed text (the pack browser's box and the graphics pages' fields;
+    /// 1.21.5's other options pages have no text field).
     pub fn type_text(&mut self, atlas: &HudAtlas, text: &str) {
         if self.resource_error.is_some() {
             return;
@@ -4856,20 +4702,14 @@ impl OptionsUi {
             p.type_text(&crate::screen_draw::Measure(&atlas.font), text);
             return;
         }
-        if self.page() == Page::Language {
-            self.language_search.insert_text(text);
-            self.scroll = 0.0;
-        } else if self.page() == Page::SplitProfiles {
+        if self.page() == Page::SplitProfiles {
             self.split_profiles.type_text(text);
         } else if Self::graphics_page(self.page()).is_some() && self.graphics.typing() {
             self.graphics.type_text(text);
-        } else if self.settings_search_active() {
-            self.settings_search.insert_text(text);
-            self.scroll = 0.0;
         }
     }
-    /// Ctrl+A/C/V/X in the language or pack search box; false when neither
-    /// is shown with the focus.
+    /// Ctrl+A/C/V/X in the pack browser or a graphics text field; false when
+    /// none is shown with the focus.
     pub fn shortcut(
         &mut self,
         atlas: &HudAtlas,
@@ -4885,23 +4725,11 @@ impl OptionsUi {
             let m = crate::screen_draw::Measure(&atlas.font);
             return p.shortcut(&m, shortcut, clipboard);
         }
-        if self.page() == Page::Language {
-            if self.language_search.shortcut(shortcut, clipboard) {
-                self.scroll = 0.0;
-            }
-            return true;
-        }
         if self.page() == Page::SplitProfiles {
             return self.split_profiles.shortcut(shortcut, clipboard);
         }
         if Self::graphics_page(self.page()).is_some() {
             return self.graphics.shortcut(shortcut, clipboard);
-        }
-        if self.settings_search_active() {
-            if self.settings_search.shortcut(shortcut, clipboard) {
-                self.scroll = 0.0;
-            }
-            return true;
         }
         false
     }
@@ -5026,63 +4854,9 @@ impl OptionsUi {
             return self.back(s);
         }
 
-        // Search field text entry when search box is focused
-        if self.focus == Some(FocusId::Search) {
-            if key != K::Tab && key != K::ArrowDown {
-                let search = if self.page() == Page::Language {
-                    &mut self.language_search
-                } else {
-                    &mut self.settings_search
-                };
-                if !search.key(key, false, shift)
-                    && let Some(t) = text
-                {
-                    let typed: String = t.chars().filter(|c| !c.is_control()).collect();
-                    if !typed.is_empty() {
-                        search.insert_text(&typed);
-                    }
-                }
-                self.scroll = 0.0;
-                return Vec::new();
-            }
-        } else if self.page() == Page::Language && self.focus.is_none() {
-            if !self.language_search.key(key, false, shift)
-                && let Some(t) = text
-            {
-                let typed: String = t.chars().filter(|c| !c.is_control()).collect();
-                if !typed.is_empty() {
-                    self.language_search.insert_text(&typed);
-                }
-            }
-            self.scroll = 0.0;
-        } else if self.settings_search_active() && self.focus.is_none() {
-            if !self.settings_search.key(key, false, shift)
-                && let Some(t) = text
-            {
-                let typed: String = t.chars().filter(|c| !c.is_control()).collect();
-                if !typed.is_empty() {
-                    self.settings_search.insert_text(&typed);
-                }
-            }
-            self.scroll = 0.0;
-        }
-
         // Gather focusables on the current page
         let (widgets, top, bottom, content) = self.layout(s, self.size.0, self.size.1);
-        let has_search = (self.page() == Page::Language) || self.settings_search_active();
         let mut focusables: Vec<(FocusId, [f32; 4], bool)> = Vec::new();
-        if has_search {
-            let search = if self.page() == Page::Language {
-                &self.language_search
-            } else {
-                &self.settings_search
-            };
-            focusables.push((
-                FocusId::Search,
-                [search.x, search.y, search.width, search.height],
-                false,
-            ));
-        }
         for (i, wd) in widgets.iter().enumerate() {
             match wd.kind {
                 WKind::Button { active: true, .. }
@@ -5417,20 +5191,18 @@ impl OptionsUi {
 mod tests {
     use super::*;
 
-    /// The window allows the input method only while `typing` says a search
-    /// box has the focus (`Game::text_field_focused`), so a page without one
-    /// must not claim the keys: the movement and menu keys keep working there.
+    /// The window allows the input method only while `typing` says a text
+    /// box has the focus (`Game::text_field_focused`). 1.21.5's options
+    /// pages have no text field (no language or settings search), so none
+    /// of them claims the keys: the movement and menu keys keep working.
     #[test]
-    fn only_a_focused_search_box_takes_text() {
+    fn options_pages_without_a_text_field_never_take_text() {
         let mut ui = OptionsUi::default();
         assert!(!ui.typing(), "the main page has no text box");
-        ui.show(Page::Language);
-        assert!(ui.typing(), "the language list's search takes the keys");
-        ui.show(Page::Video);
-        assert!(!ui.typing(), "the settings search is not focused");
-        ui.settings_search.focused = true;
-        assert!(ui.typing(), "the settings search, once focused, does");
-        ui.settings_search.focused = false;
+        for page in [Page::Language, Page::Video, Page::Controls, Page::KeyBinds] {
+            ui.show(page);
+            assert!(!ui.typing(), "{page:?} has no text box");
+        }
         ui.show(Page::Packs);
         assert!(!ui.typing(), "the pack screen's search is not open yet");
     }
@@ -6649,32 +6421,6 @@ mod tests {
     }
 
     #[test]
-    fn classic_search_emits_each_matching_heading_once_in_section_order() {
-        let mut ui = OptionsUi::default();
-        ui.settings_search
-            .set_value(&lang::get(Opt::Fullscreen.caption()));
-        let rows = ui.filter_option_rows(vec![
-            Row::Header("empty"),
-            Row::Header("display"),
-            Row::Pair(Opt::Fullscreen, Some(Opt::Fullscreen)),
-            Row::Big(Opt::Fullscreen),
-            Row::Header("quality"),
-            Row::Big(Opt::Fullscreen),
-            Row::Header("trailing empty"),
-        ]);
-        assert!(matches!(
-            rows.as_slice(),
-            [
-                Row::Header("display"),
-                Row::Pair(Opt::Fullscreen, Some(Opt::Fullscreen)),
-                Row::Big(Opt::Fullscreen),
-                Row::Header("quality"),
-                Row::Big(Opt::Fullscreen),
-            ]
-        ));
-    }
-
-    #[test]
     fn classic_video_gui_scale_cycles_on_press_without_dragging() {
         let atlas = atlas();
         let mut s = Settings::default();
@@ -7045,20 +6791,6 @@ mod tests {
             .is_empty()
         );
         assert!(ui.release().is_empty());
-        let search = ui.language_search.clone();
-        assert!(
-            ui.click(
-                &mut s,
-                &atlas,
-                search.x + 1.0,
-                search.y + 1.0,
-                size,
-                [854, 480],
-                false,
-                false
-            )
-            .is_empty()
-        );
     }
 
     /// `LanguageSelectionList.Entry.keyPressed`: the selection key picks the
@@ -7102,35 +6834,6 @@ mod tests {
             assert!(events.contains(&Event::Language(code.clone())), "{key:?}");
             assert_eq!(ui.page(), Page::Main, "{key:?} finishes the language page");
         }
-    }
-
-    #[test]
-    fn language_search_hint_does_not_overlap_the_focused_caret() {
-        let atlas = atlas();
-        let settings = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::Language);
-        let draw_hint = |ui: &mut OptionsUi| {
-            let mut batch = HudBatch::new([960, 640]);
-            ui.draw(&settings, &mut batch, &atlas, (-1.0, -1.0));
-            let search = &ui.language_search;
-            batch.vertices.iter().any(|v| {
-                v.color == rgba(170, 170, 170, 255)
-                    && v.pos[0] >= search.text_x()
-                    && v.pos[0] < search.x + search.width
-                    && v.pos[1] >= search.text_y()
-                    && v.pos[1] < search.y + search.height
-            })
-        };
-        ui.language_search.focused = false;
-        assert!(draw_hint(&mut ui));
-        ui.language_search.focused = true;
-        assert!(!draw_hint(&mut ui));
-        ui.language_search.focused = false;
-        ui.language_search.set_value("english");
-        assert!(!draw_hint(&mut ui));
-        ui.language_search.set_value("");
-        assert!(draw_hint(&mut ui));
     }
 
     fn languages() -> Vec<LanguageInfo> {
@@ -7483,10 +7186,6 @@ mod tests {
             widgets.iter().map(|w| w.y).collect::<Vec<_>>(),
             expected.iter().map(|w| w.y).collect::<Vec<_>>()
         );
-        ui.language_search.set_value("language_29");
-        let (widgets, top, _, _) = ui.layout(&s, 480.0, 240.0);
-        assert_eq!(ui.scroll, 0.0);
-        assert_eq!(widgets.iter().find(|w| w.list).unwrap().y, top + 2.0);
     }
 
     #[test]
@@ -7495,13 +7194,11 @@ mod tests {
         let mut s = Settings::default();
         for page in [Page::Accessibility, Page::Language] {
             ui.language_choice = Some("de_de".into());
-            ui.language_search.set_value("old query");
             ui.open_at(false, page);
             assert_eq!(ui.page(), page);
             assert!(!ui.in_world);
             if page == Page::Language {
                 assert_eq!(ui.language_choice, None);
-                assert!(ui.language_search.value.is_empty());
                 assert!(ui.center_language);
             }
             assert!(ui.back(&mut s).contains(&Event::Close));
@@ -7730,23 +7427,6 @@ mod tests {
             "Escape must close the options page from value edit"
         );
         assert!(events.contains(&Event::Close));
-    }
-
-    #[test]
-    fn escape_closes_options_with_search_focused() {
-        use winit::keyboard::KeyCode;
-        let atlas = atlas();
-        let mut s = Settings::default();
-        let mut ui = OptionsUi::default();
-        ui.show(Page::Video);
-        ui.focus = Some(FocusId::Search);
-        ui.settings_search.focused = true;
-
-        let events = ui.key(&mut s, &atlas, KeyCode::Escape, None);
-        assert!(events.contains(&Event::Changed));
-        assert_eq!(ui.page(), Page::Main);
-        assert_eq!(ui.focus, None);
-        assert!(!ui.settings_search.focused);
     }
 
     #[test]

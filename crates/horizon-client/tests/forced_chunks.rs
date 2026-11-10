@@ -134,7 +134,7 @@ fn forced_chunks_reach_vanillas_rings() {
             assert_eq!(status, Some(Status::Features), "({x}, {z})");
             assert_eq!(proto, Some(SectionMask::single(4)), "({x}, {z})");
         } else if ring == 4 {
-            assert_eq!(status, Some(Status::Terrain), "({x}, {z})");
+            assert_eq!(status, Some(Status::Carvers), "({x}, {z})");
             assert_eq!(proto, None, "({x}, {z})");
         } else {
             assert_eq!(proto, None, "({x}, {z})");

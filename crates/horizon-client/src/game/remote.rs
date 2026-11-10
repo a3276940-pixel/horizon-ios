@@ -1236,9 +1236,7 @@ impl Game<'_> {
         super::lan::forget_sync_data();
         self.gui.atlas.object_skins.clear();
         self.server_packs_disconnect();
-        self.code_of_conduct = None;
         self.reset_tutorial();
-        self.close_dialogs();
         // Gui.setScreen -> KeyMapping.releaseAll: the title or disconnect
         // screen releases every held key. Its release goes to that screen,
         // so a key kept here would still be down in the next world (#3246).
@@ -1939,8 +1937,6 @@ impl Game<'_> {
                 } => {
                     self.set_registries(registries);
                     self.extras_joined();
-                    // handleLogin: the level loading screen replaces any dialog.
-                    self.close_dialogs();
                     if let Some(r) = self.remote.as_mut() {
                         r.joined = true;
                         // handleLogin: startWaitingForNewLevel with Reason.OTHER.
@@ -1983,7 +1979,6 @@ impl Game<'_> {
                     // clearClientLevel opens ServerReconfigScreen over no level.
                     self.flush_chat_queue();
                     self.send_chat_acknowledgement();
-                    self.close_dialogs();
                     // The server configuring us now (a proxy's next one)
                     // offers its own far terrain, or none.
                     if let Some(remote) = &mut self.remote {
@@ -2046,9 +2041,6 @@ impl Game<'_> {
                         r.server_links = super::server_links::trusted(links);
                     }
                 }
-                Event::ShowDialog(dialog) => self.show_dialog(&dialog),
-                Event::ClearDialog => self.clear_dialog(),
-                Event::CodeOfConduct(text) => self.handle_code_of_conduct(text),
                 Event::DecodeError(e) => {
                     if let Some(r) = self.remote.as_mut() {
                         r.decode_errors += 1;
@@ -4416,7 +4408,6 @@ impl Game<'_> {
                 let shown = self.remote.as_ref().is_none_or(|r| r.show_death_screen);
                 if p.health <= 0.0 && shown && self.screen != Screen::Dead && self.player.is_some()
                 {
-                    self.close_dialogs();
                     self.screen = Screen::Dead;
                     self.ui.death_time = 0;
                     self.ui.death_confirm = None;
@@ -4437,7 +4428,6 @@ impl Game<'_> {
                 // once when it is hidden.
                 if me && self.screen != Screen::Dead && self.player.is_some() {
                     if self.remote.as_ref().is_none_or(|r| r.show_death_screen) {
-                        self.close_dialogs();
                         self.screen = Screen::Dead;
                         self.ui.death_time = 0;
                         self.ui.death_confirm = None;
@@ -4701,17 +4691,7 @@ impl Game<'_> {
             C::PlaceGhostRecipe(p) => self.remote_ghost_recipe(p),
             C::MerchantOffers(p) => self.remote_merchant_offers(p),
             C::ContainerClose(_) => {
-                // `LocalPlayer.clientSideCloseContainer` sets the screen to
-                // null, including dialogs and WaitingForResponseScreen. This
-                // differs from clearDialog, which restores the parent screen.
-                let dialog = self.dialog_open();
-                if dialog {
-                    self.close_dialogs();
-                    self.ui.chat_screen = None;
-                    self.book = None;
-                    self.sign_edit = None;
-                }
-                if !self.remote_lectern_closed() && (self.screen == Screen::Inventory || dialog) {
+                if !self.remote_lectern_closed() && self.screen == Screen::Inventory {
                     self.remote_close_local();
                     self.screen = Screen::Playing;
                     self.capture(true);
@@ -5152,9 +5132,6 @@ impl Game<'_> {
             C::SetTitleText(p) => self.titles.set_title(remote_text(&p.text)),
             C::SetSubtitleText(p) => self.titles.set_subtitle(remote_text(&p.text)),
             C::SetTitlesAnimation(p) => self.titles.set_times(p.fade_in, p.stay, p.fade_out),
-            // ClientCommonPacketListenerImpl.handleShowDialog / handleClearDialog.
-            C::ShowDialog(p) => self.show_play_dialog(&p.dialog),
-            C::ClearDialog(_) => self.clear_dialog(),
             // ClientPacketListener.handleLowDiskSpaceWarning.
             C::LowDiskSpaceWarning(_) => horizon_client::chunk_io::report_low_disk_space(),
             C::ClearTitles(p) => {
@@ -6219,7 +6196,7 @@ impl Game<'_> {
             .remote
             .as_ref()
             .is_some_and(|r| r.level_load.is_active());
-        let playing = self.screen == Screen::Playing && !loading && !self.dialog_open();
+        let playing = self.screen == Screen::Playing && !loading;
         let held = |k| playing && self.keys.contains(&k);
         let mut keys = Keys {
             forward: held(KeyCode::KeyW),
@@ -9014,10 +8991,7 @@ impl Game<'_> {
         };
         let mut input = std::mem::take(&mut r.input);
         let stop = std::mem::take(&mut r.stop_mining);
-        let ready = r.loaded_sent
-            && self.screen == Screen::Playing
-            && self.sleeping.is_none()
-            && !self.dialog_open();
+        let ready = r.loaded_sent && self.screen == Screen::Playing && self.sleeping.is_none();
         if stop || !ready {
             self.stop_remote_mining();
         }
@@ -9393,9 +9367,8 @@ impl Game<'_> {
     /// the same invocation then releases an active use
     /// (`player.isUsingItem() && !keyUse.isDown()` → `releaseUsingItem`).
     /// Only the screens opened from those keybinds do this (inventory, chat,
-    /// advancements); the pause menu, server containers, mount inventories and
-    /// dialogs release on the first tick after closing instead, as vanilla
-    /// does.
+    /// advancements); the pause menu, server containers and mount inventories
+    /// release on the first tick after closing instead, as vanilla does.
     pub(super) fn release_use_for_keybind_screen(&mut self) {
         // Only a server's client holds a use to release.
         if self.remote.is_none() {
@@ -10082,9 +10055,15 @@ impl Game<'_> {
                 Some(view) => {
                     let status = |x: i32, z: i32| view.status(x, z);
                     let progress = view.has_progress().then_some(self.loading_progress);
-                    horizon_client::level_loading::draw(batch, atlas, Some(&status), progress);
+                    horizon_client::level_loading::draw(
+                        batch,
+                        atlas,
+                        Some(&status),
+                        view.diameter(),
+                        progress,
+                    );
                 }
-                None => horizon_client::level_loading::draw(batch, atlas, None, None),
+                None => horizon_client::level_loading::draw(batch, atlas, None, 0, None),
             }
             return true;
         }

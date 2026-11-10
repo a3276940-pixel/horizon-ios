@@ -40,15 +40,13 @@ impl Default for SignText {
 pub enum ClickAction<'a> {
     /// `ClickEvent.RunCommand`.
     RunCommand(String),
-    /// `ClickEvent.ShowDialog`: a registry id or the dialog itself.
-    ShowDialog(&'a Tag),
     /// `ClickEvent.Custom`.
     Custom {
         id: String,
         payload: Option<&'a Tag>,
     },
 }
-/// A saved `click_event` as its action: the three a sign acts on, read the
+/// A saved `click_event` as its action: the two a sign acts on, read the
 /// way `ClickEvent.CODEC` does; any other action or a malformed one is None.
 pub fn click_action(event: &Tag) -> Option<ClickAction<'_>> {
     let Some(Tag::String(action)) = event.get("action") else {
@@ -59,7 +57,6 @@ pub fn click_action(event: &Tag) -> Option<ClickAction<'_>> {
             Some(Tag::String(command)) => Some(ClickAction::RunCommand(command.to_string_lossy())),
             _ => None,
         },
-        "show_dialog" => event.get("dialog").map(ClickAction::ShowDialog),
         "custom" => match event.get("id") {
             Some(Tag::String(id)) => Some(ClickAction::Custom {
                 id: id.to_string_lossy(),

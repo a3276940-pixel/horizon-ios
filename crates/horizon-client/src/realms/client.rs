@@ -10,8 +10,6 @@ use std::time::Duration;
 
 /// `RealmsClient.Environment.PRODUCTION`'s base URL.
 pub const DEFAULT_REALMS_HOST: &str = "https://pc.realms.minecraft.net";
-/// `RealmsClient.Environment.PRODUCTION`'s `frontendV2Url` (invite codes).
-pub const DEFAULT_FRONTEND_V2_HOST: &str = "https://java.frontend.realms.minecraft-services.net";
 
 /// `Request.DEFAULT_CONNECT_TIMEOUT`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -182,7 +180,7 @@ impl RealmsError {
                     _ => message.clone().unwrap_or_else(no_details),
                 }
             }
-            Self::Parse | Self::Timeout => crate::lang::get("mco.errorMessage.connectionFailure"),
+            Self::Parse | Self::Timeout => crate::lang::get("mco.errorMessage.generic"),
         };
         let code = self.code();
         format!(
@@ -234,7 +232,6 @@ impl RealmsError {
 #[derive(Clone)]
 pub struct RealmsClient {
     base_url: String,
-    frontend_url: String,
     player_name: String,
     player_uuid: u128,
     access_token: String,
@@ -251,14 +248,9 @@ impl std::fmt::Debug for RealmsClient {
 }
 
 impl RealmsClient {
-    pub fn new(
-        base_url: &str,
-        frontend_url: &str,
-        session: &horizon_client_render::auth::AuthSession,
-    ) -> Self {
+    pub fn new(base_url: &str, session: &horizon_client_render::auth::AuthSession) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
-            frontend_url: frontend_url.trim_end_matches('/').to_owned(),
             player_name: session.name.clone(),
             player_uuid: session.uuid,
             access_token: session.access_token().to_owned(),
@@ -266,7 +258,7 @@ impl RealmsClient {
     }
     /// The production service.
     pub fn production(session: &horizon_client_render::auth::AuthSession) -> Self {
-        Self::new(DEFAULT_REALMS_HOST, DEFAULT_FRONTEND_V2_HOST, session)
+        Self::new(DEFAULT_REALMS_HOST, session)
     }
 
     /// `RealmsClient.execute`'s cookies (`User.getSessionId`, `getName`,
@@ -399,22 +391,10 @@ impl RealmsClient {
         let url = self.url(&format!("worlds/{realm_id}/close"));
         Self::execute(self.request("PUT", &url, READ_TIMEOUT), Some("")).map(drop)
     }
-
-    /// `RealmsClient.redeemInviteCode`: the invite-code service, with the token in
-    /// `x-mojangauth` as `frontendV2Request` sets it.
-    pub fn redeem_invite_code(&self, code: &str) -> Result<(), RealmsError> {
-        let code = path_segment(code.trim())?;
-        let url = format!("{}/api/v1.0/invite/codes/use/{code}", self.frontend_url);
-        let request = self
-            .request("POST", &url, READ_TIMEOUT)
-            .set("x-mojangauth", &self.access_token)
-            .set("Accept", "application/json");
-        Self::execute(request, Some("")).map(drop)
-    }
 }
 
-/// An id or code that goes into a URL path: vanilla builds those URLs from the server's own
-/// ids; anything else (a typed code with `/` or `?`) would reach another path.
+/// An id that goes into a URL path: vanilla builds those URLs from the server's own
+/// ids; anything else (anything with `/` or `?`) would reach another path.
 fn path_segment(s: &str) -> Result<&str, RealmsError> {
     if !s.is_empty()
         && s.bytes()
@@ -426,7 +406,7 @@ fn path_segment(s: &str) -> Result<&str, RealmsError> {
             status: 400,
             code: None,
             reason: None,
-            message: Some(crate::lang::get("mco.selectServer.joinCode.invalid")),
+            message: Some(crate::lang::get("mco.errorMessage.generic")),
         })
     }
 }
@@ -462,7 +442,7 @@ mod tests {
     }
 
     fn client(base: &str) -> RealmsClient {
-        RealmsClient::new(base, base, &AuthSession::new("Steve", UUID, TOKEN))
+        RealmsClient::new(base, &AuthSession::new("Steve", UUID, TOKEN))
     }
 
     fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
@@ -484,14 +464,14 @@ mod tests {
         assert_eq!(
             header(&request, "Cookie"),
             Some(
-                "sid=token:eyJsecret.token.value:0123456789abcdef0123456789abcdef;user=Steve;version=26.3"
+                "sid=token:eyJsecret.token.value:0123456789abcdef0123456789abcdef;user=Steve;version=1.21.5"
             )
         );
         assert_eq!(header(&request, "Authorization"), None, "{request}");
-        assert_eq!(header(&request, "Client-Ref"), Some("26.3"));
-        assert_eq!(header(&request, "X-NetworkProtocolVersion"), Some("777"));
+        assert_eq!(header(&request, "Client-Ref"), Some("1.21.5"));
+        assert_eq!(header(&request, "X-NetworkProtocolVersion"), Some("770"));
         assert_eq!(header(&request, "Is-Prerelease"), Some("false"));
-        assert_eq!(header(&request, "User-Agent"), Some("Java/25"));
+        assert_eq!(header(&request, "User-Agent"), Some("Java/21"));
         // The token appears once in the whole request: in the cookie.
         assert_eq!(request.matches(TOKEN).count(), 1);
         assert_eq!(
@@ -546,18 +526,6 @@ mod tests {
                 resource_pack_url: Some("https://x.test/p.zip".into()),
                 resource_pack_hash: Some("abc".into()),
             }
-        );
-    }
-
-    #[test]
-    fn an_invite_code_with_a_path_in_it_is_refused_before_any_request() {
-        // Nothing listens: a request would fail as Connectivity, not as the invalid code.
-        let error = client("http://127.0.0.1:9")
-            .redeem_invite_code("abc/../worlds")
-            .unwrap_err();
-        assert!(
-            matches!(error, RealmsError::Service { status: 400, .. }),
-            "{error:?}"
         );
     }
 

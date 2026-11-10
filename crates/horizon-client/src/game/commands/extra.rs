@@ -1,6 +1,6 @@
 //! Commands that act on the player and the hosted game rather than the world:
-//! `/spectate` (SpectateCommand), `/waypoint` (WaypointCommand), `/dialog`
-//! (DialogCommand), `/posteffect` (PostEffectCommand), `/kick`,
+//! `/spectate` (SpectateCommand), `/waypoint` (WaypointCommand),
+//! `/posteffect` (PostEffectCommand), `/kick`,
 //! `/fetchprofile`, `/publish`, `/unpublish`, `/debug`, `/jfr` and
 //! `/version`, with vanilla's feedback and failures.
 use super::{Arg, Context, Game, R, Target, err};
@@ -9,10 +9,6 @@ use horizon_client::{
     skins::{NameOrId, Resolve, ResolvedProfile},
     snbt,
     text::{self, ClickEvent, InlineObject, Style, Text},
-};
-use horizon_protocol::packets::{
-    Empty,
-    play::{self, Clientbound as C, DialogHolder},
 };
 use horizon_world::nbt::Tag;
 use std::{collections::HashMap, time::Instant};
@@ -514,39 +510,6 @@ impl Game<'_> {
         }
         self.feedback(message);
         Ok(0)
-    }
-
-    // ---- /dialog --------------------------------------------------------
-
-    pub(super) fn cmd_dialog(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        let targets = self.entities(ctx, "targets", true)?;
-        let n = targets.len() as i32;
-        if id == "dialog.show" {
-            let Some(Arg::Resource(dialog)) = ctx.get("dialog").cloned() else {
-                return Ok(0);
-            };
-            self.show_dialog_to(&targets, &dialog);
-        } else {
-            self.clear_dialog_to(&targets);
-        }
-        let (single, multiple) = if id == "dialog.show" {
-            (
-                "commands.dialog.show.single",
-                "commands.dialog.show.multiple",
-            )
-        } else {
-            (
-                "commands.dialog.clear.single",
-                "commands.dialog.clear.multiple",
-            )
-        };
-        let message = if n == 1 {
-            Text::translate(single, &[self.target_name(targets[0])])
-        } else {
-            Text::translate(multiple, &[num(n)])
-        };
-        self.feedback(message);
-        Ok(n)
     }
 
     // ---- /posteffect ----------------------------------------------------
@@ -1207,99 +1170,6 @@ impl Game<'_> {
         Ok(1)
     }
 }
-
-impl Game<'_> {
-    /// `ServerPlayer.openDialog` for every target of `/dialog show`: a guest
-    /// is sent `ClientboundShowDialogPacket`, the window's own player opens
-    /// the dialog on its screen.
-    fn show_dialog_to(&mut self, targets: &[Target], dialog: &str) {
-        let Some(holder) = self.dialog_holder(dialog) else {
-            return;
-        };
-        self.send_dialog(targets, &holder);
-    }
-    /// `ServerPlayer.openDialog` for the dialog of a `show_dialog` click
-    /// event (a sign's): a registry id or the dialog itself, opened for the
-    /// player the game acts for.
-    pub(in crate::game) fn show_click_dialog(&mut self, dialog: &horizon_world::nbt::Tag) {
-        let holder = match dialog {
-            horizon_world::nbt::Tag::String(id) => self.dialog_holder(&id.to_string_lossy()),
-            direct => Some(DialogHolder::Direct(direct.clone())),
-        };
-        if let Some(holder) = holder {
-            self.send_dialog(&[Target::Player], &holder);
-        }
-    }
-    /// `ServerPlayer.openDialog` for each target: the packet to a guest, the
-    /// screen to the window's own player.
-    fn send_dialog(&mut self, targets: &[Target], holder: &DialogHolder) {
-        let packet = C::ShowDialog(play::ShowDialog {
-            dialog: holder.clone(),
-        });
-        for &t in targets {
-            match t {
-                Target::Player if self.lan_acting.is_some() => {
-                    self.guest_packets.push(packet.clone());
-                }
-                Target::Player => self.show_play_dialog(holder),
-                Target::Guest(conn) => {
-                    if let Some(host) = self.lan.as_ref() {
-                        host.hub.send_to(conn, &packet);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    /// `ServerPlayer.closeDialog` for every target of `/dialog clear`.
-    fn clear_dialog_to(&mut self, targets: &[Target]) {
-        let packet = C::ClearDialog(Empty);
-        for &t in targets {
-            match t {
-                Target::Player if self.lan_acting.is_some() => {
-                    self.guest_packets.push(packet.clone());
-                }
-                Target::Player => self.clear_dialog(),
-                Target::Guest(conn) => {
-                    if let Some(host) = self.lan.as_ref() {
-                        host.hub.send_to(conn, &packet);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    /// `ServerPlayer.openDialog`'s dialog: an entry of the `minecraft:dialog`
-    /// registry, or the dialog an inline `ResourceOrIdArgument` carries.
-    fn dialog_holder(&self, dialog: &str) -> Option<DialogHolder> {
-        let text = dialog.trim();
-        if text.starts_with('{') {
-            return horizon_client::command::snbt::parse_fully(text)
-                .ok()
-                .map(DialogHolder::Direct);
-        }
-        // A registry id, written with or without its namespace.
-        let id = if text.contains(':') {
-            text.to_owned()
-        } else {
-            format!("minecraft:{text}")
-        };
-        let index = self
-            .ui
-            .registries
-            .ids("minecraft:dialog")
-            .iter()
-            .position(|name| *name == id);
-        match index {
-            Some(i) => Some(DialogHolder::Registry(i as i32)),
-            None => {
-                log::warn!("Horizon: no dialog {id} in the registry");
-                None
-            }
-        }
-    }
-}
-impl Game<'_> {}
 
 /// PublishCommand.getSuccessMessage.
 fn publish_started(port: i32) -> Text {

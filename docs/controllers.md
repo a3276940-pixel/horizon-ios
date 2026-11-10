@@ -232,7 +232,7 @@ most for the narrator: the focused widget is the narration's focused one.
   their buttons (the recipe book button, trades, beacon effects).
 - Screens that keep the keys: chat (Tab completes commands), signs, books
   being written, the creative, recipe-book and mod searches, the anvil's
-  name, command blocks, dialogs, a key or button being bound on Controls,
+  name, command blocks, a key or button being bound on Controls,
   the credits, the on-screen keyboard.
 
 It looks as vanilla's keyboard focus does: the focused widget draws its

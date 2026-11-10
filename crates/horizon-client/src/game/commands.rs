@@ -1108,7 +1108,6 @@ impl Game<'_> {
             "item.modify" => self.cmd_item_modify(ctx),
             "spectate" => self.cmd_spectate(ctx),
             id if id.starts_with("waypoint.") => self.cmd_waypoint(id, ctx),
-            id if id.starts_with("dialog.") => self.cmd_dialog(id, ctx),
             id if id.starts_with("posteffect.") => self.cmd_posteffect(id, ctx),
             "kick" => self.cmd_kick(ctx),
             "op" | "deop" | "ban" | "pardon" => self.cmd_profiles(id, ctx),

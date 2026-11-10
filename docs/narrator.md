@@ -126,7 +126,7 @@ vanilla's widget trees but not always all the way:
   Tab follows reading order rather than vanilla's add order.
 - "Screen element i out of n" counts widgets in the order screens record
   them; most follow vanilla's add order, a few approximate it.
-- Some screens narrate less than vanilla's: a dialog's body text, the
+- Some screens narrate less than vanilla's: the
   command box's suggestion list (`narration.suggestion`), the stats screen
   while it loads (and the focus it gives its tabs once loaded), and the
   server list's "incompatible version" status.

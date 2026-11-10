@@ -11,7 +11,6 @@ pub mod arrivals;
 pub mod attributes;
 pub mod border;
 pub mod chunks;
-pub mod code_of_conduct;
 mod command_order;
 pub mod command_suggestions;
 pub mod commands;
@@ -194,10 +193,6 @@ pub struct NetConfig {
     /// server.properties `resource-pack`: offered to every player during
     /// configuration (a dedicated server's; MinecraftServer.getServerResourcePack).
     pub resource_pack: Option<crate::server::properties::ResourcePackInfo>,
-    /// `enable-code-of-conduct`: the `codeofconduct/<language>.txt` texts
-    /// (`MinecraftServer.getCodeOfConducts`), offered before the resource
-    /// pack. Empty: no code of conduct.
-    pub code_of_conducts: Vec<(String, String)>,
     /// MinecraftServer.serverLinks (a dedicated server's `bug-report-link`):
     /// sent in configuration when non-empty
     /// (ServerConfigurationPacketListenerImpl.startConfiguration).
@@ -245,7 +240,6 @@ impl NetConfig {
             arrivals: None,
             log: None,
             resource_pack: None,
-            code_of_conducts: Vec::new(),
             server_links: Vec::new(),
             horizon_clients_only: false,
             lod_distance: crate::lod_net::DEFAULT_DISTANCE,

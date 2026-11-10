@@ -239,7 +239,6 @@ fn print_properties(p: &ServerProperties, before: &str, out: &mut String) -> std
         ("server-ip", p.server_ip.clone()),
         ("allow-flight", p.allow_flight.to_string()),
         ("motd", p.motd.clone()),
-        ("enable-code-of-conduct", p.code_of_conduct.to_string()),
         ("bug-report-link", p.bug_report_link.clone()),
         ("force-gamemode", p.force_game_mode.to_string()),
         ("enforce-whitelist", p.enforce_whitelist.to_string()),

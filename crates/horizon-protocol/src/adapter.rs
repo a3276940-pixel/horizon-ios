@@ -243,7 +243,7 @@ mod tests {
     #[ignore = "the older-server adapter translates to 26.3's packets; the 1.21.5 port speaks 1.21.5 only"]
     fn renumbered_clientbound_play_packets_reach_their_26_3_ids() {
         let v = ServerVersion::V26_2;
-        // keep_alive 44 -> 45, login 49 -> 50, respawn 82 -> 84, clear_dialog 139 -> 142.
+        // keep_alive 44 -> 45, login 49 -> 50, respawn 82 -> 84.
         assert_eq!(
             v.clientbound_id(State::Play, 44),
             Some(ids::play::clientbound::KEEP_ALIVE)
@@ -255,10 +255,6 @@ mod tests {
         assert_eq!(
             v.clientbound_id(State::Play, 82),
             Some(ids::play::clientbound::RESPAWN)
-        );
-        assert_eq!(
-            v.clientbound_id(State::Play, 139),
-            Some(ids::play::clientbound::CLEAR_DIALOG)
         );
         // Unchanged before the first insertion (add_transient_block at 37).
         assert_eq!(v.clientbound_id(State::Play, 0), Some(0));

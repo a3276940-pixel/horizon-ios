@@ -1,7 +1,6 @@
 //! Title, world selection and world creation screens (TitleScreen,
 //! SelectWorldScreen, CreateWorldScreen layouts), drawn as HUD quads.
 use crate::{
-    dialog_screen::BOX,
     game_rules_screen::{Exit, RulesScreen},
     hud::{HudAtlas, HudBatch, rgba},
     lang,
@@ -14,6 +13,9 @@ use std::{
     cell::{Cell, RefCell},
     sync::mpsc,
 };
+
+/// Side of a checkbox box, as the screens draw it.
+const BOX: f32 = 17.0;
 
 mod buffet;
 mod confirm_experiments;
@@ -3207,15 +3209,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 cursor,
                 hide_server_address,
             ),
-            Mode::Realms(screen) => screen.draw(
-                batch,
-                atlas,
-                &mut self.caret.borrow_mut(),
-                self.started,
-                cursor,
-                w,
-                h,
-            ),
+            Mode::Realms(screen) => screen.draw(batch, atlas, cursor, w, h),
         }
         for b in self.buttons(w, h) {
             crate::widgets::record(&b.label, [b.x, b.y, b.w, 20.0], b.enabled);
@@ -3921,7 +3915,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         match &mut self.mode {
             Mode::Multiplayer(screen) => screen.focused_text(),
-            Mode::Realms(screen) => screen.focused_text(),
             mode => caret_field(mode, self.search_focused, &mut self.search),
         }
     }
@@ -3991,10 +3984,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 .filter(|(id, _)| id == focus)
                 .map(|(_, rect)| rect),
             Mode::Multiplayer(screen) => screen.focused_box((w, h)),
-            Mode::Realms(screen) => screen.focused_box((w, h)),
-            Mode::CreateBuffet { buffet, .. } if buffet.query_focused => {
-                Some(buffet::search_box(w))
-            }
             _ => None,
         }
     }
@@ -4753,13 +4742,8 @@ fn caret_field<'a>(
             _ => None,
         },
         Mode::Multiplayer(screen) => screen.focused_text(),
-        Mode::Realms(screen) => screen.focused_text(),
         Mode::CreateFlat { flat, .. } if flat.page == flat::Page::Presets && flat.share_focused => {
             Some((FLAT_SHARE, &mut flat.share, 1230))
-        }
-        // CreateBuffetWorldScreen's search box.
-        Mode::CreateBuffet { buffet, .. } if buffet.query_focused => {
-            Some((buffet::SEARCH, &mut buffet.query, 50))
         }
         _ => None,
     }

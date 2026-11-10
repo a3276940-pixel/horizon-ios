@@ -44,7 +44,6 @@ packet!(
 );
 packet!(KnownPack { namespace: String => Str, id: String => Str, version: String => Str });
 packet!(SelectKnownPacks { packs: Vec<KnownPack> => List<KnownPack> });
-packet!(CodeOfConduct { text: String => Str });
 
 /// ServerLinks.UntrustedEntry's `type` (Either<KnownLinkType, Component>): a
 /// known link's id, or a custom label component.
@@ -94,11 +93,6 @@ packet!(
     ServerLinks { links: Vec<ServerLink> => List<ServerLink> }
 );
 packet!(
-    /// ClientboundShowDialogPacket.CONTEXT_FREE_STREAM_CODEC: the dialog
-    /// itself (`Dialog.DIRECT_CODEC` as NBT).
-    ShowDialog { dialog: Tag => Nbt }
-);
-packet!(
     /// ServerboundCustomClickActionPacket: a `custom` click event's id and
     /// payload (a dialog's answer).
     CustomClickAction { id: String => Ident, payload: Option<Tag> => ClickPayload }
@@ -136,10 +130,7 @@ packet_enum!(Clientbound, crate::ids::configuration::clientbound {
     UpdateEnabledFeatures(UpdateEnabledFeatures) = UPDATE_ENABLED_FEATURES,
     UpdateTags(UpdateTags) = UPDATE_TAGS,
     SelectKnownPacks(SelectKnownPacks) = SELECT_KNOWN_PACKS,
-    ClearDialog(Empty) = CLEAR_DIALOG,
     ServerLinks(ServerLinks) = SERVER_LINKS,
-    ShowDialog(ShowDialog) = SHOW_DIALOG,
-    CodeOfConduct(CodeOfConduct) = CODE_OF_CONDUCT,
 });
 
 /// ClientInformation.
@@ -217,7 +208,6 @@ packet_enum!(Serverbound, crate::ids::configuration::serverbound {
     Pong(Ping) = PONG,
     ResourcePack(ResourcePackResponse) = RESOURCE_PACK,
     SelectKnownPacks(SelectKnownPacks) = SELECT_KNOWN_PACKS,
-    AcceptCodeOfConduct(Empty) = ACCEPT_CODE_OF_CONDUCT,
     CustomClickAction(CustomClickAction) = CUSTOM_CLICK_ACTION,
 });
 
@@ -282,9 +272,6 @@ mod tests {
                     version: "26.3".into(),
                 }],
             }),
-            Clientbound::CodeOfConduct(CodeOfConduct {
-                text: "Be nice".into(),
-            }),
             Clientbound::ServerLinks(ServerLinks {
                 links: vec![
                     ServerLink {
@@ -297,10 +284,6 @@ mod tests {
                     },
                 ],
             }),
-            Clientbound::ShowDialog(ShowDialog {
-                dialog: Tag::compound([("type", Tag::String("minecraft:notice".into()))]),
-            }),
-            Clientbound::ClearDialog(Empty),
         ] {
             round_trip(p, Clientbound::encode, Clientbound::decode);
         }
@@ -311,7 +294,6 @@ mod tests {
             Serverbound::Pong(Ping { id: -3 }),
             Serverbound::ResourcePack(ResourcePackResponse { id: 5, action: 1 }),
             Serverbound::SelectKnownPacks(SelectKnownPacks { packs: vec![] }),
-            Serverbound::AcceptCodeOfConduct(Empty),
             Serverbound::CustomClickAction(CustomClickAction {
                 id: "authme:prejoin-register/submit".into(),
                 payload: Some(Tag::compound([("password", Tag::String("hunter2".into()))])),

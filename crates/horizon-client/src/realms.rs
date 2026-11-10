@@ -1,5 +1,5 @@
-//! Minecraft Realms screens: `RealmsMainScreen` with its `RealmsHeader`, the join-code and
-//! pending-invite screens, the owner's open/close, `RealmsPopups.infoPopupScreen` for the
+//! Minecraft Realms screens: `RealmsMainScreen` with its `RealmsHeader`, the
+//! pending-invite screen, the owner's open/close, `RealmsPopups.infoPopupScreen` for the
 //! questions, and `GetServerDetailsTask` under `RealmsLongRunningMcoTaskScreen` for Play.
 //! Layout from the vanilla screens' behaviour and the game's own sprites.
 //!
@@ -25,8 +25,6 @@ const ROW_HEIGHT: f32 = 36.0;
 const GREY: u32 = 0xFFA0_A0A0;
 const RED: u32 = 0xFF55_55FF;
 const INFO: u32 = 0xFFBE_887D;
-
-const REALMS_INVITE_CODE: crate::clipboard::FieldId = ("realms.invite_code", 0);
 
 /// `CommonLinks.BUY_REALMS`.
 const BUY_REALMS: &str = "https://aka.ms/BuyJavaRealms";
@@ -170,11 +168,6 @@ pub enum Popup {
 #[derive(Clone, Debug)]
 pub enum SubScreen {
     Main,
-    JoinCode {
-        code: String,
-        error: Option<String>,
-        job: Option<Job<Result<(), RealmsError>>>,
-    },
     PendingInvites {
         invites: Option<Result<Vec<PendingInviteDto>, RealmsError>>,
         job: Option<Job<Result<Vec<PendingInviteDto>, RealmsError>>>,
@@ -317,20 +310,6 @@ impl Screen {
         }
         let mut refresh = false;
         match &mut self.subscreen {
-            SubScreen::JoinCode { error, job, .. } => {
-                if let Some(result) = job.as_ref().and_then(take) {
-                    *job = None;
-                    match result {
-                        Ok(()) => {
-                            self.subscreen = SubScreen::Main;
-                            refresh = true;
-                        }
-                        Err(_) => {
-                            *error = Some(crate::lang::get("mco.selectServer.joinCode.invalid"));
-                        }
-                    }
-                }
-            }
             SubScreen::PendingInvites { invites, job } => {
                 if let Some(result) = job.as_ref().and_then(take) {
                     *job = None;
@@ -416,19 +395,6 @@ impl Screen {
         }
     }
 
-    pub fn focused_box(&self, (w, _h): (f32, f32)) -> Option<[f32; 4]> {
-        matches!(self.subscreen, SubScreen::JoinCode { .. })
-            .then(|| [(w / 2.0).floor() - 100.0, 64.0, 200.0, 20.0])
-    }
-
-    pub fn focused_text(&mut self) -> Option<(crate::clipboard::FieldId, &mut String, usize)> {
-        if let SubScreen::JoinCode { ref mut code, .. } = self.subscreen {
-            Some((REALMS_INVITE_CODE, code, 128))
-        } else {
-            None
-        }
-    }
-
     pub fn tab(&mut self) {}
 
     /// Escape: a sub-screen goes back to the list (cancelling a join); the list goes back to
@@ -500,14 +466,6 @@ impl Screen {
                 self.subscreen = SubScreen::AddRealm;
                 Outcome::None
             }
-            Some(14) => {
-                self.subscreen = SubScreen::JoinCode {
-                    code: String::new(),
-                    error: None,
-                    job: None,
-                };
-                Outcome::None
-            }
             Some(15) => {
                 let job = client().map(|c| spawn(move || c.pending_invites()));
                 self.subscreen = SubScreen::PendingInvites { invites: None, job };
@@ -515,22 +473,6 @@ impl Screen {
             }
             Some(17) => {
                 self.refresh();
-                Outcome::None
-            }
-            Some(20) => {
-                if let SubScreen::JoinCode { code, error, job } = &mut self.subscreen
-                    && job.is_none()
-                    && !code.trim().is_empty()
-                {
-                    match client() {
-                        Some(client) => {
-                            let code = code.trim().to_owned();
-                            *error = None;
-                            *job = Some(spawn(move || client.redeem_invite_code(&code)));
-                        }
-                        None => *error = Some(crate::lang::get("horizon.realms.not_signed_in")),
-                    }
-                }
                 Outcome::None
             }
             Some(21) | Some(22) | Some(32) | Some(41) | Some(51) | Some(52) => {
@@ -659,26 +601,6 @@ impl Screen {
         let mut buttons = Vec::new();
 
         match &self.subscreen {
-            SubScreen::JoinCode { code, job, .. } => {
-                buttons.push((
-                    cx - 100.0,
-                    mid + 10.0,
-                    200.0,
-                    t("mco.selectServer.joinCode.select"),
-                    !code.trim().is_empty() && job.is_none(),
-                    20,
-                    None,
-                ));
-                buttons.push((
-                    cx - 100.0,
-                    mid + 34.0,
-                    200.0,
-                    t("gui.cancel"),
-                    true,
-                    21,
-                    None,
-                ));
-            }
             SubScreen::PendingInvites { invites, job } => {
                 buttons.push((cx - 100.0, h - 36.0, 200.0, t("gui.done"), true, 22, None));
                 if let Some(Ok(list)) = invites {
@@ -761,15 +683,6 @@ impl Screen {
             }
             SubScreen::Main => {
                 let signed_in = session().is_some();
-                buttons.push((
-                    cx - 68.0 - 112.0,
-                    12.0,
-                    112.0,
-                    t("mco.selectServer.joinRealm"),
-                    signed_in,
-                    14,
-                    None,
-                ));
                 buttons.push((
                     left + CONTENT_WIDTH - 44.0,
                     12.0,
@@ -908,13 +821,10 @@ impl Screen {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         batch: &mut HudBatch,
         atlas: &HudAtlas,
-        caret: &mut crate::ui::Caret,
-        focused_at: Instant,
         _cursor: (f32, f32),
         w: f32,
         h: f32,
@@ -926,44 +836,6 @@ impl Screen {
         crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
 
         match &self.subscreen {
-            SubScreen::JoinCode { code, error, job } => {
-                centered(
-                    batch,
-                    atlas,
-                    &t("mco.selectServer.joinCode.title"),
-                    cx,
-                    20.0,
-                    u32::MAX,
-                );
-                batch.text(
-                    atlas,
-                    &t("mco.selectServer.joinCode"),
-                    cx - 100.0,
-                    50.0,
-                    GREY,
-                    true,
-                );
-                caret.draw(
-                    batch,
-                    atlas,
-                    (REALMS_INVITE_CODE, code, 128),
-                    [cx - 100.0, 64.0, 200.0, 20.0],
-                    true,
-                    focused_at,
-                );
-                if job.is_some() {
-                    centered(
-                        batch,
-                        atlas,
-                        &t("mco.selectServer.joinCode.validating"),
-                        cx,
-                        88.0,
-                        u32::MAX,
-                    );
-                } else if let Some(err) = error {
-                    centered(batch, atlas, err, cx, 88.0, RED);
-                }
-            }
             SubScreen::PendingInvites { invites, .. } => {
                 centered(batch, atlas, &t("mco.invites.title"), cx, 14.0, u32::MAX);
                 let (top, bottom) = (36.0, h - 48.0);
@@ -1440,19 +1312,6 @@ mod tests {
         assert!(matches!(screen.state, FetchState::Unauthenticated));
         let buttons = screen.buttons(800.0, 600.0);
         let enabled = |id| buttons.iter().find(|b| b.5 == id).map(|b| b.4);
-        assert_eq!(enabled(14), Some(false), "Join Realm");
         assert_eq!(enabled(15), Some(false), "invites");
-    }
-
-    #[test]
-    fn join_realm_button_navigates_to_join_code_screen() {
-        let mut screen = listed(vec![]);
-        let _ = screen.click(Some(14), 0.0, 0.0, (800.0, 600.0));
-        assert!(matches!(screen.subscreen, SubScreen::JoinCode { .. }));
-        let btns = screen.buttons(800.0, 600.0);
-        let join_btn = btns.iter().find(|b| b.5 == 20).expect("Join button exists");
-        assert!(!join_btn.4, "Join is off while the code is empty");
-        assert!(!screen.escape());
-        assert!(matches!(screen.subscreen, SubScreen::Main));
     }
 }

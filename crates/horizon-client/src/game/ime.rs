@@ -11,9 +11,6 @@ use horizon_client::{
 impl Game<'_> {
     /// Whether a text box has focus right now (the fields `ime_commit` can fill).
     pub(super) fn text_field_focused(&mut self) -> bool {
-        if self.dialog_open() {
-            return self.dialog_has_text_field();
-        }
         if let Some(title) = self.title.as_mut() {
             // A caret field, an append-only one (`focused_field`), or a game
             // rule's box (`has_caret_field` asks the rules screen itself, and
@@ -105,9 +102,6 @@ impl Game<'_> {
             return;
         };
         if text.is_empty() || !self.text_field_focused() {
-            return;
-        }
-        if self.dialog_type(&text) {
             return;
         }
         if self.title.is_some() {

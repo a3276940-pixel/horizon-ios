@@ -378,16 +378,15 @@ pub fn draw(s: &Screen) -> Vec<Drawn> {
             s.pages > 1 && s.page + 1 < s.pages,
             xo + 93,
             "recipe_book/page_forward",
-            "gui.recipebook.next_page",
         ),
         (
             s.pages > 1 && s.page > 0,
             xo + 38,
             "recipe_book/page_backward",
-            "gui.recipebook.previous_page",
         ),
     ];
-    for (visible, x, sprite, key) in arrows {
+    // StateSwitchingButton: an empty message, so no tooltip.
+    for (visible, x, sprite) in arrows {
         if !visible {
             continue;
         }
@@ -398,12 +397,6 @@ pub fn draw(s: &Screen) -> Vec<Drawn> {
             sprite.to_owned()
         };
         put(sprite_call(&id, x, yo + 137, 12, 17), IDENTITY);
-        if hover {
-            put(
-                Call::Tooltip(vec![vec![Run::plain((s.translate)(key))]]),
-                IDENTITY,
-            );
-        }
     }
     put(Call::Stratum, IDENTITY);
     if let Some(o) = s.overlay {

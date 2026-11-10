@@ -1,6 +1,6 @@
-//! CreateBuffetWorldScreen: the single-biome preset's biome list with its
-//! search box, and the Done and Cancel that hand a biome back to Create New
-//! World (`WorldCreationUiState.updateDimensions`).
+//! CreateBuffetWorldScreen: the single-biome preset's biome list, and the
+//! Done and Cancel that hand a biome back to Create New World
+//! (`WorldCreationUiState.updateDimensions`). 1.21.5 has no search box here.
 use super::{Button, Title};
 use crate::{
     hud::{HudAtlas, HudBatch},
@@ -11,21 +11,17 @@ use crate::{
 use serde_json::Value;
 use std::path::Path;
 
-/// The search box's text field, for the caret, selection and clipboard.
-pub(super) const SEARCH: crate::clipboard::FieldId = ("world.buffet-search", 0);
-/// HeaderAndFooterLayout's header: the title's font line, 13 above it, the
-/// 15-pixel search box 3 under it.
-const HEADER: f32 = 40.0;
-/// HeaderAndFooterLayout's default footer.
+/// `HeaderAndFooterLayout`'s default header and footer height.
+const HEADER: f32 = 33.0;
 const FOOTER: f32 = 33.0;
-/// The header's search box (`new EditBox(font, 200, 15, ...)`).
-const SEARCH_WIDTH: f32 = 200.0;
-const SEARCH_HEIGHT: f32 = 15.0;
-/// The search box's top: 13 + the title's 9-pixel line + 3.
-const SEARCH_TOP: f32 = 25.0;
-/// `ObjectSelectionList`'s row: 220 wide and the list's default 20 high.
+/// `ObjectSelectionList`'s row: 220 wide (`getRowWidth`); `super(.., 40, 16)`
+/// makes it 16 high.
 const ROW_WIDTH: f32 = 220.0;
-const ROW_HEIGHT: f32 = 20.0;
+const ROW_HEIGHT: f32 = 16.0;
+/// The title's and the info line's y in the header: two 9 px lines 8 apart
+/// are 26 high, centred in 33 (`(int)(0.5 * 7)` = 3 down).
+const TITLE_Y: f32 = 3.0;
+const INFO_Y: f32 = TITLE_Y + 9.0 + 8.0;
 
 /// One biome the screen offers: its registry id and the name it shows
 /// (`Component.translatable(id.toLanguageKey("biome"))`, else the id).
@@ -36,12 +32,11 @@ pub(super) struct Biome {
 }
 
 /// CreateBuffetWorldScreen's state: the biomes the prepared worldgen data
-/// holds, the search text, and the biome the overworld will be made of.
+/// holds and the biome the overworld will be made of.
 #[derive(Clone, Debug)]
 pub struct State {
-    /// `EditBox`'s text: the rows whose name contains it, case-folded.
-    pub(super) query: String,
-    pub(super) query_focused: bool,
+    /// The list has the focus (it draws its selection white, not grey).
+    pub(super) list_focused: bool,
     /// The fixed biome (`CreateBuffetWorldScreen.biome`): plains until the
     /// world says otherwise, and what `write_world_gen_settings` writes.
     pub(super) biome: String,
@@ -53,8 +48,7 @@ impl State {
     /// biomes of the prepared resource root.
     pub(super) fn new(root: &Path, biome: &str) -> Self {
         Self {
-            query: String::new(),
-            query_focused: false,
+            list_focused: false,
             biome: biome.to_owned(),
             scroll: ui::Scroll::default(),
             biomes: load(root),
@@ -64,25 +58,13 @@ impl State {
     pub fn biome(&self) -> &str {
         &self.biome
     }
-    /// The search text, for the control socket's state.
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-    /// The rows the search text leaves, in the order the list shows them.
+    /// The rows, in the order the list shows them: every biome.
     pub(super) fn rows(&self) -> Vec<usize> {
-        let query = self.query.to_lowercase();
-        self.biomes
-            .iter()
-            .enumerate()
-            .filter(|(_, biome)| query.is_empty() || biome.name.to_lowercase().contains(&query))
-            .map(|(index, _)| index)
-            .collect()
+        (0..self.biomes.len()).collect()
     }
-    /// The selected row, while the search text still shows the biome.
+    /// The selected row (`list.setSelected` over the screen's biome).
     pub(super) fn selected(&self) -> Option<usize> {
-        self.rows()
-            .iter()
-            .position(|index| self.biomes[*index].id == self.biome)
+        self.biomes.iter().position(|biome| biome.id == self.biome)
     }
     fn name(&self, row: usize) -> Option<&str> {
         self.biomes.get(row).map(|biome| biome.name.as_str())
@@ -131,57 +113,62 @@ fn display_name(id: &str) -> String {
     }
 }
 /// The list's area: under the header, above the footer, `ROW_WIDTH` wide in
-/// the middle of the screen.
+/// the middle of the screen. Returns top, bottom, the left of the rows'
+/// column (`x + width / 2 - 110`) and the content height
+/// (`AbstractSelectionList.contentHeight`: items plus the 4 px margin).
 fn list_area(size: (f32, f32), rows: usize) -> (f32, f32, f32, f32) {
     let (w, h) = (size.0.ceil(), size.1.ceil());
     (
         HEADER,
         h - FOOTER,
-        ((w - ROW_WIDTH) * 0.5).floor(),
+        (w / 2.0).floor() - ROW_WIDTH / 2.0,
         rows as f32 * ROW_HEIGHT + 4.0,
     )
 }
-pub(super) fn search_box(w: f32) -> [f32; 4] {
-    [
-        ((w - SEARCH_WIDTH) * 0.5).floor(),
-        SEARCH_TOP,
-        SEARCH_WIDTH,
-        SEARCH_HEIGHT,
-    ]
+/// `AbstractSelectionList.getRowTop(index)`: `y + 4 - scroll + index * 16`.
+fn row_top(top: f32, scroll: f32, index: usize) -> f32 {
+    top + 4.0 - scroll.trunc() + index as f32 * ROW_HEIGHT
+}
+/// The scrollbar's x (`scrollBarX`: `getRowRight() + 6 + 2`).
+fn scrollbar_x(left: f32) -> f32 {
+    left + 2.0 + ROW_WIDTH + 6.0 + 2.0
 }
 /// The row under the pointer, if any (`getEntryAtPosition`).
 fn row_at(state: &State, cursor: (f32, f32), size: (f32, f32)) -> Option<usize> {
     let rows = state.rows();
     let (top, bottom, left, _) = list_area(size, rows.len());
-    if cursor.0 < left || cursor.0 >= left + ROW_WIDTH || cursor.1 < top || cursor.1 >= bottom {
+    if cursor.1 < top || cursor.1 >= bottom {
         return None;
     }
-    let row = ((cursor.1 - top + state.scroll.amount.trunc()) / ROW_HEIGHT) as usize;
-    rows.get(row).copied()
+    let v = (cursor.1 - top).floor() - 4.0 + state.scroll.amount.trunc();
+    let row = (v / ROW_HEIGHT).trunc();
+    (cursor.0 >= left && cursor.0 <= left + ROW_WIDTH && v >= 0.0 && row >= 0.0)
+        .then(|| rows.get(row as usize).copied())
+        .flatten()
 }
-/// A press on the screen: the search box, the list, or the scrollbar.
+/// A press on the screen: the list or its scrollbar.
 pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
     let rows = state.rows();
     let (top, bottom, left, content) = list_area(size, rows.len());
-    let field = search_box(size.0.ceil());
-    state.query_focused = ui::hovered(cursor, field[0], field[1], field[2], field[3]);
     if state
         .scroll
-        .press(cursor, left + ROW_WIDTH + 6.0, top, bottom, content)
+        .press(cursor, scrollbar_x(left), top, bottom, content)
     {
+        state.list_focused = true;
         return;
     }
     if let Some(row) = row_at(state, cursor, size) {
+        state.list_focused = true;
         state.select(row);
     }
 }
-/// The focus landed on the row at `cursor`: it is selected, and the search box no longer has the
-/// keys. Whether a row was there.
+/// The focus landed on the row at `cursor`: it is selected. Whether a row
+/// was there.
 pub(super) fn focus_row(state: &mut State, cursor: (f32, f32), size: (f32, f32)) -> bool {
     let Some(row) = row_at(state, cursor, size) else {
         return false;
     };
-    state.query_focused = false;
+    state.list_focused = true;
     state.select(row);
     true
 }
@@ -191,7 +178,10 @@ pub(super) fn wheel(state: &mut State, delta: f32, cursor: (f32, f32), size: (f3
     if cursor.1 < top || cursor.1 >= bottom {
         return;
     }
-    state.scroll.wheel(delta, ROW_HEIGHT, top, bottom, content);
+    // scrollRate: half an item.
+    state
+        .scroll
+        .wheel(delta, ROW_HEIGHT / 2.0, top, bottom, content);
 }
 pub(super) fn drag(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
     let rows = state.rows();
@@ -221,9 +211,9 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
         b(x + 158.0, "gui.cancel", "Cancel", true, 81).does(crate::widgets::Action::Cancel),
     ]
 }
-/// The screen: the menu background, the title, the search box and the rows.
+/// The screen: the menu background, the title and info line, and the rows.
 pub(super) fn draw(
-    title: &Title,
+    _title: &Title,
     atlas: &HudAtlas,
     batch: &mut HudBatch,
     cursor: (f32, f32),
@@ -238,43 +228,26 @@ pub(super) fn draw(
             "createWorld.customize.buffet.title",
             "Single Biome Customization",
         ),
-        8.0,
+        TITLE_Y,
         u32::MAX,
     );
-    let field = search_box(w);
-    let focused = state.query_focused;
-    title.caret.borrow_mut().draw(
-        batch,
+    super::centered(
         atlas,
-        (SEARCH, &state.query, 50),
-        field,
-        focused,
-        title.started,
+        batch,
+        &lang::get_or(
+            "createWorld.customize.buffet.biome",
+            "Please select a biome",
+        ),
+        INFO_Y,
+        u32::MAX,
     );
-    crate::widgets::name_last_edit_box(|| {
-        lang::get_or("createWorld.customize.buffet.search", "Search...")
-    });
-    if state.query.is_empty() && !focused {
-        let box_ = ui::EditBox::new(field[0], field[1], field[2], field[3]);
-        batch.text_styled(
-            atlas,
-            &Text::translate("createWorld.customize.buffet.search", &[])
-                .with_color(crate::text::DARK_GRAY),
-            box_.text_x(),
-            box_.text_y(),
-            u32::MAX,
-            true,
-        );
-    }
     let rows = state.rows();
     let (top, bottom, left, content) = list_area((w, h), rows.len());
     ui::list_background(batch, atlas, top, bottom, false);
     crate::ui::separators(batch, atlas, top, bottom, false);
     let first = batch.vertices.len();
-    let offset = state.scroll.amount.trunc();
     let selected = state.selected();
-    let hovered = row_at(state, cursor, (w, h))
-        .and_then(|biome| rows.iter().position(|index| *index == biome));
+    let hovered = row_at(state, cursor, (w, h));
     // ObjectSelectionList: every row narrates "narrator.select" with its name.
     crate::widgets::narratable(|| {
         use crate::widgets::{ListKind, Narratable, Row};
@@ -297,43 +270,92 @@ pub(super) fn draw(
         .key(crate::widgets::key_of(&"create_world/buffet"))
     });
     for (at, index) in rows.iter().enumerate() {
-        let y = top + 2.0 + at as f32 * ROW_HEIGHT - offset;
+        let y = row_top(top, state.scroll.amount, at);
+        if y + ROW_HEIGHT < top || y > bottom {
+            continue;
+        }
         let target = [left, y - 2.0, ROW_WIDTH, ROW_HEIGHT];
         if let Some(name) = state.name(*index) {
             super::flat::row_target(name, target, top, bottom);
         }
         if selected == Some(at) {
+            // renderSelection: a 1 px frame, white while the list has the
+            // focus and grey otherwise, round the entry's 12 px and 2 more.
+            let frame = if state.list_focused {
+                u32::MAX
+            } else {
+                crate::hud::rgba(128, 128, 128, 255)
+            };
+            let (x0, x1) = (left, left + ROW_WIDTH);
+            let (y0, y1) = (y - 2.0, y + ROW_HEIGHT - 4.0 + 2.0);
+            batch.fill(atlas, x0, y0, x1 - x0, y1 - y0, frame);
             batch.fill(
                 atlas,
-                target[0],
-                target[1],
-                target[2],
-                target[3],
-                crate::hud::rgba(255, 255, 255, 70),
-            );
-        } else if hovered == Some(at) {
-            batch.fill(
-                atlas,
-                target[0],
-                target[1],
-                target[2],
-                target[3],
-                crate::hud::rgba(255, 255, 255, 25),
+                x0 + 1.0,
+                y0 + 1.0,
+                x1 - x0 - 2.0,
+                y1 - y0 - 2.0,
+                crate::hud::rgba(0, 0, 0, 255),
             );
         }
-        // `Entry.extractContent`: the name at contentX + 5, contentY + 2.
+        // `Entry.render`: the name at rowLeft + 5, rowTop + 2.
         if let Some(biome) = state.biomes.get(*index) {
-            batch.text(atlas, &biome.name, left + 5.0, y, u32::MAX, true);
+            batch.text(
+                atlas,
+                &biome.name,
+                left + 2.0 + 5.0,
+                y + 2.0,
+                u32::MAX,
+                true,
+            );
         }
     }
-    batch.clip_since(first, left, top, left + ROW_WIDTH, bottom);
+    batch.clip_since(first, left, top, left + ROW_WIDTH + 4.0, bottom);
     ui::scrollbar(
         batch,
         atlas,
-        left + ROW_WIDTH + 6.0,
+        scrollbar_x(left),
         top,
         bottom,
         content,
         state.scroll.amount,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `AbstractSelectionList.getRowTop`: 16 px rows from 4 under the top.
+    #[test]
+    fn rows_are_16_px_from_four_under_the_list_top() {
+        assert_eq!(row_top(33.0, 0.0, 0), 37.0);
+        assert_eq!(row_top(33.0, 0.0, 3), 85.0);
+        assert_eq!(row_top(33.0, 10.5, 1), 33.0 + 4.0 - 10.0 + 16.0);
+    }
+
+    /// `AbstractSelectionList.getEntryAtPosition` and `scrollBarX`.
+    #[test]
+    fn rows_and_scrollbar_sit_where_vanilla_puts_them() {
+        let state = State {
+            list_focused: false,
+            biome: String::new(),
+            scroll: ui::Scroll::default(),
+            biomes: (0..3)
+                .map(|i| Biome {
+                    id: i.to_string(),
+                    name: i.to_string(),
+                })
+                .collect(),
+        };
+        let size = (480.0, 262.0);
+        // left = 240 - 110.
+        assert_eq!(row_at(&state, (130.0, 36.0), size), None, "above the rows");
+        assert_eq!(row_at(&state, (130.0, 37.0), size), Some(0));
+        assert_eq!(row_at(&state, (350.0, 53.0), size), Some(1));
+        assert_eq!(row_at(&state, (351.0, 53.0), size), None);
+        assert_eq!(row_at(&state, (240.0, 85.0), size), None, "below the rows");
+        assert_eq!(scrollbar_x(130.0), 130.0 + 2.0 + 220.0 + 8.0);
+        assert_eq!(list_area(size, 3), (33.0, 229.0, 130.0, 52.0));
+    }
 }

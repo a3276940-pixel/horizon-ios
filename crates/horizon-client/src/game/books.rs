@@ -14,7 +14,7 @@ use horizon_client::{
     menu::{Kind, Menu},
     text::Text,
     ui,
-    widgets::{self, Narratable, ScreenInfo},
+    widgets::{self, Narratable},
 };
 use horizon_core::position::BlockPos;
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
@@ -29,13 +29,48 @@ const PAGE_CHARS: usize = 1024;
 const MAX_PAGES: usize = 100;
 const LINES: usize = 14;
 
-fn book_title_box() -> ui::EditBox {
-    let mut edit = ui::EditBox::new(0.0, 0.0, 114.0, 9.0);
-    edit.bordered = false;
-    edit.max_length = 15;
-    edit.text_color = BLACK;
-    edit.focused = true;
-    edit
+/// `BookEditScreen.titleEdit`'s validator (`length() < 16`): at most 15 UTF-16 units.
+const TITLE_UNITS: usize = 15;
+
+/// `BookEditScreen.titleEdit.insertText` for one typed character: the title
+/// takes it only while the result is still under 16 UTF-16 units.
+fn title_with(title: &str, typed: char) -> Option<String> {
+    let mut next = title.to_owned();
+    next.push(typed);
+    (next.encode_utf16().count() <= TITLE_UNITS).then_some(next)
+}
+
+/// `BookEditScreen.titleKeyPressed`'s backspace: `removeCharsFromCursor(-1)`
+/// (the title's caret is always at its end).
+fn title_backspaced(title: &str) -> String {
+    let mut next = title.to_owned();
+    next.pop();
+    next
+}
+
+/// `BookEditScreen.updateButtonVisibility`: Sign and Close is active for a
+/// title that is not blank (`StringUtil.isBlank`).
+fn finalize_active(title: &str) -> bool {
+    !title.trim().is_empty()
+}
+
+/// `BookEditScreen.titleKeyPressed`, Enter: signs for any non-empty title.
+fn enter_signs(title: &str) -> bool {
+    !title.is_empty()
+}
+
+/// `BookEditScreen.eraseEmptyTrailingPages`: every empty page at the end goes.
+fn without_empty_trailing_pages(mut pages: Vec<String>) -> Vec<String> {
+    while pages.last().is_some_and(String::is_empty) {
+        pages.pop();
+    }
+    pages
+}
+
+/// `BookEditScreen.render`'s signing lines: x of a line centred in the
+/// 114-pixel column (`left + 36 + (114 - width) / 2`, integer division).
+fn centred_x(left: f32, width: f32) -> f32 {
+    left + 36.0 + ((114.0 - width) / 2.0).trunc()
 }
 fn book_page_box() -> ui::EditBox {
     let mut edit = ui::EditBox::new(0.0, 0.0, 114.0, 9.0);
@@ -55,8 +90,10 @@ pub(super) enum BookScreen {
         page: usize,
         signing: bool,
         title: String,
-        /// BookSignScreen's title box (`EditBox` of 15).
-        title_edit: ui::EditBox,
+        /// `BookEditScreen.isModified`: `saveChanges` sends nothing without it.
+        modified: bool,
+        /// `BookEditScreen.frameTick`, for the signing cursor's blink.
+        opened: std::time::Instant,
         /// BookEditScreen's page (`MultiLineEditBox`).
         page_edit: ui::EditBox,
     },
@@ -148,29 +185,16 @@ impl Game<'_> {
             ClickEvent::OpenUrl(url) => self.click_url(url),
             // closeContainerOnServer, then clickCommandAction with no screen
             // after the command: the book closes and the command runs. A
-            // lectern's screen goes with its menu; a book is still the screen
-            // a confirmation returns to.
+            // lectern's screen goes with its menu.
             ClickEvent::RunCommand(command) => {
-                let book = if lectern.is_none() {
-                    self.book.take()
-                } else {
-                    None
-                };
                 self.close_book();
                 self.click_command(&command);
-                if let Some(book) = book {
-                    self.command_prompt_returns_to(super::remote_chat::Behind::Book(Box::new(
-                        book,
-                    )));
-                }
             }
             // Screen.defaultHandleClickEvent: copied, the book stays open.
             ClickEvent::CopyToClipboard(value) => {
                 use horizon_client::clipboard::Clipboard;
                 self.clipboard.set(&value);
             }
-            // defaultHandleGameClickEvent: the dialog opens over the book.
-            ClickEvent::ShowDialog(dialog) => self.show_dialog_ref(&dialog),
             // Screen.defaultHandleGameClickEvent: custom actions retain the book.
             ClickEvent::Custom { id, payload } => {
                 if let Some(remote) = &self.remote {
@@ -224,7 +248,8 @@ impl Game<'_> {
                     page: 0,
                     signing: false,
                     title: String::new(),
-                    title_edit: book_title_box(),
+                    modified: false,
+                    opened: std::time::Instant::now(),
                     page_edit,
                 }
             }
@@ -279,20 +304,26 @@ impl Game<'_> {
         self.book = None;
         self.capture(self.screen == super::Screen::Playing && !self.screen_over_playing());
     }
-    /// `BookEditScreen.saveChanges` and `BookSignScreen`'s Sign and Close:
-    /// trailing empty pages dropped, the book in hand updated here and, on a
-    /// server's client, sent (ServerboundEditBookPacket).
+    /// `BookEditScreen.saveChanges`: only a modified book is saved; trailing
+    /// empty pages dropped, the book in hand updated here and, on a server's
+    /// client, sent (ServerboundEditBookPacket, with the trimmed title when
+    /// signing).
     fn save_book(&mut self, sign: bool) {
         let Some(BookScreen::Edit {
-            slot, pages, title, ..
+            slot,
+            pages,
+            title,
+            modified,
+            ..
         }) = self.book.take()
         else {
             return;
         };
-        let mut pages = pages;
-        while pages.len() > 1 && pages.last().is_some_and(String::is_empty) {
-            pages.pop();
+        if !modified {
+            self.capture(true);
+            return;
         }
+        let pages = without_empty_trailing_pages(pages);
         let title = sign.then(|| title.trim().to_owned());
         if self.remote.is_some() {
             self.send(S::EditBook(play::EditBook {
@@ -412,21 +443,19 @@ impl Game<'_> {
                 Some(KeyCode::PageDown) => self.turn_page(true),
                 _ => {}
             },
+            // Screen.keyPressed closes on Escape before anything else, in
+            // both modes and without saving (BookEditScreen has no onClose).
+            Some(BookScreen::Edit { .. }) if key == Some(KeyCode::Escape) => self.close_book(),
             Some(BookScreen::Edit { signing: true, .. }) => match key {
-                Some(KeyCode::Escape) => {
-                    if let Some(BookScreen::Edit { signing, .. }) = self.book.as_mut() {
-                        *signing = false;
-                    }
-                }
                 Some(KeyCode::Enter | KeyCode::NumpadEnter) => {
-                    let blank = self.book.as_ref().is_some_and(
-                        |b| matches!(b, BookScreen::Edit { title, .. } if title.trim().is_empty()),
+                    let signs = self.book.as_ref().is_some_and(
+                        |b| matches!(b, BookScreen::Edit { title, .. } if enter_signs(title)),
                     );
-                    if !blank {
+                    if signs {
                         self.save_book(true);
                     }
                 }
-                Some(key) if self.book_title_key(key) => {}
+                Some(KeyCode::Backspace) => self.book_title_backspace(),
                 _ => {
                     if let Some(typed) = text {
                         self.book_title_insert(typed);
@@ -434,7 +463,6 @@ impl Game<'_> {
                 }
             },
             Some(BookScreen::Edit { .. }) => match key {
-                Some(KeyCode::Escape) => self.save_book(false),
                 Some(KeyCode::PageUp) => self.turn_page(false),
                 Some(KeyCode::PageDown) => self.turn_page(true),
                 Some(KeyCode::ArrowUp) => self.book_move_line(-1),
@@ -464,30 +492,34 @@ impl Game<'_> {
             _ => {}
         }
     }
-    /// `BookSignScreen.keyPressed` on the title box.
-    fn book_title_key(&mut self, key: KeyCode) -> bool {
-        let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
-        let Some(BookScreen::Edit {
-            title, title_edit, ..
+    /// `BookEditScreen.titleKeyPressed`'s backspace.
+    fn book_title_backspace(&mut self) {
+        if let Some(BookScreen::Edit {
+            title, modified, ..
         }) = self.book.as_mut()
-        else {
-            return false;
-        };
-        if !title_edit.key(key, ctrl, shift) {
-            return false;
+        {
+            *title = title_backspaced(title);
+            *modified = true;
         }
-        title.clone_from(&title_edit.value);
-        true
     }
+    /// `BookEditScreen.charTyped` while signing: each allowed character is
+    /// inserted (and marks the book modified) when the title stays short enough.
     fn book_title_insert(&mut self, text: &str) {
         let Some(BookScreen::Edit {
-            title, title_edit, ..
+            title, modified, ..
         }) = self.book.as_mut()
         else {
             return;
         };
-        title_edit.insert_text(text);
-        title.clone_from(&title_edit.value);
+        for c in text.chars() {
+            if !horizon_client::clipboard::is_allowed_chat_character(c) {
+                continue;
+            }
+            *modified = true;
+            if let Some(next) = title_with(title, c) {
+                *title = next;
+            }
+        }
     }
     /// `BookEditScreen.keyPressed` on the page, apart from the line moves.
     fn book_page_key(&mut self, key: KeyCode) -> bool {
@@ -516,17 +548,9 @@ impl Game<'_> {
             self.page_change(|edit| edit.insert_text(&c.to_string()));
         }
     }
-    /// Ctrl+A/C/V/X: the title box while signing, else the page.
+    /// Ctrl+A/C/V/X: the page only (`titleKeyPressed` has no shortcuts).
     pub(super) fn book_shortcut(&mut self, shortcut: horizon_client::clipboard::EditShortcut) {
-        let signing = matches!(self.book, Some(BookScreen::Edit { signing: true, .. }));
-        if signing {
-            if let Some(BookScreen::Edit {
-                title, title_edit, ..
-            }) = self.book.as_mut()
-            {
-                title_edit.shortcut(shortcut, &mut self.clipboard);
-                title.clone_from(&title_edit.value);
-            }
+        if matches!(self.book, Some(BookScreen::Edit { signing: true, .. })) {
             return;
         }
         let before = match self.book.as_ref() {
@@ -571,12 +595,17 @@ impl Game<'_> {
             pages,
             page,
             page_edit,
+            modified,
             ..
         }) = self.book.as_mut()
         else {
             return false;
         };
         if ok {
+            // `setCurrentPageText` marks the book modified when the text is set.
+            if pages[*page] != page_edit.value {
+                *modified = true;
+            }
             pages[*page].clone_from(&page_edit.value);
         } else if let Some((value, cursor, highlight)) = before {
             page_edit.value = value;
@@ -695,20 +724,6 @@ impl Game<'_> {
         let slice: String = chars[start..end].iter().collect();
         start + self.gui.atlas.font.fit(&slice, local_x.max(0.0))
     }
-    /// A click on the centred title (`EditBox.onClick`).
-    fn book_title_click(&mut self, field_x: f32, mx: f32) {
-        let shift = self.has_shift_down();
-        let Some(BookScreen::Edit {
-            title, title_edit, ..
-        }) = self.book.as_mut()
-        else {
-            return;
-        };
-        let tx = field_x + ((114.0 - self.gui.atlas.font.width(title)) / 2.0).floor();
-        let rel = (mx - tx).max(0.0);
-        let pos = self.gui.atlas.font.fit(title, rel);
-        title_edit.set_cursor(pos, shift);
-    }
     /// A click on the open page (`MultiLineEditBox.onClick`): a double click
     /// selects the word before the cursor and leaves the cursor where it is.
     fn book_page_click(&mut self, origin_x: f32, origin_y: f32, mx: f32, my: f32, double: bool) {
@@ -736,12 +751,14 @@ impl Game<'_> {
                 pages,
                 page,
                 page_edit,
+                modified,
                 ..
             }) => {
                 let before = *page;
                 if forward {
                     if *page + 1 >= pages.len() && pages.len() < MAX_PAGES {
                         pages.push(String::new());
+                        *modified = true;
                     }
                     if *page + 1 < pages.len() {
                         *page += 1;
@@ -1143,8 +1160,7 @@ impl Game<'_> {
                 title,
                 ..
             }) => {
-                let blank = title.trim().is_empty();
-                if inside(w / 2.0 - 100.0, 196.0, 98.0, 20.0) && !blank {
+                if inside(w / 2.0 - 100.0, 196.0, 98.0, 20.0) && finalize_active(title) {
                     click(self);
                     self.save_book(true);
                 } else if inside(w / 2.0 + 2.0, 196.0, 98.0, 20.0) {
@@ -1152,8 +1168,6 @@ impl Game<'_> {
                     if let Some(BookScreen::Edit { signing, .. }) = self.book.as_mut() {
                         *signing = false;
                     }
-                } else if inside(left + 36.0, 50.0, 114.0, 9.0) {
-                    self.book_title_click(left + 36.0, mx);
                 }
             }
             Some(BookScreen::Edit { page, .. }) => {
@@ -1245,23 +1259,17 @@ impl Game<'_> {
             let tw = HudBatch::text_width(atlas, &text);
             batch.text(atlas, &text, left + 148.0 - tw, top + 16.0, BLACK, false);
         };
-        // PageButton: a button named for where it turns, there while it can;
-        // the view adds the forward one first, the editor the back one.
-        let page_narratables = |back: bool, forward: bool, view: bool| {
-            let back = (back, 43.0, "book.page_button.previous");
-            let forward = (forward, 116.0, "book.page_button.next");
-            let order = if view {
-                [forward, back]
-            } else {
-                [back, forward]
-            };
-            for (show, x, key) in order {
+        // PageButton (`CommonComponents.EMPTY` message): a button with no
+        // name, there while it can turn; both screens add the forward one
+        // first, after their menu buttons.
+        let page_narratables = |back: bool, forward: bool| {
+            for (show, x) in [(forward, 116.0), (back, 43.0)] {
                 if show {
                     widgets::narratable(|| {
                         let rect = [left + x, top + 157.0, 23.0, 13.0];
-                        Narratable::button(screen_info::tr(key, &[]), rect, true)
+                        Narratable::button("", rect, true)
                             .hovered(hover(rect[0], rect[1], rect[2], rect[3]))
-                            .order(i32::from(view))
+                            .order(1)
                     });
                 }
             }
@@ -1297,65 +1305,30 @@ impl Game<'_> {
             BookScreen::Edit {
                 signing: true,
                 title,
-                title_edit,
+                opened,
                 ..
             } => {
-                // BookSignScreen: its title, and the title box focused.
-                widgets::begin_screen(|| {
-                    ScreenInfo::new("book/sign", screen_info::tr("book.sign.title", &[]))
-                });
-                widgets::narratable(|| {
-                    let rect = [((w - 114.0) / 2.0).floor() - 3.0, 50.0, 114.0, 20.0];
-                    Narratable::edit_box(
-                        screen_info::tr("book.sign.titlebox", &[]),
-                        title_edit.value.clone(),
-                        rect,
-                    )
-                    .focused(title_edit.focused)
-                });
+                // BookEditScreen while isSigning: the same screen, no title.
+                widgets::begin_screen(screen_info::book_edit);
+                // The Enter Book Title label, the title with its blinking
+                // "_" (black, else gray, every 6 ticks), "by <name>" in dark
+                // gray and the finalize warning, wrapped to 114 pixels.
                 let edit = tr("book.editTitle", "Enter Book Title:");
                 let tw = HudBatch::text_width(atlas, &edit);
+                batch.text(atlas, &edit, centred_x(left, tw), 34.0, BLACK, false);
+                let on = (opened.elapsed().as_millis() / 300).is_multiple_of(2);
+                let tw = HudBatch::text_width(atlas, &format!("{title}_"));
+                let tx = centred_x(left, tw);
+                batch.text(atlas, title, tx, 50.0, BLACK, false);
                 batch.text(
                     atlas,
-                    &edit,
-                    left + 36.0 + (114.0 - tw) / 2.0,
-                    34.0,
-                    BLACK,
+                    "_",
+                    tx + HudBatch::text_width(atlas, title),
+                    50.0,
+                    if on { BLACK } else { rgba(170, 170, 170, 255) },
                     false,
                 );
-                // The title box: an unbordered, centred EditBox of 114 with
-                // black text and no shadow; the value alone is centred, the
-                // cursor follows it.
-                let value = &title_edit.value;
-                let x = left + 36.0;
-                let tx = x + ((114.0 - HudBatch::text_width(atlas, value)) / 2.0).floor();
-                batch.text(atlas, value, tx, 50.0, BLACK, false);
-                if title_edit.cursor != title_edit.highlight {
-                    let (a, b) = (
-                        title_edit.cursor.min(title_edit.highlight),
-                        title_edit.cursor.max(title_edit.highlight),
-                    );
-                    let pre: String = value.chars().take(a).collect();
-                    let sel: String = value.chars().skip(a).take(b - a).collect();
-                    let sx = tx + HudBatch::text_width(atlas, &pre);
-                    batch.text_highlight(
-                        atlas,
-                        (sx, 49.0, HudBatch::text_width(atlas, &sel), 11.0),
-                        true,
-                    );
-                }
-                if title_edit.cursor_visible() {
-                    let pre: String = value.chars().take(title_edit.cursor).collect();
-                    batch.fill(
-                        atlas,
-                        tx + HudBatch::text_width(atlas, &pre),
-                        49.0,
-                        1.0,
-                        9.0,
-                        BLACK,
-                    );
-                }
-                // BookSignScreen: `owner.getName()`, the account's name on a server.
+                // `owner.getName()`, the account's name on a server.
                 let owner = self
                     .remote
                     .as_ref()
@@ -1365,9 +1338,9 @@ impl Game<'_> {
                 batch.text(
                     atlas,
                     &by,
-                    left + 36.0 + (114.0 - tw) / 2.0,
+                    centred_x(left, tw),
                     60.0,
-                    rgba(64, 64, 64, 255),
+                    rgba(85, 85, 85, 255),
                     false,
                 );
                 let warning = tr(
@@ -1394,7 +1367,7 @@ impl Game<'_> {
                     w / 2.0 - 100.0,
                     98.0,
                     &tr("book.finalizeButton", "Sign and Close"),
-                    !title.trim().is_empty(),
+                    finalize_active(title),
                 );
                 action_button(
                     batch,
@@ -1410,16 +1383,8 @@ impl Game<'_> {
                 page_edit,
                 ..
             } => {
-                widgets::begin_screen(|| {
-                    screen_info::book_edit(*page, pages.len(), &screen_info::tr)
-                });
-                // The page's MultiLineEditBox (no message), focused, then the
-                // page buttons.
-                widgets::narratable(|| {
-                    let rect = [((w - 114.0) / 2.0).floor() - 8.0, 28.0, 122.0, 134.0];
-                    Narratable::edit_box("", pages[*page].clone(), rect).focused(page_edit.focused)
-                });
-                page_narratables(*page > 0, true, false);
+                widgets::begin_screen(screen_info::book_edit);
+                page_narratables(*page > 0, true);
                 indicator(batch, *page, pages.len());
                 let text = &pages[*page];
                 let lines = self.book_lines(text);
@@ -1492,13 +1457,10 @@ impl Game<'_> {
                 page,
                 lectern,
             } => {
-                widgets::begin_screen(|| {
-                    let text = pages.get(*page).map(Text::plain).unwrap_or_default();
-                    screen_info::book_view(*page, pages.len(), &text, &screen_info::tr)
-                });
+                widgets::begin_screen(screen_info::book_view);
                 // createMenuControls comes before createPageControlButtons
                 // (forward, then back).
-                page_narratables(*page > 0, *page + 1 < pages.len(), true);
+                page_narratables(*page > 0, *page + 1 < pages.len());
                 indicator(batch, *page, pages.len());
                 if let Some(text) = pages.get(*page) {
                     for (i, line) in self.page_lines(text).iter().take(LINES).enumerate() {
@@ -1571,5 +1533,51 @@ pub(super) fn lectern_signal(world: &horizon_client::world::World, pos: BlockPos
             (f * 14.0).floor() as i32 + 1
         })),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_takes_fifteen_units() {
+        let mut title = String::new();
+        for _ in 0..20 {
+            if let Some(next) = title_with(&title, 'a') {
+                title = next;
+            }
+        }
+        assert_eq!(title.len(), 15);
+        // A pair of UTF-16 units that does not fit is refused whole.
+        assert_eq!(title_with("aaaaaaaaaaaaaa", '\u{1F600}'), None);
+    }
+
+    #[test]
+    fn backspace_removes_the_last_character() {
+        assert_eq!(title_backspaced("ab"), "a");
+        assert_eq!(title_backspaced(""), "");
+    }
+
+    #[test]
+    fn finalize_needs_a_non_blank_title_but_enter_only_a_non_empty_one() {
+        assert!(!finalize_active("   "));
+        assert!(finalize_active(" a "));
+        assert!(enter_signs("   "));
+        assert!(!enter_signs(""));
+    }
+
+    #[test]
+    fn every_empty_trailing_page_is_erased() {
+        let pages = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(without_empty_trailing_pages(pages(&["a", "", ""])), ["a"]);
+        assert!(without_empty_trailing_pages(pages(&["", ""])).is_empty());
+        assert_eq!(without_empty_trailing_pages(pages(&["", "b"])), ["", "b"]);
+    }
+
+    #[test]
+    fn signing_lines_centre_with_integer_division() {
+        assert_eq!(centred_x(100.0, 45.0), 100.0 + 36.0 + 34.0);
+        assert_eq!(centred_x(100.0, 114.0), 136.0);
     }
 }

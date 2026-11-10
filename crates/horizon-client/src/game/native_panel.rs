@@ -280,17 +280,13 @@ impl Game<'_> {
         let page = self.panel.page;
         let cursor = self.cursor;
         if pages > 1 {
-            let labels = [
-                self.translate("gui.recipebook.previous_page", "Previous Page"),
-                self.translate("gui.recipebook.next_page", "Next Page"),
-            ];
             let shown = [page > 0, page + 1 < pages];
             let atlas = &self.gui.atlas;
-            for (((x, y), name), (label, shown)) in layout
+            for (((x, y), name), shown) in layout
                 .arrows()
                 .into_iter()
                 .zip(["page_backward", "page_forward"])
-                .zip(labels.iter().zip(shown))
+                .zip(shown)
             {
                 if !shown {
                     continue;
@@ -303,7 +299,7 @@ impl Game<'_> {
                     x,
                     y,
                 );
-                horizon_client::widgets::record(label, [x, y, 12.0, 17.0], true);
+                
             }
             let text = format!("{}/{pages}", page + 1);
             let w = HudBatch::text_width(atlas, &text);

@@ -143,7 +143,7 @@ impl Game<'_> {
         }
     }
     /// `SignBlockEntity.executeClickCommandsIfPresent`: every line of the
-    /// side whose style has a `run_command`, `show_dialog` or `custom` click
+    /// side whose style has a `run_command` or `custom` click
     /// event runs it as the acting player when the sign allows op features;
     /// otherwise the player is told click actions are disabled. Whether any
     /// line had one.
@@ -162,12 +162,6 @@ impl Game<'_> {
                 Some(ClickAction::RunCommand(command)) => {
                     if allow_op_features {
                         self.run_sign_command(pos, &command);
-                    }
-                    any_click_command = true;
-                }
-                Some(ClickAction::ShowDialog(dialog)) => {
-                    if allow_op_features {
-                        self.show_click_dialog(dialog);
                     }
                     any_click_command = true;
                 }

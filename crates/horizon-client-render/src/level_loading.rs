@@ -5,14 +5,6 @@ use crate::{
     text::Text,
 };
 
-/// `Minecraft.doWorldLoad`: `max(5, 3) + ChunkLevel.RADIUS_AROUND_FULL_CHUNK + 1`.
-pub const STATUS_RADIUS: i32 = 8;
-/// `LevelLoadProgressTracker.EXPECTED_PLAYER_CHUNKS`: the 7x7 chunks
-/// `PrepareSpawnTask` waits for around the player.
-const PLAYER_CHUNKS: usize = 49;
-/// `LevelLoadProgressTracker.PREPARE_SERVER_WEIGHT`.
-const PREPARE_WEIGHT: usize = 10;
-
 /// `ChunkStatus`, as far as the chunk status map tells them apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -20,7 +12,9 @@ pub enum Status {
     StructureStarts,
     StructureReferences,
     Biomes,
-    Terrain,
+    Noise,
+    Surface,
+    Carvers,
     Features,
     InitializeLight,
     Light,
@@ -35,7 +29,9 @@ impl Status {
             Self::StructureStarts => 0x999999,
             Self::StructureReferences => 0x5F6191,
             Self::Biomes => 0x80B252,
-            Self::Terrain => 0x303572,
+            Self::Noise => 0xD1D1D1,
+            Self::Surface => 0x726809,
+            Self::Carvers => 0x303572,
             Self::Features => 0x21C600,
             Self::InitializeLight => 0xCCCCCC,
             Self::Light => 0xFFE0A0,
@@ -182,142 +178,140 @@ impl LevelLoadTracker {
     }
 }
 
-/// `LevelLoadListener.Stage`.
+/// `ChunkLevel.RADIUS_AROUND_FULL_CHUNK`: the radius of the generation
+/// pyramid's FULL step (`ChunkPyramid.GENERATION_PYRAMID`: structure starts
+/// 8 out, noise/carvers/features add one each, initialize light and light
+/// one more, which accumulates to 11).
+pub const RADIUS_AROUND_FULL_CHUNK: i32 = 11;
+/// `GameRules.RULE_SPAWN_CHUNK_RADIUS`'s default.
+pub const DEFAULT_SPAWN_CHUNK_RADIUS: i32 = 2;
+
+/// The sizes `StoringChunkProgressListener` is made with
+/// (`createFromGameruleRadius`, which `MinecraftServer.loadLevel` calls with
+/// the `spawnChunkRadius` game rule): the chunks that must be full, and the
+/// map drawn around them with the pyramid's radius on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    StartServer,
-    PrepareGlobalSpawn,
-    LoadInitialChunks,
-    LoadPlayerChunks,
+pub struct ChunkMapSize {
+    /// `getFullDiameter`: `ChunkProgressListener.calculateDiameter(rule + 1)`.
+    pub full_diameter: i32,
+    /// `radius`: `rule + 1 + RADIUS_AROUND_FULL_CHUNK`.
+    pub radius: i32,
+    /// `getDiameter`: `calculateDiameter(radius)`, the map's width in chunks.
+    pub diameter: i32,
 }
-
-/// `LevelLoadProgressTracker` (with `includePlayerChunks`).
-#[derive(Debug, Default)]
-struct ProgressTracker {
-    total_weight: usize,
-    finalized_weight: usize,
-    segment_weight: usize,
-    segment_fraction: f32,
-    progress: f32,
-}
-impl ProgressTracker {
-    fn tracks(stage: Stage) -> bool {
-        matches!(stage, Stage::LoadInitialChunks | Stage::LoadPlayerChunks)
-    }
-    fn begin_segment(&mut self, weight: usize) {
-        self.segment_weight = weight;
-        self.segment_fraction = 0.0;
-        self.update_progress();
-    }
-    fn finish_segment(&mut self) {
-        self.finalized_weight += self.segment_weight;
-        self.segment_weight = 0;
-        self.update_progress();
-    }
-    fn update_progress(&mut self) {
-        self.progress = if self.total_weight == 0 {
-            0.0
-        } else {
-            (self.finalized_weight as f32 + self.segment_fraction * self.segment_weight as f32)
-                / self.total_weight as f32
-        };
-    }
-    fn start(&mut self, stage: Stage, total_chunks: usize) {
-        match stage {
-            Stage::LoadInitialChunks => {
-                self.total_weight = PREPARE_WEIGHT + total_chunks + PLAYER_CHUNKS;
-                self.begin_segment(PREPARE_WEIGHT);
-                self.finish_segment();
-                self.begin_segment(total_chunks);
+impl ChunkMapSize {
+    /// `StoringChunkProgressListener.createFromGameruleRadius`: a rule of 0
+    /// (or less) is `createCompleted`, a map of nothing.
+    pub const fn from_spawn_chunk_radius(rule: i32) -> Self {
+        if rule > 0 {
+            let full = rule + 1;
+            let radius = full + RADIUS_AROUND_FULL_CHUNK;
+            Self {
+                full_diameter: 2 * full + 1,
+                radius,
+                diameter: 2 * radius + 1,
             }
-            Stage::LoadPlayerChunks => self.begin_segment(PLAYER_CHUNKS),
-            _ => {}
+        } else {
+            Self {
+                full_diameter: 0,
+                radius: 0,
+                diameter: 0,
+            }
         }
     }
-    fn update(&mut self, stage: Stage, current: usize, total: usize) {
-        if Self::tracks(stage) {
-            self.segment_fraction = if total == 0 {
-                0.0
-            } else {
-                current as f32 / total as f32
-            };
-            self.update_progress();
-        }
-    }
-    fn finish(&mut self, stage: Stage) {
-        if Self::tracks(stage) {
-            self.finish_segment();
+    /// `LoggerChunkProgressListener.getProgress` after `full` chunks reached
+    /// FULL: `Mth.floor(count * 100.0F / maxCount)`, 100 for a map of nothing.
+    pub fn percent(self, full: usize) -> i32 {
+        let max = self.full_diameter * self.full_diameter;
+        if max == 0 {
+            100
+        } else {
+            (full as f32 * 100.0 / max as f32).floor() as i32
         }
     }
 }
+impl Default for ChunkMapSize {
+    fn default() -> Self {
+        Self::from_spawn_chunk_radius(DEFAULT_SPAWN_CHUNK_RADIUS)
+    }
+}
 
-/// The integrated server's side of `LevelLoadTracker`: what its
-/// `LevelLoadListener` reported (`serverProgress`, `hasProgress`) and the
-/// chunk status map around the load focus (`ChunkLoadStatusView`), which the
-/// server thread writes and the window's loading screen reads.
+/// The integrated server's side of the loading screen: whether it has begun
+/// (`hasProgress`), and the `StoringChunkProgressListener`'s map of chunk
+/// statuses around the spawn and its progress, which the server thread writes
+/// and the window's loading screen reads.
 #[derive(Debug, Default)]
 pub struct ServerLoadView {
-    tracker: std::sync::Mutex<ProgressTracker>,
-    /// `serverStage != null`.
     has_progress: std::sync::atomic::AtomicBool,
-    /// `statusView.get(x, z)` for x and z in `0..=2 * STATUS_RADIUS`.
+    size: std::sync::Mutex<ChunkMapSize>,
+    /// `getStatus(x, z)` for x and z in `0..diameter`, column-major.
     cells: std::sync::Mutex<Vec<Option<Status>>>,
+    /// `getProgress`, 0 to 100.
+    percent: std::sync::atomic::AtomicI32,
 }
 impl ServerLoadView {
-    /// `LevelLoadListener.start`.
-    pub fn start(&self, stage: Stage, total_chunks: usize) {
-        Self::lock(&self.tracker).start(stage, total_chunks);
-        // `serverStage = stage`, whatever the stage.
+    /// The listener is made for this `spawnChunkRadius`.
+    pub fn set_spawn_chunk_radius(&self, rule: i32) {
+        let size = ChunkMapSize::from_spawn_chunk_radius(rule);
+        *Self::lock(&self.size) = size;
+        Self::lock(&self.cells).clear();
+        self.percent
+            .store(size.percent(0), std::sync::atomic::Ordering::Relaxed);
+    }
+    /// `ChunkProgressListener.start`: the server has begun to load chunks.
+    pub fn begin(&self) {
         self.has_progress
             .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    /// `LevelLoadListener.update`.
-    pub fn update(&self, stage: Stage, current: usize, total: usize) {
-        Self::lock(&self.tracker).update(stage, current, total);
-    }
-    /// `LevelLoadListener.finish`.
-    pub fn finish(&self, stage: Stage) {
-        Self::lock(&self.tracker).finish(stage);
     }
     /// `LevelLoadTracker.hasProgress`.
     pub fn has_progress(&self) -> bool {
         self.has_progress.load(std::sync::atomic::Ordering::Relaxed)
     }
-    /// `LevelLoadTracker.serverProgress`.
-    pub fn server_progress(&self) -> f32 {
-        Self::lock(&self.tracker).progress
+    /// `StoringChunkProgressListener.getDiameter`.
+    pub fn diameter(&self) -> i32 {
+        Self::lock(&self.size).diameter
     }
-    /// The map `ChunkLoadStatusView.get` reads, replaced as a whole.
+    /// `StoringChunkProgressListener.getFullDiameter`.
+    pub fn full_diameter(&self) -> i32 {
+        Self::lock(&self.size).full_diameter
+    }
+    /// `getRadius` of the map around the spawn.
+    pub fn radius(&self) -> i32 {
+        Self::lock(&self.size).radius
+    }
+    /// `getProgress`, 0 to 100.
+    pub fn percent(&self) -> i32 {
+        self.percent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// The progress as a fraction whose `floor(100 * p)` and rounding are both
+    /// [`Self::percent`] (the screens show whole percents).
+    pub fn server_progress(&self) -> f32 {
+        (self.percent() as f32 + 0.25) / 100.0
+    }
+    /// The map the listener holds, replaced as a whole; the chunks that
+    /// reached FULL give the progress.
     pub fn set_status(&self, cells: Vec<Option<Status>>) {
+        let full = cells.iter().filter(|c| **c == Some(Status::Full)).count();
+        let percent = Self::lock(&self.size).percent(full);
+        self.percent
+            .store(percent.clamp(0, 100), std::sync::atomic::Ordering::Relaxed);
         *Self::lock(&self.cells) = cells;
     }
-    /// `ChunkLoadStatusView.get`.
+    /// `StoringChunkProgressListener.getStatus`.
     pub fn status(&self, x: i32, z: i32) -> Option<Status> {
-        let diameter = (STATUS_RADIUS * 2 + 1) as usize;
+        let diameter = self.diameter();
         let (x, z) = (usize::try_from(x).ok()?, usize::try_from(z).ok()?);
-        if x >= diameter || z >= diameter {
+        if x >= diameter as usize || z >= diameter as usize {
             return None;
         }
         Self::lock(&self.cells)
-            .get(x * diameter + z)
+            .get(x * diameter as usize + z)
             .copied()
             .flatten()
     }
     fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
-}
-
-/// `LevelLoadProgressTracker.get` once the server is prepared, with `ready`
-/// of the player's 49 chunks loaded (no forced chunks to load first).
-pub fn progress(ready: usize) -> f32 {
-    let total = PREPARE_WEIGHT + PLAYER_CHUNKS;
-    (PREPARE_WEIGHT + ready.min(PLAYER_CHUNKS)) as f32 / total as f32
-}
-
-/// `LevelLoadingScreen.tick`: the bar eases a fifth of the way each tick.
-pub fn smooth(smoothed: f32, progress: f32) -> f32 {
-    smoothed + (progress - smoothed) * 0.2
 }
 
 /// `ARGB.opaque` as the batch's RGBA.
@@ -340,8 +334,10 @@ pub fn brand_background(dark: bool) -> u32 {
     }
 }
 
-/// 1.21.5's loading screens over their background. With the chunk map
-/// (`status(x, z)` for x and z in `0..=2 * STATUS_RADIUS` from its north-west
+/// 1.21.5's loading screens over their background. With the chunk map of
+/// `diameter` chunks (`StoringChunkProgressListener.getDiameter`: the
+/// `spawnChunkRadius` rule plus 1 plus 11, doubled, plus 1, 29 by default)
+/// (`status(x, z)` for x and z in `0..diameter`, from its north-west
 /// corner): LevelLoadingScreen.render, the map centred (renderChunks, size 2,
 /// margin 0) under the progress, `loading.progress` ("N%", the listener's
 /// floored percentage), `getDiameter() + 9 + 2` above the centre. Without it:
@@ -351,12 +347,12 @@ pub fn draw(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     status: Option<&dyn Fn(i32, i32) -> Option<Status>>,
+    diameter: i32,
     progress: Option<f32>,
 ) {
     let (x_center, y_center) = ((batch.width as i32) / 2, (batch.height as i32) / 2);
     let (text, text_top) = match status {
         Some(status) => {
-            let diameter = STATUS_RADIUS * 2 + 1;
             let start = (x_center - diameter, y_center - diameter);
             for x in 0..diameter {
                 for z in 0..diameter {
@@ -658,16 +654,6 @@ mod tests {
     }
 
     #[test]
-    fn progress_weighs_the_prepared_server_and_the_player_chunks() {
-        assert_eq!(progress(0), 10.0 / 59.0);
-        assert_eq!(progress(49), 1.0);
-        assert_eq!(progress(100), 1.0);
-        let eased = smooth(0.0, 1.0);
-        assert_eq!(eased, 0.2);
-        assert!((smooth(eased, 1.0) - 0.36).abs() < 1e-6);
-    }
-
-    #[test]
     fn brand_background_matches_dark_mojang_studios_setting() {
         assert_eq!(brand_background(true), LOGO_BACKGROUND_COLOR_DARK);
         assert_eq!(brand_background(false), LOGO_BACKGROUND_COLOR);
@@ -703,39 +689,82 @@ mod tracker_tests {
         alive: true,
     };
 
+    /// `StoringChunkProgressListener.createFromGameruleRadius`: the default
+    /// rule of 2 makes `create(3)`: a full diameter of 7, a radius of
+    /// 3 + `ChunkLevel.RADIUS_AROUND_FULL_CHUNK` and a diameter of 29.
     #[test]
-    fn server_progress_follows_the_listener_like_the_progress_tracker() {
-        let view = ServerLoadView::default();
-        assert!(!view.has_progress() && view.server_progress() == 0.0);
-        // A stage the tracker ignores still counts as progress being made.
-        view.start(Stage::StartServer, 0);
-        assert!(view.has_progress() && view.server_progress() == 0.0);
-        // prepareLevels with no forced chunks: the 10 of preparing, of 59.
-        view.start(Stage::LoadInitialChunks, 0);
-        view.finish(Stage::LoadInitialChunks);
-        assert_eq!(view.server_progress(), 10.0 / 59.0);
-        // PrepareSpawnTask: the 49 player chunks.
-        view.start(Stage::LoadPlayerChunks, 49);
-        view.update(Stage::LoadPlayerChunks, 20, 49);
-        assert_eq!(view.server_progress(), (10.0 + 20.0) / 59.0);
-        assert_eq!(view.server_progress(), progress(20));
-        view.update(Stage::LoadPlayerChunks, 49, 49);
-        view.finish(Stage::LoadPlayerChunks);
-        assert_eq!(view.server_progress(), 1.0);
+    fn the_map_size_comes_from_the_spawn_chunk_radius_rule() {
+        assert_eq!(
+            ChunkMapSize::default(),
+            ChunkMapSize {
+                full_diameter: 7,
+                radius: 14,
+                diameter: 29
+            }
+        );
+        assert_eq!(
+            ChunkMapSize::from_spawn_chunk_radius(1),
+            ChunkMapSize {
+                full_diameter: 5,
+                radius: 13,
+                diameter: 27
+            }
+        );
+        let big = ChunkMapSize::from_spawn_chunk_radius(32);
+        assert_eq!((big.full_diameter, big.radius, big.diameter), (67, 44, 89));
+        // A rule of 0 is `createCompleted`: no map, and progress is done.
+        let none = ChunkMapSize::from_spawn_chunk_radius(0);
+        assert_eq!((none.full_diameter, none.radius, none.diameter), (0, 0, 0));
+        assert_eq!(none.percent(0), 100);
+        assert_eq!(ChunkMapSize::from_spawn_chunk_radius(-3), none);
+    }
+
+    /// `LoggerChunkProgressListener.getProgress`: the FULL chunks over the
+    /// full diameter squared (49 by default), floored.
+    #[test]
+    fn progress_counts_full_chunks_over_the_full_diameter_squared() {
+        let size = ChunkMapSize::default();
+        assert_eq!(size.percent(0), 0);
+        assert_eq!(size.percent(1), 2);
+        assert_eq!(size.percent(25), 51);
+        assert_eq!(size.percent(48), 97);
+        assert_eq!(size.percent(49), 100);
     }
 
     #[test]
-    fn the_status_map_is_read_from_the_north_west_corner() {
+    fn the_server_view_reads_the_map_from_the_north_west_corner() {
         let view = ServerLoadView::default();
+        assert!(!view.has_progress() && view.percent() == 0);
+        view.begin();
+        assert!(view.has_progress());
+        assert_eq!(view.diameter(), 29);
         assert_eq!(view.status(0, 0), None);
-        let diameter = (STATUS_RADIUS * 2 + 1) as usize;
+        let diameter = view.diameter() as usize;
         let mut cells = vec![None; diameter * diameter];
         cells[3 * diameter + 5] = Some(Status::Full);
+        cells[7 * diameter + 7] = Some(Status::Carvers);
         view.set_status(cells);
         assert_eq!(view.status(3, 5), Some(Status::Full));
+        assert_eq!(view.status(7, 7), Some(Status::Carvers));
         assert_eq!(view.status(5, 3), None);
         assert_eq!(view.status(-1, 0), None);
         assert_eq!(view.status(diameter as i32, 0), None);
+        // One chunk of 49 is full: 2%, and the fraction reads back as 2.
+        assert_eq!(view.percent(), 2);
+        assert_eq!((view.server_progress() * 100.0).floor() as i32, 2);
+        assert_eq!((view.server_progress() * 100.0).round() as i32, 2);
+        // The game rule resizes the map.
+        view.set_spawn_chunk_radius(0);
+        assert_eq!((view.diameter(), view.percent()), (0, 100));
+        assert_eq!(view.status(0, 0), None);
+    }
+
+    /// `LevelLoadingScreen.COLORS` for the statuses 1.21.5 tells apart.
+    #[test]
+    fn the_status_colours_are_the_1215_ones() {
+        assert_eq!(Status::Noise.color(), 13_750_737);
+        assert_eq!(Status::Surface.color(), 7_497_737);
+        assert_eq!(Status::Carvers.color(), 3_159_410);
     }
 
     #[test]

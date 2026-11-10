@@ -342,17 +342,13 @@ impl Game<'_> {
         );
         self.draw_recipe_tabs(batch, layout);
         if pages_n > 1 {
-            let labels = [
-                self.translate("gui.recipebook.previous_page", "Previous Page"),
-                self.translate("gui.recipebook.next_page", "Next Page"),
-            ];
             let visible = [page > 0, page + 1 < pages_n];
             let atlas = &self.gui.atlas;
-            for (((x, y), name), (label, visible)) in layout
+            for (((x, y), name), visible) in layout
                 .arrows()
                 .into_iter()
                 .zip(["page_backward", "page_forward"])
-                .zip(labels.iter().zip(visible))
+                .zip(visible)
             {
                 if !visible {
                     continue;
@@ -368,7 +364,7 @@ impl Game<'_> {
                     x,
                     y,
                 );
-                horizon_client::widgets::record(label, [x, y, 12.0, 17.0], true);
+                
             }
             let text = format!("{}/{pages_n}", page + 1);
             let w = HudBatch::text_width(atlas, &text);

@@ -28,7 +28,6 @@ pub struct ServerProperties {
     pub server_ip: String,
     pub allow_flight: bool,
     pub motd: String,
-    pub code_of_conduct: bool,
     pub bug_report_link: String,
     pub force_game_mode: bool,
     pub enforce_whitelist: bool,
@@ -191,8 +190,7 @@ fn java_bool(s: &str) -> bool {
 
 /// Keys 1.21.5's server.properties doesn't have (26.x's and Horizon's): read, and written back
 /// only when the file already has them.
-const NOT_1_21_5: [&str; 12] = [
-    "enable-code-of-conduct",
+const NOT_1_21_5: [&str; 11] = [
     "management-server-enabled",
     "management-server-host",
     "management-server-port",
@@ -279,7 +277,6 @@ impl ServerProperties {
         let server_ip = r.string("server-ip", "");
         let allow_flight = r.boolean("allow-flight", false);
         let motd = r.string("motd", "A Minecraft Server");
-        let code_of_conduct = r.boolean("enable-code-of-conduct", false);
         let bug_report_link = r.string("bug-report-link", "");
         let force_game_mode = r.boolean("force-gamemode", false);
         let enforce_whitelist = r.boolean("enforce-whitelist", false);
@@ -428,7 +425,6 @@ impl ServerProperties {
             server_ip,
             allow_flight,
             motd,
-            code_of_conduct,
             bug_report_link,
             force_game_mode,
             enforce_whitelist,

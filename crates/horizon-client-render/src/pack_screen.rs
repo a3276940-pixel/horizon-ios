@@ -1,5 +1,5 @@
 //! The resource pack screen (`PackSelectionScreen` with its two
-//! `TransferableSelectionList`s, search box and buttons) and the
+//! `TransferableSelectionList`s and buttons) and the
 //! `ConfirmScreen` an incompatible pack opens, as vanilla's state machine:
 //! clicks, the mouse wheel and typing change the selection model, the lists'
 //! entries, scroll, selection and focus as the vanilla widgets do, and
@@ -142,16 +142,45 @@ pub fn icon_texture(id: &str) -> String {
     format!("pack/{sanitized}/{hash}/icon")
 }
 
+/// `TransferableSelectionList`'s `super(mc, w, h, 33, 36, (int)(9 * 1.5))`:
+/// the y it starts at (the header's height), the row pitch and the header.
+const LIST_TOP: i32 = 33;
+const ITEM_HEIGHT: i32 = 36;
+const HEADER_HEIGHT: i32 = 13;
+/// The header and footer heights of the screen's `HeaderAndFooterLayout`.
+const BAR_HEIGHT: i32 = 33;
+/// `PackSelectionScreen.LIST_WIDTH`.
+const LIST_WIDTH: i32 = 200;
+
+/// The pack screen's `HeaderAndFooterLayout` header: the title and the drop
+/// info, each centred, stacked with a 5 px gap and centred in the 33 px band
+/// (`(int)(0.5 * (33 - 23))` = 5 down). Returns the two text positions.
+fn header_positions(width: i32, title_w: i32, drop_w: i32) -> [(i32, i32); 2] {
+    let col = title_w.max(drop_w);
+    let frame = width.max(col);
+    let lx = (0.5 * (frame - col) as f32) as i32;
+    let cell = |w: i32| lx + (0.5 * (col - w) as f32) as i32;
+    let top = (0.5 * (BAR_HEIGHT - (9 + 5 + 9)) as f32) as i32;
+    [(cell(title_w), top), (cell(drop_w), top + 9 + 5)]
+}
+/// The footer's two 150 px buttons with an 8 px gap, centred in the 33 px
+/// band: `(int)(0.5 * (33 - 20))` = 6 down.
+fn footer_positions(width: i32, height: i32) -> [(i32, i32); 2] {
+    let frame = width.max(308);
+    let x = (0.5 * (frame - 308) as f32) as i32;
+    let y = height - BAR_HEIGHT + (0.5 * (BAR_HEIGHT - 20) as f32) as i32;
+    [(x, y), (x + 158, y)]
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    Header,
     Pack(String),
 }
 #[derive(Clone, Debug)]
 struct Entry {
     row: Row,
+    /// `getRowTop` of the entry.
     y: i32,
-    height: i32,
 }
 /// A `TransferableSelectionList`.
 #[derive(Clone, Debug)]
@@ -175,8 +204,8 @@ impl List {
         Self {
             selected_side,
             x: 0,
-            y: 33,
-            width: 200,
+            y: LIST_TOP,
+            width: LIST_WIDTH,
             height,
             scroll: 0.0,
             entries: Vec::new(),
@@ -188,95 +217,91 @@ impl List {
     fn bottom(&self) -> i32 {
         self.y + self.height
     }
-    fn row_left(&self) -> i32 {
-        self.x + self.width / 2 - self.row_width() / 2
+    fn right(&self) -> i32 {
+        self.x + self.width
     }
+    /// `TransferableSelectionList.getRowWidth`.
     fn row_width(&self) -> i32 {
-        self.width - 4
+        self.width
     }
+    /// `getRowLeft`.
+    fn row_left(&self) -> i32 {
+        self.x + self.width / 2 - self.row_width() / 2 + 2
+    }
+    /// `getRowTop(index)`.
+    fn row_top(&self, index: usize) -> i32 {
+        self.y + 4 - self.scroll as i32 + index as i32 * ITEM_HEIGHT + HEADER_HEIGHT
+    }
+    /// `contentHeight`.
     fn content_height(&self) -> i32 {
-        self.entries.iter().map(|e| e.height).sum::<i32>() + 4
+        self.entries.len() as i32 * ITEM_HEIGHT + HEADER_HEIGHT + 4
     }
+    /// `maxScrollAmount`.
     fn max_scroll(&self) -> i32 {
         (self.content_height() - self.height).max(0)
     }
+    /// `scrollbarVisible`.
     fn scrollable(&self) -> bool {
         self.max_scroll() > 0
     }
-    /// `TransferableSelectionList.Entry.getWidth`.
-    fn entry_width(&self) -> i32 {
-        self.row_width() - if self.scrollable() { 6 } else { 0 }
-    }
-    fn next_y(&self) -> i32 {
-        self.y + 2 - self.scroll as i32 + self.entries.iter().map(|e| e.height).sum::<i32>()
-    }
-    fn add(&mut self, row: Row, height: i32) {
-        let y = self.next_y();
-        self.entries.push(Entry { row, y, height });
+    fn add(&mut self, row: Row) {
+        let y = self.row_top(self.entries.len());
+        self.entries.push(Entry { row, y });
     }
     fn reposition(&mut self) {
-        let mut y = self.y + 2 - self.scroll as i32;
-        for e in &mut self.entries {
-            e.y = y;
-            y += e.height;
+        for i in 0..self.entries.len() {
+            self.entries[i].y = self.row_top(i);
         }
     }
+    /// `setScrollAmount`.
     fn set_scroll(&mut self, v: f64) {
         self.scroll = v.clamp(0.0, self.max_scroll() as f64);
         self.reposition();
     }
-    fn scroll_to(&mut self, i: usize) {
-        let e = &self.entries[i];
-        let top = e.y - self.y - 2;
-        if top < 0 {
-            self.set_scroll(self.scroll + top as f64);
-        }
-        let e = &self.entries[i];
-        let bottom = self.bottom() - e.y - e.height - 2;
-        if bottom < 0 {
-            self.set_scroll(self.scroll - bottom as f64);
-        }
-    }
     fn set_selected(&mut self, i: Option<usize>) {
         self.selected = i;
-        if let Some(i) = i {
-            let e = &self.entries[i];
-            let top = e.y + 2 < self.y;
-            let bottom = e.y + 2 + e.height - 4 > self.bottom();
-            if top || bottom {
-                self.scroll_to(i);
-            }
-        }
     }
+    /// `updateSizeAndPosition(width, contentHeight, headerHeight)`.
     fn update_size(&mut self, width: i32, height: i32, x: i32, y: i32) {
         self.width = width;
         self.height = height;
         self.x = x;
         self.y = y;
-        self.reposition();
-        if let Some(i) = self.selected {
-            self.scroll_to(i);
-        }
         self.set_scroll(self.scroll);
     }
     fn is_over(&self, x: f64, y: f64) -> bool {
         x >= self.x as f64
             && y >= self.y as f64
-            && x < (self.x + self.width) as f64
+            && x < self.right() as f64
             && y < self.bottom() as f64
     }
-    /// `getEntryAtPosition`.
-    fn entry_at(&self, x: i32, y: i32) -> Option<usize> {
-        let (left, w) = (self.row_left(), self.entry_width());
-        self.entries
-            .iter()
-            .position(|e| x >= left && x < left + w && y >= e.y && y < e.y + e.height)
+    /// `getEntryAtPosition`: the 36 px slot under the point, including the
+    /// 4 px below each entry's 32 px.
+    fn entry_at(&self, x: f64, y: f64) -> Option<usize> {
+        let half = self.row_width() / 2;
+        let mid = self.x + self.width / 2;
+        let v = (y - self.y as f64).floor() as i32 - HEADER_HEIGHT + self.scroll as i32 - 4;
+        let index = v / ITEM_HEIGHT;
+        (x >= (mid - half) as f64
+            && x <= (mid + half) as f64
+            && index >= 0
+            && v >= 0
+            && (index as usize) < self.entries.len())
+        .then_some(index as usize)
     }
+    /// `TransferableSelectionList.scrollBarX`.
     fn scroll_bar_x(&self) -> i32 {
-        self.x + self.width - 6
+        self.right() - 6
     }
+    /// `scrollerHeight`.
     fn scroller_height(&self) -> i32 {
-        ((self.height * self.height) as f32 / self.content_height() as f32) as i32
+        let v = ((self.height * self.height) as f32 / self.content_height() as f32) as i32;
+        v.max(32).min(self.height - 8)
+    }
+    /// `scrollBarY`.
+    fn scroller_top(&self) -> i32 {
+        (self.scroll as i32 * (self.height - self.scroller_height()) / self.max_scroll() + self.y)
+            .max(self.y)
     }
     /// `AbstractScrollArea.mouseDragged` while the scrollbar is held.
     fn drag(&mut self, y: f64) {
@@ -287,8 +312,7 @@ impl List {
             self.set_scroll(self.max_scroll() as f64);
         } else {
             let max = self.max_scroll().max(1) as f64;
-            let bar = self.scroller_height().clamp(32, self.height - 8);
-            let scale = (max / (self.height - bar) as f64).max(1.0);
+            let scale = (max / (self.height - self.scroller_height()) as f64).max(1.0);
             self.set_scroll(self.scroll + (y - last) * scale);
         }
         self.held = Some(y);
@@ -298,7 +322,6 @@ impl List {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     None,
-    Search,
     List(usize),
     /// Open Pack Folder (0) or Done (1).
     Button(usize),
@@ -335,7 +358,6 @@ pub struct PackScreen {
     pub in_world: bool,
     pub packs: Vec<PackInfo>,
     pub model: SelectionModel,
-    search: TextField,
     focus: Focus,
     /// 0: available, 1: selected.
     lists: [List; 2],
@@ -405,7 +427,7 @@ const BACK_H: i32 = 20;
 const INSTALL_W: i32 = 70;
 
 impl PackScreen {
-    /// `PackSelectionScreen.init`: the lists filled, the search box focused.
+    /// `PackSelectionScreen.init`: the lists filled, nothing focused.
     pub fn new(
         m: &Measure,
         title: Text,
@@ -416,12 +438,6 @@ impl PackScreen {
         selected: &[String],
     ) -> Self {
         let model = SelectionModel::new(packs.iter().map(PackInfo::selectable).collect(), selected);
-        let mut search = TextField::new(0, 0, 200, 15);
-        search.hint = Some(tr("gui.packSelection.search").with_style(&Style {
-            color: Some(d::GRAY),
-            italic: Some(true),
-            ..Style::default()
-        }));
         let icons = packs
             .iter()
             .filter_map(|p| Some((icon_texture(&p.id), p.icon.clone()?)))
@@ -434,7 +450,6 @@ impl PackScreen {
             packs,
             icons,
             model,
-            search,
             focus: Focus::None,
             lists: [List::new(false, height - 66), List::new(true, height - 66)],
             confirm: None,
@@ -455,114 +470,78 @@ impl PackScreen {
             changed: false,
         };
         s.reposition(m);
-        s.populate(None);
-        s.set_focus(Focus::Search);
+        s.populate();
         s
     }
     fn info(&self, id: &str) -> Option<&PackInfo> {
         self.packs.iter().find(|p| p.id == id)
     }
-    /// The header layout: title, drop info and search box, centred.
-    fn header(&self, m: &Measure) -> [(i32, i32); 3] {
-        let tw = m.width(&self.title);
-        let dw = m.width(&tr("pack.dropInfo"));
-        let col = tw.max(dw).max(200);
-        let frame = self.width.max(col);
-        let lx = (0.5 * (frame - col) as f32) as i32;
-        let cell = |w: i32| lx + (0.5 * (col - w) as f32) as i32;
-        [(cell(tw), 4), (cell(dw), 17), (cell(200), 30)]
+    /// The header layout: the title and the drop info, centred.
+    fn header(&self, m: &Measure) -> [(i32, i32); 2] {
+        header_positions(
+            self.width,
+            m.width(&self.title),
+            m.width(&tr("pack.dropInfo")),
+        )
     }
     /// The footer's two buttons.
     fn footer(&self) -> [(i32, i32); 2] {
-        let frame = self.width.max(308);
-        let x = (0.5 * (frame - 308) as f32) as i32;
-        let y = self.height - 33 + (0.5f32 * 13.0).round() as i32;
-        [(x, y), (x + 158, y)]
+        footer_positions(self.width, self.height)
     }
-    /// `repositionElements`.
-    fn reposition(&mut self, m: &Measure) {
-        let (sx, sy) = self.header(m)[2];
-        self.search.x = sx;
-        self.search.y = sy;
-        let content = self.height - 49 - 33;
+    /// `repositionElements`: both lists fill the space between the bars.
+    fn reposition(&mut self, _m: &Measure) {
+        let content = self.height - 2 * BAR_HEIGHT;
         let w = self.width;
-        self.lists[0].update_size(200, content, w / 2 - 15 - 200, 49);
-        self.lists[1].update_size(200, content, w / 2 + 15, 49);
+        self.lists[0].update_size(LIST_WIDTH, content, w / 2 - 15 - LIST_WIDTH, BAR_HEIGHT);
+        self.lists[1].update_size(LIST_WIDTH, content, w / 2 + 15, BAR_HEIGHT);
     }
     /// `AbstractContainerEventHandler.setFocused` on the screen.
     fn set_focus(&mut self, f: Focus) {
         if self.focus == f {
             return;
         }
-        match self.focus {
-            Focus::Search => self.search.focused = false,
-            Focus::List(i) => self.lists[i].focused = false,
-            Focus::None | Focus::Button(_) => {}
-        }
-        if f == Focus::Search {
-            self.search.focused = true;
+        if let Focus::List(i) = self.focus {
+            self.lists[i].focused = false;
         }
         self.focus = f;
     }
-    fn shown(&self, side: usize) -> Vec<String> {
-        let value = self.search.value.to_lowercase();
-        let blank = self.search.value.trim().is_empty()
-            && self.search.value.chars().all(char::is_whitespace);
-        let list = if side == 1 {
-            &self.model.selected
-        } else {
-            &self.model.unselected
-        };
-        list.iter()
-            .filter(|p| {
-                blank
-                    || p.id.to_lowercase().contains(&value)
-                    || self.info(&p.id).is_some_and(|i| {
-                        i.title.plain().to_lowercase().contains(&value)
-                            || i.description.plain().to_lowercase().contains(&value)
-                    })
-            })
-            .map(|p| p.id.clone())
-            .collect()
-    }
-    /// `TransferableSelectionList.updateList`.
-    fn update_list(&mut self, side: usize, ids: Vec<String>, transferred: Option<&str>) {
+    /// `TransferableSelectionList.updateList`: the list rebuilt from the
+    /// model, the selected entry kept by its pack id.
+    fn update_list(&mut self, side: usize, ids: Vec<String>) {
         let l = &mut self.lists[side];
+        let keep = l.selected.and_then(|i| l.entries.get(i)).map(|e| {
+            let Row::Pack(id) = &e.row;
+            id.clone()
+        });
         l.entries.clear();
         l.selected = None;
-        l.add(Row::Header, 13);
-        l.set_selected(None);
         for id in ids {
-            let hit = transferred == Some(id.as_str());
-            self.lists[side].add(Row::Pack(id), 36);
+            let hit = keep.as_deref() == Some(id.as_str());
+            self.lists[side].add(Row::Pack(id));
             if hit {
-                self.set_focus(Focus::List(side));
                 let l = &mut self.lists[side];
-                l.focused = true;
-                let i = l.entries.len() - 1;
-                l.set_selected(Some(i));
+                l.selected = Some(l.entries.len() - 1);
             }
         }
         let l = &mut self.lists[side];
         l.set_scroll(l.scroll);
     }
-    /// `populateLists`: both lists, then again through the search filter.
-    fn populate(&mut self, transferred: Option<&str>) {
+    /// `populateLists`: the selected list, then the available one.
+    fn populate(&mut self) {
         let all = |m: &SelectionModel, side: bool| -> Vec<String> {
             (if side { &m.selected } else { &m.unselected })
                 .iter()
                 .map(|p| p.id.clone())
                 .collect()
         };
-        self.update_list(1, all(&self.model, true), transferred);
-        self.update_list(0, all(&self.model, false), transferred);
-        self.filter(transferred);
+        self.update_list(1, all(&self.model, true));
+        self.update_list(0, all(&self.model, false));
     }
-    /// `updateFilteredEntries`.
-    fn filter(&mut self, transferred: Option<&str>) {
-        let (sel, avail) = (self.shown(1), self.shown(0));
-        self.update_list(1, sel, transferred);
-        self.update_list(0, avail, transferred);
+    /// `clearSelected`.
+    fn clear_selected(&mut self) {
+        for l in &mut self.lists {
+            l.selected = None;
+        }
     }
     /// The pack's index in its model list.
     fn model_index(&self, side: usize, id: &str) -> Option<usize> {
@@ -609,11 +588,6 @@ impl PackScreen {
         if let Some(action) = self.browser_click(m, x, y) {
             return action;
         }
-        if self.search.contains(x, y) {
-            self.search.click(m, x, false);
-            self.set_focus(Focus::Search);
-            return Action::None;
-        }
         for side in 0..2 {
             if !self.lists[side].is_over(x, y) {
                 continue;
@@ -630,34 +604,20 @@ impl PackScreen {
                 self.set_focus(Focus::List(side));
                 return Action::None;
             }
-            let l = &self.lists[side];
-            let hit = l.entry_at(x as i32, y as i32);
-            let mut took = false;
-            if let Some(i) = hit {
-                took = true;
-                match l.entries[i].row.clone() {
-                    Row::Header => {
-                        let l = &mut self.lists[side];
-                        l.focused = true;
+            if let Some(i) = l.entry_at(x, y) {
+                let Row::Pack(id) = l.entries[i].row.clone();
+                let current = self.entry_click(side, i, &id, x, y);
+                if self.lists[side]
+                    .entries
+                    .iter()
+                    .any(|e| e.row == Row::Pack(id.clone()))
+                {
+                    let l = &mut self.lists[side];
+                    l.focused = true;
+                    if current {
                         l.set_selected(Some(i));
                     }
-                    Row::Pack(id) => {
-                        let current = self.entry_click(m, side, i, &id, x as i32, y as i32);
-                        if self.lists[side]
-                            .entries
-                            .iter()
-                            .any(|e| e.row == Row::Pack(id.clone()))
-                        {
-                            let l = &mut self.lists[side];
-                            l.focused = true;
-                            if current {
-                                l.set_selected(Some(i));
-                            }
-                        }
-                    }
                 }
-            }
-            if took {
                 self.set_focus(Focus::List(side));
             }
             return Action::None;
@@ -676,29 +636,22 @@ impl PackScreen {
     }
     /// `PackEntry.mouseClicked`; true when the entry clicked is still the
     /// list's own (nothing was repopulated).
-    fn entry_click(
-        &mut self,
-        m: &Measure,
-        side: usize,
-        i: usize,
-        id: &str,
-        x: i32,
-        y: i32,
-    ) -> bool {
+    fn entry_click(&mut self, side: usize, i: usize, id: &str, x: f64, y: f64) -> bool {
         if !self.overlay(id) {
             return true;
         }
-        let e = &self.lists[side].entries[i];
-        let (cx, cy) = (self.lists[side].row_left() + 2, e.y + 2);
-        let (rx, ry) = (x - cx, y - cy);
+        let (rx, ry) = (
+            x - f64::from(self.lists[side].row_left()),
+            y - f64::from(self.lists[side].row_top(i)),
+        );
+        if rx > 32.0 {
+            return true;
+        }
+        self.clear_selected();
         let (sel, unsel, up, down) = self.flags(side, id);
-        let icon = (0..32).contains(&rx) && (0..32).contains(&ry);
-        let left = (0..16).contains(&rx) && (0..32).contains(&ry);
-        let top_right = (16..32).contains(&rx) && (0..16).contains(&ry);
-        let bottom_right = (16..32).contains(&rx) && (16..32).contains(&ry);
         let index = self.model_index(side, id).unwrap_or(0);
         let s = side == 1;
-        if sel && icon {
+        if sel {
             if self
                 .info(id)
                 .is_some_and(|p| p.compat != Compat::Compatible)
@@ -707,18 +660,17 @@ impl PackScreen {
                 return true;
             }
             self.model.activate(s, index, true);
-        } else if unsel && left {
+        } else if rx < 16.0 && unsel {
             self.model.activate(s, index, false);
-        } else if up && top_right {
+        } else if rx > 16.0 && ry < 16.0 && up {
             self.model.move_by(s, index, true);
-        } else if down && bottom_right {
+        } else if rx > 16.0 && ry > 16.0 && down {
             self.model.move_by(s, index, false);
         } else {
             return true;
         }
         self.changed = true;
-        self.populate(Some(id));
-        let _ = m;
+        self.populate();
         false
     }
     /// `handlePackSelection` of an incompatible pack: the ConfirmScreen
@@ -774,7 +726,7 @@ impl PackScreen {
                 {
                     self.model.activate(false, index, true);
                     self.changed = true;
-                    self.populate(Some(&c.id));
+                    self.populate();
                 }
                 return Action::None;
             }
@@ -823,27 +775,24 @@ impl PackScreen {
         }
     }
     pub fn scroll(&mut self, x: f64, y: f64, amount: f64) {
-        if self.confirm.is_some() || self.search.contains(x, y) {
+        if self.confirm.is_some() {
             return;
         }
         for l in &mut self.lists {
             if l.is_over(x, y) {
-                l.set_scroll(l.scroll - amount * 18.0);
+                l.set_scroll(l.scroll - amount * f64::from(ITEM_HEIGHT) / 2.0);
                 return;
             }
         }
     }
-    /// Typed text, when the search box has the focus.
+    /// Typed text. The vanilla screen has no text field: only Horizon's own
+    /// pack browser takes typing.
     pub fn type_text(&mut self, m: &Measure, s: &str) {
         if self.browser.is_some() {
             self.browser_search.insert_text(m, s);
-            return;
-        }
-        if self.confirm.is_none() && self.focus == Focus::Search && self.search.insert_text(m, s) {
-            self.filter(None);
         }
     }
-    /// Ctrl+A/C/V/X in the search box; false when it does not have the focus.
+    /// Ctrl+A/C/V/X in the browser's search box; false when it is not open.
     pub fn shortcut(
         &mut self,
         m: &Measure,
@@ -853,22 +802,13 @@ impl PackScreen {
         if !self.search_focused() {
             return false;
         }
-        if self.search.shortcut(m, shortcut, clipboard) {
-            self.filter(None);
-        }
+        self.browser_search.shortcut(m, shortcut, clipboard);
         true
     }
-    /// Backspace in the search box.
+    /// Backspace in the browser's search box.
     pub fn erase(&mut self, m: &Measure, count: isize) {
         if self.browser.is_some() {
             self.browser_search.delete_chars(m, -count);
-            return;
-        }
-        if self.confirm.is_none()
-            && self.focus == Focus::Search
-            && self.search.delete_chars(m, -count)
-        {
-            self.filter(None);
         }
     }
     /// Keeps a browser icon, remembering it so [`Self::release_browser_icons`]
@@ -905,7 +845,7 @@ impl PackScreen {
     }
     pub fn search_focused(&self) -> bool {
         // The browser's own box counts: the game routes typing by this.
-        self.browser_typing() || (self.confirm.is_none() && self.focus == Focus::Search)
+        self.browser_typing()
     }
     /// Resize (`Screen.init` on a new size: `repositionElements`).
     pub fn resize(&mut self, m: &Measure, width: i32, height: i32) {
@@ -949,7 +889,7 @@ impl PackScreen {
 
     /// The shown screen's calls (`Screen.extractRenderState`); `blink_ms`
     /// is the time since the search box took the focus.
-    pub fn draw(&self, m: &Measure, mouse: (i32, i32), blink_ms: u64, now_ms: i64) -> Vec<Draw> {
+    pub fn draw(&self, m: &Measure, mouse: (i32, i32), _blink_ms: u64, now_ms: i64) -> Vec<Draw> {
         let mut out = Vec::new();
         // PackSelectionScreen, or the ConfirmScreen over it (its title and
         // its message).
@@ -971,7 +911,7 @@ impl PackScreen {
             }
             return out;
         }
-        let [(tx, ty), (dx, dy), _] = self.header(m);
+        let [(tx, ty), (dx, dy)] = self.header(m);
         d::string_widget(&mut out, m, &self.title, tx, ty, 0);
         d::string_widget(
             &mut out,
@@ -981,7 +921,6 @@ impl PackScreen {
             dy,
             0,
         );
-        self.search.draw(&mut out, m, blink_ms, None);
         for side in 0..2 {
             self.draw_list(&mut out, m, side, mouse);
         }
@@ -1055,15 +994,11 @@ impl PackScreen {
             // The screen is modal: nothing beneath it takes the click.
             return Some(Action::None);
         }
-        let (bx, by) = self.add_button(m);
+        let (bx, by) = self.add_button();
         if d::inside(point, bx, by, ADD_SIZE, ADD_SIZE) {
             let mut browser = crate::pack_browser::Browser::new();
-            // Opens on the text already in the search box, so a player who
-            // searched their own packs first keeps the term; it is then the
-            // browser's box that carries it.
-            browser.query = self.search.value.clone();
+            // Opens on an empty query (vanilla has no pack filter to carry).
             browser.search();
-            self.browser_search.set_value(m, &self.search.value);
             self.browser_focus = true;
             self.browser = Some(browser);
             // Horizon's own screen, so it may ask for the menu panorama.
@@ -1133,7 +1068,7 @@ impl PackScreen {
             return;
         }
         let Some(browser) = &self.browser else {
-            let (bx, by) = self.add_button(m);
+            let (bx, by) = self.add_button();
             let hover = d::inside(mouse, bx, by, ADD_SIZE, ADD_SIZE);
             d::button(
                 out,
@@ -1362,11 +1297,10 @@ impl PackScreen {
             );
         }
     }
-    /// The Add button, just right of the search box.
-    fn add_button(&self, m: &Measure) -> (i32, i32) {
-        let (sx, sy) = self.header(m)[2];
-        // The search box is 15 tall: centre the taller button on it.
-        (sx + 204, sy - (ADD_SIZE - 15) / 2)
+    /// Horizon's own Add button: in the header band, at the screen's top
+    /// right, since vanilla's header holds only the title and the drop info.
+    fn add_button(&self) -> (i32, i32) {
+        (self.width - ADD_SIZE - 6, (BAR_HEIGHT - ADD_SIZE) / 2)
     }
     /// The footer's two buttons, "Open Pack Folder" and "Done", over their
     /// labels; a label wider than its button scrolls with the clock.
@@ -1411,10 +1345,12 @@ impl PackScreen {
             }
         }
     }
+    /// `TransferableSelectionList.renderWidget`.
     fn draw_list(&self, out: &mut Vec<Draw>, m: &Measure, side: usize, mouse: (i32, i32)) {
         let l = &self.lists[side];
-        let hovered = if l.is_over(mouse.0 as f64, mouse.1 as f64) {
-            l.entry_at(mouse.0, mouse.1)
+        let (mx, my) = (f64::from(mouse.0), f64::from(mouse.1));
+        let hovered = if l.is_over(mx, my) {
+            l.entry_at(mx, my)
         } else {
             None
         };
@@ -1424,21 +1360,15 @@ impl PackScreen {
             "pack.available.title"
         };
         // TransferableSelectionList: the row under the mouse, else the
-        // selected one; the header narrates its title, a pack "Selected:
-        // <title>".
+        // selected one, a pack "Selected: <title>".
         crate::widgets::narratable(|| {
             use crate::widgets::{ListKind, Narratable, Row as Narrated};
             let narrated = |i: usize| {
-                let text = match &l.entries[i].row {
-                    Row::Header => tr(header).plain(),
-                    Row::Pack(id) => {
-                        let title = self
-                            .info(id)
-                            .map_or_else(|| Text::literal(id.clone()), |p| p.title.clone());
-                        Text::translate("narrator.select", &[title]).plain()
-                    }
-                };
-                Narrated::new(i, text)
+                let Row::Pack(id) = &l.entries[i].row;
+                let title = self
+                    .info(id)
+                    .map_or_else(|| Text::literal(id.clone()), |p| p.title.clone());
+                Narrated::new(i, Text::translate("narrator.select", &[title]).plain())
             };
             Narratable::list(
                 ListKind::Object,
@@ -1451,7 +1381,7 @@ impl PackScreen {
             .focused(l.focused)
         });
         let prefix = if self.in_world { "inworld_" } else { "" };
-        let right = l.x + l.width;
+        let right = l.right();
         d::blit(
             out,
             &format!("textures/gui/{prefix}menu_list_background.png"),
@@ -1468,104 +1398,91 @@ impl PackScreen {
             x1: right.clamp(0, self.width),
             y1: l.bottom().clamp(0, self.height),
         });
-        let (left, w) = (l.row_left(), l.entry_width());
-        let narrow = if l.scrollable() { 6 } else { 0 };
+        let left = l.row_left();
+        // renderHeader: the title, bold and underlined, centred on the row.
+        let t = tr(header).with_style(&Style {
+            underlined: Some(true),
+            bold: Some(true),
+            ..Style::default()
+        });
+        let tw = m.width(&t);
+        d::text(
+            out,
+            t,
+            left + l.width / 2 - tw / 2,
+            (l.y + 3).min(l.y + 4 - l.scroll as i32),
+            -1,
+            true,
+        );
         for (i, e) in l.entries.iter().enumerate() {
-            if e.y + e.height < l.y || e.y > l.bottom() {
+            let top = l.row_top(i);
+            if top + ITEM_HEIGHT < l.y || top > l.bottom() {
                 continue;
             }
+            let Row::Pack(id) = &e.row;
+            let row_h = ITEM_HEIGHT - 4;
             if l.selected == Some(i) {
                 let color = if l.focused { -1 } else { -8355712 };
-                d::fill(out, left, e.y, left + w, e.y + e.height, color);
-                d::fill(
-                    out,
-                    left + 1,
-                    e.y + 1,
-                    left + w - 1,
-                    e.y + e.height - 1,
-                    -16777216,
-                );
+                // renderSelection: inset from the scrollbar when it shows.
+                let (x0, x1) = if l.scrollable() {
+                    (left - 2, right - 6 - 1)
+                } else {
+                    (
+                        l.x + (l.width - l.row_width()) / 2,
+                        l.x + (l.width + l.row_width()) / 2,
+                    )
+                };
+                d::fill(out, x0, top - 2, x1, top + row_h + 2, color);
+                d::fill(out, x0 + 1, top - 1, x1 - 1, top + row_h + 1, -16777216);
             }
-            let (cx, cy) = (left + 2, e.y + 2);
-            match &e.row {
-                Row::Header => {
-                    let t = tr(header).with_style(&Style {
-                        underlined: Some(true),
-                        bold: Some(true),
-                        ..Style::default()
-                    });
-                    let tw = m.width(&t);
-                    d::text(
-                        out,
-                        t,
-                        left + w / 2 - tw / 2,
-                        cy + (e.height - 4) / 2 - 4,
-                        -1,
-                        true,
-                    );
+            let Some(p) = self.info(id) else { continue };
+            if p.compat != Compat::Compatible {
+                let edge = left + l.row_width() - 3 - if l.scrollable() { 7 } else { 0 };
+                d::fill(out, left - 1, top - 1, edge, top + row_h + 1, -8978432);
+            }
+            let icon = if p.icon.is_some() {
+                icon_texture(id)
+            } else {
+                "textures/misc/unknown_pack.png".into()
+            };
+            d::blit(out, &icon, left, top, (0.0, 0.0), 32, 32, [32, 32]);
+            let (mut name, (mut desc, mut desc_style)) =
+                (p.title.clone(), p.extended_description());
+            let focus_hover = l.selected == Some(i) && l.focused;
+            if self.overlay(id) && (hovered == Some(i) || focus_hover) {
+                d::fill(out, left, top, left + 32, top + 32, -1601138544);
+                let (rx, ry) = (mouse.0 - left, mouse.1 - top);
+                if p.compat != Compat::Compatible {
+                    name = tr("pack.incompatible");
+                    desc = tr(&format!("pack.incompatible.{}", p.compat.key())).with_color(d::GRAY);
+                    desc_style = Style::color(d::GRAY);
                 }
-                Row::Pack(id) => {
-                    let Some(p) = self.info(id) else { continue };
-                    if p.compat != Compat::Compatible {
-                        d::fill(
-                            out,
-                            cx - 1,
-                            cy - 1,
-                            cx + w - 4 + 1,
-                            cy + e.height - 4 + 1,
-                            -8978432,
-                        );
-                    }
-                    let icon = if p.icon.is_some() {
-                        icon_texture(id)
+                let (sel, unsel, up, down) = self.flags(side, id);
+                let mut arrow = |name: &str, on: bool| {
+                    let s = if on {
+                        format!("transferable_list/{name}_highlighted")
                     } else {
-                        "textures/misc/unknown_pack.png".into()
+                        format!("transferable_list/{name}")
                     };
-                    d::blit(out, &icon, cx, cy, (0.0, 0.0), 32, 32, [32, 32]);
-                    let (mut name, (mut desc, mut desc_style)) =
-                        (p.title.clone(), p.extended_description());
-                    let focus_hover = l.selected == Some(i) && l.focused;
-                    if self.overlay(id) && (hovered == Some(i) || focus_hover) {
-                        d::fill(out, cx, cy, cx + 32, cy + 32, -1601138544);
-                        let (rx, ry) = (mouse.0 - cx, mouse.1 - cy);
-                        if p.compat != Compat::Compatible {
-                            name = tr("pack.incompatible");
-                            desc = tr(&format!("pack.incompatible.{}", p.compat.key()))
-                                .with_color(d::GRAY);
-                            desc_style = Style::color(d::GRAY);
-                        }
-                        let (sel, unsel, up, down) = self.flags(side, id);
-                        let quarter = |x0: i32, x1: i32, y0: i32, y1: i32| {
-                            (x0..x1).contains(&rx) && (y0..y1).contains(&ry)
-                        };
-                        let mut arrow = |name: &str, on: bool| {
-                            let s = if on {
-                                format!("transferable_list/{name}_highlighted")
-                            } else {
-                                format!("transferable_list/{name}")
-                            };
-                            d::sprite(out, &s, cx, cy, 32, 32);
-                        };
-                        if sel {
-                            arrow("select", quarter(0, 32, 0, 32));
-                        } else {
-                            if unsel {
-                                arrow("unselect", quarter(0, 16, 0, 32));
-                            }
-                            if up {
-                                arrow("move_up", quarter(16, 32, 0, 16));
-                            }
-                            if down {
-                                arrow("move_down", quarter(16, 32, 16, 32));
-                            }
-                        }
+                    d::sprite(out, &s, left, top, 32, 32);
+                };
+                if sel {
+                    arrow("select", rx < 32);
+                } else {
+                    if unsel {
+                        arrow("unselect", rx < 16);
                     }
-                    let max = 157 - narrow;
-                    d::string_widget(out, m, &name, cx + 34, cy + 1, max);
-                    let lines = d::label_lines(m, &desc, max, 2, &desc_style);
-                    d::label(out, &lines, cx + 34, cy + 12, max, false);
+                    if up {
+                        arrow("move_up", rx < 32 && rx > 16 && ry < 16);
+                    }
+                    if down {
+                        arrow("move_down", rx < 32 && rx > 16 && ry > 16);
+                    }
                 }
             }
+            d::string_widget(out, m, &name, left + 34, top + 1, 157);
+            let lines = d::label_lines(m, &desc, 157, 2, &desc_style);
+            d::label(out, &lines, left + 34, top + 12, 157, false);
         }
         out.push(Draw::NoScissor);
         d::blit(
@@ -1589,8 +1506,6 @@ impl PackScreen {
             [32, 2],
         );
         if l.scrollable() {
-            let sh = l.scroller_height().clamp(32, l.height - 8);
-            let sy = (l.scroll as i32 * (l.height - sh) / l.max_scroll() + l.y).max(l.y);
             d::sprite(
                 out,
                 "widget/scroller_background",
@@ -1599,7 +1514,14 @@ impl PackScreen {
                 6,
                 l.height,
             );
-            d::sprite(out, "widget/scroller", l.scroll_bar_x(), sy, 6, sh);
+            d::sprite(
+                out,
+                "widget/scroller",
+                l.scroll_bar_x(),
+                l.scroller_top(),
+                6,
+                l.scroller_height(),
+            );
         }
     }
 }
@@ -1766,13 +1688,13 @@ mod click_sound_tests {
         );
         screen.browsing_allowed = true;
         // The Add button opens the browser.
-        let (ax, ay) = screen.add_button(&m);
+        let (ax, ay) = screen.add_button();
         screen.click(&m, f64::from(ax) + 2.0, f64::from(ay) + 2.0);
         assert!(screen.browser.is_some(), "the Add button opens the browser");
         // Typing reaches the browser's own box, not the pack filter.
         screen.type_text(&m, "blue");
         assert_eq!(screen.browser_search.value, "blue");
-        assert_eq!(screen.search.value, "", "the pack filter is left alone");
+        assert_eq!(screen.browser_search.value, "blue");
         // The Search button sends it to the browser.
         let (sx, sy) = screen.browser_search_button();
         screen.click(&m, f64::from(sx) + 2.0, f64::from(sy) + 2.0);
@@ -1796,11 +1718,7 @@ mod click_sound_tests {
         let title = tr("resourcePack.title");
         let mut screen = PackScreen::new(&m, title, 480, 320, false, Vec::new(), &[]);
         assert!(!screen.button_at(&m, 0.0, 0.0));
-        assert!(!screen.button_at(
-            &m,
-            screen.search.x as f64 + 1.0,
-            screen.search.y as f64 + 1.0
-        ));
+        assert!(!screen.button_at(&m, 240.0, 20.0));
         let buttons = screen.footer();
         for (i, (x, y)) in buttons.into_iter().enumerate() {
             assert!(screen.button_at(&m, x as f64 + 1.0, y as f64 + 1.0));
@@ -1964,5 +1882,72 @@ mod footer_label_tests {
             assert!(scrolling.contains(&code), "{code} not in {scrolling:?}");
         }
         assert_eq!(lang::code(), before, "the global language was left alone");
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// `PackSelectionScreen.init`/`repositionElements`: the title at y 5 and
+    /// the drop info 14 below it, in a 33 px header (a 23 px column centred).
+    #[test]
+    fn header_matches_the_header_and_footer_layout() {
+        let [(tx, ty), (dx, dy)] = header_positions(400, 100, 150);
+        assert_eq!((ty, dy), (5, 19));
+        assert_eq!((tx, dx), (150, 125));
+    }
+
+    /// The footer's buttons: 150 px each, 8 px apart, 6 px below the footer's
+    /// top (`(int)(0.5 * 13)`).
+    #[test]
+    fn footer_buttons_sit_six_px_into_the_footer() {
+        assert_eq!(footer_positions(400, 240), [(46, 213), (204, 213)]);
+        assert_eq!(footer_positions(200, 240)[0].0, 0);
+    }
+
+    fn list_with(n: usize, height: i32) -> List {
+        let mut l = List::new(false, height);
+        l.update_size(LIST_WIDTH, height, 10, LIST_TOP);
+        for i in 0..n {
+            l.add(Row::Pack(i.to_string()));
+        }
+        l
+    }
+
+    /// `AbstractSelectionList`: rows start at `y + 4 + headerHeight`, 36 apart.
+    #[test]
+    fn rows_start_under_the_header_and_are_36_apart() {
+        let l = list_with(3, 200);
+        assert_eq!(l.row_top(0), 33 + 4 + 13);
+        assert_eq!(l.row_top(2), 33 + 4 + 13 + 72);
+        assert_eq!(l.row_left(), 12);
+        assert_eq!(l.content_height(), 3 * 36 + 13 + 4);
+        assert!(!l.scrollable());
+    }
+
+    /// `getEntryAtPosition`: the 36 px slot counts, header and edges do not.
+    #[test]
+    fn entry_hit_test_follows_vanilla() {
+        let l = list_with(2, 200);
+        assert_eq!(l.entry_at(50.0, 40.0), None, "the header");
+        assert_eq!(l.entry_at(50.0, 50.0), Some(0));
+        assert_eq!(l.entry_at(50.0, 85.0), Some(0), "the gap below row 0");
+        assert_eq!(l.entry_at(50.0, 86.0), Some(1));
+        assert_eq!(l.entry_at(9.0, 60.0), None);
+        assert_eq!(l.entry_at(210.0, 60.0), Some(0), "the right edge counts");
+        assert_eq!(l.entry_at(50.0, 33.0 + 4.0 + 13.0 + 72.0), None);
+    }
+
+    /// `AbstractScrollArea.scrollerHeight`/`maxScrollAmount`.
+    #[test]
+    fn scrolling_follows_the_scroll_area() {
+        let mut l = list_with(20, 100);
+        assert_eq!(l.max_scroll(), 20 * 36 + 17 - 100);
+        assert!(l.scrollable());
+        assert_eq!(l.scroller_height(), 32);
+        l.set_scroll(1e9);
+        assert_eq!(l.scroll as i32, l.max_scroll());
+        assert_eq!(l.scroller_top(), l.bottom() - 32);
     }
 }

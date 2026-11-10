@@ -13,6 +13,7 @@ pub(super) fn tr(key: &str, args: &[&str]) -> String {
 }
 
 /// `CommonComponents.joinLines`: the parts, a line each.
+#[cfg(test)]
 fn join_lines(parts: &[&str]) -> String {
     parts.join("\n")
 }
@@ -57,29 +58,16 @@ pub(super) fn level_loading(progress: Option<f32>, tr: Tr<'_>) -> ScreenInfo {
     }
 }
 
-/// `BookEditScreen.getNarrationMessage`: its title and the page indicator.
-pub(super) fn book_edit(page: usize, pages: usize, tr: Tr<'_>) -> ScreenInfo {
-    let indicator = tr(
-        "book.pageIndicator",
-        &[&(page + 1).to_string(), &pages.max(1).to_string()],
-    );
-    ScreenInfo::new(
-        "book/edit",
-        join_for_narration(&[&tr("book.edit.title", &[]), &indicator]),
-    )
+/// `BookEditScreen`: `GameNarrator.NO_TITLE` and no narrated page text; the
+/// page indicator is only drawn, never narrated.
+pub(super) fn book_edit() -> ScreenInfo {
+    ScreenInfo::new("book/edit", "")
 }
 
-/// `BookViewScreen.getNarrationMessage` (and `LecternScreen`'s): its title,
-/// the page indicator and the page's text, a line each.
-pub(super) fn book_view(page: usize, pages: usize, text: &str, tr: Tr<'_>) -> ScreenInfo {
-    let indicator = tr(
-        "book.pageIndicator",
-        &[&(page + 1).to_string(), &pages.to_string()],
-    );
-    ScreenInfo::new(
-        "book/view",
-        join_lines(&[&tr("book.view.title", &[]), &indicator, text]),
-    )
+/// `BookViewScreen` (and `LecternScreen`): `GameNarrator.NO_TITLE`, nothing
+/// else narrated apart from its buttons.
+pub(super) fn book_view() -> ScreenInfo {
+    ScreenInfo::new("book/view", "")
 }
 
 /// An `AbstractContainerScreen` opens: its narration is its title, which
@@ -169,16 +157,10 @@ mod tests {
     }
 
     #[test]
-    fn books_name_their_page() {
-        // An empty book still counts one page while it is written.
-        assert_eq!(
-            book_edit(0, 0, &keys).title,
-            "book.edit.title. book.pageIndicator(1, 1)"
-        );
-        assert_eq!(
-            book_view(1, 3, "Second page", &keys).title,
-            "book.view.title\nbook.pageIndicator(2, 3)\nSecond page"
-        );
+    fn books_have_no_title() {
+        // BookEditScreen and BookViewScreen pass GameNarrator.NO_TITLE.
+        assert_eq!(book_edit().title, "");
+        assert_eq!(book_view().title, "");
     }
 
     #[test]

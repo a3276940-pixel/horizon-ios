@@ -2169,8 +2169,8 @@ fn the_single_biome_preset_is_customized_into_the_generator() {
     // Badlands, Jungle and Plains, by name; the preset's own biome is picked.
     assert_eq!(buffet.rows().len(), 3);
     assert_eq!(buffet.selected(), Some(2));
-    // A press on the list's second row (rows are 20 high from y 40).
-    f.title.click(240.0, 70.0, size);
+    // A press on the list's second row (rows are 16 high from y 37).
+    f.title.click(240.0, 60.0, size);
     let Mode::CreateBuffet { buffet, .. } = &f.title.mode else {
         panic!()
     };
@@ -2226,7 +2226,7 @@ fn the_single_biome_preset_is_customized_into_the_generator() {
 }
 
 #[test]
-fn the_single_biome_screen_cancels_and_filters_without_choosing() {
+fn the_single_biome_screen_cancels_without_choosing() {
     let mut f = Fixture::new();
     fs::create_dir_all(f.root.join("worldgen")).unwrap();
     fs::write(
@@ -2243,22 +2243,20 @@ fn the_single_biome_screen_cancels_and_filters_without_choosing() {
     }
     let customize = labels_at(&f).2;
     f.title.click(customize.0, customize.1, size);
-    // The search box narrows the rows, and a query that hides the chosen
-    // biome leaves Done disabled until a row is picked.
-    f.title.click(240.0, 32.0, size);
+    // 1.21.5 has no search box: typing changes nothing and every biome shows.
     f.title.type_text("jung");
     let Mode::CreateBuffet { buffet, .. } = &f.title.mode else {
         panic!()
     };
-    assert_eq!(buffet.rows().len(), 1);
-    assert_eq!(buffet.selected(), None);
-    let done = f
-        .title
-        .buttons(size.0, size.1)
-        .into_iter()
-        .find(|b| b.id == 80)
-        .unwrap();
-    assert!(!done.enabled);
+    assert_eq!(buffet.rows().len(), 3);
+    assert_eq!(buffet.selected(), Some(2));
+    // A press on the first row (rows are 16 high from y 37) picks it, but
+    // Cancel drops the choice.
+    f.title.click(240.0, 40.0, size);
+    let Mode::CreateBuffet { buffet, .. } = &f.title.mode else {
+        panic!()
+    };
+    assert_eq!(buffet.biome, "minecraft:badlands");
     // Cancel keeps the preset's own biome (plains).
     let cancel = f
         .title

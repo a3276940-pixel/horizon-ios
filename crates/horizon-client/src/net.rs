@@ -70,14 +70,6 @@ pub enum Event {
     PackPush(cfg::ResourcePackPush),
     /// ClientboundResourcePackPopPacket: one pack, or every pack.
     PackPop(Option<u128>),
-    /// `show_dialog` in configuration: the dialog itself.
-    ShowDialog(horizon_world::nbt::Tag),
-    /// `clear_dialog` in configuration.
-    ClearDialog,
-    /// ClientboundCodeOfConductPacket: the game shows it and answers with
-    /// `Session::accept_code_of_conduct` or a disconnect; until then the
-    /// server waits in configuration.
-    CodeOfConduct(String),
     /// `ClientboundTransferPacket`: the server sent us to another address.
     /// The connection ends right after; the game reconnects there with the
     /// stored cookies.
@@ -383,16 +375,6 @@ impl Session {
         };
         if let Some(w) = writer.as_mut()
             && w.send(&body).is_err()
-        {
-            w.shutdown();
-        }
-    }
-    /// ServerboundAcceptCodeOfConductPacket, sent in configuration.
-    pub fn accept_code_of_conduct(&self) {
-        let mut writer = self.writer.lock().unwrap();
-        if let Some(w) = writer.as_mut()
-            && w.send(&cfg::Serverbound::AcceptCodeOfConduct(Empty).encode())
-                .is_err()
         {
             w.shutdown();
         }
@@ -1073,23 +1055,13 @@ fn configure(
                 fill_known_entries(&mut r, resources);
                 registries.add(r);
             }
-            cfg::Clientbound::UpdateTags(t) => registries.add_tags(&t),
-            cfg::Clientbound::CodeOfConduct(c) => {
-                let _ = send.send(Event::CodeOfConduct(c.text));
-            }
+            cfg::Clientbound::UpdateTags(_) => {}
             // The game answers: it may prompt the player first.
             cfg::Clientbound::ResourcePackPush(p) => {
                 let _ = send.send(Event::PackPush(p));
             }
             cfg::Clientbound::ResourcePackPop(p) => {
                 let _ = send.send(Event::PackPop(p.id));
-            }
-            // The game shows it; the answer goes back from there.
-            cfg::Clientbound::ShowDialog(d) => {
-                let _ = send.send(Event::ShowDialog(d.dialog));
-            }
-            cfg::Clientbound::ClearDialog(_) => {
-                let _ = send.send(Event::ClearDialog);
             }
             cfg::Clientbound::CookieRequest(q) => {
                 let payload = cookies.lock().unwrap().get(&q.key).cloned();

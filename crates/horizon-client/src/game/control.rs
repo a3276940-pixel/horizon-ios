@@ -310,7 +310,7 @@ impl Game<'_> {
         reply: &Sender<String>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
-        // A tap's or an up's release must run even when a dialog, the sign
+        // A tap's or an up's release must run even when the sign
         // editor or a screen consumes the key, there is no world, or a
         // command handler returns an error: a lost release keeps Shift down.
         let released = released_modifier(line);
@@ -559,20 +559,6 @@ impl Game<'_> {
                         "key action must be down, up, tap or repeat, not {action}"
                     )
                     .into());
-                }
-                // The command confirmation takes the keys; none go past it.
-                if self.command_prompt.is_some() {
-                    if arg(2)? != "up" {
-                        self.command_prompt_key(key);
-                    }
-                    return ok();
-                }
-                // A server's dialog takes the keys, in configuration too.
-                if self.dialog_open() {
-                    if arg(2)? != "up" {
-                        self.dialog_key(key, None, None)?;
-                    }
-                    return ok();
                 }
                 self.require_world()?;
                 // KeyboardHandler.keyPress: the open screen's narration hears it.
@@ -956,10 +942,6 @@ impl Game<'_> {
                     .unwrap_or("")
                     .strip_prefix(' ')
                     .unwrap_or("");
-                // A server's dialog, in configuration too.
-                if self.dialog_type(text) {
-                    return ok();
-                }
                 self.require_world()?;
                 // Typed keys: the open screen's narration hears them.
                 self.narration.keyboard_action();

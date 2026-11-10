@@ -399,9 +399,6 @@ impl Game<'_> {
         Ok(())
     }
     pub(super) fn screen_label(&self) -> &'static str {
-        if self.dialog_open() {
-            return "dialog";
-        }
         if self.title.is_some() {
             return "title";
         }
@@ -504,7 +501,6 @@ impl Game<'_> {
             })
         });
         let mut state = json!({
-            "dialog": self.dialog_status(),
             "screen": self.screen_label(),
             "menu": (self.title.is_some() || self.split_profiles_open() || self.split_setup_open()).then(|| self.title_value()),
             "world": (self.title.is_none()).then(|| match &self.integrated {
@@ -619,7 +615,6 @@ impl Game<'_> {
             Mode::CreateBuffet { buffet, .. } => json!({
                 "mode": "customize-single-biome",
                 "biome": buffet.biome(),
-                "query": buffet.query(),
             }),
             Mode::Edit {
                 world,

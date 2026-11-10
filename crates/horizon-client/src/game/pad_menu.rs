@@ -1551,7 +1551,7 @@ impl Game<'_> {
 
     /// The screen keeps the navigation keys for itself: typing in chat (Tab
     /// completes a command), a sign, a book, the creative, recipe-book and
-    /// mods searches, the anvil's name, a command block, a dialog, a key or
+    /// mods searches, the anvil's name, a command block, a key or
     /// button being bound, the credits, the on-screen keyboard.
     fn key_focus_blocked(&self) -> bool {
         let playing_screen = |screen| self.title.is_none() && self.screen == screen;
@@ -1565,7 +1565,6 @@ impl Game<'_> {
             || self.station_typing()
             || self.screen == Screen::CommandBlock
             || self.screen == Screen::Win
-            || self.dialog_open()
             || (self.screen == Screen::Options
                 && (self.options_waiting_for_key()
                     || self.ui.options.selected_pad_action.is_some()))
@@ -1690,7 +1689,7 @@ impl Game<'_> {
             .hash(&mut hasher);
         (self.sign_edit.is_some(), self.book.is_some()).hash(&mut hasher);
         (
-            self.link_prompt.is_some() || self.command_prompt.is_some(),
+            self.link_prompt.is_some(),
             self.server_packs.prompt.is_some(),
         )
             .hash(&mut hasher);

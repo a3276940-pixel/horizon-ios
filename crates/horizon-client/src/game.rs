@@ -86,7 +86,6 @@ mod chat_filter;
 mod chiseled_bookshelf;
 mod client_ambient;
 mod clipboard;
-mod code_of_conduct;
 mod combat;
 mod command_blocks;
 mod command_harness;
@@ -108,7 +107,6 @@ mod debug_stick;
 mod decorated_pot;
 mod dedicated;
 mod deflect;
-mod dialogs;
 mod discord;
 mod dispense_fixture;
 mod dispenser;
@@ -281,7 +279,6 @@ mod powder_snow;
 mod prediction;
 mod pumpkin;
 mod pvp;
-mod quick_actions;
 mod raids;
 mod random_textures;
 mod recipe_book;
@@ -2421,12 +2418,6 @@ struct Game<'a> {
     server_packs: server_packs::ServerPackState,
     /// The link a chat click asks to open (`ConfirmLinkScreen`).
     link_prompt: Option<String>,
-    /// A command the player didn't type, waiting for their answer
-    /// (game/remote_chat.rs).
-    command_prompt: Option<remote_chat::CommandPrompt>,
-    /// A server's Code of Conduct to accept (game/code_of_conduct.rs).
-    code_of_conduct: Option<code_of_conduct::Prompt>,
-    dialogs: dialogs::DialogState,
     /// Single player's server while it loads its world (`Minecraft.doWorldLoad`).
     integrated_starting: Option<integrated::Starting>,
     world_renderer_ready: bool,
@@ -2705,8 +2696,6 @@ struct Game<'a> {
     /// `CreateWorldScreen.openCreateWorldScreen`'s data read, on a worker,
     /// while the title says `createWorld.preparing`.
     creation_job: Option<std::thread::JoinHandle<std::result::Result<(), String>>>,
-    /// When `loading_progress` last eased (the server thread's load, 50 ms a step).
-    loading_progress_at: Option<std::time::Instant>,
     /// The world spawn search's origin chunk and fallback height, once known.
     spawn_origin: Option<((i32, i32), i32)>,
     spawn_spiral: horizon_client::world_spawn::ChunkSpiral,
@@ -7480,7 +7469,7 @@ impl Game<'_> {
         if self.destroy_delay > 0 {
             self.destroy_delay -= 1;
         }
-        if !self.left || self.screen != Screen::Playing || self.dialog_open() {
+        if !self.left || self.screen != Screen::Playing {
             self.mining = None;
             return Ok(());
         }
@@ -8045,7 +8034,6 @@ impl Game<'_> {
             && self.use_delay == 0
             && self.using.is_none()
             && self.screen == Screen::Playing
-            && !self.dialog_open()
             && self.sleeping.is_none()
         {
             self.use_with_hand()?;
@@ -8146,11 +8134,7 @@ impl Game<'_> {
                         (_, true) => KeyAction::Repeat,
                     };
                     if let Some(pressed) = keyboard_button(
-                        gameplay_has_keyboard(
-                            self.screen,
-                            self.title.is_some(),
-                            self.dialog_open(),
-                        ),
+                        gameplay_has_keyboard(self.screen, self.title.is_some()),
                         action,
                     ) {
                         self.play_mouse(button, pressed)?;
@@ -8191,8 +8175,7 @@ impl Game<'_> {
                 (_, false) => KeyAction::Press,
                 (_, true) => KeyAction::Repeat,
             };
-            let screen_open =
-                !gameplay_has_keyboard(self.screen, self.title.is_some(), self.dialog_open());
+            let screen_open = !gameplay_has_keyboard(self.screen, self.title.is_some());
             self.toggles.key(slot, action, screen_open, option);
             self.sync_toggle(slot);
             if !pressed {
@@ -8218,9 +8201,7 @@ impl Game<'_> {
     /// `KeyMapping.releaseAll` when a screen opens and
     /// `restoreToggleStatesOnScreenClosed` when it closes.
     fn track_toggle_screens(&mut self) {
-        let dialog = self.dialog_open();
-        drop_held_behind_dialog(dialog, &mut self.keys, &mut self.left, &mut self.right);
-        let playing = gameplay_has_keyboard(self.screen, self.title.is_some(), dialog);
+        let playing = gameplay_has_keyboard(self.screen, self.title.is_some());
         if playing == self.was_playing {
             return;
         }
@@ -8295,20 +8276,15 @@ impl Game<'_> {
                 || self.win_screen_pauses())
     }
     /// A screen open over gameplay while `screen` stays `Playing`: a book or
-    /// lectern, a sign, a server dialog, the code of conduct, a link or
-    /// server pack prompt (vanilla's `Minecraft.screen` is set for each).
+    /// lectern, a sign, a link or server pack prompt (vanilla's `Minecraft.screen` is set for each).
     fn screen_over_playing(&self) -> bool {
         self.book.is_some()
             || self.sign_edit.is_some()
-            || self.dialog_open()
-            || self.code_of_conduct.is_some()
             || self.link_prompt.is_some()
-            || self.command_prompt.is_some()
             || self.server_packs.prompt.is_some()
     }
     /// `Minecraft.pauseIfInactive`: a window without focus for more than 500 ms
-    /// pauses the game. An open screen (books, signs, the pack prompt, a server
-    /// dialog) stays instead of pausing (`Gui.setPauseScreen`).
+    /// pauses the game. An open screen (books, signs, the pack prompt) stays instead of pausing (`Gui.setPauseScreen`).
     fn pause_if_inactive(&mut self) {
         if self
             .focus_lost
@@ -8321,7 +8297,6 @@ impl Game<'_> {
             && self.book.is_none()
             && self.sign_edit.is_none()
             && self.server_packs.prompt.is_none()
-            && !self.dialog_open()
         {
             self.pause_focus = None;
             self.screen = Screen::Paused;
@@ -8366,14 +8341,9 @@ impl Game<'_> {
             return;
         }
         // MouseHandler.grabMouse never captures an inactive window, and vanilla
-        // grabs only on `setScreen(null)`: the pack prompt and server dialogs
-        // are screens over the world that keep the pointer.
-        if capture
-            && (!self.focused
-                || self.server_packs.prompt.is_some()
-                || self.dialog_open()
-                || self.command_prompt.is_some())
-        {
+        // grabs only on `setScreen(null)`: the pack prompt is a
+        // screen over the world that keeps the pointer.
+        if capture && (!self.focused || self.server_packs.prompt.is_some()) {
             return;
         }
         // The container screen's press state belongs to the screen: a screen
@@ -8696,23 +8666,13 @@ impl Game<'_> {
     fn hud(&mut self, size: [u32; 2]) -> HudBatch {
         // The pack prompt replaces the connecting screen (setScreen), but
         // in game it opens over the world.
-        let mut batch = if (self.server_packs.prompt.is_some()
-            || self.code_of_conduct.is_some()
-            || self.dialog_open())
-            && self.player.is_none()
-        {
+        let mut batch = if self.server_packs.prompt.is_some() && self.player.is_none() {
             HudBatch::new(size)
         } else {
             self.hud_layers(size)
         };
-        // Vanilla's confirmation replaces the dialog as the screen.
-        if self.command_prompt.is_none() {
-            self.draw_dialog(&mut batch);
-        }
         self.draw_pack_prompt(&mut batch);
-        self.draw_code_of_conduct(&mut batch);
         self.draw_link_prompt(&mut batch);
-        self.draw_command_prompt(&mut batch);
         // The ToastManager draws over every screen, the title and the
         // options included: the narrator's toast follows the player there.
         self.draw_narrator_toast(&mut batch);
@@ -9150,7 +9110,7 @@ impl Game<'_> {
     /// own screen (`title`, `world_select`, `world_create`, `multiplayer`…),
     /// once a frame, after it has drawn and before the toasts. Not when a
     /// screen of the game's own is over the title (Options draws and fires
-    /// its own), nor while a dialog, a prompt or a connect or load hides it.
+    /// its own), nor while a prompt or a connect or load hides it.
     /// Client only, read-only: what a mod draws is its own.
     fn fire_title_screen_render_post(&self, batch: &mut HudBatch) {
         if self.screen != Screen::Playing || self.screen_over_playing() || self.remote_loading() {
@@ -10498,9 +10458,8 @@ impl Game<'_> {
     /// menu (`AbstractContainerScreen.keyPressed`): `CLONE` with button 0. The
     /// search tab's box takes the key instead.
     fn inventory_pick_key(&mut self) {
-        let menu = (self.screen == Screen::Inventory
-            || (self.screen == Screen::Creative && !self.creative_screen.tab().search))
-            && !self.dialog_open();
+        let menu = self.screen == Screen::Inventory
+            || (self.screen == Screen::Creative && !self.creative_screen.tab().search);
         let Some(size) = self
             .renderer
             .as_ref()
@@ -13000,8 +12959,7 @@ impl Game<'_> {
         if let Some(r) = self.renderer.as_mut() {
             r.clear_sections(self.world.layout());
         }
-        // Clear sync data (registries, dialog tags) so dialogs don't leak
-        // between worlds.
+        // Clear sync data (registries) so it does not leak between worlds.
         lan::forget_sync_data();
         self.title = Some(
             Title::new(
@@ -16001,6 +15959,7 @@ impl Game<'_> {
                     &mut hud,
                     &self.gui.atlas,
                     Some(&status),
+                    view.as_ref().map_or(0, |v| v.diameter()),
                     progress,
                 );
                 return renderer.render(&loading_frame(&hud));
@@ -16698,7 +16657,6 @@ impl Game<'_> {
             || (self.title.is_none()
                 && self.player.is_some()
                 && (self.screen.blurs_background(self.pause_menu)
-                    || self.dialog_open()
                     || (self.screen == Screen::Win && self.win_screen_pauses())));
         let radius = self.settings.menu_blur as f32;
         let mut radius = (blurred && radius >= 1.0).then_some(radius);
@@ -16866,12 +16824,6 @@ impl Game<'_> {
                 self.release_use_for_keybind_screen();
             }
             KeyCode::KeyL if self.screen == Screen::Advancements => self.close_advancements(),
-            // key.quickActions: only open if a datapack provides dialog actions.
-            KeyCode::KeyG if self.screen == Screen::Playing => {
-                if self.has_quick_actions() {
-                    self.open_quick_actions();
-                }
-            }
             KeyCode::Slash if self.screen == Screen::Playing => self.open_chat_method("/"),
             // key.toggleGui is a KeyMapping: it clicks only with no screen open.
             KeyCode::F1 if self.screen == Screen::Playing => self.toggle_hide_gui(),
@@ -18122,9 +18074,6 @@ impl Game<'_> {
                         if self.screen_mouse_dragged(previous) {
                             return Ok(());
                         }
-                        if self.dialog_open() {
-                            self.dialog_drag();
-                        }
                         if self.screen == Screen::BlockEditor {
                             self.block_editor_drag();
                         }
@@ -18197,11 +18146,7 @@ impl Game<'_> {
                     }
                     let stick_scroll = self.pad_stick_scroll();
                     let step_scroll = self.pad_step_scroll();
-                    if self.dialog_open() {
-                        self.dialog_scroll(d);
-                    } else if self.code_of_conduct.is_some() {
-                        self.code_of_conduct_scroll(d);
-                    } else if let Some(title) = &mut self.title
+                    if let Some(title) = &mut self.title
                         && self.screen != Screen::Win
                     {
                         let size = self
@@ -18307,19 +18252,9 @@ impl Game<'_> {
                         self.advancements_scroll(scaled(raw_x) as f32, d);
                     }
                 }
-                WindowEvent::MouseInput { state, button, .. } if self.command_prompt.is_some() => {
-                    if state == ElementState::Pressed && button == MouseButton::Left {
-                        self.command_prompt_click();
-                    }
-                }
                 WindowEvent::MouseInput { state, button, .. } if self.link_prompt.is_some() => {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.link_prompt_click();
-                    }
-                }
-                WindowEvent::MouseInput { state, button, .. } if self.code_of_conduct.is_some() => {
-                    if state == ElementState::Pressed && button == MouseButton::Left {
-                        self.code_of_conduct_click()?;
                     }
                 }
                 WindowEvent::MouseInput { state, button, .. }
@@ -18329,16 +18264,7 @@ impl Game<'_> {
                         self.pack_prompt_click()?;
                     }
                 }
-                WindowEvent::MouseInput { state, button, .. } if self.dialog_open() => {
-                    if button == MouseButton::Left {
-                        if state == ElementState::Pressed {
-                            self.dialog_click()?;
-                        } else {
-                            self.dialog_release();
-                        }
-                    }
-                }
-                // ConnectScreen's Cancel, under the prompts and dialogs above.
+                // ConnectScreen's Cancel, under the prompts above.
                 WindowEvent::MouseInput { state, button, .. } if self.remote_loading() => {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.connect_screen_click()?;
@@ -18578,14 +18504,6 @@ impl Game<'_> {
                         self.death_confirm_answer(false)?;
                     }
                 }
-                // ConfirmScreen.keyPressed: Escape answers no.
-                WindowEvent::KeyboardInput { event, .. } if self.command_prompt.is_some() => {
-                    if event.state == ElementState::Pressed
-                        && let PhysicalKey::Code(key) = event.physical_key
-                    {
-                        self.command_prompt_key(key);
-                    }
-                }
                 WindowEvent::KeyboardInput { event, .. } if self.link_prompt.is_some() => {
                     if event.state == ElementState::Pressed
                         && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
@@ -18593,21 +18511,11 @@ impl Game<'_> {
                         self.answer_link_prompt(false);
                     }
                 }
-                // CodeOfConductScreen.shouldCloseOnEsc is false: no key leaves the screen.
-                WindowEvent::KeyboardInput { .. } if self.code_of_conduct.is_some() => {}
                 WindowEvent::KeyboardInput { event, .. } if self.server_packs.prompt.is_some() => {
                     if event.state == ElementState::Pressed
                         && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                     {
                         self.answer_pack_prompt(false)?;
-                    }
-                }
-                WindowEvent::KeyboardInput { event, .. } if self.dialog_open() => {
-                    let shortcut = self.edit_shortcut(&event);
-                    if event.state == ElementState::Pressed
-                        && let PhysicalKey::Code(key) = event.physical_key
-                    {
-                        self.dialog_key(key, shortcut, event.text.as_deref())?
                     }
                 }
                 WindowEvent::KeyboardInput { event, .. }
@@ -18874,7 +18782,6 @@ impl Game<'_> {
                         && self.title.is_none()
                         && self.sign_edit.is_none()
                         && self.book.is_none()
-                        && !self.dialog_open()
                     {
                         let turn = |k| f32::from(u8::from(self.keys.contains(&k)));
                         let secs = elapsed.as_secs_f32().min(0.1);
@@ -19300,9 +19207,6 @@ impl<'a> Game<'a> {
             pack_reload: None,
             server_packs: Default::default(),
             link_prompt: None,
-            command_prompt: None,
-            code_of_conduct: None,
-            dialogs: Default::default(),
             integrated_starting: None,
             world_renderer_ready: false,
             collision: res.collision(),
@@ -19471,7 +19375,6 @@ impl<'a> Game<'a> {
             lectern_pulses: Vec::new(),
             loading_progress: 0.0,
             creation_job: None,
-            loading_progress_at: None,
             spawn_origin: None,
             spawn_spiral: Default::default(),
             player_spawn: None,
@@ -20257,8 +20160,8 @@ impl Game<'_> {
         // Before the players are sent the reloaded data below.
         self.sync_recipe_content();
         // PlayerList.reloadResources: the tags and recipes go to the players
-        // and their advancements reload. The synchronized registries (the
-        // dialogs, and the commands' ids of them) stay the hub's.
+        // and their advancements reload. The synchronized registries stay the
+        // hub's.
         let kept = self.lan.as_ref().map(|host| host.hub.lan.shared.sync());
         match kept {
             Some(kept) => {
@@ -22410,24 +22313,9 @@ fn keyboard_button(playing: bool, action: KeyAction) -> Option<bool> {
     playing.then_some(action != KeyAction::Release)
 }
 
-/// Gameplay owns the keyboard: `Screen::Playing`, no title, no server dialog.
-/// Vanilla's `DialogScreen` is a screen, so `KeyMapping.releaseAll` runs.
-fn gameplay_has_keyboard(screen: Screen, title: bool, dialog: bool) -> bool {
-    screen == Screen::Playing && !title && !dialog
-}
-
-/// A dialog drops held keys and mouse buttons it does not see (#4974).
-fn drop_held_behind_dialog(
-    dialog: bool,
-    keys: &mut horizon_client::held::HeldKeys,
-    left: &mut bool,
-    right: &mut bool,
-) {
-    if dialog {
-        keys.clear();
-        *left = false;
-        *right = false;
-    }
+/// Gameplay owns the keyboard: `Screen::Playing` and no title.
+fn gameplay_has_keyboard(screen: Screen, title: bool) -> bool {
+    screen == Screen::Playing && !title
 }
 
 /// `AbstractContainerScreen.keyPressed` for a key bound to a mouse mapping: a press or repeat of
@@ -23111,22 +22999,12 @@ mod tests {
         }
     }
 
-    /// A server dialog is a screen: held keys and the use button are released
-    /// (`KeyMapping.releaseAll`), and toggled sneak comes back when it closes (#4974).
+    /// Toggled sneak comes back when a screen closes (#4974).
     #[test]
-    fn a_dialog_releases_held_keys_like_a_screen() {
-        assert!(gameplay_has_keyboard(Screen::Playing, false, false));
-        assert!(!gameplay_has_keyboard(Screen::Playing, false, true));
-        assert!(!gameplay_has_keyboard(Screen::Playing, true, false));
-        assert!(!gameplay_has_keyboard(Screen::Chat, false, false));
-
-        let mut keys = horizon_client::held::HeldKeys::from_iter([KeyCode::KeyW]);
-        let mut left = true;
-        let mut right = true;
-        drop_held_behind_dialog(false, &mut keys, &mut left, &mut right);
-        assert!(keys.contains(&KeyCode::KeyW) && left && right);
-        drop_held_behind_dialog(true, &mut keys, &mut left, &mut right);
-        assert!(keys.is_empty() && !left && !right);
+    fn toggled_sneak_comes_back_when_a_screen_closes() {
+        assert!(gameplay_has_keyboard(Screen::Playing, false));
+        assert!(!gameplay_has_keyboard(Screen::Playing, true));
+        assert!(!gameplay_has_keyboard(Screen::Chat, false));
 
         let options = [true, false, false, false];
         let mut toggles = ToggleKeys::default();

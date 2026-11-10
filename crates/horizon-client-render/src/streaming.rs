@@ -1514,7 +1514,7 @@ impl Streaming {
         } else if self.decorated.contains(&key) || self.finishing.contains(&key) {
             Status::Features
         } else if self.protos.contains_key(&key) {
-            Status::Terrain
+            Status::Carvers
         } else if self.generating.contains(&key) {
             Status::Empty
         } else {

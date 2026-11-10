@@ -14,7 +14,7 @@ use super::{
     lan::{LanSettings, Owner, SyncPreload, preload_sync_data},
     world_loading::{WorldLoader, WorldRequest},
 };
-use horizon_client::level_loading::{STATUS_RADIUS, Stage};
+
 use horizon_client::spans::startup;
 use horizon_client::{
     Result,
@@ -42,9 +42,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// busy past `CALL_TIMEOUT` (the log says which).
 pub(super) const NO_ANSWER: &str =
     "the integrated server stopped or did not answer within 10 s (the game log says which)";
-
-/// `LevelLoadProgressTracker.EXPECTED_PLAYER_CHUNKS`: the 7x7 chunks around the spawn.
-const PLAYER_CHUNKS: usize = 49;
 
 /// What the window tells its server thread.
 #[derive(Default)]
@@ -529,10 +526,12 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// `PrepareSpawnTask`'s `LOAD_PLAYER_CHUNKS`, reported to the window's
-    /// loading screen: the focus moves to the spawn chunk when the stage
-    /// starts, the 7x7 chunks around it count as they are ready, and the
-    /// status map around the focus follows (`ChunkLoadStatusView.get`).
+    /// The loading screen's `StoringChunkProgressListener`, reported to the
+    /// window: the focus moves to the spawn chunk when the load starts, the
+    /// map of `spawnChunkRadius + 1 + 11` chunks around it follows
+    /// (`getStatus`), and the chunks around the spawn count as they are ready.
+    /// The wait itself is the `spawnChunkRadius + 1` square, at most the 7x7
+    /// a Horizon server streams for sure.
     pub(super) fn publish_load_view(&mut self) {
         let Some(serving) = self.serving.as_mut() else {
             return;
@@ -546,58 +545,46 @@ impl Game<'_> {
             None => {
                 let Some(spawn) = self.spawn else { return };
                 let focus = ((spawn.x.floor() as i32) >> 4, (spawn.z.floor() as i32) >> 4);
-                view.start(Stage::LoadPlayerChunks, PLAYER_CHUNKS);
+                view.begin();
                 serving.load.focus = Some(focus);
                 focus
             }
         };
-        let ready = (-3..=3)
-            .flat_map(|dz| (-3..=3).map(move |dx| (focus.0 + dx, focus.1 + dz)))
+        let wait = ((view.full_diameter() - 1) / 2).clamp(0, 3);
+        let total = ((2 * wait + 1) * (2 * wait + 1)) as usize;
+        let ready = (-wait..=wait)
+            .flat_map(|dz| (-wait..=wait).map(move |dx| (focus.0 + dx, focus.1 + dz)))
             .filter(|&(x, z)| self.streaming.is_lit(x, z))
             .count();
-        view.update(Stage::LoadPlayerChunks, ready, PLAYER_CHUNKS);
-        let diameter = STATUS_RADIUS * 2 + 1;
+        let (diameter, radius) = (view.diameter(), view.radius());
         view.set_status(
             (0..diameter)
                 .flat_map(|x| (0..diameter).map(move |z| (x, z)))
                 .map(|(x, z)| {
                     self.streaming.latest_status(
                         &self.world,
-                        focus.0 + x - STATUS_RADIUS,
-                        focus.1 + z - STATUS_RADIUS,
+                        focus.0 + x - radius,
+                        focus.1 + z - radius,
                     )
                 })
                 .collect(),
         );
-        if ready == PLAYER_CHUNKS {
-            view.finish(Stage::LoadPlayerChunks);
-            if let Some(serving) = self.serving.as_mut() {
-                serving.load.done = true;
-            }
+        if ready == total
+            && let Some(serving) = self.serving.as_mut()
+        {
+            serving.load.done = true;
         }
     }
 
-    /// `LevelLoadingScreen.tick`'s easing of the server's progress, every 50 ms
-    /// of wall time (the starting server has no client tick yet).
+    /// `LevelLoadingScreen`'s progress: the listener's own percentage, which
+    /// the screen shows as it is (1.21.5 does not ease it).
     pub(super) fn tick_load_progress(&mut self) {
         let view = match (&self.integrated_starting, &self.integrated) {
             (Some(s), _) => s.handle.load_view().clone(),
             (None, Some(i)) => i.load_view().clone(),
             _ => return,
         };
-        let now = Instant::now();
-        let at = self.loading_progress_at.get_or_insert(now);
-        let steps = (now.duration_since(*at).as_millis() / 50).min(20) as u32;
-        *at += Duration::from_millis(u64::from(steps) * 50);
-        if now.duration_since(*at) > Duration::from_secs(1) {
-            *at = now;
-        }
-        for _ in 0..steps {
-            self.loading_progress = horizon_client::level_loading::smooth(
-                self.loading_progress,
-                view.server_progress(),
-            );
-        }
+        self.loading_progress = view.server_progress();
     }
 
     /// The server thread's loop (`MinecraftServer.runServer`): 20 ticks a
@@ -818,11 +805,19 @@ impl Game<'_> {
             pending: None,
             load: LoadPhase::default(),
         });
-        // MinecraftServer.prepareLevels: no forced chunks to load, so the
-        // stage is over at once; the player's chunks come after.
-        let view = &flags.load;
-        view.start(Stage::LoadInitialChunks, 0);
-        view.finish(Stage::LoadInitialChunks);
+        // MinecraftServer.loadLevel: the listener is made for the
+        // `spawnChunkRadius` game rule (`createFromGameruleRadius`). With no
+        // forced chunks nothing else is prepared; the spawn chunks come after.
+        let rule = horizon_client::gamerules::GameRules::load_with_features(
+            &self.world_root,
+            &self.level.enabled_features,
+        )
+        .get_1215("spawnChunkRadius");
+        flags.load.set_spawn_chunk_radius(match rule {
+            Some(horizon_client::gamerules::Value::Int(r)) => r,
+            _ => horizon_client::level_loading::DEFAULT_SPAWN_CHUNK_RADIUS,
+        });
+        flags.load.begin();
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
         startup::time("server.settle_spawn", || self.settle_spawn())
     }
