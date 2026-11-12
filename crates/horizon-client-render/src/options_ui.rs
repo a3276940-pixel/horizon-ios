@@ -296,7 +296,7 @@ impl Opt {
             Opt::SkinLayers3d => "horizon.options.three_d_skin_layers",
             Opt::MainHand => "options.mainHand",
             Opt::AllowServerListing => "options.allowServerListing",
-            Opt::RealmsNotifications => "options.realmsNotifications.button",
+            Opt::RealmsNotifications => "options.realmsNotifications",
             Opt::InGameNotification => "options.inGameNotification",
             Opt::SharePresence => "options.sharePresence",
             Opt::DirectionalAudio => "options.directionalAudio",
