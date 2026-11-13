@@ -15,7 +15,6 @@
 //! sits on the focused widget, hidden), so every screen keeps its mouse
 //! behaviour (drags, sliders, scrollbars, hover highlights) with no pad code
 //! of its own.
-use horizon_client_input::events::Event as WindowEvent;
 use super::event_loop::EventLoopCtl;
 use super::{
     Game, Screen,
@@ -31,11 +30,12 @@ use horizon_client::{
     screen_narrator::InputType,
     widgets::{self, Kind, Target},
 };
+use horizon_client_input::events::Event as WindowEvent;
 use horizon_client_input::snap;
 use std::time::Instant;
 use winit::{
     dpi::PhysicalPosition,
-    event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, },
+    event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase},
     keyboard::KeyCode,
     window::WindowId,
 };

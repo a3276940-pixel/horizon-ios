@@ -3,7 +3,6 @@
 //! scroll, and what hiding does to chat (`Minecraft.isBlocked`). The screen is
 //! `social_screen`. Blocking is Mojang's service (`UserApiService.isBlockedPlayer`), which
 //! Horizon does not offer: nobody is blocked, as in vanilla's offline mode.
-use horizon_client_input::events::KeyInput as KeyEvent;
 use super::{Game, Screen};
 use horizon_client::{
     social_screen::{self, Action, Entry, Page, SocialView},
@@ -11,9 +10,10 @@ use horizon_client::{
     text::Text,
     ui::EditBox,
 };
+use horizon_client_input::events::KeyInput as KeyEvent;
 use std::collections::{HashMap, HashSet};
 use winit::{
-    event::{ElementState, },
+    event::ElementState,
     keyboard::{KeyCode, PhysicalKey},
 };
 

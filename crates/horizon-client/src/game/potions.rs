@@ -137,6 +137,37 @@ pub(super) struct PotionCloud {
     guest: Option<u32>,
 }
 impl PotionCloud {
+    /// The `Particle` and `potion_contents` a cloud without a loaded compound saves
+    /// (`AreaEffectCloud.addAdditionalSaveData`).
+    pub(super) fn fill_save_data(&self, tag: &mut horizon_world::nbt::Compound) {
+        tag.entry("Particle".into()).or_insert_with(|| {
+            Tag::compound([
+                ("color", Tag::Int((self.color | 0xFF00_0000) as i32)),
+                ("type", Tag::String("minecraft:entity_effect".into())),
+            ])
+        });
+        if self.effects.is_empty() || tag.contains_key(&"potion_contents".into()) {
+            return;
+        }
+        let effects = self.effects.iter().map(|(id, duration, amp)| {
+            let mut e = vec![
+                ("id", Tag::String((*id).into())),
+                ("amplifier", Tag::Byte(*amp as i8)),
+                ("duration", Tag::Int(*duration)),
+            ];
+            if self.ambient.contains(id) {
+                e.push(("ambient", Tag::Byte(1)));
+            }
+            if self.hidden.contains(id) {
+                e.push(("show_particles", Tag::Byte(0)));
+            }
+            Tag::compound(e)
+        });
+        tag.insert(
+            "potion_contents".into(),
+            Tag::compound([("custom_effects", Tag::List(effects.collect()))]),
+        );
+    }
     /// `AreaEffectCloud.updateParticle`: an entity effect in the potion's colour.
     pub(super) fn particle(&self) -> ParticleOptions {
         let c = |shift: u32| (self.color >> shift & 255) as f32 / 255.0;

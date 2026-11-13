@@ -8,9 +8,9 @@
 //!
 //! The events are also what a repro recording writes to `inputs.jsonl`
 //! (game/repro.rs).
-use horizon_client_input::events::Event as WindowEvent;
 use super::{Game, Screen};
 use horizon_client::{Result, keybinds};
+use horizon_client_input::events::Event as WindowEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use winit::{
-    event::{ElementState, MouseScrollDelta, },
+    event::{ElementState, MouseScrollDelta},
     keyboard::PhysicalKey,
 };
 

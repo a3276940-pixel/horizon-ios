@@ -321,33 +321,18 @@ impl Game<'_> {
         };
         // ProjectileWeaponItem.shoot: angles fanned 10 degrees apart.
         let spread = if count > 1 { 10.0 } else { 0.0 };
-        let view = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
-        let up = glam::DVec3::from_array(view_vector(self.yaw, self.pitch - 90.0));
+        let view = view_vector(self.yaw, self.pitch);
+        let up = view_vector(self.yaw, self.pitch - 90.0);
+        let angles = fan_angles(count, spread);
         for (index, ammo) in charged.iter().enumerate() {
-            let angle = if count > 1 {
-                -spread + 2.0 * spread * index as f64 / (count - 1) as f64
-            } else {
-                0.0
-            };
-            let angle = if count == 3 {
-                [0.0, -spread, spread][index]
-            } else {
-                angle
-            };
-            let dir =
-                glam::DQuat::from_axis_angle(up.normalize_or_zero(), angle.to_radians()) * view;
+            let dir = crossbow_direction(view, up, angles[index]);
             // createProjectile: a rocket shot at an angle from 0.15 under the
             // eyes, spread by its own random; three durability.
             let rocket = &*ammo.item == FIREWORK_ROCKET;
             if rocket {
                 let at = Vec3::new(eye[0], eye[1] - f64::from(0.15f32), eye[2]);
                 let mut shot = Projectile::new(ProjectileKind::Snowball, at, None);
-                shot.shoot(
-                    &mut super::dispenser::entity_random(),
-                    dir.to_array(),
-                    power,
-                    1.0,
-                );
+                shot.shoot(&mut super::dispenser::entity_random(), dir, power, 1.0);
                 self.launch_angled_rocket(at, shot.velocity, ammo, Some(Who::Player));
             }
             if !rocket {
@@ -371,7 +356,7 @@ impl Game<'_> {
                     a.fired_from_weapon = Some(weapon.clone());
                     a.pierce = pierce;
                 }
-                arrow.shoot(&mut self.world.random, dir.to_array(), power, 1.0);
+                arrow.shoot(&mut self.world.random, dir, power, 1.0);
                 self.add_projectile(arrow);
                 let (player, name, projectile) = (
                     horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid()),
@@ -404,8 +389,145 @@ impl Game<'_> {
     }
 }
 
+/// `ProjectileWeaponItem.shoot`'s angle for each of `count` projectiles, fanned `spread` degrees,
+/// all in float: `(count - 1) % 2 * f / 2.0F + h * ((i + 1) / 2) * f` with `h` flipping sign.
+fn fan_angles(count: usize, spread: f32) -> Vec<f32> {
+    let f = if count == 1 {
+        0.0
+    } else {
+        2.0 * spread / (count - 1) as f32
+    };
+    let g = ((count - 1) % 2) as f32 * f / 2.0;
+    let mut h = 1.0_f32;
+    (0..count)
+        .map(|i| {
+            let angle = g + h * ((i + 1) / 2) as f32 * f;
+            h = -h;
+            angle
+        })
+        .collect()
+}
+
+/// `CrossbowItem.shootProjectile`'s shot direction: JOML's `Vector3f(view).rotate(Quaternionf()
+/// .setAngleAxis(angle * 0.017453292F, up))` in float, widened for `Projectile.shoot`. With no
+/// angle the direction is the view vector rounded to float.
+fn crossbow_direction(view: [f64; 3], up: [f64; 3], degrees: f32) -> [f64; 3] {
+    // `Quaternionf.setAngleAxis(double, ...)`: `Math.sin(angle / 2)`, the axis scaled by it and
+    // `Math.cosFromSin`, each cast to float.
+    let angle = f64::from(degrees * 0.017_453_292_f32);
+    let half = angle * 0.5;
+    let sin = horizon_core::jmath::sin(half);
+    let (x, y, z) = (
+        (up[0] * sin) as f32,
+        (up[1] * sin) as f32,
+        (up[2] * sin) as f32,
+    );
+    // `Math.cosFromSin(sin, angle)` without fast math.
+    let magnitude = (1.0 - sin * sin).sqrt();
+    let shifted = half + std::f64::consts::FRAC_PI_2;
+    let tau = std::f64::consts::PI * 2.0;
+    let mut wrapped = shifted - f64::from((shifted / tau) as i32) * tau;
+    if wrapped < 0.0 {
+        wrapped += tau;
+    }
+    let w = (if wrapped >= std::f64::consts::PI {
+        -magnitude
+    } else {
+        magnitude
+    }) as f32;
+    // `Quaternionf.transform(x, y, z, dest)`; JOML's `Math.fma` is `a * b + c` here.
+    let [vx, vy, vz] = view.map(|c| c as f32);
+    let fma = |a: f32, b: f32, c: f32| a * b + c;
+    let (x2, y2, z2, w2) = (x * x, y * y, z * z, w * w);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (xw, zw, yw) = (x * w, z * w, y * w);
+    let k = 1.0 / (x2 + y2 + z2 + w2);
+    [
+        fma(
+            (x2 - y2 - z2 + w2) * k,
+            vx,
+            fma(2.0 * (xy - zw) * k, vy, 2.0 * (xz + yw) * k * vz),
+        ),
+        fma(
+            2.0 * (xy + zw) * k,
+            vx,
+            fma((y2 - x2 - z2 + w2) * k, vy, 2.0 * (yz - xw) * k * vz),
+        ),
+        fma(
+            2.0 * (xz - yw) * k,
+            vx,
+            fma(2.0 * (yz + xw) * k, vy, (z2 - x2 - y2 + w2) * k * vz),
+        ),
+    ]
+    .map(f64::from)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{crossbow_direction, fan_angles};
+
+    /// 1.21.5's JOML under HotSpot: the shot direction for each fan angle, from the player's view.
+    #[test]
+    fn the_shot_direction_is_joml_s_float_rotation() {
+        let cases: [([f32; 2], [f32; 3], [[u64; 3]; 3]); 3] = [
+            (
+                [12.5, 33.25],
+                [0.0, -10.0, 10.0],
+                [
+                    [0xbfe12092e0000000, 0xbfcbb296e0000000, 0x3fea208880000000],
+                    [0xbfe5839420000000, 0xbfcb46e120000000, 0x3fe6af16e0000000],
+                    [0xbfd870b440000000, 0xbfcb46e120000000, 0x3fecc6c220000000],
+                ],
+            ),
+            (
+                [-47.0, 170.5],
+                [0.0, -10.0, 10.0],
+                [
+                    [0xbfbcd2a080000000, 0x3fe76733c0000000, 0xbfe585bde0000000],
+                    [0x3faee9f0c0000000, 0x3fe70c2fc0000000, 0xbfe61ce220000000],
+                    [0xbfd20e8100000000, 0x3fe70c2fc0000000, 0xbfe4472e60000000],
+                ],
+            ),
+            (
+                [80.0, -123.0],
+                [0.0, -10.0, 10.0],
+                [
+                    [0x3fc2a5b3e0000000, 0xbfef837820000000, 0xbfb8378cc0000000],
+                    [0x3fce780240000000, 0xbfef08e8a0000000, 0x3faadde600000000],
+                    [0x3fa909b9c0000000, 0xbfef08e8a0000000, 0xbfce90e460000000],
+                ],
+            ),
+        ];
+        for ([pitch, yaw], angles, expected) in cases {
+            let v = |pitch: f32| {
+                let v = horizon_world::view_direction::view_vector(pitch, yaw);
+                [v.x, v.y, v.z]
+            };
+            let (view, up) = (v(pitch), v(pitch - 90.0));
+            for (angle, bits) in angles.into_iter().zip(expected) {
+                let got = crossbow_direction(view, up, angle).map(f64::to_bits);
+                assert_eq!(got, bits, "pitch {pitch} yaw {yaw} angle {angle}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_projectiles_fan_out_as_1_21_5_counts_them() {
+        let bits = |n, spread| {
+            fan_angles(n, spread)
+                .iter()
+                .map(|a| a.to_bits() as i32)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(1, 0.0), [0]);
+        assert_eq!(bits(2, 10.0), [1092616192, -1054867456]);
+        assert_eq!(bits(3, 10.0), [0, -1054867456, 1092616192]);
+        assert_eq!(
+            bits(5, 10.0),
+            [0, -1063256064, 1084227584, -1054867456, 1092616192]
+        );
+    }
+
     use super::*;
 
     /// A game on the prepared resources with a creative player.

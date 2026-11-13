@@ -47,7 +47,7 @@ impl World<'_> {
             self.out,
             "grace {} {} {}",
             i.reset_grace_time,
-            i.is_in_grace_time(),
+            i.reset_grace_time > 0,
             i.ignores_fall_damage()
         )?;
         if let Some(p) = i.impact_position {
@@ -68,6 +68,9 @@ impl LivingFallWorld for World<'_> {
     type Sound = bool;
     fn impact_position(&self) -> Option<Vec3> {
         self.impulse.impact_position
+    }
+    fn ignore_fall_damage_from_impulse(&self) -> bool {
+        self.impulse.ignore_fall_damage
     }
     fn y(&self) -> f64 {
         number(&self.f["y"])
@@ -145,13 +148,20 @@ fn run(world: &mut World<'_>) -> io::Result<()> {
         2 => {
             for op in f["ops"].as_array().unwrap() {
                 match op["mode"].as_u64().unwrap() {
-                    0 => world.impulse.set_ignore_fall_damage(
-                        op["ignore"].as_bool().unwrap(),
-                        vector(&op["position"]),
-                    ),
-                    1 => world
-                        .impulse
-                        .apply_grace_time(op["ticks"].as_i64().unwrap() as i32),
+                    0 => {
+                        if let Some(position) = vector(&op["position"]) {
+                            world.impulse.set_impact_position(position);
+                        }
+                        world
+                            .impulse
+                            .set_ignore_fall_damage(op["ignore"].as_bool().unwrap());
+                    }
+                    1 => {
+                        world.impulse.reset_grace_time = world
+                            .impulse
+                            .reset_grace_time
+                            .max(op["ticks"].as_i64().unwrap() as i32)
+                    }
                     2 => world.try_reset_impulse()?,
                     3 => world.reset_impulse()?,
                     _ => unreachable!(),
@@ -178,6 +188,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             impulse: ImpulseContext {
                 reset_grace_time: f["grace"].as_i64().unwrap() as i32,
                 impact_position: vector(&f["impact"]),
+                ignore_fall_damage: f["impact"].is_array(),
             },
         };
         if run(&mut world).is_err() {

@@ -858,14 +858,9 @@ impl Game<'_> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let sherds = if &*self.res.facts().get(state).name == "minecraft:decorated_pot" {
             let sherds = self.saved_tag(pos).and_then(|t| t.get("sherds"));
-            ["back", "left", "right", "front"].map(|side| match sherds.and_then(|s| s.get(side)) {
-                // An item id, or the item stack the processed templates hold.
-                Some(Tag::String(id)) => Some(id.to_string_lossy()),
-                Some(stack) => {
-                    horizon_client::save::item_from_nbt(stack).map(|s| s.item.to_string())
-                }
-                None => None,
-            })
+            // A list of item ids; a brick is a side without a sherd.
+            horizon_client_core::block_entity_nbt::pot_sherds(sherds)
+                .map(|id| (id != "minecraft:brick").then_some(id))
         } else {
             Default::default()
         };

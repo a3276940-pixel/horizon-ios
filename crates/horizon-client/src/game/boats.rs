@@ -20,7 +20,7 @@ use horizon_client::{
     motion::{BubbleColumn, RiddenBoat, bubble_column_at},
 };
 use horizon_core::{
-    geometry::{Aabb, ShapeOp, Vec3, VoxelShape},
+    geometry::{Aabb, ShapeOp, Vec3, VoxelShape, trig},
     position::BlockPos,
     random::RandomSource,
 };
@@ -146,6 +146,20 @@ fn snowflake_velocity(known: Vec3, random: &mut impl RandomSource) -> Option<[f6
     Some([f64::from(xa), f64::from(0.05_f32), f64::from(za)])
 }
 pub(super) const WIDTH: f64 = 1.375;
+/// `AbstractBoat.controlBoat`'s push: `Mth.sin(-yRot * 0.017453292F) * acceleration` and
+/// `Mth.cos(yRot * 0.017453292F) * acceleration`, float products added as doubles.
+pub(super) fn boat_thrust(yaw: f32, acceleration: f32) -> (f64, f64) {
+    let sin = trig::sin(f64::from(-yaw * trig::DEG_TO_RAD));
+    let cos = trig::cos(f64::from(yaw * trig::DEG_TO_RAD));
+    (f64::from(sin * acceleration), f64::from(cos * acceleration))
+}
+/// `AbstractBoat.clampRotation`'s new `getYRot()` for a passenger: its view kept within
+/// 105 degrees of the boat's, as `yRot + clamped - wrapped` (that association, in float).
+pub(super) fn clamp_rotation(yaw: f32, boat_yaw: f32) -> f32 {
+    let wrapped = horizon_client::mobs::living::wrap(yaw - boat_yaw);
+    let clamped = wrapped.clamp(-105.0, 105.0);
+    yaw + clamped - wrapped
+}
 pub(super) const HEIGHT: f64 = 0.5625;
 impl Boat {
     /// `AbstractBoat.tick`: passengers lose control after 60 consecutive
@@ -302,8 +316,9 @@ impl Boat {
         }
         self.bubble_multiplier = self.bubble_multiplier.clamp(0.0, 1.0);
         self.bubble_angle_old = self.bubble_angle;
-        self.bubble_angle =
-            10.0 * (0.5 * f64::from(self.tick_count)).sin() as f32 * self.bubble_multiplier;
+        self.bubble_angle = 10.0
+            * horizon_core::jmath::sin(0.5 * f64::from(self.tick_count)) as f32
+            * self.bubble_multiplier;
     }
     /// `AbstractBoat.tickBubbleColumn`'s countdown on the server: the bubble
     /// time drops while the boat stays over a column and resets when it leaves.
@@ -732,9 +747,9 @@ impl Game<'_> {
             if down {
                 acceleration -= 0.005;
             }
-            let r = b.yaw.to_radians();
-            b.velocity.x += f64::from((-r).sin() * acceleration);
-            b.velocity.z += f64::from(r.cos() * acceleration);
+            let (x, z) = boat_thrust(b.yaw, acceleration);
+            b.velocity.x += x;
+            b.velocity.z += z;
             b.paddling = [right && !left || up, left && !right || up];
         }
         // Entity.move: collisions zero the blocked components, the world border's
@@ -1187,7 +1202,7 @@ impl Game<'_> {
         // of coasting on the velocity of the ride that just ended.
         self.boats[i].velocity = Vec3::ZERO;
         self.boats[i].delta_rotation = 0.0;
-        let target = self.boat_dismount_target(i, 0.6, self.yaw);
+        let target = self.boat_dismount_target(i, f64::from(0.6_f32), self.yaw);
         if let Some(p) = self.player.as_mut() {
             p.position = target;
             p.velocity = Vec3::ZERO;
@@ -1197,14 +1212,10 @@ impl Game<'_> {
     /// facing `yaw`.
     pub(super) fn boat_dismount_target(&self, i: usize, width: f64, yaw: f32) -> Vec3 {
         let b = &self.boats[i];
-        let r = yaw.to_radians();
-        let distance = (WIDTH * std::f64::consts::SQRT_2 + width + 1.0e-5) / 2.0;
-        let (s, c) = (-(r.sin()) as f64, r.cos() as f64);
-        let m = s.abs().max(c.abs());
-        let (x, z) = (
-            b.position.x + s * distance / m,
-            b.position.z + c * distance / m,
-        );
+        // `getBbWidth() * Mth.SQRT_OF_TWO` is a float product.
+        let vehicle = f64::from(WIDTH as f32 * std::f32::consts::SQRT_2);
+        let escape = super::mounts::escape_vector(vehicle, width, yaw);
+        let (x, z) = (b.position.x + escape.x, b.position.z + escape.z);
         let top = b.bounds().max_position().y;
         let (bx, by, bz) = (x.floor() as i32, top.floor() as i32, z.floor() as i32);
         let below = self.res.facts().get(self.world.block(bx, by - 1, bz));
@@ -1594,6 +1605,40 @@ mod tests {
 
     fn boat() -> Boat {
         Boat::new(1, Arc::from("oak"), Vec3::ZERO, 0.0)
+    }
+
+    /// 1.21.5's `controlBoat` push, `clampRotation` and `getCollisionHorizontalEscapeVector`
+    /// with the boat's float widths, as HotSpot computes them.
+    #[test]
+    fn steering_clamping_and_dismounting_match_1_21_5_to_the_bit() {
+        let thrust: [(f32, u64, u64); 3] = [
+            (37.5, 0xbf98eecb60000000, 0x3fa03fa900000000),
+            (-110.0, 0x3fa33ed920000000, 0xbf8c0300c0000000),
+            (200.0, 0x3f8c0300c0000000, 0xbfa33ed920000000),
+        ];
+        for (yaw, x, z) in thrust {
+            let (tx, tz) = boat_thrust(yaw, 0.04);
+            assert_eq!((tx.to_bits(), tz.to_bits()), (x, z), "yaw {yaw}");
+        }
+        let clamped: [(f32, f32, u32); 3] = [
+            (170.0, 10.0, 0x42e60000),
+            (-150.0, 40.0, 0xc3570000),
+            (30.0, -100.0, 0x40a00000),
+        ];
+        for (yaw, boat_yaw, bits) in clamped {
+            assert_eq!(clamp_rotation(yaw, boat_yaw).to_bits(), bits, "yaw {yaw}");
+        }
+        // `getBbWidth() * Mth.SQRT_OF_TWO` is a float product.
+        let vehicle = f64::from(WIDTH as f32 * std::f32::consts::SQRT_2);
+        let escape: [(f32, u64, u64); 3] = [
+            (37.5, 0xbfef3c6692706fb2, 0x3ff45b3eee2d6000),
+            (-110.0, 0x3ff45b3eee2d6000, 0xbfdda0f12ca89a4e),
+            (200.0, 0x3fdda0f12ca89a4e, 0xbff45b3eee2d6000),
+        ];
+        for (yaw, x, z) in escape {
+            let v = super::super::mounts::escape_vector(vehicle, f64::from(0.6_f32), yaw);
+            assert_eq!((v.x.to_bits(), v.z.to_bits()), (x, z), "yaw {yaw}");
+        }
     }
 
     /// `AbstractBoat.tickBubbleColumn` on a client: the wobble grows while the

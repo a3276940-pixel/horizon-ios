@@ -1920,8 +1920,9 @@ pub(super) fn look_at(from: [f64; 3], to: [f64; 3]) -> [f32; 2] {
     let horizontal = (dx * dx + dz * dz).sqrt();
     // `Entity.lookAt` turns radians to degrees with the float constant
     // `57.2957763671875`, not `Math.toDegrees`.
-    let pitch = wrap_degrees((-(dy.atan2(horizontal) * 57.295_776_367_187_5)) as f32);
-    let yaw = (dz.atan2(dx) * 57.295_776_367_187_5) as f32 - 90.0;
+    let atan2 = horizon_core::geometry::trig::atan2;
+    let pitch = wrap_degrees((-(atan2(dy, horizontal) * 57.295_776_367_187_5)) as f32);
+    let yaw = (atan2(dz, dx) * 57.295_776_367_187_5) as f32 - 90.0;
     [wrap_degrees(yaw), pitch]
 }
 
@@ -2124,5 +2125,26 @@ mod tests {
         assert_eq!(heard, 0.7);
         assert!((point[0] - (target[0] - 2.0)).abs() < 1e-9, "{point:?}");
         assert_eq!(point[1..], [64.0, 0.0]);
+    }
+}
+
+#[cfg(test)]
+mod look_at_tests {
+    use super::look_at;
+
+    /// `Entity.lookAt` / `CommandSourceStack.facing` under HotSpot: `Mth.atan2` times
+    /// `57.2957763671875`, cast to float, `Mth.wrapDegrees` of each.
+    #[test]
+    fn looking_at_a_point_uses_mths_arctangent() {
+        let cases: [([f64; 3], u32, u32); 4] = [
+            ([1.5, -2.0, 3.25], 0xc1c6_3378, 0x41e9_8d69),
+            ([-4.0, 0.5, -0.75], 0x42c9_3d40, 0xc0e0_2220),
+            ([0.0, 5.0, 0.0], 0xc2b4_0000, 0xc2b3_ffff),
+            ([2.0, -3.0, -9.0], 0xc327_789c, 0x4190_3261),
+        ];
+        for (to, yaw, pitch) in cases {
+            let [y, p] = look_at([0.0; 3], to);
+            assert_eq!((y.to_bits(), p.to_bits()), (yaw, pitch), "{to:?}");
+        }
     }
 }

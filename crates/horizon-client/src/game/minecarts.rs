@@ -961,7 +961,7 @@ impl Game<'_> {
                 c.pitch = if c.on_ground {
                     0.0
                 } else {
-                    c.pitch + 0.2 * ((-c.pitch + 180.0).rem_euclid(360.0) - 180.0)
+                    settled_pitch(c.pitch)
                 };
             }
             Self::record_cart_step(c, length.min(self.max_speed_new(c)) as f32);
@@ -1337,12 +1337,12 @@ impl Game<'_> {
         if !self.minecart_improvements() {
             let (xd, zd) = (c.previous.x - c.position.x, c.previous.z - c.position.z);
             if xd * xd + zd * zd > 0.001 {
-                c.yaw = zd.atan2(xd).to_degrees() as f32;
+                c.yaw = old_cart_yaw(xd, zd);
                 if c.flipped {
                     c.yaw += 180.0;
                 }
             }
-            let diff = (c.yaw - c.previous_yaw + 180.0).rem_euclid(360.0) - 180.0;
+            let diff = f64::from(horizon_client::mobs::living::wrap(c.yaw - c.previous_yaw));
             if !(-170.0..170.0).contains(&diff) {
                 c.yaw += 180.0;
                 c.flipped = !c.flipped;
@@ -1642,15 +1642,12 @@ impl Game<'_> {
             xa = xa * pow * f64::from(0.1f32) * 0.5;
             za = za * pow * f64::from(0.1f32) * 0.5;
             // pushOtherMinecart (old movement): only along this cart's facing.
-            let dir = glam::DVec2::new(
+            let (dir, facing) = push_axes(
                 other.position.x - this.position.x,
                 other.position.z - this.position.z,
-            )
-            .normalize_or_zero();
-            let r = f64::from(this.yaw * 0.017453292f32);
-            let facing = glam::DVec2::new(f64::from(trig::cos(r)), f64::from(trig::sin(r)))
-                .normalize_or_zero();
-            if dir.dot(facing).abs() < f64::from(0.8f32) {
+                this.yaw,
+            );
+            if (dir.x * facing.x + dir.y * facing.y + dir.z * facing.z).abs() < f64::from(0.8f32) {
                 continue;
             }
             let (mt, mo) = (this.velocity, other.velocity);
@@ -1941,15 +1938,9 @@ impl Game<'_> {
         // ServerPlayer.getLastClientMoveIntent: getInputVector((left, 0, forward), 1, yRot).
         let left = f64::from(i8::from(keys.left) - i8::from(keys.right));
         let forward = f64::from(i8::from(keys.forward) - i8::from(keys.backward));
-        let len = left.hypot(forward);
-        let (left, forward) = if len > 1.0 {
-            (left / len, forward / len)
-        } else {
-            (left, forward)
-        };
-        let r = self.yaw.to_radians();
-        let (s, co) = (f64::from(r.sin()), f64::from(r.cos()));
-        let intent = [left * co - forward * s, forward * co + left * s];
+        let moved =
+            horizon_world::living_air::input_vector(Vec3::new(left, 0.0, forward), 1.0, self.yaw);
+        let intent = [moved.x, moved.z];
         let mut c = self.carts[i].clone();
         let alive = self.tick_cart(&mut c, intent);
         if let Some(p) = self.player.as_mut() {
@@ -2896,6 +2887,33 @@ fn tnt_ignites_by_collision(horizontal_collision: bool, speed_sqr: f64) -> bool 
     horizontal_collision && speed_sqr >= 0.009_999_999_776_482_582
 }
 
+/// `OldMinecartBehavior.tick`'s yaw from where the cart moved: `(float) (Mth.atan2(zd, xd) * 180.0 /
+/// Math.PI)`, the table arctangent and then the double product.
+fn old_cart_yaw(xd: f64, zd: f64) -> f32 {
+    (trig::atan2(zd, xd) * 180.0 / std::f64::consts::PI) as f32
+}
+
+/// `NewMinecartBehavior.moveAlongTrack`'s pitch when the cart is off the rails and not moving
+/// horizontally: `Mth.rotLerp(0.2F, getXRot(), 0.0F)`.
+fn settled_pitch(pitch: f32) -> f32 {
+    pitch + 0.2 * horizon_client::mobs::living::wrap(0.0 - pitch)
+}
+
+/// `AbstractMinecart.pushOtherMinecart`'s unit vectors toward the other cart and along this cart's
+/// facing (`Vec3.normalize`: a division by the length, zero under 1e-5).
+fn push_axes(dx: f64, dz: f64, yaw: f32) -> (Vec3, Vec3) {
+    let angle = f64::from(yaw * 0.017453292f32);
+    (
+        Vec3::new(dx, 0.0, dz).normalize(),
+        Vec3::new(
+            f64::from(trig::cos(angle)),
+            0.0,
+            f64::from(trig::sin(angle)),
+        )
+        .normalize(),
+    )
+}
+
 /// NewMinecartBehavior's `(float) (Math.atan2(y, x) * 180.0 / Math.PI)` before
 /// the cast: HotSpot's atan2, multiplied then divided in Java's order.
 fn java_degrees(y: f64, x: f64) -> f64 {
@@ -3335,3 +3353,41 @@ mod tests {
     }
 }
 horizon_client::impl_joined!(Minecart);
+
+#[cfg(test)]
+mod angle_tests {
+    use super::*;
+
+    /// The old minecart's yaw from where it moved is `(float) (Mth.atan2(zd, xd) * 180.0 / Math.PI)`.
+    #[test]
+    fn the_old_behaviours_yaw_uses_mths_arctangent_and_the_double_product() {
+        assert_eq!(old_cart_yaw(-0.3, 0.4).to_bits(), 0x42fd_bd3e);
+    }
+
+    /// `NewMinecartBehavior`'s pitch settles by `Mth.rotLerp(0.2F, xRot, 0.0F)`.
+    #[test]
+    fn the_pitch_settles_by_rot_lerp() {
+        for (pitch, bits) in [
+            (37.5_f32, 0x41f0_0000_u32),
+            (-12.25, 0xc11c_cccd),
+            (170.0, 0x4308_0000),
+        ] {
+            assert_eq!(settled_pitch(pitch).to_bits(), bits, "pitch {pitch}");
+        }
+    }
+
+    /// `AbstractMinecart.pushOtherMinecart`'s unit vectors divide by the length (`Vec3.normalize`).
+    #[test]
+    fn the_push_directions_are_normalized_by_division() {
+        let (dir, facing) = push_axes(1.3, 0.9, 48.0);
+        assert_eq!(
+            [facing.x, facing.z, dir.x, dir.z].map(f64::to_bits),
+            [
+                0x3fe5_6998_7d5a_90c9,
+                0x3fe7_c7c5_bd0f_a6f4,
+                0x3fea_4f65_ffc4_5efa,
+                0x3fe2_36f7_d874_41c0
+            ]
+        );
+    }
+}

@@ -27,7 +27,6 @@
 //! the controllers). The player in seat N takes `horizon-ctl` on P1's socket path + "N".
 
 use super::event_loop::EventLoopCtl;
-use horizon_client_input::events::Event as WindowEvent;
 use super::{
     Game, UiResources, build_renderer,
     pad::{PadId, PadRouter},
@@ -36,6 +35,7 @@ use super::{
 use horizon_client::gamepad::Button;
 use horizon_client::split_layout::{self as layout, MAX_PLAYERS, Placement, Spot, View};
 use horizon_client::{Result, gfx::compositor::Compositor, widgets};
+use horizon_client_input::events::Event as WindowEvent;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -45,7 +45,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize},
-    event::{DeviceEvent, DeviceId, ElementState, },
+    event::{DeviceEvent, DeviceId, ElementState},
     monitor::MonitorHandle,
     window::WindowId,
 };
@@ -720,7 +720,12 @@ impl Split<'_> {
         self.turn(0);
     }
 
-    pub(super) fn device_event(&mut self, event_loop: &dyn EventLoopCtl, id: DeviceId, event: DeviceEvent) {
+    pub(super) fn device_event(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        id: DeviceId,
+        event: DeviceEvent,
+    ) {
         // Alone: exactly P1's path, as in window_event (no GUI-scale store per mouse motion).
         if self.surfaces.is_empty() {
             return self.host.device_event(event_loop, id, event);

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::items::ItemStack;
 use crate::projectiles::{Projectile, ProjectileKind};
-use horizon_core::geometry::trig::{DEG_TO_RAD, Mth};
+use horizon_core::geometry::trig::{self, DEG_TO_RAD, Mth};
 use horizon_core::{geometry::Vec3, random::RandomSource};
 use std::f32::consts::PI;
 
@@ -345,12 +345,13 @@ fn cast_fangs(m: &mut Mob, cx: &mut Cx) {
     };
     let min_y = t.position.y.min(m.position.y);
     let max_y = t.position.y.max(m.position.y) + 1.0;
-    let angle = (t.position.z - m.position.z).atan2(t.position.x - m.position.x) as f32;
+    let angle = trig::atan2(t.position.z - m.position.z, t.position.x - m.position.x) as f32;
     let mut place = |x: f64, z: f64, a: f32, delay: i32| {
         if let Some(y) = fang_floor(cx.w, x, z, min_y, max_y) {
             cx.events.push(MobEvent::Fangs {
                 at: [x, y, z],
-                yaw: a.to_degrees(),
+                // `EvokerFangs`' `setYRot(yaw * 57.295776F)`.
+                yaw: a * trig::RAD_TO_DEG,
                 delay,
                 owner: m.id,
             });

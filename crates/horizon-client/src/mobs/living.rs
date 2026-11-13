@@ -127,6 +127,38 @@ pub fn wrap(a: f32) -> f32 {
     }
     a
 }
+/// `Mth.degreesDifference(from, to)`.
+pub fn degrees_difference(from: f32, to: f32) -> f32 {
+    wrap(to - from)
+}
+/// `Mth.degreesDifferenceAbs`.
+pub fn degrees_difference_abs(a: f32, b: f32) -> f32 {
+    degrees_difference(a, b).abs()
+}
+/// `Mth.approach(current, target, step)`: `Mth.clamp(float, float, float)` is
+/// `value < min ? min : Math.min(value, max)`.
+pub fn approach(current: f32, target: f32, step: f32) -> f32 {
+    let clamp = |value: f32, min: f32, max: f32| {
+        if value < min {
+            min
+        } else if value.is_nan() || max.is_nan() {
+            f32::NAN
+        } else {
+            value.min(max)
+        }
+    };
+    let step = step.abs();
+    if current < target {
+        clamp(current + step, current, target)
+    } else {
+        clamp(current - step, target, current)
+    }
+}
+/// `Mth.approachDegrees(current, target, step)`.
+pub fn approach_degrees(current: f32, target: f32, step: f32) -> f32 {
+    let difference = degrees_difference(current, target);
+    approach(current, current + difference, step)
+}
 impl MobWorld<'_> {
     /// FluidState.getHeight: a full block under the same fluid, else amount / 9.
     pub fn fluid_height(&self, x: i32, y: i32, z: i32) -> (Fluid, f64) {
@@ -1177,9 +1209,9 @@ impl Mob {
         }
         if damage > 0.0 {
             // Llama.causeFallDamage: only a fall of six blocks or more hurts the
-            // llama and its riders.
+            // llama and its riders, but any fall that would hurt returns true.
             if super::llama::is_llama(self.species()) && distance < 6.0 {
-                return false;
+                return true;
             }
             let at = [self.position.x, self.position.y, self.position.z];
             // Monster.getFallSounds: the hostile pair.
@@ -2763,5 +2795,22 @@ mod tests {
             );
         });
         assert!(ran, "built test world ran");
+    }
+}
+
+#[cfg(test)]
+mod angle_tests {
+    use super::{approach, approach_degrees, degrees_difference_abs};
+
+    /// `Mth.approachDegrees` and `Mth.approach` under HotSpot.
+    #[test]
+    fn approaching_degrees_takes_the_short_way_round() {
+        assert_eq!(approach_degrees(85.0, -170.0, 4.0).to_bits(), 0x42b2_0000);
+        assert_eq!(approach_degrees(-179.5, 179.0, 4.0).to_bits(), 0xc335_0000);
+        assert_eq!(
+            approach(0.2, 1.8, 0.005 * (1.8 / 0.2)).to_bits(),
+            0x3e7a_e148
+        );
+        assert_eq!(degrees_difference_abs(170.0, -170.0), 20.0);
     }
 }

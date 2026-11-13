@@ -474,10 +474,13 @@ impl Game<'_> {
         m.head_yaw = yaw;
         m.head_pitch = pitch;
         let mut target = m.body_yaw;
-        if dx * dx + dz * dz > 0.002_500_000_2 {
+        if (dx * dx + dz * dz) as f32 > 0.002_500_000_2 {
             // LivingEntity.tick: walking backwards the body faces away from
             // the walk direction, not along it.
-            let walk = (dz.atan2(dx) as f32).to_degrees() - 90.0;
+            // `(float) Mth.atan2(dz, dx) * 57.295776F - 90.0F`.
+            let walk = horizon_core::geometry::trig::atan2(dz, dx) as f32
+                * horizon_core::geometry::trig::RAD_TO_DEG
+                - 90.0;
             let facing = (wrap(yaw) - walk).abs();
             target = if 95.0 < facing && facing < 265.0 {
                 walk - 180.0
@@ -575,8 +578,7 @@ impl Game<'_> {
             .riding
             .and_then(|id| self.boats.iter().find(|b| b.id == id))
         {
-            let delta = (self.yaw - b.yaw + 180.0).rem_euclid(360.0) - 180.0;
-            self.yaw += delta.clamp(-105.0, 105.0) - delta;
+            self.yaw = super::boats::clamp_rotation(self.yaw, b.yaw);
         }
     }
     /// `Entity.setOldRot` after a server sets the player's rotation

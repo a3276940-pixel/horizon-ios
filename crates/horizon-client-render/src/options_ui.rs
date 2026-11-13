@@ -22,6 +22,9 @@ fn tr(key: &str) -> Text {
 fn generic(caption: &str, value: Text) -> Text {
     Text::translate("options.generic_value", &[tr(caption), value])
 }
+fn difficulty_name(value: u8) -> &'static str {
+    ["peaceful", "easy", "normal", "hard"][usize::from(value.min(3))]
+}
 fn percent(caption: &str, value: f32) -> Text {
     Text::translate(
         "options.percent_value",
@@ -1362,6 +1365,9 @@ enum Act {
     AccessibilityHelp,
     /// Credits & Attribution's Credits button (WinScreen without the poem).
     Credits,
+    /// OptionsScreen's difficulty cycle button (`createDifficultyButton`) and its lock button.
+    Difficulty,
+    LockDifficulty,
     CopyAgentDetails,
     /// AI Agent: start or stop the repro recording.
     ToggleRecording,
@@ -1515,6 +1521,11 @@ pub enum Event {
     NativeButton(usize, usize),
     /// Roll the credits (`CreditsAndAttributionScreen.openCreditsScreen`).
     Credits,
+    /// OptionsScreen's Difficulty cycle button: the game sends `ServerboundChangeDifficultyPacket`
+    /// for this difficulty.
+    Difficulty(u8),
+    /// OptionsScreen's lock button: the game asks `difficulty.lock.title`.
+    LockDifficulty,
     /// Copy how an agent connects (the AI Agent page).
     CopyAgentDetails,
     /// The AI Agent page's recording button: start or stop.
@@ -1564,6 +1575,16 @@ fn slider_unsnapped(opt: Opt, held: bool, moved: Instant) -> bool {
     } else {
         held
     }
+}
+/// What OptionsScreen shows of the singleplayer server's difficulty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DifficultyView {
+    /// 0 peaceful .. 3 hard.
+    pub value: u8,
+    /// `LevelData.isDifficultyLocked`.
+    pub locked: bool,
+    /// `LevelData.isHardcore`: no lock button, and the difficulty button is off.
+    pub hardcore: bool,
 }
 pub struct OptionsUi {
     pub stack: Vec<Page>,
@@ -1652,6 +1673,13 @@ pub struct OptionsUi {
     /// Splitscreen: another player's options. Language and resource packs are the whole
     /// process's (every player's text and textures), so they're P1's to change.
     pub split_guest: bool,
+    /// A world with a singleplayer server is open (`minecraft.level != null &&
+    /// hasSingleplayerServer()`): the difficulty and its lock, which Options and
+    /// Online Options show instead of "Online...". Set by the game.
+    pub difficulty: Option<DifficultyView>,
+    /// Any world is open (`minecraft.level != null`, also on a server): its difficulty, which
+    /// Online Options lists as the disabled "Server Difficulty".
+    pub world_difficulty: Option<u8>,
     /// The list's rows as last laid out: each row's top and bottom (GUI
     /// pixels), for the narration's row under the mouse.
     row_bands: Vec<[f32; 2]>,
@@ -1702,6 +1730,8 @@ impl Default for OptionsUi {
             size: (427.0, 240.0),
             framebuffer: [1280, 720],
             split_guest: false,
+            difficulty: None,
+            world_difficulty: None,
             row_bands: Vec::new(),
         }
     }
@@ -2701,7 +2731,24 @@ impl OptionsUi {
                 pairs(&opts)
             }
             // OnlineOptionsScreen (1.21.5): Realms notifications and server listing.
-            Page::Online => pairs(&[Opt::RealmsNotifications, Opt::AllowServerListing]),
+            Page::Online => {
+                let mut rows = pairs(&[Opt::RealmsNotifications, Opt::AllowServerListing]);
+                // OnlineOptionsScreen: the server's difficulty, shown disabled, in a world.
+                if let Some(value) = self.world_difficulty {
+                    let name = tr(&format!("options.difficulty.{}", difficulty_name(value)));
+                    rows.push(Row::Buttons(
+                        inactive(button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            generic("options.difficulty.online", name),
+                            Act::None,
+                        )),
+                        None,
+                    ));
+                }
+                rows
+            }
             Page::Controls => {
                 let mut rows = vec![Row::Buttons(
                     button(
@@ -2946,13 +2993,46 @@ impl OptionsUi {
                     row: 0,
                 });
                 out.push(option_widget(s, Opt::Fov, cx - 154.0, 29.0, 150.0));
-                out.push(button(
-                    cx + 4.0,
-                    29.0,
-                    150.0,
-                    tr("options.online"),
-                    Act::Push(Page::Online),
-                ));
+                // OptionsScreen.createOnlineButton: with a singleplayer server, the
+                // difficulty cycle button and (outside hardcore) the lock button,
+                // sharing the 150 pixels; else Online...
+                if let Some(d) = self.difficulty {
+                    let name = tr(&format!("options.difficulty.{}", difficulty_name(d.value)));
+                    let label = generic("options.difficulty", name);
+                    if d.hardcore {
+                        out.push(inactive(button(
+                            cx + 4.0,
+                            29.0,
+                            150.0,
+                            label,
+                            Act::Difficulty,
+                        )));
+                    } else {
+                        let off = d.locked;
+                        let cycle = button(cx + 4.0, 29.0, 130.0, label, Act::Difficulty);
+                        out.push(if off { inactive(cycle) } else { cycle });
+                        let lock = button(
+                            cx + 134.0,
+                            29.0,
+                            20.0,
+                            tr(if d.locked {
+                                "narrator.button.difficulty_lock.locked"
+                            } else {
+                                "narrator.button.difficulty_lock.unlocked"
+                            }),
+                            Act::LockDifficulty,
+                        );
+                        out.push(if off { inactive(lock) } else { lock });
+                    }
+                } else {
+                    out.push(button(
+                        cx + 4.0,
+                        29.0,
+                        150.0,
+                        tr("options.online"),
+                        Act::Push(Page::Online),
+                    ));
+                }
                 let entries = [
                     ("options.skinCustomisation", Some(Page::Skin)),
                     ("options.sounds", Some(Page::Sound)),
@@ -3733,6 +3813,52 @@ impl OptionsUi {
                             *active,
                             hover,
                         );
+                    } else if matches!(act, Act::LockDifficulty) {
+                        // LockIconButton: its 20 x 20 sprite is the whole button.
+                        let name = label.plain();
+                        ui::button_as(
+                            batch,
+                            atlas,
+                            wd.x,
+                            wd.y,
+                            wd.w,
+                            wd.h,
+                            &Text::literal(""),
+                            *active,
+                            hover,
+                            |rect| {
+                                crate::widgets::Narratable::button(
+                                    format!(
+                                        "{} {name}",
+                                        Text::translate("narrator.button.difficulty_lock", &[])
+                                            .plain()
+                                    ),
+                                    rect,
+                                    *active,
+                                )
+                            },
+                        );
+                        // The lock is off exactly while the difficulty is locked.
+                        let locked = !*active;
+                        let state = if !*active {
+                            "_disabled"
+                        } else if hover {
+                            "_highlighted"
+                        } else {
+                            ""
+                        };
+                        batch.sprite_scaled(
+                            atlas,
+                            &format!(
+                                "gui/sprites/widget/{}locked_button{state}",
+                                if locked { "" } else { "un" }
+                            ),
+                            wd.x,
+                            wd.y,
+                            20.0,
+                            20.0,
+                            u32::MAX,
+                        );
                     } else {
                         ui::button(batch, atlas, wd.x, wd.y, wd.w, wd.h, label, *active, hover);
                     }
@@ -4281,6 +4407,18 @@ impl OptionsUi {
                             }
                         }
                         Act::Credits => events.push(Event::Credits),
+                        Act::Difficulty => {
+                            if let Some(d) = &mut self.difficulty {
+                                // CycleButton: the next value, the previous with Shift.
+                                d.value = if self.shift {
+                                    (d.value + 3) % 4
+                                } else {
+                                    (d.value + 1) % 4
+                                };
+                                events.push(Event::Difficulty(d.value));
+                            }
+                        }
+                        Act::LockDifficulty => events.push(Event::LockDifficulty),
                         Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
                         Act::ToggleRecording => events.push(Event::ToggleRecording),
                         Act::ExportRepro => events.push(Event::ExportRepro),
@@ -5163,6 +5301,18 @@ impl OptionsUi {
                             }
                         }
                         Act::Credits => events.push(Event::Credits),
+                        Act::Difficulty => {
+                            if let Some(d) = &mut self.difficulty {
+                                // CycleButton: the next value, the previous with Shift.
+                                d.value = if shift {
+                                    (d.value + 3) % 4
+                                } else {
+                                    (d.value + 1) % 4
+                                };
+                                events.push(Event::Difficulty(d.value));
+                            }
+                        }
+                        Act::LockDifficulty => events.push(Event::LockDifficulty),
                         Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
                         Act::ToggleRecording => events.push(Event::ToggleRecording),
                         Act::ExportRepro => events.push(Event::ExportRepro),

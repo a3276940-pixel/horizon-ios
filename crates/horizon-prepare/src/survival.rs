@@ -82,8 +82,10 @@ const VEGETATION_RULES: &[(&str, &str)] = &[
     ),
     ("NetherWartBlock", "TagBelow:minecraft:supports_nether_wart"),
     ("WitherRoseBlock", "TagBelow:minecraft:supports_wither_rose"),
-    // 1.21.5's names for NetherFungusBlock and NetherRootsBlock: nylium, soul soil (fungi also
-    // mycelium) or VegetationBlock's dirt and farmland, which the compat tags are.
+    // 1.21.5's FungusBlock.mayPlaceOn is #nylium, mycelium, soul soil or VegetationBlock's (#dirt
+    // or farmland); RootsBlock's is #nylium, soul soil or VegetationBlock's. The compat tags
+    // supports_warped_fungus and supports_warped_roots list exactly these (26.3 names the classes
+    // NetherFungusBlock and NetherRootsBlock and reads a support tag per block).
     ("FungusBlock", "TagBelow:minecraft:supports_warped_fungus"),
     ("RootsBlock", "TagBelow:minecraft:supports_warped_roots"),
     ("CactusFlowerBlock", "CactusFlower"),
@@ -125,21 +127,13 @@ pub fn bind_definitions(
         let method = placed.ok_or_else(|| format!("No placement class for {name}"))?;
         if let Some(rule) = lookup(VEGETATION_RULES, method) {
             definitions.insert(name, Value::str(rule));
-        } else if [
-            "AttachedStemBlock",
-            "StemBlock",
-            "NetherFungusBlock",
-            "NetherRootsBlock",
-        ]
-        .contains(&method)
-        {
+        } else if ["AttachedStemBlock", "StemBlock"].contains(&method) {
             let field = if method == "StemBlock" {
                 "stemSupportBlocks"
             } else {
                 "supportBlocks"
             };
-            // 1.21.5 hard-codes these checks (farmland, nylium, soul soil...) where 26.3 reads a
-            // support tag: the generator does not port them yet.
+            // 26.3 reads a support tag per block; 1.21.5 has none.
             let rule = match support_tags
                 .get(name)
                 .and_then(|t| t.get(field))
@@ -148,13 +142,85 @@ pub fn bind_definitions(
                 Some(tag) => format!("TagBelow:{tag}"),
                 // 1.21.5's StemBlock and AttachedStemBlock.mayPlaceOn: farmland, which the
                 // compat tag supports_stem_crops (supports_crops) is.
-                None if matches!(method, "StemBlock" | "AttachedStemBlock") => {
-                    "TagBelow:minecraft:supports_stem_crops".to_owned()
-                }
-                None => format!("Unported1215:{method}"),
+                None => "TagBelow:minecraft:supports_stem_crops".to_owned(),
             };
             definitions.insert(name, Value::Str(rule));
         }
     }
     Ok(definitions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyjson::loads;
+
+    fn rules(classes: &str, placement: &str) -> Value {
+        bind_definitions(
+            &loads(classes).unwrap(),
+            &loads(placement).unwrap(),
+            &loads("{}").unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn plants_bind_by_1215_class_names() {
+        let r = rules(
+            r#"{"crimson_fungus":"VegetationBlock","warped_roots":"VegetationBlock","pumpkin_stem":"VegetationBlock","attached_melon_stem":"VegetationBlock","poppy":"VegetationBlock"}"#,
+            r#"{"crimson_fungus":"FungusBlock","warped_roots":"RootsBlock","pumpkin_stem":"StemBlock","attached_melon_stem":"AttachedStemBlock","poppy":"VegetationBlock"}"#,
+        );
+        let get = |k: &str| r.get(k).and_then(Value::as_str).unwrap().to_owned();
+        assert_eq!(
+            get("crimson_fungus"),
+            "TagBelow:minecraft:supports_warped_fungus"
+        );
+        assert_eq!(
+            get("warped_roots"),
+            "TagBelow:minecraft:supports_warped_roots"
+        );
+        assert_eq!(
+            get("pumpkin_stem"),
+            "TagBelow:minecraft:supports_stem_crops"
+        );
+        assert_eq!(
+            get("attached_melon_stem"),
+            "TagBelow:minecraft:supports_stem_crops"
+        );
+        assert_eq!(get("poppy"), "TagBelow:minecraft:supports_vegetation");
+    }
+
+    #[test]
+    fn compat_tags_are_1215s_hard_coded_plant_checks() {
+        let tags = loads(include_str!("compat_tags.json")).unwrap();
+        let values = |k: &str| -> Vec<String> {
+            let raw = tags.get(k).and_then(Value::as_str).unwrap();
+            let v = loads(raw).unwrap();
+            let Some(Value::Array(a)) = v.get("values") else {
+                panic!("no values")
+            };
+            a.iter().map(|x| x.as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(
+            values("minecraft:supports_vegetation"),
+            ["#minecraft:substrate_overworld", "minecraft:farmland"]
+        );
+        assert_eq!(
+            values("minecraft:supports_warped_fungus"),
+            [
+                "#minecraft:supports_vegetation",
+                "#minecraft:nylium",
+                "minecraft:mycelium",
+                "minecraft:soul_soil"
+            ]
+        );
+        assert_eq!(
+            values("minecraft:supports_warped_roots"),
+            [
+                "#minecraft:supports_vegetation",
+                "#minecraft:nylium",
+                "minecraft:soul_soil"
+            ]
+        );
+    }
 }

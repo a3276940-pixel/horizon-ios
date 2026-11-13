@@ -403,8 +403,6 @@ pub struct SaveTables {
     /// Block registry IDs (`BlockId`, scheduled tick types) in registry order.
     block_names: Vec<String>,
     block_ids: HashMap<String, u16>,
-    /// Default state of each state's block, to write vanilla's short palette form.
-    default_state: Vec<bool>,
     block_entity: Vec<bool>,
     heightmaps: crate::assets::Properties,
     air: u32,
@@ -451,7 +449,6 @@ impl SaveTables {
     pub fn new(assets: &crate::assets::Assets) -> Self {
         let registry = assets.registry;
         let mut block_names: Vec<String> = Vec::new();
-        let mut default_state = Vec::with_capacity(registry.len());
         for id in 0..registry.len() {
             let state = registry
                 .state(BlockStateId(id as u32))
@@ -459,8 +456,6 @@ impl SaveTables {
             if block_names.last() != Some(&state.name) {
                 block_names.push(state.name.clone());
             }
-            default_state
-                .push(registry.default_state(&state.name) == Some(BlockStateId(id as u32)));
         }
         let block_ids = block_names
             .iter()
@@ -470,7 +465,6 @@ impl SaveTables {
         Self {
             block_names,
             block_ids,
-            default_state,
             block_entity: Vec::new(),
             heightmaps: assets.properties.clone(),
             air: registry.default_state("minecraft:air").map_or(0, |s| s.0),
@@ -485,7 +479,6 @@ impl SaveTables {
         Self {
             block_names: Vec::new(),
             block_ids: HashMap::new(),
-            default_state: Vec::new(),
             block_entity: Vec::new(),
             heightmaps,
             air: 0,
@@ -637,17 +630,19 @@ pub fn encode_block_entity(
         ("y", Tag::Int(p.1)),
         ("z", Tag::Int(p.2)),
         ("keepPacked", Tag::Byte(0)),
-        ("components", Tag::Compound(components)),
     ];
+    if !components.is_empty() {
+        entries.push(("components", Tag::Compound(components)));
+    }
     match e {
         BlockEntity::Chest(items) => entries.push(("Items", encode_items(items))),
         BlockEntity::Furnace(f) => {
             entries.push(("Items", encode_items(&f.items)));
-            entries.push(("lit_time_remaining", Tag::Int(f.lit_remaining)));
-            entries.push(("lit_total_time", Tag::Int(f.lit_total)));
-            entries.push(("cooking_time_spent", Tag::Int(f.cooking_timer)));
-            entries.push(("cooking_total_time", Tag::Int(f.cooking_total)));
-            entries.push(("speed_multiplier", Tag::Float(f.speed.to_bits())));
+            // 1.21.5 saves the four timers as shorts and has no speed multiplier.
+            entries.push(("lit_time_remaining", Tag::Short(f.lit_remaining as i16)));
+            entries.push(("lit_total_time", Tag::Short(f.lit_total as i16)));
+            entries.push(("cooking_time_spent", Tag::Short(f.cooking_timer as i16)));
+            entries.push(("cooking_total_time", Tag::Short(f.cooking_total as i16)));
             let used: Compound = f
                 .recipes_used
                 .iter()
@@ -657,11 +652,8 @@ pub fn encode_block_entity(
         }
         BlockEntity::Brewing(b) => {
             entries.push(("Items", encode_items(&b.items)));
-            entries.push(("BrewTime", Tag::Int(b.brew_time)));
-            entries.push(("total_brew_time", Tag::Int(b.total_brew_time)));
-            entries.push(("Fuel", Tag::Int(b.fuel)));
-            entries.push(("total_fuel", Tag::Int(b.total_fuel)));
-            entries.push(("speed_multiplier", Tag::Float(b.speed.to_bits())));
+            entries.push(("BrewTime", Tag::Short(b.brew_time as i16)));
+            entries.push(("Fuel", Tag::Byte(b.fuel as i8)));
         }
         BlockEntity::Sign(sign) => entries.extend(sign.encode()),
         BlockEntity::Jukebox(j) => {
@@ -1338,6 +1330,7 @@ pub fn encode_with(
     shape: LevelShape,
 ) -> NamedTag {
     let sky_light = shape.sky_light;
+    let mut bed_sections = Vec::new();
     let mut sections = Vec::new();
     let air = tables.map_or(0, |t| t.air);
     // Sky layers below the highest section with light other than 15 are
@@ -1355,6 +1348,14 @@ pub fn encode_with(
         // PalettedContainer.pack: distinct states in index order, indices at
         // the saved width.
         let packed = section.blocks.pack();
+        // 1.21.5 keeps a block entity for each half of a bed (26.x removed them).
+        if packed.palette.iter().any(|&id| {
+            registry
+                .state(BlockStateId(id))
+                .is_some_and(|s| s.name.ends_with("_bed"))
+        }) {
+            bed_sections.push(si);
+        }
         let mut states = vec![(
             "palette",
             Tag::List(
@@ -1363,17 +1364,11 @@ pub fn encode_with(
                     .iter()
                     .map(|&id| {
                         let state = registry.state(BlockStateId(id));
+                        // 1.21.5's BlockState.CODEC is always `{Name, Properties?}`; the bare
+                        // block name 26.x writes for a default state is "Not a map" to it.
                         match state {
-                            // BlockState.CODEC: the block name for default states.
-                            Some(s)
-                                if tables.is_some_and(|t| {
-                                    t.default_state.get(id as usize) == Some(&true)
-                                }) =>
-                            {
-                                string(&s.name)
-                            }
                             Some(s) => s.to_nbt(),
-                            None => string("minecraft:air"),
+                            None => Tag::compound([("Name", string("minecraft:air"))]),
                         }
                     })
                     .collect(),
@@ -1479,6 +1474,34 @@ pub fn encode_with(
             saved
         })
         .collect();
+    // `BedBlockEntity` saves nothing but its type and position; Horizon keeps no
+    // bed block entities, so a bed half without a saved one gets it here.
+    for si in bed_sections {
+        for (lx, ly, lz) in
+            (0..16).flat_map(|y| (0..16).flat_map(move |z| (0..16).map(move |x| (x, y, z))))
+        {
+            let (x, y, z) = (lx, ((chunk.min_y() >> 4) + si as i32) * 16 + ly, lz);
+            if !block_name(&(x, y, z)).ends_with("_bed") {
+                continue;
+            }
+            let pos = (chunk.x * 16 + x, y, chunk.z * 16 + z);
+            let has = |tag: &Tag| {
+                let at = |k: &str| number(tag.get(k)).unwrap_or(i64::MAX);
+                (at("x"), at("y"), at("z"))
+                    == (i64::from(pos.0), i64::from(pos.1), i64::from(pos.2))
+            };
+            let raw_has = extras.is_some_and(|e| e.block_entities.iter().any(has));
+            if !raw_has && !block_entities.iter().any(has) {
+                block_entities.push(Tag::compound([
+                    ("id", string("minecraft:bed")),
+                    ("x", Tag::Int(pos.0)),
+                    ("y", Tag::Int(pos.1)),
+                    ("z", Tag::Int(pos.2)),
+                    ("keepPacked", Tag::Byte(0)),
+                ]));
+            }
+        }
+    }
     if let Some(extras) = extras {
         for raw in &extras.block_entities {
             let pos = (

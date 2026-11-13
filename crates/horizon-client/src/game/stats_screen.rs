@@ -294,7 +294,14 @@ impl Game<'_> {
         // The header's title.
         let title = Text::translate("gui.stats", &[]);
         let tw = atlas.font.width_text(&title);
-        batch.text_styled(atlas, &title, ((w - tw) / 2.0).floor(), 12.0, u32::MAX, true);
+        batch.text_styled(
+            atlas,
+            &title,
+            ((w - tw) / 2.0).floor(),
+            12.0,
+            u32::MAX,
+            true,
+        );
         // The list.
         let (row_h, rows) = self.stats_rows();
         let content = row_h * rows as f32 + 4.0;
@@ -508,7 +515,17 @@ impl Game<'_> {
         for (i, ((x, y), key)) in lists.into_iter().zip(LIST_BUTTONS).enumerate() {
             let active = self.stats_tab_active(i);
             let hover = active && ui::hovered(self.cursor, x, y, 120.0, 20.0);
-            ui::button(batch, atlas, x, y, 120.0, 20.0, &Text::translate(key, &[]), active, hover);
+            ui::button(
+                batch,
+                atlas,
+                x,
+                y,
+                120.0,
+                20.0,
+                &Text::translate(key, &[]),
+                active,
+                hover,
+            );
         }
         let hover = ui::hovered(self.cursor, bx, by, 200.0, 20.0);
         ui::action_button(

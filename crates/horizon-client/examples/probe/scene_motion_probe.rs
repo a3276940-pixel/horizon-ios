@@ -436,14 +436,18 @@ pub fn main() -> Result<()> {
                     )?;
                 }
                 "seed" => world.scene.random.set_seed(op["value"].as_i64().unwrap()),
-                "impulse" => world.player.impulse.set_ignore_fall_damage(
-                    op["ignore"].as_bool().unwrap(),
-                    if op["value"].is_null() {
-                        None
-                    } else {
-                        Some(vector(&op["value"]))
-                    },
-                ),
+                "impulse" => {
+                    if !op["value"].is_null() {
+                        world
+                            .player
+                            .impulse
+                            .set_impact_position(vector(&op["value"]));
+                    }
+                    world
+                        .player
+                        .impulse
+                        .set_ignore_fall_damage(op["ignore"].as_bool().unwrap());
+                }
                 // A block, or every block of the box from position to "to".
                 "block" | "fill" => {
                     let p = &op["position"];

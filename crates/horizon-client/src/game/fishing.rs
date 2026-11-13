@@ -553,11 +553,11 @@ impl Game<'_> {
                 h.fish_angle += triangle(&mut self.world.random, 0.0, 9.188) as f32;
                 let angle = h.fish_angle * (std::f64::consts::PI / 180.0) as f32;
                 let (sin, cos) = (trig::sin(f64::from(angle)), trig::cos(f64::from(angle)));
-                let distance = h.time_until_hooked as f32 * 0.1;
+                let (fish_x, fish_z) = fish_offset(sin, cos, h.time_until_hooked);
                 let fish = [
-                    h.position.x + f64::from(sin * distance),
+                    h.position.x + fish_x,
                     f64::from(h.position.y.floor() as f32 + 1.0),
-                    h.position.z + f64::from(cos * distance),
+                    h.position.z + fish_z,
                 ];
                 if self.water_block(fish) {
                     if self.world.random.next_float() < 0.15 {
@@ -1575,6 +1575,13 @@ impl Game<'_> {
     }
 }
 
+/// `FishingHook.catchingFish`'s offset of the fish swimming up, `Mth.sin(angle) * (float) timeUntilHooked
+/// * 0.1F` (the float product in that order) and the same with `Mth.cos`.
+fn fish_offset(sin: f32, cos: f32, time_until_hooked: i32) -> (f64, f64) {
+    let ticks = time_until_hooked as f32;
+    (f64::from(sin * ticks * 0.1), f64::from(cos * ticks * 0.1))
+}
+
 /// `FishingHook(Player, Level, int, int)`: `(ySin, yCos, y)` of the cast direction, using
 /// `Mth.sin`/`Mth.cos` (the 65536-entry table), so straight down gives `xCos == -0.0`, y `-5`.
 fn cast_direction(yaw: f32, pitch: f32) -> (f32, f32, f32) {
@@ -1587,7 +1594,24 @@ fn cast_direction(yaw: f32, pitch: f32) -> (f32, f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hook, cast_direction, entity_hit_margin, first_entity_hit, pull_item, rebound};
+    use super::{
+        Hook, cast_direction, entity_hit_margin, first_entity_hit, fish_offset, pull_item, rebound,
+    };
+    use horizon_core::geometry::trig;
+
+    /// The swimming fish's offset as 1.21.5 multiplies it: `sin * ticks * 0.1F`, not `sin * (ticks * 0.1F)`.
+    #[test]
+    fn the_fish_swims_up_along_floats_multiplied_in_vanillas_order() {
+        let angle = 1.2345_f32;
+        let (x, z) = fish_offset(trig::sin(f64::from(angle)), trig::cos(f64::from(angle)), 37);
+        assert_eq!(
+            (x.to_bits(), z.to_bits()),
+            (0x400bf10e40000000, 0x3ff38986e0000000)
+        );
+        // 3 ticks: `sin * 3.0F * 0.1F` and `sin * (3.0F * 0.1F)` differ in the last bit.
+        let (x, _) = fish_offset(trig::sin(f64::from(angle)), trig::cos(f64::from(angle)), 3);
+        assert_eq!(x.to_bits(), 0x3fd21fd1e0000000);
+    }
     #[test]
     fn a_breeze_deflects_the_hook_without_attaching_it() {
         use super::{EntityCollision, Hook, State};

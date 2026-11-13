@@ -125,9 +125,18 @@ impl Game<'_> {
         self.options_from_title = from_title;
         self.options_to_game = false;
         let minecart_improvements = self.minecart_improvements();
+        let difficulty = if from_title {
+            None
+        } else {
+            self.difficulty_view()
+        };
+        let world_difficulty =
+            (!from_title && self.title.is_none()).then_some(self.ui.difficulty.min(3));
         let ui = &mut self.ui.options;
         ui.open_at(!from_title && self.title.is_none(), page);
         ui.minecart_improvements = minecart_improvements;
+        ui.difficulty = difficulty;
+        ui.world_difficulty = world_difficulty;
         let root = self.options.resources.clone();
         ui.languages = lang::available(&[&root]);
         self.refresh_pack_lists();
@@ -425,6 +434,8 @@ impl Game<'_> {
                 Event::NativeSettings(i) => self.native_settings_refresh(i),
                 Event::NativeButton(i, b) => self.native_settings_event(i, b),
                 Event::Credits => self.open_win_screen(false, super::win::Finish::Options),
+                Event::Difficulty(d) => self.options_change_difficulty(d),
+                Event::LockDifficulty => self.options_ask_lock_difficulty(),
                 // AccessibilityOptionsScreen's link button: ConfirmLinkScreen
                 // back to the options screen.
                 Event::AccessibilityHelp => {

@@ -1,7 +1,6 @@
 //! The sign editing screen (`SignEditScreen` / `HangingSignEditScreen`):
 //! opened when a sign is placed, four lines limited to the sign's line
 //! width, Up/Down/Enter move between lines, Escape or Done closes.
-use horizon_client_input::events::KeyInput as KeyEvent;
 use super::{
     Game,
     commands::{Target, execute::Source},
@@ -14,6 +13,7 @@ use horizon_client::{
     signs::{ClickAction, DYE_TEXT, click_action, editor_sprite},
     ui::EditBox,
 };
+use horizon_client_input::events::KeyInput as KeyEvent;
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
 use winit::{
     event::ElementState,
@@ -142,61 +142,25 @@ impl Game<'_> {
             self.check_inventory_trigger();
         }
     }
-    /// `SignBlockEntity.executeClickCommandsIfPresent`: every line of the
-    /// side whose style has a `run_command` or `custom` click
-    /// event runs it as the acting player when the sign allows op features;
-    /// otherwise the player is told click actions are disabled. Whether any
-    /// line had one.
+    /// `SignBlockEntity.executeClickCommandsIfPresent` (1.21.5): every line of the
+    /// side whose style has a `run_command` click event runs it as the acting
+    /// player (1.21.5 has no `allow_op_features`). Whether any line had one.
     fn execute_sign_click_commands(&mut self, pos: [i32; 3], front: bool) -> bool {
         let key = (pos[0], pos[1], pos[2]);
         let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get(&key) else {
             return false;
         };
-        let allow_op_features = sign.allow_op_features;
         let side = if front { &sign.front } else { &sign.back };
         // The side as it was when the loop began: a command may change it.
         let events: Vec<_> = side.click.iter().flatten().cloned().collect();
         let mut any_click_command = false;
         for event in &events {
-            match click_action(event) {
-                Some(ClickAction::RunCommand(command)) => {
-                    if allow_op_features {
-                        self.run_sign_command(pos, &command);
-                    }
-                    any_click_command = true;
-                }
-                // MinecraftServer.handleCustomClickAction only logs it.
-                Some(ClickAction::Custom { id, payload }) => {
-                    if allow_op_features {
-                        log::debug!("Received custom click action {id} with payload {payload:?}");
-                    }
-                    any_click_command = true;
-                }
-                None => {}
+            if let Some(ClickAction::RunCommand(command)) = click_action(event) {
+                self.run_sign_command(pos, &command);
+                any_click_command = true;
             }
         }
-        if !allow_op_features && any_click_command {
-            self.sign_click_actions_disabled();
-        }
         any_click_command
-    }
-    /// `Player.sendOverlayMessage(CLICK_ACTIONS_DISABLED)`: red text on the
-    /// action bar. A guest gets a packet, so its own client translates it.
-    fn sign_click_actions_disabled(&mut self) {
-        const KEY: &str = "sign.click_actions_disabled";
-        if self.lan_acting.is_some() {
-            let message = horizon_client::text::Text::translate(KEY, &[])
-                .with_color(horizon_client::text::RED);
-            self.guest_packets.push(C::SystemChat(play::SystemChat {
-                content: horizon_client::lan::data::component_nbt(&message.component()),
-                overlay: true,
-            }));
-        } else {
-            self.message = Some((
-                self.translate(KEY, "Click actions are disabled for this sign"),
-                std::time::Instant::now(),
-            ));
-        }
     }
     /// `SignBlock.useWithoutItem` (the block's `OpenMenu` effect): the side
     /// the player faces runs its click commands first; then a waxed sign

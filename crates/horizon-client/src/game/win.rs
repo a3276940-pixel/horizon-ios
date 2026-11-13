@@ -2,13 +2,13 @@
 //! the first time (`EndPortalBlock.entityInside` -> `ServerPlayer.showEndCredits`,
 //! or a server's `WIN_GAME` event), and the credits from Credits &
 //! Attribution.
-use horizon_client_input::events::KeyInput as KeyEvent;
 use super::{Game, Screen};
 use horizon_client::{
     Result,
     hud::{EndPortalFill, HudBatch},
     win_screen::{Key, WinScreen},
 };
+use horizon_client_input::events::KeyInput as KeyEvent;
 use std::time::Instant;
 use winit::{
     event::ElementState,

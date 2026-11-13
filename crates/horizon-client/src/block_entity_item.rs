@@ -264,15 +264,7 @@ fn container_slot(slot: i32, mut item: Compound) -> Tag {
 fn item_default(component: &str) -> Option<Tag> {
     Some(match component {
         CONTAINER | "minecraft:bees" | "minecraft:banner_patterns" => Tag::List(Vec::new()),
-        "minecraft:pot_decorations" => {
-            let brick = || Tag::compound([("id", Tag::String("minecraft:brick".into()))]);
-            Tag::compound([
-                ("back", brick()),
-                ("front", brick()),
-                ("left", brick()),
-                ("right", brick()),
-            ])
-        }
+        "minecraft:pot_decorations" => Tag::List(vec![Tag::String("minecraft:brick".into()); 4]),
         "minecraft:sign_text_front" | "minecraft:sign_text_back" => {
             block_entity_nbt::sign_side(None)
         }
@@ -444,7 +436,9 @@ pub fn place(saved: &Tag, components: &Compound, game_master: bool) -> Tag {
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    tag.insert("components".into(), Tag::Compound(own));
+    if !own.is_empty() {
+        tag.insert("components".into(), Tag::Compound(own));
+    }
     let tag = Tag::Compound(tag);
     canonical(&tag).unwrap_or(tag)
 }

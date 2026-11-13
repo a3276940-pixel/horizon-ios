@@ -806,14 +806,17 @@ pub fn components_tag(damage: u32, data: Option<&StackData>) -> Option<Tag> {
         if let Some(color) = d.dyed_color {
             entries.push(("minecraft:dyed_color", Tag::Int(color)));
         }
-        if let Some(sides) = &d.pot_decorations {
-            let mut sherds = Vec::new();
-            for (name, side) in ["back", "left", "right", "front"].iter().zip(sides.iter()) {
-                if let Some(stack) = side {
-                    sherds.push((*name, template_tag(stack)));
-                }
-            }
-            entries.push(("minecraft:pot_decorations", Tag::compound(sherds)));
+        // A value equal to the item's default (a brick on every side) is not in the patch.
+        if let Some(sides) = d.pot_decorations.as_ref().filter(|s| {
+            !s.iter()
+                .all(|s| s.as_ref().is_none_or(|s| &*s.item == "minecraft:brick"))
+        }) {
+            // 1.21.5's `PotDecorations.CODEC`: four item ids (back, left, right, front),
+            // a brick for a side without a sherd.
+            let ids = sides.iter().map(|side| {
+                Tag::String(side.as_ref().map_or("minecraft:brick", |s| &*s.item).into())
+            });
+            entries.push(("minecraft:pot_decorations", Tag::List(ids.collect())));
         }
         if !d.bundle_contents.is_empty() {
             entries.push((
@@ -993,8 +996,17 @@ pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData
         pot_decorations: c
             .get("minecraft:pot_decorations")
             .map(|p| {
-                let side = |name: &str| p.get(name).and_then(template_from);
-                Box::new([side("back"), side("left"), side("right"), side("front")])
+                // A list of item ids (1.21.5); the compound 26.x saves is read too.
+                let side = |i: usize, name: &str| match p {
+                    Tag::List(list) => list.get(i).and_then(template_from),
+                    _ => p.get(name).and_then(template_from),
+                };
+                Box::new([
+                    side(0, "back"),
+                    side(1, "left"),
+                    side(2, "right"),
+                    side(3, "front"),
+                ])
             })
             .filter(|sides| !all_bricks(sides)),
         bundle_contents: match c.get("minecraft:bundle_contents") {

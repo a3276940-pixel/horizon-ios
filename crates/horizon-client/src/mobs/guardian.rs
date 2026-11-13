@@ -12,7 +12,7 @@ use super::{
     nav::NavKind,
     path::PathType,
 };
-use horizon_core::geometry::trig::Mth;
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{geometry::Vec3, random::RandomSource};
 use std::f32::consts::PI;
 
@@ -149,6 +149,18 @@ impl Goal for GuardianAttack {
         }
     }
 }
+/// `GuardianMoveControl`'s wobble: `Math.sin(t * 0.5) * 0.05`, `Math.sin(t * 0.75) * 0.05` and the
+/// `Math.cos`/`Math.sin` (the JVM's doubles, not `Mth`'s table) of the float `yRot * 0.017453292F`.
+fn swim_wobble(t: f64, yaw: f32) -> (f64, f64, f64, f64) {
+    let push = horizon_core::jmath::sin(t * 0.5) * 0.05;
+    let angle = f64::from(yaw * trig::DEG_TO_RAD);
+    let (cos, sin) = (
+        horizon_core::jmath::cos(angle),
+        horizon_core::jmath::sin(angle),
+    );
+    let y_push = horizon_core::jmath::sin(t * 0.75) * 0.05;
+    (push, y_push, cos, sin)
+}
 /// `GuardianMoveControl`: swim straight at the wanted point with a wobble,
 /// looking ahead.
 pub fn move_control(m: &mut Mob) {
@@ -162,19 +174,14 @@ pub fn move_control(m: &mut Mob) {
     let d = Vec3::new(wx - m.position.x, wy - m.position.y, wz - m.position.z);
     let length = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
     let (xd, yd, zd) = (d.x / length, d.y / length, d.z / length);
-    let y_rot = (d.z.atan2(d.x).to_degrees() as f32) - 90.0;
+    let y_rot = trig::atan2_degrees(d.z, d.x) - 90.0;
     m.yaw = rotlerp(m.yaw, y_rot, 90.0);
     m.body_yaw = m.yaw;
     let target = (m.ai.mov.speed_modifier * m.movement_speed()) as f32;
     let speed = m.ai.speed + (target - m.ai.speed) * 0.125;
     m.set_speed(speed);
     let t = f64::from(m.age as i32 + m.id as i32);
-    let push = (t * 0.5).sin() * 0.05;
-    let (cos, sin) = (
-        f64::from(m.yaw.to_radians().mcos()),
-        f64::from(m.yaw.to_radians().msin()),
-    );
-    let y_push = (t * 0.75).sin() * 0.05;
+    let (push, y_push, cos, sin) = swim_wobble(t, m.yaw);
     m.velocity = m.velocity.add_vector(Vec3::new(
         push * cos,
         y_push * (sin + cos) * 0.25 + f64::from(speed) * yd * 0.1,
@@ -628,5 +635,26 @@ mod tests {
                 assert_eq!(sounds, heard, "{kind} silent={silent}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wobble_tests {
+    use super::swim_wobble;
+
+    /// `GuardianMoveControl.tick` under HotSpot: `Math.sin(42 * 0.5) * 0.05`, `Math.cos`/`Math.sin`
+    /// of the float `55.5F * 0.017453292F`, `Math.sin(42 * 0.75) * 0.05`.
+    #[test]
+    fn the_wobble_uses_the_jvms_sine_and_cosine() {
+        let (push, y_push, cos, sin) = swim_wobble(42.0, 55.5);
+        assert_eq!(
+            [push, cos, sin, y_push].map(f64::to_bits),
+            [
+                0x3fa56b1b3c8d798b,
+                0x3fe21ffffa3d6e17,
+                0x3fea5f3de19f73c7,
+                0x3f7132ae10b76390
+            ]
+        );
     }
 }

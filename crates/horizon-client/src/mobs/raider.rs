@@ -252,8 +252,8 @@ pub fn heightmap_pos(w: &MobWorld, x: i32, z: i32) -> [i32; 3] {
 
 /// `Vec3.yRot` (the angle is in radians, and the patrol goal passes 90).
 fn y_rot(v: Vec3, angle: f32) -> Vec3 {
-    let (cos, sin) = (f64::from(angle.cos()), f64::from(angle.sin()));
-    Vec3::new(v.x * cos + v.z * sin, v.y, v.z * cos - v.x * sin)
+    // `Mth.cos`/`Mth.sin` of the float angle, as `Vec3.yRot` takes them.
+    v.rotate_y(angle)
 }
 
 /// `PatrollingMonster.LongDistancePatrolGoal`: walk toward the patrol target
@@ -778,8 +778,11 @@ mod tests {
     fn long_distance_patrol_turns_by_ninety_radians() {
         // PatrollingMonster passes 90.0F to Vec3.yRot (radians).
         let v = y_rot(Vec3::new(10.0, 3.0, 0.0), 90.0);
-        let (c, s) = (90f64.cos(), 90f64.sin());
-        assert!((v.x - 10.0 * c).abs() < 1e-4 && (v.z + 10.0 * s).abs() < 1e-4);
+        let (c, s) = (
+            f64::from(horizon_core::geometry::trig::cos(90.0)),
+            f64::from(horizon_core::geometry::trig::sin(90.0)),
+        );
+        assert_eq!((v.x, v.z), (10.0 * c, -(10.0 * s)));
         assert_eq!(v.y, 3.0);
     }
     #[test]

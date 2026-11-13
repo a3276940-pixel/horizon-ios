@@ -1363,9 +1363,13 @@ impl Game<'_> {
             for _ in 0..10 {
                 let angle = self.world.random.next_float() * std::f32::consts::TAU;
                 let spot = [
-                    center[0] + (angle.cos() * 32.0).floor() as i32,
+                    center[0]
+                        + (horizon_core::geometry::trig::cos(f64::from(angle)) * 32.0).floor()
+                            as i32,
                     center[1],
-                    center[2] + (angle.sin() * 32.0).floor() as i32,
+                    center[2]
+                        + (horizon_core::geometry::trig::sin(f64::from(angle)) * 32.0).floor()
+                            as i32,
                 ];
                 if let Some(attempted_pos) = self.find_siege_spawn_pos(&centers, spot) {
                     let mut canceled = false;

@@ -10349,7 +10349,9 @@ fn remote_player_head_turn(m: &mut Mob) {
     let (dx, dz) = (m.position.x - m.previous.x, m.position.z - m.previous.z);
     let mut target = m.body_yaw;
     if (dx * dx + dz * dz) as f32 > 0.002_500_000_2 {
-        let walk = (dz.atan2(dx) as f32).to_degrees() - 90.0;
+        let walk = horizon_core::geometry::trig::atan2(dz, dx) as f32
+            * horizon_core::geometry::trig::RAD_TO_DEG
+            - 90.0;
         let facing = (wrap_degrees(m.yaw) - walk).abs();
         target = if 95.0 < facing && facing < 265.0 {
             walk - 180.0

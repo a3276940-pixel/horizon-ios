@@ -874,7 +874,11 @@ struct Perch {
 impl Perch {
     fn reset_look(&mut self, m: &mut Mob) {
         let angle = std::f64::consts::TAU * m.random.next_double();
-        self.rel = [angle.cos(), angle.sin()];
+        // `Math.cos`/`Math.sin` of the double angle.
+        self.rel = [
+            horizon_core::jmath::cos(angle),
+            horizon_core::jmath::sin(angle),
+        ];
         self.look_time = reduced(80 + m.random.next_int_bound(20).unwrap_or(0));
     }
 }

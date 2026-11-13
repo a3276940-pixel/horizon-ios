@@ -36,6 +36,16 @@ pub(super) struct PrimedTnt {
     /// PrimedTnt.DATA_BLOCK_STATE_ID; None is the default TNT state.
     pub block_state: Option<horizon_world::registry::BlockStateId>,
 }
+/// `new PrimedTnt`'s push along `rot`: `-Math.sin(d) * 0.02`, `0.2F`, `-Math.cos(d) * 0.02`
+/// (the JVM's double sine and cosine, not `Mth`'s table).
+pub(super) fn primed_tnt_push(rot: f64) -> Vec3 {
+    Vec3::new(
+        -horizon_core::jmath::sin(rot) * 0.02,
+        f64::from(0.2f32),
+        -horizon_core::jmath::cos(rot) * 0.02,
+    )
+}
+
 impl PrimedTnt {
     /// The live state encoded for each existing save view.
     pub(super) fn block_state_nbt(
@@ -241,7 +251,7 @@ impl Game<'_> {
             id: self.next_entity,
             position,
             previous: position,
-            velocity: Vec3::new(-rot.sin() * 0.02, f64::from(0.2f32), -rot.cos() * 0.02),
+            velocity: primed_tnt_push(rot),
             fuse,
             on_ground: false,
             owner,
@@ -515,6 +525,19 @@ fn tnt_seat(tnt: Vec3, rider_offset: f64) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_primed_tnt_is_pushed_along_the_jvms_sine_and_cosine() {
+        let v = primed_tnt_push(0.37 * 6.2831854820251465);
+        assert_eq!(
+            [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()],
+            [
+                0xbf8ddbca23e6a576,
+                f64::from(0.2f32).to_bits(),
+                0x3f8c09ff459cf348
+            ]
+        );
+    }
 
     #[test]
     fn saved_block_state_follows_the_model_instead_of_raw_input() {

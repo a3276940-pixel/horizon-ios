@@ -12,7 +12,10 @@ use super::{
     witch::RangedAttack,
 };
 use crate::projectiles::{Projectile, ProjectileKind};
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Vec3, trig},
+    random::RandomSource,
+};
 
 pub const VARIANTS: [&str; 4] = ["creamy", "white", "brown", "gray"];
 /// `Llama.getMaxTemper`.
@@ -206,19 +209,24 @@ impl Goal for LlamaHurtBy {
         self.0.stop(m, cx)
     }
 }
+/// `LlamaSpit(Level, Llama)`'s position: `(double) (getBbWidth() + 1.0F) * 0.5` times `Mth.sin` /
+/// `Mth.cos` of the float `yBodyRot * 0.017453292F` out from the llama, and `getEyeY() - 0.1F`.
+fn spit_origin(position: Vec3, eye_y: f64, width: f32, body_yaw: f32) -> Vec3 {
+    let body = f64::from(body_yaw * trig::DEG_TO_RAD);
+    let reach = f64::from(width + 1.0) * 0.5;
+    Vec3::new(
+        position.x - reach * f64::from(trig::sin(body)),
+        eye_y - f64::from(0.1_f32),
+        position.z + reach * f64::from(trig::cos(body)),
+    )
+}
 /// `Llama.performRangedAttack` / `spit`: a llama spit toward the target's
 /// lower third, 1.5 fast, with 10 degrees of spread.
 fn spit(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     let Some(t) = cx.w.target_info(who) else {
         return;
     };
-    let body = m.body_yaw.to_radians();
-    let reach = (f64::from(m.width()) + 1.0) * 0.5;
-    let start = Vec3::new(
-        m.position.x - reach * f64::from(body.sin()),
-        m.eye_y() - f64::from(0.1_f32),
-        m.position.z + reach * f64::from(body.cos()),
-    );
+    let start = spit_origin(m.position, m.eye_y(), m.width(), m.body_yaw);
     let top = t.bounds.max_position();
     let low = t.bounds.min_position();
     let xd = t.position.x - m.position.x;
@@ -311,6 +319,21 @@ pub fn decor(m: &Mob) -> Option<(String, String)> {
 mod tests {
     use super::*;
     use horizon_core::random::LegacyRandom;
+
+    /// `LlamaSpit(Level, Llama)` under HotSpot: float `Mth.sin`/`cos` of `yBodyRot`, and the width
+    /// summed in float before it widens.
+    #[test]
+    fn the_spit_starts_a_float_reach_out_from_the_llama() {
+        let at = spit_origin(Vec3::new(3.5, 64.0, -8.25), 65.0, 0.9, -71.5);
+        assert_eq!(
+            (at.x.to_bits(), at.y.to_bits(), at.z.to_bits()),
+            (
+                0x40119a86233dc8d0,
+                (65.0 - f64::from(0.1_f32)).to_bits(),
+                0xc01fcb6615275e62
+            )
+        );
+    }
 
     #[test]
     fn strength_stays_in_range_and_rarely_reaches_five() {

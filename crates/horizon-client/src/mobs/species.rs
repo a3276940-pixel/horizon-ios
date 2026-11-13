@@ -1445,23 +1445,24 @@ impl Def {
         );
         Flags {
             aquatic_swimmer: aquatic,
+            // 1.21.5's #minecraft:fall_damage_immune.
             fall_immune: matches!(
                 s,
-                S::Chicken
-                    | S::Bat
-                    | S::Parrot
-                    | S::Bee
-                    | S::Ghast
-                    | S::HappyGhast
-                    | S::Blaze
-                    | S::Phantom
-                    | S::IronGolem
-                    | S::Cat
-                    | S::Ocelot
-                    | S::Slime
-                    | S::MagmaCube
-                    | S::Wither
+                S::IronGolem
+                    | S::SnowGolem
+                    | S::Shulker
                     | S::Allay
+                    | S::Bat
+                    | S::Bee
+                    | S::Blaze
+                    | S::Cat
+                    | S::Chicken
+                    | S::Ghast
+                    | S::Phantom
+                    | S::MagmaCube
+                    | S::Ocelot
+                    | S::Parrot
+                    | S::Wither
                     | S::Breeze
             ),
             flying: matches!(s, S::Ghast | S::Phantom | S::HappyGhast),

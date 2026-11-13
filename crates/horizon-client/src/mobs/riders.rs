@@ -171,9 +171,9 @@ fn unscaled_vehicle_attachment(r: &Mob, vehicle_width: f32) -> f64 {
 }
 /// `Vec3.yRot(-yaw)` of an attachment point.
 fn rotated([x, y, z]: [f64; 3], yaw: f32) -> [f64; 3] {
-    let a = -f64::from(yaw).to_radians();
-    let (sin, cos) = (a.sin(), a.cos());
-    [x * cos + z * sin, y, z * cos - x * sin]
+    // `EntityAttachments.transformPoint`: `Vec3.yRot(-yRot * 0.017453292F)`, through `Mth`'s table.
+    let v = Vec3::new(x, y, z).rotate_y(-yaw * horizon_core::geometry::trig::DEG_TO_RAD);
+    [v.x, v.y, v.z]
 }
 /// `Entity.positionRider`: the vehicle's position plus its rotated passenger
 /// attachment, less the rider's own vehicle attachment.

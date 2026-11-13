@@ -112,7 +112,20 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
    for 1.21.5's entity classes.
 3. **Physics math**: `trig::sin`/`cos` are 1.21.5's float `Mth.sin`/`cos` (table and index
    checked against 1.21.5's `Mth` on all 65,536 entries and 200,000 angles; `Mth.atan2` is
-   unchanged). Left: call sites where 26.x computes the angle in double and 1.21.5 in float.
+   unchanged). The call sites were compared with 1.21.5's bytecode (`javap -c`) and fixed where
+   they differed: the boat's push, clamp and dismount (`getCollisionHorizontalEscapeVector` with
+   the float widths and `1.0E-5F`), `Projectile.shootFromRotation`/`shoot`/`updateRotation`
+   (table angles, `Vec3.normalize`, `lerpRotation`), the trident's flight rotation and riptide
+   push, AIM_DEFLECT (normalised look), the fishing hook's swimming fish, the old minecart's
+   yaw and push axes, the new minecart's settling pitch, the minecart rider's input vector,
+   `TntBlock` prime (`Math.sin`/`cos`), the shield's blocking angle, `Entity.lookAt` and
+   `facing`, the phantom/guardian/vex/dolphin/llama/ravager/evoker/riders/village-siege
+   formulas, `Mth.approach`/`approachDegrees` (`mobs/living.rs`), the daylight detector's sun
+   angle (`Level.sun_angle_radians`) and a third-person body yaw. Tests hold values computed
+   by 1.21.5's own classes under HotSpot (`dec-c2/oracle` in the data folder). Not done: the
+   generic (non-strider) mount dismount spot (`mounts.rs` `dismount_location` is not
+   `AbstractHorse.getDismountLocationForPassenger`), 26.x-only code (`apply_impulse`), and
+   render-only angles (`to_radians()` in model and camera code).
 4. **Tests on 1.21.5 data**: horizon-world's growth, placement and datafix tests read the
    prepared 1.21.5 resources and fail until worldgen (features: `Decode(Field("probability"))`)
    and saves are ported; horizon-protocol's tests are 1.21.5's now.
@@ -132,12 +145,28 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
    frozen vanilla 1.21.5 world to 99.95% (overworld), 99.996% (nether), 99.999% (end), the rest
    mostly chunk decoration order. Status, the remaining differences (float vs double noise) and
    how to compare: docs/port-1.21.5-worldgen.md.
-8. **Saves**: the layout and level.dat are 1.21.5's (above). Left: a round trip of the user's
-   world through Horizon and back into vanilla 1.21.5 (chunk, entity and item formats where
-   26.x's fixes 4402..5023 changed them, e.g. 4420 area effect cloud particles, 4885 bed block
-   entities: 1.21.5 has one per bed half, which its client draws beds from, in saves and in chunk
-   packets; 4996 pot decorations, 5002 signs' `allow_op_features`), and a respawn in progress
-   (1.21.5 keeps only `IsRespawning`).
+8. **Saves**: round trip done 2026-11-12 (the layout and level.dat are 1.21.5's, above). A copy
+   of the user's world and a fresh world, both saved by `horizon-client --dedicated` (beds,
+   signs, hanging signs, decorated pots, chests with pots, furnaces, banners, jukebox,
+   spawner, area effect clouds, armor stand, item, pig), open in the vanilla 1.21.5 server
+   without data fixer lines or codec errors, and `/data get block|entity` shows the same
+   NBT. Fixed: block state palettes and `carriedBlockState` are always `{Name, Properties}`
+   (26.x's bare name for a default state is "Not a map" to 1.21.5 and the section loads as
+   air); bed half block entities (`{id,x,y,z}`, written for every bed, `data get block`);
+   pot `sherds` and the `minecraft:pot_decorations` component are a list of four item ids;
+   signs have no `allow_op_features` (run_command clicks always run); furnace timers are
+   shorts, no `speed_multiplier`; brewing stand `BrewTime` short, `Fuel` byte, no totals;
+   no empty `components` on block entities; no `VillagerDataFinalized`; area effect
+   clouds are saved at all (they were dropped) with `Particle`/`potion_contents`.
+   `cargo run -p horizon-client-core --example be_canonical_check -- WORLD region` checks
+   `block_entity_nbt::canonical` against every block entity a vanilla server saved (all
+   types in the user's world match except `keepPacked`, which vanilla only writes for loaded
+   chunks). Left: other entity types were only spot checked (armor stand, pig, item, pot item:
+   same keys as vanilla except default fields such as `Motion`/`Air`/`Invulnerable` missing
+   on clouds); the user's copy `run/srv1` holds chunks an earlier Horizon wrote in 26.x form
+   (bare palette names): vanilla reads those as air, so a world Horizon touched before this
+   fix needs the chunks regenerated or restored; IsRespawning is written by
+   `level_parts` (the respawn stage itself is not kept, as in 1.21.5).
 9. **Server-side mods** of the user's Fabric server (Carpet, Lithium, Alternate Current,
    WorldEdit, Axiom, Servux, Distant Horizons, Fastback, ShulkerFix) as Horizon mods.
 10. **iPad**: the amethyst-shell IPA from this branch (CI), resources prepared from 1.21.5.

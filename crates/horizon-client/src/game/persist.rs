@@ -1392,6 +1392,27 @@ impl Game<'_> {
                     .push(self.fangs_to_nbt(f, uuid));
             }
         }
+        // AreaEffectCloud.addAdditionalSaveData: dragon breath and lingering potion clouds.
+        let clouds: Vec<(u32, Vec3)> = self
+            .breath_clouds
+            .iter()
+            .map(|c| (c.id, Vec3::new(c.at[0], c.at[1], c.at[2])))
+            .filter(|(_, at)| keys.contains(&chunk_of(*at)))
+            .collect();
+        for (id, at) in clouds {
+            if let Some(mut tag) = self.entity_nbt(super::commands::Target::Cloud(id)) {
+                if let (Tag::Compound(c), Some(cloud)) = (
+                    &mut tag,
+                    self.breath_clouds
+                        .iter()
+                        .find(|c| c.id == id)
+                        .and_then(|c| c.potion.as_ref()),
+                ) {
+                    cloud.fill_save_data(c);
+                }
+                out.entry(chunk_of(at)).or_default().push(tag);
+            }
+        }
         for o in &self.others {
             if keys.contains(&chunk_of(o.position)) {
                 let uuid = self
@@ -1431,6 +1452,8 @@ impl Game<'_> {
                 keep
             });
             self.crystals.retain(|c| !gone(c.position));
+            self.breath_clouds
+                .retain(|c| !gone(Vec3::new(c.at[0], c.at[1], c.at[2])));
             self.ominous_spawners
                 .retain(|s| !gone(Vec3::new(s.position[0], s.position[1], s.position[2])));
             if self.dragon.as_ref().is_some_and(|d| gone(d.position)) {

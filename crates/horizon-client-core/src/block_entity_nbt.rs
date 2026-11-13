@@ -216,25 +216,6 @@ pub fn stack(tag: &Tag) -> Option<Tag> {
     }
     Some(Tag::compound(out))
 }
-/// `ItemStackTemplate.CODEC`: an item id or `{id, count?, components?}`.
-fn template(tag: &Tag) -> Option<Tag> {
-    match tag {
-        Tag::String(_) => Some(tag.clone()),
-        Tag::Compound(_) => {
-            let mut out = vec![("id", string(&text(tag.get("id"))?))];
-            if let Some(count) = int(tag.get("count")).filter(|c| *c != 1) {
-                out.push(("count", Tag::Int(count)));
-            }
-            if let Some(c @ Tag::Compound(map)) = tag.get("components")
-                && !map.is_empty()
-            {
-                out.push(("components", c.clone()));
-            }
-            Some(Tag::compound(out))
-        }
-        _ => None,
-    }
-}
 /// `ItemStackWithSlot` entries of a container of `size` slots, by ascending slot.
 fn items(tag: Option<&Tag>, size: usize) -> Vec<Tag> {
     let mut slots: Vec<Option<Tag>> = vec![None; size];
@@ -302,6 +283,23 @@ pub fn sign_side(tag: Option<&Tag>) -> Tag {
         out.push(("filtered_messages", filtered.clone()));
     }
     Tag::compound(out)
+}
+
+/// A decorated pot's sherds (back, left, right, front) as item ids, a brick for a
+/// side without one: `PotDecorations.CODEC` (a list of up to four item ids, 1.21.5), or
+/// the `{back, left, right, front}` compound 26.x saves.
+pub fn pot_sherds(tag: Option<&Tag>) -> [String; 4] {
+    let id = |t: Option<&Tag>| match t {
+        Some(Tag::String(_)) => text(t),
+        Some(t @ Tag::Compound(_)) => text(t.get("id")),
+        _ => None,
+    };
+    let sides = [0, 1, 2, 3].map(|i| match tag {
+        Some(Tag::List(list)) => id(list.get(i)),
+        Some(t @ Tag::Compound(_)) => id(t.get(["back", "left", "right", "front"][i])),
+        _ => None,
+    });
+    sides.map(|s| s.unwrap_or_else(|| "minecraft:brick".to_owned()))
 }
 
 /// The id of a block entity compound.
@@ -375,11 +373,11 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
     match id.as_str() {
         "minecraft:furnace" | "minecraft:smoker" | "minecraft:blast_furnace" => {
             f.base_container();
-            f.int("cooking_time_spent", 0);
-            f.int("cooking_total_time", 0);
-            f.int("lit_time_remaining", 0);
-            f.int("lit_total_time", 0);
-            f.float("speed_multiplier", 1.0);
+            // `AbstractFurnaceBlockEntity` (1.21.5): four shorts, no speed multiplier.
+            f.short("cooking_time_spent", 0);
+            f.short("cooking_total_time", 0);
+            f.short("lit_time_remaining", 0);
+            f.short("lit_total_time", 0);
             f.items(3, true);
             let used: Compound = match tag.get("RecipesUsed") {
                 Some(Tag::Compound(c)) => c
@@ -454,9 +452,6 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
             }
         }
         "minecraft:sign" | "minecraft:hanging_sign" => {
-            if flag(tag.get("allow_op_features")) == Some(true) {
-                f.put("allow_op_features", boolean(true));
-            }
             f.put("front_text", sign_side(tag.get("front_text")));
             f.put("back_text", sign_side(tag.get("back_text")));
             f.flag("is_waxed", false);
@@ -507,12 +502,11 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
         }
         "minecraft:brewing_stand" => {
             f.base_container();
-            f.int("BrewTime", 0);
-            f.int("total_brew_time", 400);
+            // `BrewingStandBlockEntity` (1.21.5): a short and a byte, no totals or speed.
+            f.short("BrewTime", 0);
             f.items(5, true);
-            f.int("Fuel", 0);
-            f.int("total_fuel", 20);
-            f.float("speed_multiplier", 1.0);
+            let fuel = int(tag.get("Fuel")).unwrap_or(0) as i8;
+            f.put("Fuel", Tag::Byte(fuel));
         }
         "minecraft:enchanting_table" => f.component("CustomName"),
         "minecraft:beacon" => {
@@ -660,16 +654,13 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
             }
         }
         "minecraft:decorated_pot" => {
-            if let Some(Tag::Compound(sherds)) = tag.get("sherds") {
-                let kept: Compound = ["back", "left", "right", "front"]
-                    .iter()
-                    .filter_map(|side| {
-                        Some(((*side).into(), template(sherds.get(&(*side).into())?)?))
-                    })
-                    .collect();
-                if !kept.is_empty() {
-                    f.put("sherds", Tag::Compound(kept));
-                }
+            // `PotDecorations.CODEC`: a list of four item ids, saved unless they are all bricks.
+            let sherds = pot_sherds(tag.get("sherds"));
+            if sherds.iter().any(|id| id != "minecraft:brick") {
+                f.put(
+                    "sherds",
+                    Tag::List(sherds.iter().map(|id| string(id)).collect()),
+                );
             }
             if !f.loot_table() {
                 f.item("item");
@@ -742,13 +733,13 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
     out.insert("y".into(), Tag::Int(y));
     out.insert("z".into(), Tag::Int(z));
     out.insert("keepPacked".into(), Tag::Byte(0));
-    out.insert(
-        "components".into(),
-        match tag.get("components") {
-            Some(c @ Tag::Compound(_)) => c.clone(),
-            _ => Tag::Compound(Compound::new()),
-        },
-    );
+    // `ComponentHelper.COMPONENTS_CODEC` (an optional field with an empty default) is
+    // not written when there are none, so an empty map is dropped.
+    if let Some(c @ Tag::Compound(map)) = tag.get("components")
+        && !map.is_empty()
+    {
+        out.insert("components".into(), c.clone());
+    }
     Some(Tag::Compound(out))
 }
 
@@ -858,11 +849,7 @@ mod tests {
             let out = canonical(&tag).unwrap_or_else(|| panic!("{id}"));
             assert_eq!(out.get("id"), tag.get("id"));
             assert_eq!(out.get("keepPacked"), Some(&Tag::Byte(0)), "{id}");
-            assert_eq!(
-                out.get("components"),
-                Some(&Tag::Compound(Compound::new())),
-                "{id}"
-            );
+            assert_eq!(out.get("components"), None, "{id}");
         }
         assert!(canonical(&snbt("{id:\"minecraft:nope\",x:1,y:2,z:3}")).is_none());
     }
@@ -870,13 +857,42 @@ mod tests {
     #[test]
     fn furnace_defaults_match_vanilla() {
         let out = canon("{id:\"minecraft:furnace\",x:1,y:2,z:3}");
-        assert_eq!(out.get("cooking_total_time"), Some(&Tag::Int(0)));
-        assert_eq!(out.get("speed_multiplier"), Some(&f32_tag(1.0)));
+        // 1.21.5: shorts, and no speed multiplier.
+        assert_eq!(out.get("cooking_total_time"), Some(&Tag::Short(0)));
+        assert_eq!(out.get("speed_multiplier"), None);
         assert_eq!(out.get("Items"), Some(&Tag::List(vec![])));
         assert_eq!(
             out.get("RecipesUsed"),
             Some(&Tag::Compound(Compound::new()))
         );
+    }
+
+    /// 1.21.5: `sherds` is a list of item ids (bricks for empty sides, omitted when all are
+    /// bricks) and a sign has no `allow_op_features`.
+    #[test]
+    fn pot_sherds_and_signs_are_1215s() {
+        let pot = canon(
+            "{id:\"minecraft:decorated_pot\",x:1,y:2,z:3,\n             sherds:{back:{id:\"minecraft:angler_pottery_sherd\"},front:\"minecraft:blade_pottery_sherd\"}}",
+        );
+        assert_eq!(
+            pot.get("sherds"),
+            Some(&Tag::List(
+                [
+                    "minecraft:angler_pottery_sherd",
+                    "minecraft:brick",
+                    "minecraft:brick",
+                    "minecraft:blade_pottery_sherd"
+                ]
+                .map(string)
+                .to_vec()
+            ))
+        );
+        let plain = canon(
+            "{id:\"minecraft:decorated_pot\",x:1,y:2,z:3,sherds:[\"minecraft:brick\",\"minecraft:brick\"]}",
+        );
+        assert_eq!(plain.get("sherds"), None);
+        let sign = canon("{id:\"minecraft:sign\",x:1,y:2,z:3,allow_op_features:1b}");
+        assert_eq!(sign.get("allow_op_features"), None);
     }
 
     /// `PistonMovingBlockEntity.saveAdditional`: `facing` through

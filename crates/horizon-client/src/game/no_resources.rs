@@ -2,10 +2,10 @@
 //! through the launcher): a window that says where to get the launcher
 //! (`horizon_client::no_resources`) and quits when it is closed. No loader, no
 //! crash report: nothing went wrong in the game.
-use winit::event::WindowEvent;
 use super::*;
 use horizon_client::no_resources::{Action, DOWNLOAD_URL, NoResources};
 use winit::event::MouseButton;
+use winit::event::WindowEvent;
 
 struct Missing {
     window: Option<Arc<Window>>,

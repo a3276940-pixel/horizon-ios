@@ -23,7 +23,8 @@ impl Screen {
             | Self::WorldOptions
             | Self::Social
             | Self::ServerLinks
-            | Self::ConfirmLink => true,
+            | Self::ConfirmLink
+            | Self::ConfirmLockDifficulty => true,
             Self::Playing
             | Self::GameModeSwitcher
             | Self::Chat
@@ -716,7 +717,10 @@ mod tests {
         let b = feedback_screen_buttons(427.0, 240.0);
         let at: Vec<_> = b.iter().map(|b| (b.0, b.1, b.4)).collect();
         // Contents 33..207: the 24 high grid at 33 + (174 - 24) / 2 = 108.
-        assert_eq!(at, [(111.0, 112.0, 13), (217.0, 112.0, 12), (113.0, 213.0, 17)]);
+        assert_eq!(
+            at,
+            [(111.0, 112.0, 13), (217.0, 112.0, 12), (113.0, 213.0, 17)]
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::{
         Cx, Float, Goal, HurtByTarget, LookAtPlayer, MOVE, NearestTarget, goal_clone, reduced,
     },
 };
-use horizon_core::geometry::trig::Mth;
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{geometry::Vec3, random::RandomSource};
 use std::f32::consts::PI;
 
@@ -194,11 +194,15 @@ pub fn move_control(m: &mut Mob) {
         .velocity
         .add_vector(d.scale(m.ai.mov.speed_modifier * 0.05 / len));
     let yaw = match m.extra.point.filter(|_| m.ai.target.is_some()) {
-        Some(t) => -((t[0] - m.position.x).atan2(t[2] - m.position.z) as f32).to_degrees(),
-        None => -(m.velocity.x.atan2(m.velocity.z) as f32).to_degrees(),
+        Some(t) => facing_yaw(t[0] - m.position.x, t[2] - m.position.z),
+        None => facing_yaw(m.velocity.x, m.velocity.z),
     };
     m.yaw = yaw;
     m.body_yaw = yaw;
+}
+/// `VexMoveControl`'s yaw: `-(float) Mth.atan2(x, z) * 57.295776F`, in float.
+fn facing_yaw(x: f64, z: f64) -> f32 {
+    -(trig::atan2(x, z) as f32) * trig::RAD_TO_DEG
 }
 /// `Vex` travel with `noPhysics`: straight through blocks, air friction.
 pub fn travel(m: &mut Mob) -> bool {
@@ -273,5 +277,17 @@ pub fn texture(m: &Mob) -> &'static str {
         "entity/illager/vex_charging"
     } else {
         "entity/illager/vex"
+    }
+}
+
+#[cfg(test)]
+mod angle_tests {
+    use super::facing_yaw;
+
+    /// `VexMoveControl.tick`'s `-(float) Mth.atan2(x, z) * 57.295776F` under HotSpot.
+    #[test]
+    fn the_yaw_is_the_float_product_of_mths_arctangent() {
+        assert_eq!(facing_yaw(0.31, -0.77).to_bits(), 0xc31e1215);
+        assert_eq!(facing_yaw(-1.4, 0.2).to_bits(), 0x42a3bd65);
     }
 }

@@ -6,7 +6,6 @@
 #[path = "agent_navigation.rs"]
 mod navigation;
 
-use horizon_client_input::events::Event as WindowEvent;
 use super::event_loop::EventLoopCtl;
 use super::{Game, Screen};
 use horizon_client::{
@@ -19,6 +18,7 @@ use horizon_client::{
     },
     widgets,
 };
+use horizon_client_input::events::Event as WindowEvent;
 use horizon_core::geometry::Vec3;
 use horizon_world::registry::BlockStateId;
 use navigation::{Cell, Node, Plan, Progress};
@@ -30,7 +30,7 @@ use std::{
 };
 use winit::{
     dpi::PhysicalPosition,
-    event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, },
+    event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase},
     keyboard::KeyCode,
 };
 
@@ -425,6 +425,7 @@ impl Game<'_> {
             Screen::Social => "social",
             Screen::ServerLinks => "server-links",
             Screen::ConfirmLink => "confirm-link",
+            Screen::ConfirmLockDifficulty => "confirm-lock-difficulty",
             Screen::CommandBlock => "command-block",
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",

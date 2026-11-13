@@ -6,7 +6,7 @@
 use crate::entity_rules::EntityRules;
 use crate::mobs::Who;
 use horizon_core::{
-    geometry::{Aabb, Direction, Vec3},
+    geometry::{Aabb, Direction, Vec3, trig},
     position::BlockPos,
     random::RandomSource,
 };
@@ -661,17 +661,17 @@ impl Projectile {
         speed: f32,
         uncertainty: f32,
     ) {
-        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
-            .sqrt()
-            .max(1.0e-9);
+        // `getMovementToShoot`: `new Vec3(x, y, z).normalize()` (a vector under 1e-5 is
+        // zero), plus the three triangle draws, scaled by the speed.
+        let n = Vec3::new(dir[0], dir[1], dir[2]).normalize();
         let spread = 0.017_227_5 * f64::from(uncertainty);
         let v = [
-            (dir[0] / len + random.triangle(0.0, spread)) * f64::from(speed),
-            (dir[1] / len + random.triangle(0.0, spread)) * f64::from(speed),
-            (dir[2] / len + random.triangle(0.0, spread)) * f64::from(speed),
+            (n.x + random.triangle(0.0, spread)) * f64::from(speed),
+            (n.y + random.triangle(0.0, spread)) * f64::from(speed),
+            (n.z + random.triangle(0.0, spread)) * f64::from(speed),
         ];
         self.velocity = Vec3::new(v[0], v[1], v[2]);
-        self.update_rotation();
+        self.aim_along_velocity();
     }
     /// Projectile.shootFromRotation for player throws.
     pub fn shoot_from_rotation(
@@ -685,15 +685,13 @@ impl Projectile {
         source_velocity: Vec3,
         source_on_ground: bool,
     ) {
-        let (p, y, o) = (
-            pitch.to_radians(),
-            yaw.to_radians(),
-            (pitch + offset).to_radians(),
-        );
+        // All in float, through `Mth`'s sine table.
+        let sin = |degrees: f32| trig::sin(f64::from(degrees * trig::DEG_TO_RAD));
+        let cos = |degrees: f32| trig::cos(f64::from(degrees * trig::DEG_TO_RAD));
         let dir = [
-            f64::from(-y.sin() * p.cos()),
-            f64::from(-o.sin()),
-            f64::from(y.cos() * p.cos()),
+            f64::from(-sin(yaw) * cos(pitch)),
+            f64::from(-sin(pitch + offset)),
+            f64::from(cos(yaw) * cos(pitch)),
         ];
         self.shoot(random, dir, speed, uncertainty);
         self.velocity = Vec3::new(
@@ -719,7 +717,7 @@ impl Projectile {
             .sqrt()
             .max(1.0e-9);
         p.velocity = Vec3::new(dir[0] / len * 0.1, dir[1] / len * 0.1, dir[2] / len * 0.1);
-        p.update_rotation();
+        p.aim_along_velocity();
         p
     }
     /// `Fireball.setItem`: the item a fireball is drawn as. An empty stack
@@ -737,11 +735,26 @@ impl Projectile {
         stack.count = 1;
         self.item = Some(stack);
     }
-    fn update_rotation(&mut self) {
+    /// The rotation `Projectile.shoot` (and `updateRotation`) aim along the velocity:
+    /// `(float) (Mth.atan2(x, z) * 57.2957763671875)` and the same of `(y, horizontalDistance)`.
+    fn velocity_rotation(&self) -> (f32, f32) {
         let v = self.velocity;
-        let sd = (v.x * v.x + v.z * v.z).sqrt();
-        self.yaw = v.x.atan2(v.z).to_degrees() as f32;
-        self.pitch = v.y.atan2(sd).to_degrees() as f32;
+        let horizontal = v.horizontal_distance();
+        (
+            trig::atan2_degrees(v.y, horizontal),
+            trig::atan2_degrees(v.x, v.z),
+        )
+    }
+    /// `Projectile.updateRotation`: each tick turns a fifth of the way (`lerpRotation`)
+    /// from last tick's rotation to the one along the velocity.
+    fn update_rotation(&mut self) {
+        let (pitch, yaw) = self.velocity_rotation();
+        self.pitch = crate::arrows::lerp_rotation(self.previous_pitch, pitch);
+        self.yaw = crate::arrows::lerp_rotation(self.previous_yaw, yaw);
+    }
+    /// `Projectile.shoot`'s tail: the rotation along the velocity at once.
+    fn aim_along_velocity(&mut self) {
+        (self.pitch, self.yaw) = self.velocity_rotation();
         // `Projectile.shoot` ends with `yRotO = getYRot(); xRotO = getXRot()`:
         // a freshly shot projectile interpolates from the rotation it was
         // aimed along, not from where it was created.
@@ -1995,3 +2008,69 @@ mod render_light_tests {
     }
 }
 crate::impl_joined!(Projectile);
+
+#[cfg(test)]
+mod angle_tests {
+    use super::*;
+    use horizon_core::random::LegacyRandom;
+
+    /// The expected values are what 1.21.5's `Projectile.shootFromRotation` (float angles through
+    /// `Mth`'s table, `Vec3.normalize`, `scale(1.5F)`) computes under HotSpot.
+    #[test]
+    fn shooting_from_a_rotation_matches_1_21_5_to_the_bit() {
+        let expected: [([f32; 2], [u64; 3]); 4] = [
+            (
+                [12.5, 33.25],
+                [0xbfe9b0dc4a2263b2, 0xbfd4c5f12341d27d, 0x3ff398b7138698f6],
+            ),
+            (
+                [-47.0, 170.5],
+                [0xbfc59e3c1e780c68, 0x3ff18d9dd183878a, 0xbff02480fde7e53b],
+            ),
+            (
+                [89.9, -123.0],
+                [0x3f62c5f103173f92, 0xbff7fffd63f38b49, 0xbf58616b340395b2],
+            ),
+            // `-0.0 + triangle(0, 0)` is `+0.0`.
+            ([0.0, 0.0], [0, 0, 0x3ff8000000000000]),
+        ];
+        for ([pitch, yaw], bits) in expected {
+            let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+            // No uncertainty: `triangle(0, 0)` is zero whatever the random gives.
+            p.shoot_from_rotation(
+                &mut LegacyRandom::new(1),
+                pitch,
+                yaw,
+                0.0,
+                1.5,
+                0.0,
+                Vec3::ZERO,
+                true,
+            );
+            let got = [p.velocity.x, p.velocity.y, p.velocity.z].map(f64::to_bits);
+            assert_eq!(got, bits, "pitch {pitch} yaw {yaw}");
+        }
+    }
+
+    /// `Projectile.shoot` sets the rotation along the velocity as
+    /// `(float) (Mth.atan2(..) * 57.2957763671875)`; `updateRotation` then turns a fifth of the way.
+    #[test]
+    fn the_rotation_follows_the_velocity_through_mths_arctangent() {
+        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        p.velocity = Vec3::new(-0.5, 0.75, 1.25);
+        p.aim_along_velocity();
+        let h = (0.5f64 * 0.5 + 1.25 * 1.25).sqrt();
+        assert_eq!(p.yaw, trig::atan2_degrees(-0.5, 1.25));
+        assert_eq!(p.pitch, trig::atan2_degrees(0.75, h));
+        assert_eq!((p.previous_yaw, p.previous_pitch), (p.yaw, p.pitch));
+        // A turn of the velocity is followed at a fifth per tick, from last tick's rotation.
+        p.set_old_pos_and_rot();
+        p.velocity = Vec3::new(1.25, 0.0, 0.5);
+        let (yaw0, pitch0) = (p.yaw, p.pitch);
+        p.update_rotation();
+        let yaw = trig::atan2_degrees(1.25, 0.5);
+        assert_eq!(p.yaw, crate::arrows::lerp_rotation(yaw0, yaw));
+        assert_eq!(p.pitch, crate::arrows::lerp_rotation(pitch0, 0.0));
+        assert!(p.yaw != yaw);
+    }
+}

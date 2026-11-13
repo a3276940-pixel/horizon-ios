@@ -291,9 +291,9 @@ fn conversion_time(m: &Mob) -> i32 {
 /// default, `{id, properties}` for any other state.
 pub fn state_to_nbt(registry: &BlockRegistry, state: BlockStateId) -> Tag {
     match registry.state(state) {
-        Some(s) if registry.default_state(&s.name) == Some(state) => string(&s.name),
+        // 1.21.5's BlockState.CODEC is always a map: `{Name, Properties?}`.
         Some(s) => s.to_nbt(),
-        None => string("minecraft:air"),
+        None => Tag::compound([("Name", string("minecraft:air"))]),
     }
 }
 /// `BlockState.CODEC` read back: a block name or `{id, properties}` (or the
@@ -854,8 +854,6 @@ pub fn mob_to_nbt(
         }
         "minecraft:villager" => {
             map.insert("VillagerData".into(), villager_data(m));
-            // A loaded villager with VillagerData is finalized.
-            map.insert("VillagerDataFinalized".into(), Tag::Byte(1));
             let t = m.extra.trade.as_deref().cloned().unwrap_or_default();
             map.insert("Xp".into(), Tag::Int(t.xp));
             map.insert("LastRestock".into(), Tag::Long(t.last_restock));
@@ -5544,7 +5542,6 @@ mod sheep_nbt_tests {
         let tag = mob_to_nbt(&m, [1, 2, 3, 4], None, None);
         assert_eq!(number(tag.get("Age")), Some(-21359));
         assert_eq!(number(tag.get("AgeLocked")), Some(0));
-        assert_eq!(number(tag.get("VillagerDataFinalized")), Some(1));
     }
 
     /// `Dolphin.addAdditionalSaveData`: a fed dolphin stays fed and a wet one
@@ -5733,15 +5730,28 @@ mod sheep_nbt_tests {
                 .size,
             2
         );
-        // Enderman.addAdditionalSaveData: the block it carries, a block name
-        // for the block's default state and `{id, properties}` otherwise.
+        // Enderman.addAdditionalSaveData: the block it carries, always `{Name, Properties?}`
+        // (1.21.5); a bare block name from an older Horizon save is read too.
         let mut enderman = new("minecraft:enderman");
         let grass = registry.default_state("minecraft:grass_block");
         enderman.extra.carried = grass;
         let (back, tag) = round_trip(&enderman);
         assert_eq!(
-            text(tag.get("carriedBlockState")).as_deref(),
+            tag.get("carriedBlockState")
+                .and_then(|s| text(s.get("Name")))
+                .as_deref(),
             Some("minecraft:grass_block")
+        );
+        let mut bare = tag.clone();
+        if let Tag::Compound(m) = &mut bare {
+            m.insert("carriedBlockState".into(), string("minecraft:grass_block"));
+        }
+        assert_eq!(
+            mob_from_nbt(&bare, &types, 3, Some(&registry))
+                .unwrap()
+                .extra
+                .carried,
+            grass
         );
         assert_eq!(back.extra.carried, grass);
         let log = registry

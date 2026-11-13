@@ -343,7 +343,7 @@ impl MotionWorld<'_, '_, '_> {
             }
             return Ok(false);
         }
-        living_fall::cause_living_fall_damage(
+        living_fall::cause_player_fall_damage(
             &mut FallCall {
                 world: self,
                 source,
@@ -505,9 +505,6 @@ impl BlockLandingWorld for MotionWorld<'_, '_, '_> {
     fn random_int(&mut self, bound: i32) -> Result<i32> {
         Ok(self.scene.random.next_int_bound(bound)?)
     }
-    fn under_spawn_protection(&mut self, _: BlockPos) -> Result<bool> {
-        Ok(false)
-    }
     fn mob_griefing(&mut self) -> Result<bool> {
         Ok(true)
     }
@@ -629,6 +626,9 @@ impl LivingFallWorld for FallCall<'_, '_, '_, '_> {
     type Sound = SceneSound;
     fn impact_position(&self) -> Option<Vec3> {
         self.world.player.impulse.impact_position
+    }
+    fn ignore_fall_damage_from_impulse(&self) -> bool {
+        self.world.player.impulse.ignore_fall_damage
     }
     fn y(&self) -> f64 {
         self.world.player.position.y

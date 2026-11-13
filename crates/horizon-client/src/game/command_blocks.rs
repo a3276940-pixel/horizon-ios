@@ -2,7 +2,6 @@
 //! tick (`execute`, `executeChain`), `BaseCommandBlock.performCommand`
 //! through the command system with the block's output, and
 //! `CommandBlockEditScreen` with what `handleSetCommandBlock` does with it.
-use horizon_client_input::events::KeyInput as KeyEvent;
 use super::{Game, Screen, commands::execute::Source, lan::LanHost};
 use horizon_client::{
     chat::{ChatScreen, Commands},
@@ -14,6 +13,7 @@ use horizon_client::{
     ui::{self, EditBox},
     world::World,
 };
+use horizon_client_input::events::KeyInput as KeyEvent;
 use horizon_core::position::BlockPos;
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
 use horizon_world::{

@@ -575,11 +575,12 @@ impl Game<'_> {
             } else {
                 (1.37, -0.3)
             };
-            let yaw = f64::from(m.yaw.to_radians());
+            // `EntityAttachments.transformPoint`: `Vec3.yRot(-yRot * 0.017453292F)`.
+            let turned = Vec3::new(0.0, y, z).rotate_y(-m.yaw * trig::DEG_TO_RAD);
             at = Vec3::new(
-                m.position.x - z * yaw.sin(),
-                m.position.y + y - 0.6,
-                m.position.z + z * yaw.cos(),
+                m.position.x + turned.x,
+                m.position.y + turned.y - 0.6,
+                m.position.z + turned.z,
             );
         }
         // AbstractHorse.getPassengerAttachmentPoint: the rider slides back and
@@ -930,7 +931,7 @@ fn dismount_location(
 }
 /// `Entity.getCollisionHorizontalEscapeVector`: out of the vehicle's box
 /// along `yaw`, to the edge of the square it spans.
-fn escape_vector(vehicle_width: f64, passenger_width: f64, yaw: f32) -> Vec3 {
+pub(super) fn escape_vector(vehicle_width: f64, passenger_width: f64, yaw: f32) -> Vec3 {
     // 1.0E-5F: a float literal widened to double.
     let distance = (vehicle_width + passenger_width + f64::from(1.0e-5_f32)) / 2.0;
     let radians = f64::from(yaw * 0.017_453_292);

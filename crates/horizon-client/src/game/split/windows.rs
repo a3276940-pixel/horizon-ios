@@ -1,9 +1,9 @@
 //! Windows and monitors: which window each player plays in, opening and placing them (a
 //! monitor's over its menu bar), closing them, the views' layout and the windows' titles.
-use crate::game::event_loop::EventLoopCtl;
-use horizon_client_input::events::Event as WindowEvent;
 use super::*;
+use crate::game::event_loop::EventLoopCtl;
 use horizon_client::split_layout::Placement;
+use horizon_client_input::events::Event as WindowEvent;
 use horizon_ios::host::Window;
 
 /// Where a monitor is and its size, as windows are placed: macOS places them in points, each

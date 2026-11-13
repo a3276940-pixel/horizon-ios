@@ -118,6 +118,7 @@ mod end;
 mod entity;
 mod entity_culling;
 pub(crate) use embedded::start as embedded_start;
+mod difficulty;
 mod entity_sounds;
 mod event_loop;
 mod events;
@@ -365,7 +366,6 @@ mod world_loading;
 mod world_primitives;
 mod zombie_reinforcements;
 mod zombie_villagers;
-use horizon_client_input::events::Event as WindowEvent;
 use event_loop::EventLoopCtl;
 use horizon_client::held::Source;
 use horizon_client::spans::startup;
@@ -411,6 +411,7 @@ use horizon_client::{
     vanillagen::VanillaTerrain,
     world::World,
 };
+use horizon_client_input::events::Event as WindowEvent;
 use horizon_core::{
     biome::{BiomeZoom, obfuscate_seed},
     geometry::{Aabb, Direction},
@@ -463,7 +464,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     error::EventLoopError,
-    event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, },
+    event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta},
 };
 use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
@@ -577,8 +578,8 @@ impl Options {
     /// The options from a command line (the iOS launcher builds one, as the desktop launcher
     /// does for the program it starts).
     fn read_args(args: Vec<String>) -> Result<Option<Self>> {
-        let Some(mut o) = Self::parse(args.into_iter())
-            .map_err(|e| launch_api::UsageError(e.to_string()))?
+        let Some(mut o) =
+            Self::parse(args.into_iter()).map_err(|e| launch_api::UsageError(e.to_string()))?
         else {
             return Ok(None);
         };
@@ -881,6 +882,8 @@ enum Screen {
     ServerLinks,
     /// ConfirmLinkScreen for a server link (game/server_links.rs).
     ConfirmLink,
+    /// OptionsScreen's lock button's ConfirmScreen (game/difficulty.rs).
+    ConfirmLockDifficulty,
     /// WinScreen: the end poem and the credits (game/win.rs).
     Win,
     /// A screen of a native mod's own (`native_mod_screen_open`): it draws and
@@ -909,6 +912,7 @@ impl Screen {
             Screen::BlockEditor => "block_editor",
             Screen::ServerLinks => "server_links",
             Screen::ConfirmLink => "confirm_link",
+            Screen::ConfirmLockDifficulty => "confirm_lock_difficulty",
             Screen::Win => "win",
             Screen::Mod => "mod",
         }
@@ -1724,6 +1728,11 @@ impl LevelAccess for GameLevel<'_> {
         self.environment
             .sample(self.world.day_time, None, None)
             .sun_angle
+    }
+    fn sun_angle_radians(&self, _pos: BlockPos) -> f32 {
+        self.environment
+            .sample(self.world.day_time, None, None)
+            .sun_angle_radians
     }
     fn is_raining(&self) -> bool {
         self.raining
@@ -8271,6 +8280,7 @@ impl Game<'_> {
                     | Screen::Social
                     | Screen::ServerLinks
                     | Screen::ConfirmLink
+                    | Screen::ConfirmLockDifficulty
                     | Screen::CommandBlock
             ) || self.book.is_some()
                 || self.win_screen_pauses())
@@ -9060,6 +9070,7 @@ impl Game<'_> {
             Screen::Social => self.draw_social_screen(&mut batch),
             Screen::ServerLinks => self.draw_server_links(&mut batch),
             Screen::ConfirmLink => self.draw_confirm_link(&mut batch),
+            Screen::ConfirmLockDifficulty => self.draw_lock_difficulty(&mut batch),
             Screen::CommandBlock => self.draw_command_block(&mut batch),
             Screen::BlockEditor => self.draw_block_editor(&mut batch),
             Screen::Inventory => {
@@ -16768,6 +16779,8 @@ impl Game<'_> {
                 // ConfirmScreen.keyPressed: Escape answers no; both return to
                 // the Server Links screen they came from.
                 Screen::ConfirmLink => self.screen = self.confirm_link_back(),
+                // ConfirmScreen.keyPressed: Escape answers no.
+                Screen::ConfirmLockDifficulty => self.lock_difficulty_answer(false),
                 Screen::Advancements => self.close_advancements(),
                 Screen::WorldOptions => self.world_options_escape(),
                 Screen::CommandBlock => self.close_command_block(),
@@ -17824,7 +17837,9 @@ impl Game<'_> {
         if (self.pending_entry.is_some() || self.integrated_starting.is_some())
             && !matches!(
                 &event,
-                WindowEvent::CloseRequested | WindowEvent::Resized(_) | WindowEvent::RedrawRequested
+                WindowEvent::CloseRequested
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::RedrawRequested
             )
         {
             return;
@@ -18451,6 +18466,9 @@ impl Game<'_> {
                         Screen::ServerLinks if pressed && button == MouseButton::Left => {
                             self.server_links_click()?
                         }
+                        Screen::ConfirmLockDifficulty if pressed && button == MouseButton::Left => {
+                            self.lock_difficulty_click()?
+                        }
                         Screen::ConfirmLink if pressed && button == MouseButton::Left => {
                             self.confirm_link_click()
                         }
@@ -18533,7 +18551,9 @@ impl Game<'_> {
                 WindowEvent::KeyboardInput { event, .. } if self.sign_edit.is_some() => {
                     self.sign_edit_key(&event)
                 }
-                WindowEvent::KeyboardInput { event, .. } if self.book.is_some() => self.book_key(&event),
+                WindowEvent::KeyboardInput { event, .. } if self.book.is_some() => {
+                    self.book_key(&event)
+                }
                 WindowEvent::KeyboardInput { event, .. }
                     if self.screen == Screen::Creative
                         && self.creative_screen.tab().search
@@ -22713,6 +22733,7 @@ mod tests {
             Screen::BlockEditor,
             Screen::ServerLinks,
             Screen::ConfirmLink,
+            Screen::ConfirmLockDifficulty,
             Screen::Win,
         ];
         let ids: Vec<&'static str> = all.iter().map(|screen| screen.id()).collect();
@@ -23356,7 +23377,12 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         App::resumed(self, event_loop);
     }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: winit::event::WindowEvent) {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: winit::event::WindowEvent,
+    ) {
         App::window_event(self, event_loop, id, event);
     }
     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {

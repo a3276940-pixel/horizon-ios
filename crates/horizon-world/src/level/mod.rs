@@ -577,6 +577,11 @@ pub trait LevelAccess {
     fn sun_angle(&self, _pos: BlockPos) -> f32 {
         0.0
     }
+    /// `Level.getSunAngle(1.0F)` in radians (0 at noon). A level that has it as 1.21.5 does
+    /// (`timeOfDay * 6.2831855F`) gives it here; the default turns `sun_angle`'s degrees.
+    fn sun_angle_radians(&self, pos: BlockPos) -> f32 {
+        self.sun_angle(pos) * horizon_core::geometry::trig::DEG_TO_RAD
+    }
     fn is_raining(&self) -> bool {
         false
     }

@@ -2488,7 +2488,15 @@ impl Game<'_> {
                 self.guest_far_terrain(host, conn, &p.data)
             }
             S::ChatCommandSigned(p) => self.guest_signed_command(host, conn, p),
-            S::ChangeDifficulty(p) if host.hub.guests[gi].permission >= 2 => {
+            // handleChangeDifficulty and handleLockDifficulty: a game master or the
+            // singleplayer owner (`isSingleplayerOwner`).
+            S::ChangeDifficulty(p)
+                if host.hub.guests[gi].permission >= 2
+                    || self
+                        .serving
+                        .as_ref()
+                        .is_some_and(|s| s.owner == host.hub.guests[gi].uuid) =>
+            {
                 if !self.level.difficulty_locked && (0..=3).contains(&p.difficulty) {
                     self.ui.difficulty = if self.level.hardcore {
                         3
@@ -2506,7 +2514,13 @@ impl Game<'_> {
                         }));
                 }
             }
-            S::LockDifficulty(p) if host.hub.guests[gi].permission >= 2 => {
+            S::LockDifficulty(p)
+                if host.hub.guests[gi].permission >= 2
+                    || self
+                        .serving
+                        .as_ref()
+                        .is_some_and(|s| s.owner == host.hub.guests[gi].uuid) =>
+            {
                 self.level.difficulty_locked = p.locked;
                 host.hub
                     .broadcast(&C::ChangeDifficulty(play::ChangeDifficulty {
@@ -4515,13 +4529,22 @@ impl Game<'_> {
             if w.climbable().unwrap_or(false) {
                 w.player.fall_distance = 0.0;
             }
-            // ServerGamePacketListenerImpl.handlePlayerPositionChange ends the
-            // impulse context on LivingEntity.hasLandedInLiquid: a move into a
-            // liquid that does not rise, or a wind charge that lands in water
-            // would waive the fall after it.
+            // ServerGamePacketListenerImpl.handlePlayerPositionChange tries to end the
+            // impulse context after a move that is on the ground, lands in a liquid
+            // (LivingEntity.hasLandedInLiquid), is on a climbable, is a spectator, a
+            // glide or a riptide spin: a wind charge that lands in water would waive
+            // the fall after it.
             let liquid = w.player.fluids.was_touching_water || w.player.is_in_lava();
             let delta_y = w.player.velocity.y;
-            w.player.impulse.landed_in_liquid(delta_y, liquid);
+            if w.player.ground.on_ground
+                || horizon_world::living_fall::has_landed_in_liquid(delta_y, liquid)
+                || w.climbable().unwrap_or(false)
+                || w.player.spectator
+                || w.player.fall_flying
+                || w.player.auto_spin_attack_ticks > 0
+            {
+                w.player.impulse.try_reset();
+            }
             // Entity.applyEffectsFromBlocks along those moves: magma, cactus,
             // lit campfires and grown sweet berry bushes hurt (#1305).
             w.player.shift_key_down = sneaking;

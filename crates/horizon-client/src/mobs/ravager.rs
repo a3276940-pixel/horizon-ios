@@ -7,7 +7,7 @@ use super::{
     goals::{Float, HurtByTarget, LookAtPlayer, MeleeAttack, NearestTarget, Stroll},
     path::PathType,
 };
-use horizon_core::geometry::trig::Mth;
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::random::RandomSource;
 use std::f32::consts::PI;
 
@@ -172,15 +172,18 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if m.extra.counter2 > 0 {
         m.extra.counter2 -= 1;
         if m.random.next_int_bound(6).unwrap_or(1) == 0 {
-            let yaw = m.body_yaw.to_radians();
+            // `stunEffect`: `Math.sin`/`Math.cos` of the float `yBodyRot * 0.017453292F`, and one
+            // `nextDouble() * 0.6 - 0.3` each for x then z.
+            let yaw = f64::from(m.body_yaw * trig::DEG_TO_RAD);
             let width = f64::from(m.width());
+            let x = m.position.x - width * horizon_core::jmath::sin(yaw)
+                + (m.random.next_double() * 0.6 - 0.3);
+            let z = m.position.z
+                + width * horizon_core::jmath::cos(yaw)
+                + (m.random.next_double() * 0.6 - 0.3);
             events.push(MobEvent::Particles {
                 kind: "entity_effect",
-                at: [
-                    m.position.x - width * f64::from(yaw.msin()),
-                    m.position.y + f64::from(m.height()) - 0.3,
-                    m.position.z + width * f64::from(yaw.mcos()),
-                ],
+                at: [x, m.position.y + f64::from(m.height()) - 0.3, z],
                 count: 0,
             });
         }

@@ -1,6 +1,5 @@
 //! The interactive title before world resources exist. Uses only the menu
 //! atlas/panorama; transfers the actual screen and queued entry to Game.
-use horizon_client_input::events::{Event as WindowEvent, KeyInput as KeyEvent};
 use super::event_loop::EventLoopCtl;
 use super::key_focus::{self, Act};
 use super::*;
@@ -9,6 +8,7 @@ use horizon_client::{
     options_ui::{Event, OptionsUi, Page},
     widgets::{Kind, Target},
 };
+use horizon_client_input::events::{Event as WindowEvent, KeyInput as KeyEvent};
 use winit::keyboard::ModifiersState;
 
 #[derive(Default)]
@@ -589,6 +589,8 @@ impl Loading {
                     let _ = std::fs::create_dir_all(&dir);
                     packs::open_folder(&dir);
                 }
+                // The startup menu has no world, so no difficulty button.
+                Event::Difficulty(_) | Event::LockDifficulty => {}
                 Event::Credits => {
                     if let Some(gui) = &self.gui {
                         let name = self.options.as_ref().map_or_else(

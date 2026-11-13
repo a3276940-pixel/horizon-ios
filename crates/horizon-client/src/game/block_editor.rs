@@ -4,7 +4,6 @@
 //! lays out its widgets, takes their presses and builds the packet for the
 //! server. The screens change the client's copy of the block entity as they
 //! are used, as vanilla's do, so the box preview follows them.
-use horizon_client_input::events::KeyInput as KeyEvent;
 use super::{Game, Screen};
 use horizon_client::{
     containers::BlockEntity,
@@ -12,9 +11,10 @@ use horizon_client::{
     text::Text,
     ui::{self, EditBox},
 };
+use horizon_client_input::events::KeyInput as KeyEvent;
 use horizon_protocol::packets::play::Serverbound as S;
 use winit::{
-    event::{ElementState, },
+    event::ElementState,
     keyboard::{KeyCode, PhysicalKey},
 };
 

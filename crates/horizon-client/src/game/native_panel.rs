@@ -299,7 +299,6 @@ impl Game<'_> {
                     x,
                     y,
                 );
-                
             }
             let text = format!("{}/{pages}", page + 1);
             let w = HudBatch::text_width(atlas, &text);

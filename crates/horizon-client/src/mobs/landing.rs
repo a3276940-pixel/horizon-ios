@@ -85,9 +85,6 @@ impl BlockLandingWorld for MobLanding<'_, '_> {
             .next_int_bound(bound)
             .map_err(|e| e.to_string())
     }
-    fn under_spawn_protection(&mut self, _: BlockPos) -> Result<bool, String> {
-        Ok(false)
-    }
     fn mob_griefing(&mut self) -> Result<bool, String> {
         Ok(self.w.mob_griefing)
     }

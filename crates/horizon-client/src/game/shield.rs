@@ -73,17 +73,12 @@ impl Game<'_> {
         let p = self.player.as_ref()?;
         let angle = match from {
             Some(src) => {
-                // calculateViewVector(0, yHeadRot) against the flattened direction.
-                let yaw = (-self.yaw).to_radians();
-                let view = [yaw.sin() as f64, yaw.cos() as f64];
-                let (dx, dz) = (src[0] - p.position.x, src[2] - p.position.z);
-                let len = (dx * dx + dz * dz).sqrt();
-                let to = if len < 1.0e-4 {
-                    [0.0, 0.0]
-                } else {
-                    [dx / len, dz / len]
-                };
-                (to[0] * view[0] + to[1] * view[1]).acos()
+                // `acos(flattened direction . calculateViewVector(0, yHeadRot))`.
+                horizon_world::view_direction::blocking_angle(
+                    horizon_core::geometry::Vec3::new(src[0], src[1], src[2]),
+                    p.position,
+                    self.yaw,
+                )
             }
             None => f64::from(std::f32::consts::PI),
         };

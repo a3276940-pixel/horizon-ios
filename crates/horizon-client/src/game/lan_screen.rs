@@ -188,7 +188,10 @@ impl WorldOptions {
 impl Game<'_> {
     /// 26.x servers' world options answers; 1.21.5 sends none of them.
     pub(super) fn remote_world_options_permission(&mut self, _permission: bool) {}
-    pub(super) fn remote_world_options_difficulty(&mut self, _difficulty: u8, _locked: bool) {}
+    pub(super) fn remote_world_options_difficulty(&mut self, _difficulty: u8, _locked: bool) {
+        // ClientPacketListener.handleChangeDifficulty: Options shows the new state.
+        self.refresh_difficulty_view();
+    }
     pub(super) fn remote_world_options_rules(&mut self, _entries: Vec<play::GameRuleEntry>) {}
 
     /// PauseScreen's "Open to LAN": `new ShareToLanScreen(this)`, whose init reads the

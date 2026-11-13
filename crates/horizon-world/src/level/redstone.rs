@@ -1069,7 +1069,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if b.table.bool(state, b.props.inverted) {
             target = 15 - target;
         } else if target > 0 {
-            let mut sun_angle = self.level.sun_angle(pos) * trig::DEG_TO_RAD;
+            // `Level.getSunAngle(1.0F)`, in radians.
+            let mut sun_angle = self.level.sun_angle_radians(pos);
             let offset = if sun_angle < std::f32::consts::PI {
                 0.0
             } else {

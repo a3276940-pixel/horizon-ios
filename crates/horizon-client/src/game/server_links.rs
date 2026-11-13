@@ -133,7 +133,14 @@ impl Game<'_> {
         let scroll = self.links_ui.scroll.trunc();
         let title = Text::translate("menu.server_links.title", &[]);
         let tw = atlas.font.width_text(&title);
-        batch.text_styled(atlas, &title, ((w - tw) / 2.0).floor(), 12.0, u32::MAX, true);
+        batch.text_styled(
+            atlas,
+            &title,
+            ((w - tw) / 2.0).floor(),
+            12.0,
+            u32::MAX,
+            true,
+        );
         ui::list_background(batch, atlas, HEADER, h - FOOTER, true);
         let first = batch.vertices.len();
         let inside = self.cursor.1 >= HEADER && self.cursor.1 < h - FOOTER;

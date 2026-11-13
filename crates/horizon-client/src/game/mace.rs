@@ -335,10 +335,11 @@ impl Game<'_> {
         p.health.sync_velocity = true;
         // calculateImpactPosition: an earlier impact below the player stays.
         let impact = match p.impulse.impact_position {
-            Some(at) if at.y <= p.position.y => at,
+            Some(at) if p.impulse.ignore_fall_damage && at.y <= p.position.y => at,
             _ => p.position,
         };
-        p.impulse.set_ignore_fall_damage(true, Some(impact));
+        p.impulse.set_impact_position(impact);
+        p.impulse.set_ignore_fall_damage(true);
         let fall = p.fall_distance;
         let feet = [p.position.x, p.position.y, p.position.z];
         let sound = if target_on_ground {

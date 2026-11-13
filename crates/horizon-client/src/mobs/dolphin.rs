@@ -260,11 +260,16 @@ impl Goal for Jump {
             // Mth.rotLerp(0.2, xRot, 0).
             m.head_pitch += 0.2 * super::living::wrap(0.0 - m.head_pitch);
         } else if v.length() > f64::from(1.0e-5f32) {
-            let horizontal = v.x.hypot(v.z);
-            m.head_pitch = ((-v.y).atan2(horizontal) * f64::from(180.0f32)
-                / f64::from(std::f32::consts::PI)) as f32;
+            m.head_pitch = breach_pitch(v);
         }
     }
+}
+
+/// `DolphinJumpGoal.tick`'s pitch along the velocity: `(float) (Math.atan2(-y, horizontalDistance) *
+/// 57.2957763671875)`, the JVM's arctangent and not `Mth`'s table.
+fn breach_pitch(v: horizon_core::geometry::Vec3) -> f32 {
+    let horizontal = (v.x * v.x + v.z * v.z).sqrt();
+    (horizon_core::jmath::atan2(-v.y, horizontal) * 57.295_776_367_187_5) as f32
 }
 
 /// `FollowPlayerRiddenEntityGoal(mob, AbstractBoat / AbstractNautilus)`: a
@@ -590,5 +595,20 @@ mod target_tests {
             );
         });
         let _ = ran;
+    }
+}
+
+#[cfg(test)]
+mod pitch_tests {
+    use super::breach_pitch;
+    use horizon_core::geometry::Vec3;
+
+    /// `(float) (Math.atan2(0.31, sqrt(0.2^2 + 0.35^2)) * 57.2957763671875)` under HotSpot.
+    #[test]
+    fn the_breach_pitch_follows_the_velocity() {
+        assert_eq!(
+            breach_pitch(Vec3::new(0.2, -0.31, 0.35)).to_bits(),
+            0x42163e4c
+        );
     }
 }

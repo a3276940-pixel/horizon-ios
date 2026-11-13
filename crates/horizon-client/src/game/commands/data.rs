@@ -551,7 +551,6 @@ impl Game<'_> {
             ("x", Tag::Int(p[0])),
             ("y", Tag::Int(p[1])),
             ("z", Tag::Int(p[2])),
-            ("components", empty()),
             ("OutputSignal", Tag::Int(output)),
         ]))
     }
@@ -563,6 +562,18 @@ impl Game<'_> {
         let prefix = if role == 0 { "target" } else { "source" };
         self.data_ref_named(ctx, role, prefix)
     }
+    /// `BedBlockEntity`: 1.21.5 keeps one per bed half, saving only its type and position.
+    fn bed_data(&self, p: [i32; 3]) -> Option<Tag> {
+        if !self.data_block_name(p).ends_with("_bed") {
+            return None;
+        }
+        Some(Tag::compound([
+            ("id", Tag::String("minecraft:bed".into())),
+            ("x", Tag::Int(p[0])),
+            ("y", Tag::Int(p[1])),
+            ("z", Tag::Int(p[2])),
+        ]))
+    }
     /// `PistonMovingBlockEntity.saveAdditional`, with full command metadata.
     fn moving_piston_data(&self, p: [i32; 3]) -> Option<Tag> {
         let pos = horizon_core::position::BlockPos::new(p[0], p[1], p[2]);
@@ -571,9 +582,8 @@ impl Game<'_> {
             .moving_pistons
             .iter()
             .find(|(at, _)| *at == pos)?;
-        let mut tag = self.moving_piston_to_nbt(pos, piston);
-        // BlockEntity.saveWithoutMetadata includes the component map.
-        set_key(&mut tag, "components", empty());
+        let tag = self.moving_piston_to_nbt(pos, piston);
+        // The component map is not saved when empty (1.21.5).
         Some(tag)
     }
     pub(in crate::game) fn data_ref_named(
@@ -605,6 +615,7 @@ impl Game<'_> {
                 if !self.world.block_entities.contains_key(&(p[0], p[1], p[2]))
                     && self.comparator_data(p).is_none()
                     && self.pot_data(p).is_none()
+                    && self.bed_data(p).is_none()
                     && self.moving_piston_data(p).is_none()
                 {
                     return Err(err("commands.data.block.invalid", &[]));
@@ -643,7 +654,11 @@ impl Game<'_> {
         if let Some(tag) = self.moving_piston_data(p) {
             return Some(tag);
         }
-        if let Some(tag) = self.comparator_data(p).or_else(|| self.pot_data(p)) {
+        if let Some(tag) = self
+            .comparator_data(p)
+            .or_else(|| self.pot_data(p))
+            .or_else(|| self.bed_data(p))
+        {
             return Some(tag);
         }
         let key = (p[0], p[1], p[2]);
@@ -667,6 +682,10 @@ impl Game<'_> {
                     return Err(err("commands.data.block.invalid", &[]));
                 }
                 if self.set_pot_data(*p, &tag).is_some() {
+                    return Ok(());
+                }
+                // BedBlockEntity.loadAdditional reads nothing.
+                if self.bed_data(*p).is_some() {
                     return Ok(());
                 }
                 let key = (p[0], p[1], p[2]);

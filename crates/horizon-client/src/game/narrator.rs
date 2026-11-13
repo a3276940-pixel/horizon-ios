@@ -2,7 +2,6 @@
 //! opened with the client, closed with it, and kept in step with the options
 //! it reads (`Options.narrator`, `getFinalSoundSourceVolume(VOICE)`); and its
 //! `NARRATOR_TOGGLE` toast.
-use horizon_client_input::events::{Event as WindowEvent, KeyInput as KeyEvent};
 use super::{Game, Screen};
 use horizon_client::{
     clipboard,
@@ -12,8 +11,9 @@ use horizon_client::{
     text::Text,
     toasts::SystemToast,
 };
+use horizon_client_input::events::{Event as WindowEvent, KeyInput as KeyEvent};
 use horizon_narrator::{Status, screen::Trigger};
-use winit::event::{ElementState, MouseButton, };
+use winit::event::{ElementState, MouseButton};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 /// `Minecraft`'s constructor: `new GameNarrator`, then

@@ -4,8 +4,9 @@ use super::{
     Mob, MobEvent, MobWorld, Species, Who,
     control::MoveKind,
     goals::{Cx, Goal, MOVE, TARGET, goal_clone, reduced},
+    living::{approach, approach_degrees, degrees_difference_abs, wrap},
 };
-use horizon_core::geometry::trig::Mth;
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{geometry::Vec3, random::RandomSource};
 
 /// Phantom state in `Extra`: `flag` swooping, `home` the anchor,
@@ -288,17 +289,6 @@ impl Goal for SweepAttack {
         }
     }
 }
-fn approach(from: f32, to: f32, step: f32) -> f32 {
-    if from < to {
-        (from + step).min(to)
-    } else {
-        (from - step).max(to)
-    }
-}
-fn wrap(d: f32) -> f32 {
-    let r = d.rem_euclid(360.0);
-    if r >= 180.0 { r - 360.0 } else { r }
-}
 /// `PhantomMoveControl`: bank toward the move target, faster on a straight
 /// line.
 pub fn move_control(m: &mut Mob) {
@@ -314,31 +304,31 @@ pub fn move_control(m: &mut Mob) {
         t[2] - m.position.z,
     );
     let mut sd = (dx * dx + dz * dz).sqrt();
-    if sd.abs() > 1.0e-5 {
-        let scale = 1.0 - (dy * 0.7).abs() / sd;
+    if sd.abs() > f64::from(1.0e-5_f32) {
+        let scale = 1.0 - (dy * f64::from(0.7_f32)).abs() / sd;
         dx *= scale;
         dz *= scale;
         sd = (dx * dx + dz * dz).sqrt();
         let sd2 = (dx * dx + dz * dz + dy * dy).sqrt();
         let prev = m.yaw;
-        let angle = dz.atan2(dx) as f32;
+        // `(float) Mth.atan2(dz, dx)`, then the float product with `57.295776F`.
+        let angle = trig::atan2(dz, dx) as f32;
         let a = wrap(m.yaw + 90.0);
-        let b = wrap(angle.to_degrees());
-        // Mth.approachDegrees
-        let diff = wrap(b - a);
-        m.yaw = a + diff.clamp(-4.0, 4.0) - 90.0;
+        let b = wrap(angle * trig::RAD_TO_DEG);
+        m.yaw = approach_degrees(a, b, 4.0) - 90.0;
         m.body_yaw = m.yaw;
-        if wrap(prev - m.yaw).abs() < 3.0 {
+        if degrees_difference_abs(prev, m.yaw) < 3.0 {
             speed = approach(speed, 1.8, 0.005 * (1.8 / speed));
         } else {
             speed = approach(speed, 0.2, 0.025);
         }
-        let x_rot = -((-dy).atan2(sd) as f32).to_degrees();
+        // `(float) (-(Mth.atan2(-dy, sd) * 57.2957763671875))`.
+        let x_rot = -trig::atan2_degrees(-dy, sd);
         m.head_pitch = x_rot;
-        let move_angle = (m.yaw + 90.0).to_radians();
+        let move_angle = (m.yaw + 90.0) * trig::DEG_TO_RAD;
         let tx = f64::from(speed * move_angle.mcos()) * (dx / sd2).abs();
         let tz = f64::from(speed * move_angle.msin()) * (dz / sd2).abs();
-        let ty = f64::from(speed * x_rot.to_radians().msin()) * (dy / sd2).abs();
+        let ty = f64::from(speed * (x_rot * trig::DEG_TO_RAD).msin()) * (dy / sd2).abs();
         let v = m.velocity;
         m.velocity = Vec3::new(
             v.x + (tx - v.x) * 0.2,
@@ -539,5 +529,36 @@ mod tests {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod move_control_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `PhantomMoveControl.tick` under HotSpot, from a phantom at (0, 64, 0) facing 30 degrees at
+    /// speed 0.3 with a move target at (10.5, 70.25, -7.75): `Mth.atan2`, the float product with
+    /// `57.295776F`, `Mth.approachDegrees` and the table sine and cosine of the float angles.
+    #[test]
+    fn the_phantom_banks_toward_its_target_as_1_21_5_does() {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.species = Species::Phantom;
+        let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.0, 64.0, 0.0), 30.0);
+        m.attrs.speed = f64::from(0.3_f32);
+        m.extra.vector = [10.5, 70.25, -7.75];
+        m.velocity = Vec3::new(0.1, -0.05, 0.2);
+        move_control(&mut m);
+        assert_eq!(m.yaw.to_bits(), 0x41d0_0000);
+        assert_eq!(m.head_pitch.to_bits(), 0x420f_1456);
+        assert_eq!(m.attrs.speed, f64::from(f32::from_bits(0x3e8c_cccd)));
+        assert_eq!(
+            [m.velocity.x, m.velocity.y, m.velocity.z].map(f64::to_bits),
+            [
+                0x3fb0_7369_6bd4_19d5,
+                0xbf95_b7ee_72b1_e7bd,
+                0x3fc7_8761_4b33_3ea1
+            ]
+        );
     }
 }

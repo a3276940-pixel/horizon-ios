@@ -38,7 +38,8 @@ pub(super) fn aim_deflect(
     guest: Option<u32>,
 ) {
     if let Some(look) = look {
-        p.velocity = look;
+        // `entity.getLookAngle().normalize()`.
+        p.velocity = look.normalize();
         p.needs_sync = true;
     }
     (p.owner, p.owner_uuid, p.guest) = (owner, owner_uuid, guest);
@@ -198,9 +199,9 @@ impl Game<'_> {
         let dir = view_vector(self.yaw, self.pitch);
         let (guest, owner_uuid) = (self.lan_acting, Some(self.acting_player_uuid()));
         let p = &mut self.creatures.projectiles[i];
-        p.velocity = Vec3::new(dir[0], dir[1], dir[2]);
-        p.yaw = dir[0].atan2(dir[2]).to_degrees() as f32;
-        p.pitch = dir[1].atan2(dir[0].hypot(dir[2])).to_degrees() as f32;
+        // AIM_DEFLECT: `setDeltaMovement(getLookAngle().normalize())`; the rotation turns
+        // with the velocity on the projectile's next `updateRotation`.
+        p.velocity = Vec3::new(dir[0], dir[1], dir[2]).normalize();
         p.owner = Some(Who::Player);
         // On a server, the guest who struck it (their projectile now).
         (p.guest, p.owner_uuid) = (guest, owner_uuid);
@@ -225,6 +226,23 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AIM_DEFLECT sets `getLookAngle().normalize()`: a division by the length, which is not the
+    /// vector itself.
+    #[test]
+    fn an_aim_deflect_normalizes_the_look() {
+        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        let look = Vec3::new(f64::from(0.3_f32), f64::from(-0.5_f32), f64::from(0.7_f32));
+        aim_deflect(&mut p, Some(look), None, None, None);
+        assert_eq!(
+            [
+                p.velocity.x.to_bits(),
+                p.velocity.y.to_bits(),
+                p.velocity.z.to_bits()
+            ],
+            [0x3fd5132216466ffe, 0xbfe18ff1b18566dd, 0x3fe8965257e795bc]
+        );
+    }
 
     #[test]
     fn only_ghast_fireballs_and_wind_charges_are_redirectable() {

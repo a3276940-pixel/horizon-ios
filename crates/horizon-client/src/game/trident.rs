@@ -3,9 +3,9 @@
 //! 8 damage plus Impaling, the reversed bounce off a hit, sticking, Loyalty's
 //! return to the owner, pickup) with `ThrownTridentRenderer`, and Channeling's
 //! lightning on a hit (`channeling.json`).
-use super::{Game, view_vector};
+use super::Game;
 use horizon_client::{
-    arrows::{back_off, clip_block_hit},
+    arrows::{back_off, clip_block_hit, lerp_rotation},
     collisions::SceneCollisions,
     enchant::EffectContext,
     items::ItemStack,
@@ -14,10 +14,22 @@ use horizon_client::{
     projectiles::ProjectileWorld,
 };
 use horizon_core::{
-    geometry::{Aabb, Vec3, traverse_blocks},
+    geometry::{Aabb, Vec3, traverse_blocks, trig},
     position::BlockPos,
     random::RandomSource,
 };
+
+/// `TridentItem.releaseUsing`'s riptide push: the view direction in float through `Mth`'s table,
+/// scaled to `strength` as `component * (strength / Mth.sqrt(h*h + k*k + l*l))`, widened by `push`.
+pub(super) fn riptide_push(yaw: f32, pitch: f32, strength: f32) -> [f64; 3] {
+    let sin = |degrees: f32| trig::sin(f64::from(degrees * trig::DEG_TO_RAD));
+    let cos = |degrees: f32| trig::cos(f64::from(degrees * trig::DEG_TO_RAD));
+    let h = -sin(yaw) * cos(pitch);
+    let k = -sin(pitch);
+    let l = cos(yaw) * cos(pitch);
+    let m = (h * h + k * k + l * l).sqrt();
+    [h * (strength / m), k * (strength / m), l * (strength / m)].map(f64::from)
+}
 
 pub(super) struct ThrownTrident {
     /// When it joined its list (`horizon_client::join_seq`); set by the list.
@@ -184,8 +196,13 @@ impl ThrownTrident {
         } else {
             (m.x, m.z)
         };
-        self.yaw = x.atan2(z).to_degrees() as f32;
-        self.pitch = m.y.atan2(m.x.hypot(m.z)).to_degrees() as f32;
+        // AbstractArrow.tick: `(float) (Mth.atan2(..) * 57.2957763671875)`, then `lerpRotation`.
+        let (y_rot, x_rot) = (
+            trig::atan2_degrees(x, z),
+            trig::atan2_degrees(m.y, m.horizontal_distance()),
+        );
+        self.pitch = lerp_rotation(self.pitch, x_rot);
+        self.yaw = lerp_rotation(self.yaw, y_rot);
         let to = self.position.add_vector(m);
         if !self.no_physics
             && let Some((at, _, _)) = w.clip(self.position, to)
@@ -380,12 +397,12 @@ impl Game<'_> {
             }
             // trident_spin_attack_strength: 1.5 + 0.75 per level above the first.
             let strength = 1.5 + 0.75 * (riptide as f32 - 1.0);
-            let d = view_vector(self.yaw, self.pitch);
+            let d = riptide_push(self.yaw, self.pitch, strength);
             if let Some(p) = self.player.as_mut() {
                 p.velocity = Vec3::new(
-                    p.velocity.x + d[0] * f64::from(strength),
-                    p.velocity.y + d[1] * f64::from(strength),
-                    p.velocity.z + d[2] * f64::from(strength),
+                    p.velocity.x + d[0],
+                    p.velocity.y + d[1],
+                    p.velocity.z + d[2],
                 );
                 // Player.startAutoSpinAttack(20, 8, stack).
                 p.auto_spin_attack_ticks = 20;
@@ -904,9 +921,12 @@ impl Game<'_> {
                         t.velocity.y * drag - gravity,
                         t.velocity.z * drag,
                     );
-                    let h = (t.velocity.x * t.velocity.x + t.velocity.z * t.velocity.z).sqrt();
-                    t.yaw = t.velocity.x.atan2(t.velocity.z).to_degrees() as f32;
-                    t.pitch = t.velocity.y.atan2(h).to_degrees() as f32;
+                    let (y_rot, x_rot) = (
+                        trig::atan2_degrees(t.velocity.x, t.velocity.z),
+                        trig::atan2_degrees(t.velocity.y, t.velocity.horizontal_distance()),
+                    );
+                    t.pitch = lerp_rotation(t.pitch, x_rot);
+                    t.yaw = lerp_rotation(t.yaw, y_rot);
                 }
             }
             if !t.no_physics {
@@ -1074,6 +1094,33 @@ horizon_client::impl_joined!(ThrownTrident);
 mod tests {
     use super::breeze_deflect;
     use horizon_core::geometry::Vec3;
+    /// `TridentItem.releaseUsing`'s riptide push, bit for bit as 1.21.5 computes it (float angles
+    /// through `Mth`'s table, normalised by `Mth.sqrt` of the float sum of squares).
+    #[test]
+    fn the_riptide_push_matches_1_21_5_to_the_bit() {
+        let expected: [([f32; 2], [u64; 3]); 4] = [
+            (
+                [12.5, 33.25],
+                [0xbff344a540000000, 0xbfdf28e9c0000000, 0x3ffd6512a0000000],
+            ),
+            (
+                [-47.0, 170.5],
+                [0xbfd036ad00000000, 0x3ffa546ca0000000, 0xbff836c180000000],
+            ),
+            (
+                [89.9, -123.0],
+                [0x3f6c28e980000000, 0xc001fffe00000000, 0xbf62491060000000],
+            ),
+            (
+                [0.0, 0.0],
+                [0x8000000000000000, 0x8000000000000000, 0x4002000000000000],
+            ),
+        ];
+        for ([pitch, yaw], bits) in expected {
+            let got = super::riptide_push(yaw, pitch, 2.25).map(f64::to_bits);
+            assert_eq!(got, bits, "pitch {pitch} yaw {yaw}");
+        }
+    }
 
     /// `ProjectileDeflection.REVERSE` at power 1: half speed, the other way,
     /// and a turn of 170 degrees plus a fifth of the random draw.

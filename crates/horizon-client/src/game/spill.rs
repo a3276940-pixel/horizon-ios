@@ -166,21 +166,10 @@ impl Pending {
         if tag.get("id") != Some(&Tag::String("minecraft:decorated_pot".into())) {
             return;
         }
-        let sherds = tag.get("sherds");
-        let side = |name: &str| match sherds.and_then(|s| s.get(name)) {
-            Some(Tag::String(id)) => Some(ItemStack {
-                item: std::sync::Arc::from(id.to_string_lossy().as_str()),
-                count: 1,
-                damage: 0,
-                extra: None,
-            }),
-            Some(t) => horizon_client::save::item_from_nbt(t),
-            None => None,
-        };
-        self.pot.insert(
-            pos,
-            [side("back"), side("left"), side("right"), side("front")],
-        );
+        // An absent `sherds` is `PotDecorations.EMPTY`: a brick on every side.
+        let sides = horizon_client_core::block_entity_nbt::pot_sherds(tag.get("sherds"))
+            .map(|id| Some(ItemStack::new(&id, 1)));
+        self.pot.insert(pos, sides);
     }
     /// The block entity's dynamic drops: a decorated pot's sherds, left,
     /// back, front then right (`DecoratedPotBlock.getDrops`).

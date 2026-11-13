@@ -188,6 +188,10 @@ pub struct Sky {
     pub block_light_tint: [f32; 3],
     pub ambient_light_color: [f32; 3],
     pub sun_angle: f32,
+    /// `Level.getSunAngle(1.0F)`: 1.21.5's sun angle in radians, `timeOfDay * 6.2831855F` in float
+    /// (`sun_angle` is degrees, which would round twice).
+    #[serde(default)]
+    pub sun_angle_radians: f32,
     pub moon_angle: f32,
     pub star_angle: f32,
     pub star_brightness: f32,
@@ -331,6 +335,7 @@ impl Environment {
             block_light_tint: [1.0, 0.847, 0.549],
             ambient_light_color: [0.0; 3],
             sun_angle: t * 360.0,
+            sun_angle_radians: t * TAU,
             moon_angle: t * 360.0,
             star_angle: t * 360.0,
             star_brightness: star * star * 0.5,
@@ -416,6 +421,8 @@ impl Environment {
             block_light_tint: three(self.base("minecraft:visual/block_light_tint")),
             ambient_light_color: three(self.base("minecraft:visual/ambient_light_color")),
             sun_angle: angle("minecraft:visual/sun_angle"),
+            sun_angle_radians: angle("minecraft:visual/sun_angle")
+                * horizon_core::geometry::trig::DEG_TO_RAD,
             moon_angle: angle("minecraft:visual/moon_angle"),
             star_angle: angle("minecraft:visual/star_angle"),
             star_brightness: angle("minecraft:visual/star_brightness"),
