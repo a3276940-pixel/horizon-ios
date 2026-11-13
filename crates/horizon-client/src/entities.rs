@@ -1026,13 +1026,29 @@ pub fn merge_with_neighbours(
         }
         // ItemEntity.areMergable: both fit one stack of the same item and components.
         let (this, other) = (&items[i].stack, &items[j].stack);
-        if items[i].target != items[j].target
-            || this.count + other.count > max_stack(other)
+        if items[i].target != items[j].target {
+            continue;
+        }
+        // ShulkerFix `legacyShulkerItemMerging`: a shulker box item always merges the other
+        // stack into itself, up to its own max (`shulker_fix::try_to_merge`).
+        let legacy = {
+            let s = crate::shulker_stack::settings();
+            let this_max = max_stack(this);
+            s.legacy_shulker_item_merging
+                && s.shulker_box_stack_size > 1
+                && this_max != 1
+                && crate::shulker_stack::is_shulker_item(&this.item)
+                && this.count < this_max
+                && this.same_item_same_components(other)
+        };
+        let (to, from) = if legacy {
+            items[i].ticks = items[i].ticks.min(items[j].ticks);
+            (i, j)
+        } else if this.count + other.count > max_stack(other)
             || !this.same_item_same_components(other)
         {
             continue;
-        }
-        let (to, from) = if other.count < this.count {
+        } else if other.count < this.count {
             (i, j)
         } else {
             (j, i)
@@ -2648,6 +2664,57 @@ mod merge_tests {
         items[1].pickup_delay = 30;
         assert_eq!(merge(&mut items, 0), [None, Some(2)]);
         assert_eq!(items[1].pickup_delay, 30, "the longer pickup delay stays");
+    }
+
+    /// Carpet `stackableShulkerBoxes` 64 and ShulkerFix's `legacyShulkerItemMerging`.
+    #[test]
+    fn empty_shulker_boxes_merge_with_the_rule_on() {
+        use crate::shulker_stack::{self, TEST_LOCK};
+        use horizon_server_mods::{active, shulker_fix};
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = active::get();
+        let max = |s: &ItemStack| shulker_stack::effective_max(s, 1);
+        let run = |items: &mut [ItemEntity]| {
+            let mut removed = vec![false; items.len()];
+            let mut cells = ItemCells::new(items);
+            merge_with_neighbours(items, &mut removed, &mut cells, 0, &max);
+            removed
+        };
+        let pair = || {
+            [
+                item("minecraft:shulker_box", 3, 0.5, 41),
+                item("minecraft:shulker_box", 5, 1.2, 7),
+            ]
+        };
+        // Rule off: a box is a stack of one and nothing merges.
+        active::set(active::ActiveRules::default());
+        let mut items = pair();
+        assert_eq!(run(&mut items), [false, false]);
+        // 64: the smaller goes into the larger.
+        let mut rules = active::ActiveRules::default();
+        rules.shulker.shulker_box_stack_size = 64;
+        active::set(rules);
+        let mut items = pair();
+        assert_eq!(run(&mut items), [true, false]);
+        assert_eq!(items[1].stack.count, 8);
+        // A box with contents stays a stack of one.
+        let mut items = pair();
+        items[0].stack.data_mut().container.push((0, ItemStack::new("minecraft:dirt", 1)));
+        items[1].stack.data_mut().container.push((0, ItemStack::new("minecraft:dirt", 1)));
+        assert_eq!(run(&mut items), [false, false]);
+        // Legacy merging: the ticking box takes the other whatever the sizes.
+        rules.shulker = shulker_fix::Settings {
+            legacy_shulker_item_merging: true,
+            ..rules.shulker
+        };
+        active::set(rules);
+        let mut items = [
+            item("minecraft:shulker_box", 3, 0.5, 41),
+            item("minecraft:shulker_box", 5, 1.2, 7),
+        ];
+        assert_eq!(run(&mut items), [false, true]);
+        assert_eq!(items[0].stack.count, 8);
+        active::set(before);
     }
 
     #[test]

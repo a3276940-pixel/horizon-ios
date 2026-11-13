@@ -259,7 +259,16 @@ fn fill(
                 )
             }),
             suggestions: if argument {
-                suggestions.get(path.join(" ").as_str()).copied()
+                suggestions
+                    .get(path.join(" ").as_str())
+                    .copied()
+                    // A server mod's node the server completes (`mark_suggestions`).
+                    .or_else(|| {
+                        child["ask_server"]
+                            .as_bool()
+                            .unwrap_or(false)
+                            .then_some("minecraft:ask_server")
+                    })
             } else {
                 None
             },

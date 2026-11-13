@@ -1013,7 +1013,9 @@ impl Game<'_> {
                 self.pending.attach(pos, &mut stack);
                 let items = self.res.items();
                 add_or_append_stack(stacks, stack, pos, &|s| {
-                    items.get(&s.item).map_or(64, |i| i.max_stack)
+                    let base = items.get(&s.item).map_or(64, |i| i.max_stack);
+                    // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+                    horizon_client::shulker_stack::effective_max(s, base)
                 });
             }
         }

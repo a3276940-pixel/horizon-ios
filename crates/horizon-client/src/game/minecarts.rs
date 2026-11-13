@@ -438,7 +438,23 @@ impl Minecart {
         self.velocity.x.hypot(self.velocity.z)
     }
     /// `AbstractContainerMenu.getRedstoneSignalFromContainer` of `slots`.
-    pub(super) fn container_signal(slots: &[Option<ItemStack>], items: &Items) -> i32 {
+    /// `slowdown`: read for `applyNaturalSlowdown`, where ShulkerFix's
+    /// `overstackedMinecartSlowdown = false` wraps the container.
+    pub(super) fn container_signal(
+        slots: &[Option<ItemStack>],
+        items: &Items,
+        slowdown: bool,
+    ) -> i32 {
+        // ShulkerFix's comparator rules, while stackableShulkerBoxes is on.
+        let rules = horizon_client::shulker_stack::settings();
+        if let Some(signal) = horizon_client::shulker_stack::comparator_signal(
+            slots.iter().map(Option::as_ref),
+            |s| items.get(&s.item).map_or(64, |i| i.max_stack),
+            99,
+            slowdown && !rules.overstacked_minecart_slowdown,
+        ) {
+            return signal;
+        }
         let mut total = 0.0f32;
         for s in slots.iter().flatten() {
             let max = items.get(&s.item).map_or(64, |i| i.max_stack).min(64);
@@ -728,7 +744,7 @@ impl Game<'_> {
             // `AbstractMinecartContainer.applyNaturalSlowdown` replaces the
             // base one whole: the keep factor leans on how empty it is, and
             // riders and the behavior's own factor do not enter.
-            let signal = Minecart::container_signal(&c.items, self.items());
+            let signal = Minecart::container_signal(&c.items, self.items(), true);
             let keep = container_keep(signal, c.loot.is_some(), water);
             return Vec3::new(v.x * keep, 0.0, v.z * keep);
         }

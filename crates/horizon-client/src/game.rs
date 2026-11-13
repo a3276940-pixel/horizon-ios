@@ -243,6 +243,7 @@ mod native_reload_listeners;
 mod native_scene;
 mod native_server;
 mod native_shaders;
+mod server_mods;
 mod native_ticks;
 mod native_visuals;
 mod native_world_columns;
@@ -1166,7 +1167,7 @@ impl GameLevel<'_> {
             Some(BlockEntity::Chest(open)) => open,
             _ => &cart.items,
         };
-        minecarts::Minecart::container_signal(slots, self.items)
+        minecarts::Minecart::container_signal(slots, self.items, false)
     }
     /// Every entity box that blocks building: the players who aren't
     /// spectators, the minecarts and the `Blockers` (a removed mob or a marker
@@ -1205,6 +1206,15 @@ impl GameLevel<'_> {
 impl LevelAccess for GameLevel<'_> {
     fn redstone_experiments(&self) -> bool {
         self.redstone_experiments
+    }
+    fn alternate_current(&self) -> Option<horizon_server_mods::active::AcUpdateOrder> {
+        horizon_server_mods::active::get().alternate_current
+    }
+    fn wire_ignores_trapdoors(&self) -> bool {
+        horizon_server_mods::active::get().wire_ignores_trapdoors
+    }
+    fn wire_survives_anywhere(&self) -> bool {
+        horizon_server_mods::active::get().wire_survives_anywhere
     }
     fn allow_hopper_pickup_item(&self, pos: BlockPos, item: &str, count: u32) -> bool {
         let mut cancel = false;
@@ -3894,6 +3904,8 @@ impl Game<'_> {
             .items()
             .get(&stack.item)
             .map_or(64, |i| i.max_stack);
+        // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+        let max = horizon_client::shulker_stack::effective_max(&stack, max);
         let before = stack.count;
         let left = inventory_add(
             &mut self.inventory,

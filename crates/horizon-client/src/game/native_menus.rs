@@ -208,7 +208,8 @@ impl Game<'_> {
         let mut inv_a = std::mem::take(&mut host.hub.guests[ia].inventory);
         let mut inv_b = std::mem::take(&mut host.hub.guests[ib].inventory);
         let result = exchange(&mut inv_a, a_offer, &mut inv_b, b_offer, |s| {
-            items.get(&s.item).map_or(64, |i| i.max_stack)
+            let base = items.get(&s.item).map_or(64, |i| i.max_stack);
+            horizon_client::shulker_stack::effective_max(s, base)
         });
         host.hub.guests[ia].inventory = inv_a;
         host.hub.guests[ib].inventory = inv_b;

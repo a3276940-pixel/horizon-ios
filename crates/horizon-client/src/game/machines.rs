@@ -160,16 +160,19 @@ impl Containers<'_> {
     }
     /// `ItemStack.getMaxStackSize`: its component, else the item's.
     fn max_stack(&self, stack: &ItemStack) -> u32 {
-        if let Some(horizon_world::nbt::Tag::Int(n)) = stack
+        let base = if let Some(horizon_world::nbt::Tag::Int(n)) = stack
             .data()
             .and_then(|d| d.other("minecraft:max_stack_size"))
         {
-            return (*n).clamp(1, 99) as u32;
-        }
-        self.items
-            .get(&stack.item)
-            .map_or(64, |i| i.max_stack)
-            .max(1)
+            (*n).clamp(1, 99) as u32
+        } else {
+            self.items
+                .get(&stack.item)
+                .map_or(64, |i| i.max_stack)
+                .max(1)
+        };
+        // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+        horizon_client::shulker_stack::effective_max(stack, base)
     }
     /// `HopperBlockEntity.getBlockContainer` (double chests combined, right half
     /// first). `blocked_chests`: `ChestBlock.getContainer(.., false)` returns
@@ -386,7 +389,10 @@ impl Containers<'_> {
     fn is_full(&self, view: &View, face: Direction) -> bool {
         view.slots_for_face(Some(face)).into_iter().all(|i| {
             self.get(view, i)
-                .is_some_and(|s| s.count >= self.max_stack(s))
+                .is_some_and(|s| {
+                    // ShulkerFix `isFull`: a shulker box that cannot stack counts as full.
+                    horizon_client::shulker_stack::stacking_blocked(s) || s.count >= self.max_stack(s)
+                })
         })
     }
     /// `AbstractContainerMenu.getRedstoneSignalFromContainer`.
@@ -397,6 +403,15 @@ impl Containers<'_> {
                 Some(BlockEntity::Crafter(c)) => c.redstone_signal(),
                 _ => 0,
             };
+        }
+        // ShulkerFix's comparator rules, while stackableShulkerBoxes is on.
+        if let Some(signal) = horizon_client::shulker_stack::comparator_signal(
+            (0..view.len()).map(|i| self.get(view, i)),
+            |s| self.max_stack(s),
+            99,
+            false,
+        ) {
+            return signal;
         }
         let mut total = 0.0f32;
         for i in 0..view.len() {
@@ -666,7 +681,10 @@ impl Game<'_> {
             }
             Some(current)
                 // HopperBlockEntity.canMergeItems
-                if current.count <= max && current.same_item_same_components(&stack) =>
+                if current.count <= max
+                    && current.same_item_same_components(&stack)
+                    // ShulkerFix `canMergeItems`: no stacking onto or of shulker boxes.
+                    && !horizon_client::shulker_stack::hopper_merge_blocked(current, &stack) =>
             {
                 let space = max.saturating_sub(current.count);
                 let count = stack.count.min(space);
@@ -705,6 +723,39 @@ impl Game<'_> {
             rest = self.try_move_in_item(from_hopper, view, stack, slot, face);
         }
         rest
+    }
+    /// `HopperBlockEntity.extract(Container, ItemEntity)` with ShulkerFix's `limitCollectCount`:
+    /// what is left of the item entity's stack (None: it is used up) and what `extract`
+    /// returns. A shulker box stack that cannot stack in a hopper is taken one at a time
+    /// under `hopperCollectSingleShulkers` (a hopper) or `minecartCollectSingleShulkers`
+    /// (`minecart`), `Util.collectOneItem`.
+    fn extract_item_entity(
+        &mut self,
+        view: &View,
+        stack: ItemStack,
+        minecart: bool,
+    ) -> (Option<ItemStack>, bool) {
+        let s = horizon_client::shulker_stack::settings();
+        let single = if minecart {
+            s.minecart_collect_single_shulkers
+        } else {
+            s.hopper_collect_single_shulkers
+        };
+        if single && horizon_client::shulker_stack::stacking_blocked(&stack) {
+            let one = ItemStack {
+                count: 1,
+                ..stack.clone()
+            };
+            return if self.add_item(None, view, one, None).is_none() {
+                let left = stack.count - 1;
+                ((left > 0).then_some(ItemStack { count: left, ..stack }), true)
+            } else {
+                (Some(stack), false)
+            };
+        }
+        let rest = self.add_item(None, view, stack, None);
+        let returned = rest.is_none();
+        (rest, returned)
     }
     /// Remove one item from a slot (`removeItem(slot, 1)`).
     fn take_one(&mut self, view: &View, slot: usize) -> Option<ItemStack> {
@@ -785,7 +836,9 @@ impl Game<'_> {
         }
         let c = self.containers();
         let full =
-            (0..view.len()).all(|i| c.get(&view, i).is_some_and(|s| s.count == c.max_stack(s)));
+            (0..view.len()).all(|i| c.get(&view, i).is_some_and(|s| {
+                horizon_client::shulker_stack::stacking_blocked(s) || s.count == c.max_stack(s)
+            }));
         if !full {
             changed |= self.hopper_suck(pos, &view);
         }
@@ -864,7 +917,9 @@ impl Game<'_> {
         }
         let c = self.containers();
         let full =
-            (0..view.len()).all(|n| c.get(&view, n).is_some_and(|s| s.count == c.max_stack(s)));
+            (0..view.len()).all(|n| c.get(&view, n).is_some_and(|s| {
+                horizon_client::shulker_stack::stacking_blocked(s) || s.count == c.max_stack(s)
+            }));
         let mut taken = false;
         if !full {
             let stack = self.dropped[i].stack.clone();
@@ -875,17 +930,17 @@ impl Game<'_> {
                     stack.count,
                 )
             });
-            match allowed
-                .then(|| self.add_item(None, &view, stack, None))
-                .flatten()
-            {
-                None if !allowed => {}
-                None => {
+            match allowed.then(|| self.extract_item_entity(&view, stack, false)) {
+                None => {}
+                Some((None, _)) => {
                     self.remove_dropped(i);
                     taken = true;
                     changed = true;
                 }
-                Some(rest) => self.dropped[i].stack = rest,
+                Some((Some(rest), returned)) => {
+                    self.dropped[i].stack = rest;
+                    changed |= returned;
+                }
             }
         }
         if changed {
@@ -1260,12 +1315,17 @@ impl Game<'_> {
                     i += 1;
                     continue;
                 }
-                match self.add_item(None, hopper, stack, None) {
-                    None => {
+                match self.extract_item_entity(hopper, stack, hopper_pos.is_none()) {
+                    (None, _) => {
                         self.remove_dropped(i);
                         return true;
                     }
-                    Some(rest) => self.dropped[i].stack = rest,
+                    (Some(rest), returned) => {
+                        self.dropped[i].stack = rest;
+                        if returned {
+                            return true;
+                        }
+                    }
                 }
             }
             i += 1;

@@ -560,6 +560,21 @@ pub trait LevelAccess {
     fn redstone_experiments(&self) -> bool {
         false
     }
+    /// Alternate Current's `update-order` when the mod is loaded and enabled: redstone wire
+    /// is then calculated by `redstone::alternate_current` instead of the vanilla
+    /// evaluators. `None` (the default) is vanilla.
+    fn alternate_current(&self) -> Option<horizon_server_mods::active::AcUpdateOrder> {
+        None
+    }
+    /// Carpet TIS Addition `dustTrapdoorReintroduced` (1): `RedStoneWireBlock.getConnectingSide`
+    /// stops treating a trapdoor as a block wire can climb onto.
+    fn wire_ignores_trapdoors(&self) -> bool {
+        false
+    }
+    /// `dustTrapdoorReintroduced` (2): in `updateShape` the wire survives on any block below.
+    fn wire_survives_anywhere(&self) -> bool {
+        false
+    }
     /// Vanilla `level.random` (a `LegacyRandomSource`).
     fn random(&mut self) -> &mut LegacyRandom;
     fn game_time(&self) -> i64;

@@ -1352,7 +1352,10 @@ impl Menu {
                 _ => None,
             }
         });
-        patched.unwrap_or_else(|| env.items.get(&stack.item).map_or(64, |i| i.max_stack))
+        let base =
+            patched.unwrap_or_else(|| env.items.get(&stack.item).map_or(64, |i| i.max_stack));
+        // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+        crate::shulker_stack::effective_max(stack, base)
     }
 
     fn damageable(env: &Env, stack: &ItemStack) -> bool {

@@ -15,6 +15,11 @@ use crate::{
 pub trait Rules {
     fn items(&self) -> &Items;
     fn max_stack(&self, item: &str) -> u32;
+    /// `ItemStack.getMaxStackSize`: `max_stack` of the item, with Carpet's
+    /// `stackableShulkerBoxes` for an empty shulker box.
+    fn stack_max(&self, stack: &ItemStack) -> u32 {
+        self.max_stack(&stack.item)
+    }
     /// The armor slot (0 head .. 3 feet) an item can be worn in.
     fn armor_index(&self, item: &str) -> Option<usize>;
     /// `ItemStack.getEquipmentSlot`: the `minecraft:equippable` component's
@@ -262,7 +267,7 @@ impl View<'_> {
         if self.container.is_none() && (5..=8).contains(&i) {
             return 1;
         }
-        rules.max_stack(&stack.item).max(1)
+        rules.stack_max(&stack).max(1)
     }
     /// `Slot.mayPickup`: whether menu slot `i` gives its stack up. The
     /// armour slots refuse while a survival player wears a binding curse
@@ -486,7 +491,7 @@ pub fn click(
                     && let Ok(i) = usize::try_from(slot)
                     && let Some(stack) = view.get(i)
                 {
-                    let max = rules.max_stack(&stack.item).max(1);
+                    let max = rules.stack_max(&stack).max(1);
                     view.guest.carried = Some(ItemStack {
                         count: max,
                         ..stack
@@ -582,7 +587,7 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
                 // A slot that takes nothing gives onto the same carried item,
                 // as far as the hand holds (`tryRemove`).
                 if s.same_item_same_components(&c) {
-                    let max = rules.max_stack(&c.item).max(1);
+                    let max = rules.stack_max(&c).max(1);
                     let moved = s.count.min(max.saturating_sub(c.count));
                     s.count -= moved;
                     c.count += moved;
@@ -752,7 +757,7 @@ fn pickup_all(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
     if view.get(i).is_some() && view.may_pickup(i, rules) {
         return;
     }
-    let max = rules.max_stack(&carried.item).max(1);
+    let max = rules.stack_max(&carried).max(1);
     // Button 0 walks the slots from the first, button 1 from the last.
     let order: Vec<usize> = if button == 0 {
         (0..view.len()).collect()
@@ -842,7 +847,7 @@ fn quick_craft(
             let each = match kind {
                 0 => carried.count / slots.len() as u32,
                 1 => 1,
-                _ => rules.max_stack(&carried.item).max(1),
+                _ => rules.stack_max(&carried).max(1),
             };
             for i in slots {
                 if carried.count == 0 {

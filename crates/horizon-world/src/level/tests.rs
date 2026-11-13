@@ -71,6 +71,13 @@ pub(crate) struct TestLevel {
     /// `ShulkerBoxBlockEntity.isClosed` at a position: `true` for a shut lid,
     /// `false` for an open box. Positions not listed have no block entity.
     pub shulker_closed: HashMap<BlockPos, bool>,
+    /// Alternate Current's `update-order`, when switched on.
+    pub ac: Option<horizon_server_mods::active::AcUpdateOrder>,
+    /// Every neighbour update and block change, in order, when `trace_on` is set.
+    pub trace: std::cell::RefCell<Vec<String>>,
+    pub trace_on: bool,
+    /// TIS `dustTrapdoorReintroduced` (both of its changes).
+    pub dust_trapdoor: bool,
 }
 impl TestLevel {
     fn new(b: &Behaviours) -> Self {
@@ -92,10 +99,43 @@ impl TestLevel {
             openers: HashMap::new(),
             opener_rechecks: Vec::new(),
             shulker_closed: HashMap::new(),
+            ac: None,
+            trace: Default::default(),
+            trace_on: false,
+            dust_trapdoor: false,
         }
     }
 }
 impl LevelAccess for TestLevel {
+    fn wire_ignores_trapdoors(&self) -> bool {
+        self.dust_trapdoor
+    }
+    fn wire_survives_anywhere(&self) -> bool {
+        self.dust_trapdoor
+    }
+    fn alternate_current(&self) -> Option<horizon_server_mods::active::AcUpdateOrder> {
+        self.ac
+    }
+    fn observe_block_changed(&self, pos: BlockPos, _old: BlockStateId, _new: BlockStateId) {
+        if self.trace_on {
+            self.trace
+                .borrow_mut()
+                .push(format!("B({},{},{})", pos.x, pos.y, pos.z));
+        }
+    }
+    fn observe_neighbor_changed(
+        &self,
+        pos: BlockPos,
+        _state: BlockStateId,
+        _changed: BlockId,
+        _moved: bool,
+    ) {
+        if self.trace_on {
+            self.trace
+                .borrow_mut()
+                .push(format!("N({},{},{})", pos.x, pos.y, pos.z));
+        }
+    }
     fn recheck_container_openers(&mut self, pos: BlockPos) -> Option<(i32, i32)> {
         self.opener_rechecks.push(pos);
         self.openers.get(&pos).copied()
@@ -3910,3 +3950,8 @@ fn a_rail_riding_on_slime_stays_on_it() {
     let pulled = w.name(BlockPos::new(1, 2, 0));
     assert!(pulled.starts_with("rail"), "pulled back: got {pulled}");
 }
+
+mod ac_order_tests;
+mod ac_tests;
+
+mod dust_trapdoor_tests;

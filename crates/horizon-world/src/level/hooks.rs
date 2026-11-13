@@ -98,6 +98,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 Class::RedstoneLamp => self.lamp_neighbor_changed(pos, state),
                 Class::RedstoneTorch => self.torch_neighbor_changed(pos, state),
                 Class::RedstoneWire => {
+                    // Alternate Current's `onWireUpdated`, at HEAD of `neighborChanged`.
+                    if let Some(order) = self.level.alternate_current()
+                        && !self.level.is_client_side()
+                        && self.ac_on_wire_updated(order, pos, state, orientation)
+                    {
+                        return;
+                    }
                     if self.level.redstone_experiments() && changed == b.named.redstone_wire {
                         return;
                     }
@@ -210,6 +217,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 Class::RedstoneTorch => self.torch_notify_neighbors(pos, state),
                 Class::RedstoneWire => {
                     if !same {
+                        if let Some(order) = self.level.alternate_current()
+                            && !self.level.is_client_side()
+                        {
+                            self.ac_on_wire_added(order, pos, state);
+                        }
                         self.wire_update_power(pos, state, None, true);
                         for direction in [Direction::Up, Direction::Down] {
                             self.update_neighbors_at(rel(pos, direction), block);
@@ -381,6 +393,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     if !moved {
                         for direction in Direction::ALL {
                             self.update_neighbors_at(rel(pos, direction), block);
+                        }
+                        if let Some(order) = self.level.alternate_current()
+                            && !self.level.is_client_side()
+                        {
+                            self.ac_on_wire_removed(order, pos, state);
                         }
                         self.wire_update_power(pos, state, None, false);
                         self.wire_update_neighbors_of_neighboring_wires(pos);

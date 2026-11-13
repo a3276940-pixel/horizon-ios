@@ -17,6 +17,7 @@ use horizon_core::{
     ticks::TickPriority,
 };
 
+pub(crate) mod alternate_current;
 mod experimental;
 
 const SIGNAL_ORDER: [Direction; 6] = [
@@ -244,7 +245,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let relative = self.state(relative_pos);
         if can_connect_up {
             let placeable_above =
-                b.instance_of(relative, Class::TrapDoor) || self.wire_can_survive_on(relative_pos);
+                (!self.level.wire_ignores_trapdoors() && b.instance_of(relative, Class::TrapDoor))
+                    || self.wire_can_survive_on(relative_pos);
             if placeable_above && self.should_wire_connect_to(self.state(above(relative_pos)), None)
             {
                 return if b.is_face_sturdy(relative, direction.opposite()) {
@@ -340,7 +342,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         match direction {
             Direction::Down => {
-                if self.wire_can_survive_on(npos) {
+                // TIS `dustTrapdoorReintroduced` makes `canRunOnTop` true here.
+                if self.level.wire_survives_anywhere() || self.wire_can_survive_on(npos) {
                     state
                 } else {
                     b.air()
@@ -443,6 +446,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         orientation: Option<super::orientation::Orientation>,
         update_shape: bool,
     ) {
+        // Alternate Current cancels `updatePowerStrength` at HEAD when it is on.
+        if self.level.alternate_current().is_some() {
+            return;
+        }
         if self.level.redstone_experiments() {
             self.experimental_wire_update(pos, orientation, update_shape);
             return;

@@ -21,6 +21,8 @@ pub struct Ticks {
     /// `Level.randValue`, the LCG behind `getBlockRandomPos`.
     pub random_tick_value: i32,
     pub(crate) updater: NeighborUpdater,
+    /// Alternate Current's `WireHandler` buffers for this level.
+    pub(crate) ac: super::redstone::alternate_current::State,
     /// `ComparatorBlockEntity.output` per comparator position (block-entity
     /// state owned by the level; persist it with the chunk if desired).
     pub comparator_outputs: std::collections::HashMap<BlockPos, i32>,
@@ -67,6 +69,7 @@ impl Ticks {
             sub_tick: 0,
             random_tick_value: random_tick_seed,
             updater: NeighborUpdater::default(),
+            ac: Default::default(),
             comparator_outputs: Default::default(),
             torch_toggles: Vec::new(),
             moving_pistons: Vec::new(),

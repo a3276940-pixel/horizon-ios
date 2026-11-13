@@ -262,6 +262,10 @@ impl Rules for ItemRules<'_> {
     fn max_stack(&self, item: &str) -> u32 {
         self.0.get(item).map_or(64, |i| i.max_stack)
     }
+    fn stack_max(&self, stack: &horizon_client::items::ItemStack) -> u32 {
+        // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+        horizon_client::shulker_stack::effective_max(stack, self.max_stack(&stack.item))
+    }
     fn armor_index(&self, item: &str) -> Option<usize> {
         match self.0.get(item)?.equip_slot.as_deref()? {
             "head" => Some(0),
@@ -3486,8 +3490,21 @@ impl Game<'_> {
         let own_banned_ips = std::mem::replace(&mut reg.banned_ips, banned_ips);
         let own_whitelisted = std::mem::replace(&mut reg.whitelisted, whitelisted);
         let parse = d.parse(command, &self.ui.registries);
-        let ((start, end), mut suggestions) =
+        let ((mut start, mut end), mut suggestions) =
             d.suggestions(&parse, command.len(), &self.ui.registries);
+        // `/carpet` and `/alternatecurrent` complete from their own rules (game/server_mods).
+        if let Some((from, list)) = super::server_mods::complete(command, permission) {
+            (start, end) = (from, command.len());
+            suggestions = list
+                .into_iter()
+                .map(|text| horizon_client::command::Suggestion {
+                    range: (from, command.len()),
+                    text,
+                    tooltip: None,
+                    int_value: None,
+                })
+                .collect();
+        }
         self.native_tab_complete(
             player_uuid,
             &player_name,

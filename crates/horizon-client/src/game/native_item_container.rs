@@ -158,7 +158,8 @@ impl Game<'_> {
                 .get(&stack.item)
                 .map_or(64, |i| i.max_stack),
         };
-        own.min(CONTAINER_MAX)
+        // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+        horizon_client::shulker_stack::effective_max(stack, own).min(CONTAINER_MAX)
     }
     /// `Capabilities.Item.ITEM`, read: the slots of one item of `stack`,
     /// empty ones included, kept in its `minecraft:container`. None for an

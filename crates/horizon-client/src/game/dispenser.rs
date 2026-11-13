@@ -561,6 +561,8 @@ impl Game<'_> {
                 .get(&rest.item)
                 .map_or(64, |i| i.max_stack)
                 .max(1);
+            // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+            let max = horizon_client::shulker_stack::effective_max(&rest, max);
             for cell in entity.slots_mut() {
                 match cell {
                     None => {

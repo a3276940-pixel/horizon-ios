@@ -727,10 +727,13 @@ impl Game<'_> {
     /// `ItemStack.getMaxStackSize`: the max_stack_size component, else the
     /// item's.
     pub(in crate::game) fn stack_max_size(&self, s: &ItemStack) -> u32 {
-        if let Some(Tag::Int(n)) = s.data().and_then(|d| d.other("minecraft:max_stack_size")) {
-            return (*n).clamp(1, 99) as u32;
-        }
-        self.items().get(&s.item).map_or(64, |i| i.max_stack)
+        let base = if let Some(Tag::Int(n)) = s.data().and_then(|d| d.other("minecraft:max_stack_size")) {
+            (*n).clamp(1, 99) as u32
+        } else {
+            self.items().get(&s.item).map_or(64, |i| i.max_stack)
+        };
+        // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+        crate::shulker_stack::effective_max(s, base)
     }
     /// `ResourceOrIdArgument.getItemModifier`: an inline modifier (SNBT) or
     /// a registered one.

@@ -1361,6 +1361,7 @@ dependencies = [
  "horizon-optifine",
  "horizon-protocol",
  "horizon-server-files",
+ "horizon-server-mods",
  "horizon-shader-api",
  "horizon-shaders",
  "horizon-telemetry",
@@ -1442,6 +1443,7 @@ dependencies = [
  "horizon-optifine",
  "horizon-protocol",
  "horizon-server-files",
+ "horizon-server-mods",
  "horizon-shader-api",
  "horizon-shaders",
  "horizon-telemetry",
@@ -1781,6 +1783,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-server-mods"
+version = "0.1.0"
+
+[[package]]
 name = "horizon-shader-api"
 version = "0.1.0"
 dependencies = [
@@ -1843,6 +1849,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "horizon-core",
+ "horizon-server-mods",
  "libm",
  "log",
  "lz4_flex",

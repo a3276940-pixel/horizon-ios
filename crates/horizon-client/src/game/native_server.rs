@@ -72,7 +72,7 @@ fn usage_nodes(usage: &str) -> Result<Vec<(String, Value, bool)>, String> {
             let literal = !word.is_empty()
                 && word
                     .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c));
+                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
             if !literal {
                 return Err(format!("`{usage}`: `{word}` is not a command word"));
             }
@@ -734,6 +734,8 @@ impl Game<'_> {
             .items()
             .get(&stack.item)
             .map_or(64, |i| i.max_stack);
+        // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+        let max = horizon_client::shulker_stack::effective_max(&stack, max);
         let Some(host) = self.lan.as_mut() else {
             return Some(stack);
         };
@@ -930,8 +932,12 @@ impl Game<'_> {
             self.server_lists.is_some(),
         );
         commands.extend(extras.iter().cloned());
-        let (tree, mut levels, problems) =
+        // The built-in server mods' commands (`/carpet`, `/alternatecurrent`; game/server_mods) stay in
+        // `levels`: `perform_native_command` hands them to the mod before any native mod.
+        commands.extend(super::server_mods::command_usages());
+        let (mut tree, mut levels, problems) =
             command_tree(&commands, |name| host.hub.vanilla_command(name));
+        super::server_mods::mark_suggestions(&mut tree);
         for p in problems {
             log::warn!("Horizon: a native mod's command was left out: {p}");
         }
@@ -997,6 +1003,11 @@ impl Game<'_> {
     /// A guest's command for the mods, inside their swap
     /// (`run_guest_command`): true when one ran it.
     pub(super) fn perform_native_command(&mut self, conn: u32, permission: u8, line: &str) -> bool {
+        // Horizon's built-in server mods (game/server_mods) answer their own commands.
+        let first = line.split(' ').next().unwrap_or_default();
+        if super::server_mods::handles(first) {
+            return super::server_mods::run_guest(self, permission, line);
+        }
         let Some(host) = &self.lan else {
             return false;
         };
@@ -1038,6 +1049,10 @@ impl Game<'_> {
     /// usage is always allowed; a command no mod takes answers as vanilla's
     /// unknown command.
     pub(super) fn perform_native_console_command(&mut self, line: &str) -> bool {
+        let first = line.split(' ').next().unwrap_or_default();
+        if super::server_mods::handles(first) {
+            return super::server_mods::run_console(self, line);
+        }
         let Some(host) = &self.lan else {
             return false;
         };

@@ -238,7 +238,10 @@ impl Game<'_> {
             return Err("both players are away".into());
         }
         let items = self.res.items();
-        let max = |s: &ItemStack| items.get(&s.item).map_or(64, |i| i.max_stack);
+        let max = |s: &ItemStack| {
+            let base = items.get(&s.item).map_or(64, |i| i.max_stack);
+            horizon_client::shulker_stack::effective_max(s, base)
+        };
         let read = |side: &Side, kind| match side {
             Side::Live(i) => guest_slots(&self.lan.as_ref().expect("live").hub.guests[*i], kind),
             Side::File(level) => level_slots(level, kind),

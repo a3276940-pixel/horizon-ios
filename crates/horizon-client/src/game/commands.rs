@@ -1408,7 +1408,17 @@ impl Game<'_> {
         };
         let count = Self::int(ctx, "count").unwrap_or(1);
         let targets = self.entities(ctx, "targets", true)?;
-        let max_stack = self.items().get(&id).map_or(64, |i| i.max_stack) as i32;
+        let max_stack = self.items().get(&id).map_or(64, |i| i.max_stack);
+        // Carpet `stackableShulkerBoxes`: `stack.getMaxStackSize()` of the stack given.
+        let max_stack = horizon_client::shulker_stack::effective_max(
+            &ItemStack {
+                item: id.as_str().into(),
+                count: 1,
+                damage,
+                extra: extra.clone(),
+            },
+            max_stack,
+        ) as i32;
         // A native mod's item can stack far past vanilla's 99: saturate rather
         // than overflow on a size near i32::MAX.
         let limit = max_stack.saturating_mul(100);

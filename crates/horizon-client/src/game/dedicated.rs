@@ -828,6 +828,8 @@ impl Game<'_> {
     // The epoch starts at world open; failures before that send no lifecycle event.
     pub(super) fn run_dedicated(&mut self) -> Result<()> {
         let result = self.run_dedicated_inner();
+        // The server mods' config is saved and their rules end with the world.
+        super::server_mods::stop();
         if let Err(error) = &result {
             self.native_players_leaving();
             self.native_lifecycle_world_failed(&error.to_string());
@@ -854,6 +856,16 @@ impl Game<'_> {
         // server.properties before the server starts.
         let world_dir = std::env::current_dir()?.join(&universe).join(&level_name);
         let new_world = !world_dir.join("level.dat").exists();
+        // `horizon-server-mods`: Carpet, Alternate Current ... read their config from the world folder
+        // (docs/server-mods.md); with the key missing nothing changes.
+        super::server_mods::start(
+            props.raw.get(super::server_mods::PROPERTY),
+            &world_dir,
+            props.view_distance,
+            props.simulation_distance,
+        );
+        let (view_distance, simulation_distance) =
+            super::server_mods::distances(props.view_distance, props.simulation_distance);
         if new_world {
             self.write_world_gen(&world_dir, &props)?;
         }
@@ -994,8 +1006,8 @@ impl Game<'_> {
                 horizon_client::gamerules::Value::Bool(announce),
             );
         }
-        self.settings.render_distance = props.view_distance.clamp(2, 32);
-        self.settings.simulation_distance = props.simulation_distance.clamp(2, 32);
+        self.settings.render_distance = view_distance.clamp(2, 32);
+        self.settings.simulation_distance = simulation_distance.clamp(2, 32);
         // Nothing is kept around the spawn while nobody is on.
         self.streaming.radius = -1;
         self.settle_spawn()?;
@@ -1095,8 +1107,8 @@ impl Game<'_> {
             guest_commands: true,
             force_game_mode: props.force_game_mode,
             hardcore: self.level.hardcore,
-            view_distance: props.view_distance.clamp(2, 32),
-            simulation_distance: props.simulation_distance.clamp(2, 32),
+            view_distance: view_distance.clamp(2, 32),
+            simulation_distance: simulation_distance.clamp(2, 32),
             dimension: self.dim.id().to_owned(),
             levels: self.level_shapes,
             seed: self.level.seed,
@@ -1205,8 +1217,8 @@ impl Game<'_> {
             force_game_mode: props.force_game_mode,
             report: None,
             view: (
-                props.view_distance.clamp(2, 32) as u32,
-                props.simulation_distance.clamp(2, 32) as u32,
+                view_distance.clamp(2, 32) as u32,
+                simulation_distance.clamp(2, 32) as u32,
             ),
             max_players: props.max_players.max(0) as usize,
         };

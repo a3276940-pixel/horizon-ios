@@ -77,6 +77,7 @@ pub mod inv_sort;
 pub mod item_activation;
 pub mod item_render;
 pub mod item_sync;
+pub mod shulker_stack;
 pub mod item_tooltip;
 pub mod join_seq;
 pub mod lan;
