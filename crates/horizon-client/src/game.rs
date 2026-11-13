@@ -18128,12 +18128,7 @@ impl Game<'_> {
                             title.drag(self.cursor, (b.width, b.height));
                             title.drag_field(&self.gui.atlas, self.cursor.0);
                         }
-                        // A drag needs the button actually down: a press whose release was
-                        // lost must not keep sliders following the cursor.
-                        if self.dragging
-                            && self.screen == Screen::Options
-                            && self.physical_buttons.contains(&MouseButton::Left)
-                        {
+                        if self.dragging && self.screen == Screen::Options {
                             let _ = b;
                             self.options_drag()?;
                         }

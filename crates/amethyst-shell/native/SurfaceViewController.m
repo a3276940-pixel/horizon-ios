@@ -57,8 +57,6 @@ static BOOL engineRunning;
     shouldTriggerClick, shouldTriggerHaptic, slideableHotbar, toggleHidden;
 
 @property(nonatomic) BOOL enableMouseGestures, enableHotbarGestures;
-/// What the held long press pressed: 0 nothing, 1 the left button, 2 the drop key.
-@property(nonatomic) int longPressAction;
 
 @property(nonatomic) UIImpactFeedbackGenerator *lightHaptic;
 @property(nonatomic) UIImpactFeedbackGenerator *mediumHaptic;
@@ -772,15 +770,11 @@ static BOOL engineRunning;
     if (sender.state == UIGestureRecognizerStateRecognized) {
         if (currentHotbarSlot == -1) {
             if (!self.enableMouseGestures) return;
-            // The press lands where the finger is, never at the previous touch's position.
-            if (!isGrabbing && !virtualMouseEnabled) {
-                [self sendTouchPoint:[sender locationInView:self.rootView] withEvent:ACTION_DOWN];
-            }
-            // The button is fixed now: the grab may change within the 33 ms before the release.
-            int button = isGrabbing == JNI_TRUE ? GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT;
-            CallbackBridge_nativeSendMouseButton(button, 1, 0);
+            CallbackBridge_nativeSendMouseButton(isGrabbing == JNI_TRUE ?
+                GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT, 1, 0);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                CallbackBridge_nativeSendMouseButton(button, 0, 0);
+                CallbackBridge_nativeSendMouseButton(isGrabbing == JNI_TRUE ?
+                    GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT, 0, 0);
             });
         } else {
             CallbackBridge_nativeSendKey(currentHotbarSlot, 0, 1, 0);
@@ -839,44 +833,33 @@ static BOOL engineRunning;
         }
     }
     
+    if (!self.slideableHotbar) {
+        CGPoint location = [sender locationInView:self.rootView];
+        CGFloat screenScale = UIScreen.mainScreen.scale;
+        currentHotbarSlot = self.enableHotbarGestures ?
+            callback_SurfaceViewController_touchHotbar(location.x * screenScale, location.y * screenScale) : -1;
+    }
     if (sender.state == UIGestureRecognizerStateBegan) {
-        // A second finger (a two-finger scroll) is not a held press.
-        if (sender.numberOfTouches != 1) {
-            self.longPressAction = 0;
-            return;
-        }
-        if (!self.slideableHotbar) {
-            CGPoint location = [sender locationInView:self.rootView];
-            CGFloat screenScale = UIScreen.mainScreen.scale;
-            currentHotbarSlot = self.enableHotbarGestures ?
-                callback_SurfaceViewController_touchHotbar(location.x * screenScale, location.y * screenScale) : -1;
-        }
         self.shouldTriggerClick = NO;
         if (currentHotbarSlot == -1) {
-            if (self.enableMouseGestures) {
-                // The press lands where the finger is.
-                if (!isGrabbing && !virtualMouseEnabled) {
-                    [self sendTouchPoint:[sender locationInView:self.rootView] withEvent:ACTION_DOWN];
-                }
+
+            if (self.enableMouseGestures)
                 CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, 1, 0);
-                self.longPressAction = 1;
-            }
         } else {
             CallbackBridge_nativeSendKey(GLFW_KEY_Q, 0, 1, 0);
-            self.longPressAction = 2;
         }
+    } else if (sender.state == UIGestureRecognizerStateChanged) {
+        // Nothing to do here, already handled in touchesMoved
     } else if (sender.state == UIGestureRecognizerStateCancelled
         || sender.state == UIGestureRecognizerStateFailed
             || sender.state == UIGestureRecognizerStateEnded)
     {
-        // Release exactly what Began pressed (nothing if it pressed nothing), wherever the
-        // finger is now and whatever the grab has become.
-        if (self.longPressAction == 1) {
-            CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, 0, 0);
-        } else if (self.longPressAction == 2) {
+        if (currentHotbarSlot == -1) {
+            if (self.enableMouseGestures)
+                CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, 0, 0);
+        } else {
             CallbackBridge_nativeSendKey(GLFW_KEY_Q, 0, 0, 0);
         }
-        self.longPressAction = 0;
     }
 }
 
@@ -1076,10 +1059,7 @@ int touchesMovedCount;
         if ([self isTouchInactive:self.hotbarTouch] && currentHotbarSlot != -1) {
             self.hotbarTouch = touch;
         }
-        // A primary touch the system never ended (gone from the event) must not keep the
-        // pointer from following the new finger, or taps would click at the old position.
-        if (([self isTouchInactive:self.primaryTouch] || ![event.allTouches containsObject:self.primaryTouch])
-            && currentHotbarSlot == -1) {
+        if ([self isTouchInactive:self.primaryTouch] && currentHotbarSlot == -1) {
             self.primaryTouch = touch;
         }
         [self sendTouchEvent:touch withUIEvent:event withEvent:ACTION_DOWN];
