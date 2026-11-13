@@ -14,6 +14,7 @@ pub mod keybinds;
 pub mod keymapping;
 pub mod modifiers;
 pub mod mouse;
+pub mod pointer_guard;
 pub mod touch;
 pub mod snap;
 pub mod window;

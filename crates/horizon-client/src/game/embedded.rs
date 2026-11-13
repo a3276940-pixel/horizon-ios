@@ -4,6 +4,7 @@
 
 use super::{App, Game, launch};
 use horizon_client_input::events::{Event, KeyInput, glfw_key};
+use horizon_client_input::pointer_guard::PointerGuard;
 use horizon_ios::embed::Engine;
 use horizon_ios::host::{EmbeddedHost, EmbeddedWindow};
 use std::collections::HashSet;
@@ -17,6 +18,10 @@ struct Embedded {
     host: EmbeddedHost,
     /// Keys the app holds down (`key`): a hardware key sends its character after them.
     held: HashSet<PhysicalKey>,
+    /// The mouse buttons the app holds down, so a missed touch-up cannot leave one stuck.
+    pointer: PointerGuard,
+    /// The game had the pointer (the app's in-game controls) at the last frame.
+    was_grabbed: bool,
 }
 
 /// `horizon_ios::embed::Starter`: the loading stage, in the app's view.
@@ -43,12 +48,26 @@ pub(crate) fn start(
         app,
         host,
         held: HashSet::new(),
+        pointer: PointerGuard::default(),
+        was_grabbed: false,
     };
     engine.event(Event::Focused(true));
     Ok(Box::new(engine))
 }
 
 impl Embedded {
+    /// Let go of every mouse button the app holds.
+    fn release_buttons(&mut self) {
+        for button in self.pointer.release_all() {
+            let button = match button {
+                1 => MouseButton::Right,
+                2 => MouseButton::Middle,
+                _ => MouseButton::Left,
+            };
+            self.event(Event::button(state(false), button));
+        }
+    }
+
     fn event(&mut self, event: Event) {
         match &mut self.app {
             App::Loading(loading) => loading.loading_event(&self.host, event),
@@ -94,6 +113,11 @@ impl Engine for Embedded {
     }
 
     fn mouse_button(&mut self, button: i32, pressed: bool) {
+        // A repeated press or a release with no press (a missed touch-up, a cancel) is not an
+        // event: it would drag sliders or click twice.
+        if self.pointer.button(button, pressed).is_none() {
+            return;
+        }
         let button = match button {
             1 => MouseButton::Right,
             2 => MouseButton::Middle,
@@ -103,10 +127,18 @@ impl Engine for Embedded {
     }
 
     fn cursor(&mut self, x: f64, y: f64) {
+        let size = self.host.window.size();
+        let Some((x, y)) = PointerGuard::cursor(x, y, size.width, size.height) else {
+            return;
+        };
         self.event(Event::moved(PhysicalPosition::new(x, y)));
     }
 
     fn motion(&mut self, dx: f64, dy: f64) {
+        // Camera motion only while the game has the pointer: in a menu a drag is the cursor's.
+        if !self.host.window.grabbed() {
+            return;
+        }
         if let App::Ready(split) = &mut self.app {
             Game::device_event(
                 &mut split.host,
@@ -130,6 +162,13 @@ impl Engine for Embedded {
     }
 
     fn frame(&mut self) -> bool {
+        // The game took or gave back the pointer (a menu opened or closed): what the finger
+        // held belongs to the old side and must not drag the new one.
+        let grabbed = self.host.window.grabbed();
+        if grabbed != self.was_grabbed {
+            self.was_grabbed = grabbed;
+            self.release_buttons();
+        }
         App::about_to_wait(&mut self.app, &self.host);
         if self.host.window.take_redraw() {
             self.event(Event::RedrawRequested);
