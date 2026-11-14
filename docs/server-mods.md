@@ -158,5 +158,7 @@ They are listed by `/carpet` and saved in `carpet.conf`.
   shulker items merge (3 + 5 = 8) and dust over a block turned into a closed trapdoor pops,
   all as on the Fabric oracle; the confs are left untouched. Known difference: Carpet's
   `fastRedstoneDust` (RedstoneWireTurbo) is not ported; on the user's server it also runs in
-  `onPlace`/removal next to AC (e.g. dust placed above powered dust on a redstone block turns
-  the lower dust off there, not here).
+  `onPlace`/removal next to AC (the Fabric oracle shows the same final powers with and without
+  it; ChatGPT task 38 holds its exact update order).
+- 2026-11-14: WorldEdit dropped from the plan (user's call); its verified ChatGPT crates
+  (01, 08-10, 21, 23-26, 35a) stay in horizon-1.21.5-data but are not integrated.
