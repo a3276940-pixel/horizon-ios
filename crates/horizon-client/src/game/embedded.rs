@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 
 struct Embedded {
     app: App,
@@ -58,6 +58,25 @@ impl Embedded {
     }
 }
 
+/// The modifier word after `key` changed, `None` when `key` is not a modifier.
+fn modifier_change(held: &HashSet<PhysicalKey>, key: KeyCode) -> Option<ModifiersState> {
+    use KeyCode::*;
+    if !matches!(
+        key,
+        ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft
+            | SuperRight
+    ) {
+        return None;
+    }
+    let down = |keys: [KeyCode; 2]| keys.iter().any(|k| held.contains(&PhysicalKey::Code(*k)));
+    let mut state = ModifiersState::empty();
+    state.set(ModifiersState::SHIFT, down([ShiftLeft, ShiftRight]));
+    state.set(ModifiersState::CONTROL, down([ControlLeft, ControlRight]));
+    state.set(ModifiersState::ALT, down([AltLeft, AltRight]));
+    state.set(ModifiersState::SUPER, down([SuperLeft, SuperRight]));
+    Some(state)
+}
+
 fn state(pressed: bool) -> ElementState {
     if pressed {
         ElementState::Pressed
@@ -75,6 +94,12 @@ impl Engine for Embedded {
                 self.held.remove(&PhysicalKey::Code(key));
             }
             self.event(Event::key(key, pressed));
+            // A hardware keyboard also reports its modifier word (`ModifiersChanged`). The game
+            // reads Shift, Control and Alt from it, and `heal_hold_latches` drops a held
+            // modifier key the word lacks: an embedded key never made one, so sneak was undone.
+            if let Some(state) = modifier_change(&self.held, key) {
+                self.event(Event::ModifiersChanged(state.into()));
+            }
         }
     }
 
@@ -135,5 +160,31 @@ impl Engine for Embedded {
             self.event(Event::RedrawRequested);
         }
         !self.host.exiting()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_keys_make_the_modifier_word() {
+        let mut held = HashSet::new();
+        assert_eq!(modifier_change(&held, KeyCode::KeyW), None);
+        held.insert(PhysicalKey::Code(KeyCode::ShiftLeft));
+        assert_eq!(
+            modifier_change(&held, KeyCode::ShiftLeft),
+            Some(ModifiersState::SHIFT)
+        );
+        held.insert(PhysicalKey::Code(KeyCode::ControlRight));
+        assert_eq!(
+            modifier_change(&held, KeyCode::ControlRight),
+            Some(ModifiersState::SHIFT | ModifiersState::CONTROL)
+        );
+        held.remove(&PhysicalKey::Code(KeyCode::ShiftLeft));
+        assert_eq!(
+            modifier_change(&held, KeyCode::ShiftLeft),
+            Some(ModifiersState::CONTROL)
+        );
     }
 }
