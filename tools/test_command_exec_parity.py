@@ -44,12 +44,12 @@ def install_datapack_fixtures(world, predicates, functions, jar, advancements=No
         return
     with zipfile.ZipFile(jar) as archive:
         version = json.loads(archive.read('version.json'))['pack_version']
-    fmt = [version['data_major'], version['data_minor']]
+    # 1.21.5: one integer pack format (26.x has data_major/data_minor and min/max_format).
+    fmt = [version['data'], 0]
     pack = world / 'datapacks' / 'command-selector-fixture'
     pack.mkdir(parents=True, exist_ok=True)
     (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
-        'description': 'Command execution fixtures', 'pack_format': fmt[0],
-        'min_format': fmt, 'max_format': fmt}}), encoding='utf-8')
+        'description': 'Command execution fixtures', 'pack_format': fmt[0]}}), encoding='utf-8')
     for identifier, predicate in predicates.items():
         namespace, path = identifier.split(':', 1)
         target = pack / 'data' / namespace / 'predicate' / (path + '.json')

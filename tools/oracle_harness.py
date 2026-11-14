@@ -16,6 +16,8 @@ except ImportError:
 
 
 def run_logged(command, build, name, timeout=900, **kwargs):
+    if Path(command[0]).name == 'cargo':
+        timeout = max(timeout, 7200)  # a cold build of the client takes much longer than any oracle run
     with (build / (name + '.log')).open('w') as log:
         runner = run_game if Path(command[0]).name == 'horizon-client' else subprocess.run
         runner([str(c) for c in command], cwd=lab.ROOT, check=True, timeout=timeout,

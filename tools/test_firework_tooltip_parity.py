@@ -57,7 +57,7 @@ def stack(rng):
 def cases(build):
     rng = random.Random(0x46495245)
     path = build / 'cases.txt'
-    resources = lab.LOCAL / 'horizon-client' / '26.3'
+    resources = lab.RESOURCES
     path.write_text(f'#resources {resources}\n' + ''.join(stack(rng) + '\n' for _ in range(COUNT)))
     return path, COUNT
 

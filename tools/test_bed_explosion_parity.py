@@ -89,7 +89,7 @@ def scene(index, facing, place):
 
 
 CASES = {f'{f}-{p}': scene(i, f, p) for i, f in enumerate(FACINGS) for p in ('behind-foot', 'beside-head', 'beside-foot-hidden')}
-SETUP = ['cmd Alice gamerule spawn_mobs false', 'cmd Alice gamerule advance_time false', 'cmd Alice gamerule natural_health_regeneration false', 'cmd Alice time set midnight',
+SETUP = ['cmd Alice gamerule doMobSpawning false', 'cmd Alice gamerule doDaylightCycle false', 'cmd Alice gamerule naturalRegeneration false', 'cmd Alice time set midnight',
          'cmd Alice execute in minecraft:the_nether run tp Alice 100.5 200 0.5', 'ticks 100',
          'cmd Alice attribute @s minecraft:max_health base set 200', *NETHERITE, 'cmd Alice effect give @s minecraft:fire_resistance infinite 0 true', 'cmd Alice gamemode survival',
          'ticks 20']
@@ -146,7 +146,7 @@ def main():
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.KnockbackClient']
     kb.CASES, kb.SETUP, kb.PLAYERS = CASES, SETUP, ('Alice',)
     world = generate_world(vanilla_server, build)

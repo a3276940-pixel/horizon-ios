@@ -55,7 +55,7 @@ def main():
             ctl('launch', '--game', args.game.resolve(), '--world', output / 'world', '--creative',
                 '--offscreen', '--no-pause', '--wait', '--width', 960, '--height', 720,
                 '--resources', args.resources.resolve(), timeout=500)
-            ctl('command', 'gamerule spawn_mobs false')
+            ctl('command', 'gamerule doMobSpawning false')
             ctl('command', 'item replace entity @s hotbar.0 with minecraft:diamond')
             ctl('command', 'item replace entity @s hotbar.1 with minecraft:emerald')
             ctl('wait', 5)

@@ -111,7 +111,7 @@ class Run:
 def check(run):
     run.join('Pat')
     ops = run.join('Ops')
-    for line in ('op Ops', 'time set day', 'gamerule spawn_mobs false', 'tp Ops Pat', 'tp Ops ~3 ~ ~'):
+    for line in ('op Ops', 'time set day', 'gamerule doMobSpawning false', 'tp Ops Pat', 'tp Ops ~3 ~ ~'):
         run.console(line)
     run.shows('Pat', 'Ops', 'both in survival')
     run.console('gamemode spectator Ops')

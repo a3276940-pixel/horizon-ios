@@ -11,7 +11,7 @@ try:
 except ImportError:
     import test_locator_bar_parity as net
 
-SCRIPT = [('setup', ['cmd Alice gamerule spawn_mobs false'])]
+SCRIPT = [('setup', ['cmd Alice gamerule doMobSpawning false'])]
 EXPECTED = []
 PROBES = []
 

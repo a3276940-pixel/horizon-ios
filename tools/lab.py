@@ -539,11 +539,30 @@ def inventory(jar):
             "packages": dict(packages.most_common()), "classes": classes}
 
 
+def obfuscated(manifest):
+    """Whether the release ships Mojang-obfuscated jars (it then lists ProGuard mappings)."""
+    return "client_mappings" in manifest["downloads"] or "server_mappings" in manifest["downloads"]
+
+
+def named_jars(directory):
+    """The remapped (Mojang-named) client and server game jars horizon-prepare wrote, or None when the release
+    is not obfuscated. The harnesses compile and run their Java oracles against these."""
+    named = directory / "jars" / "named"
+    if not (directory / "mappings").is_dir():
+        return None
+    for jar in ("client.jar", "server-game.jar"):
+        if not (named / jar).is_file():
+            raise FileNotFoundError(f"Missing {named / jar}: run `cargo run -p horizon-prepare` first")
+    return {"client": named / "client.jar", "server": named / "server-game.jar"}
+
+
 def prepare(minecraft=None, server_jar=None):
     lock, directory = config()
     manifest, client = import_client(lock, directory, minecraft)
-    if "client_mappings" in manifest["downloads"] or "server_mappings" in manifest["downloads"]:
-        raise ValueError("This workflow targets unobfuscated releases. Older releases need a remapping stage.")
+    if obfuscated(manifest) and not (directory / "jars" / "named" / "client.jar").is_file():
+        # 1.21.5 and older ship Mojang-obfuscated jars: horizon-prepare remaps them into jars/named/, which the
+        # harnesses compile their oracles against (test_rust_parity.verify_artifacts).
+        print("Obfuscated release: run `cargo run -p horizon-prepare` to write jars/named/ (the remapped jars).", flush=True)
     print(f"Imported client {manifest['id']} from {minecraft_dir(minecraft)}", flush=True)
     jars = {"client": client, "server": import_server(lock, directory, server_jar)}
     jars["server"], server_libraries = unpack_server(jars["server"], directory, manifest["id"])

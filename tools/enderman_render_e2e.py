@@ -67,7 +67,7 @@ def main():
                     break
                 time.sleep(0.1)
             ctl('wait-for', 'loaded', '--timeout', '60')
-            for command in ['gamerule spawn_mobs false', 'gamerule advance_time false', 'time set 6000',
+            for command in ['gamerule doMobSpawning false', 'gamerule doDaylightCycle false', 'time set 6000',
                             'weather clear', 'fill -9 100 -9 9 100 9 smooth_quartz',
                             'fill -9 101 -9 9 108 9 air', 'tp RenderTest 0 101 -3 0 10']:
                 server.console(command)

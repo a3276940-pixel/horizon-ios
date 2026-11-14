@@ -1007,7 +1007,7 @@ def progress(g, n):
 
 
 def prepare_progress(run, name, count, levels, x):
-    for command in ['gamerule natural_health_regeneration false',
+    for command in ['gamerule naturalRegeneration false',
                     'fill 0 99 0 31 99 31 minecraft:stone',
                     'fill 0 100 0 31 105 31 minecraft:air',
                     f'gamemode survival {name}', f'clear {name}',

@@ -195,7 +195,7 @@ def generate_world(server_command, build):
     server = Server(server_command, directory, 'generate')
     try:
         server.wait_for(r'Done \(')
-        for command, reply in [('gamerule respawn_radius 0', 'respawn_radius'),
+        for command, reply in [('gamerule spawnRadius 0', 'spawnRadius'),
                                ('setworldspawn 0 -60 0', 'Set the world spawn'),
                                ('forceload add -96 -96 96 96', 'force loaded'),
                                ('save-all flush', 'Saved the game')]:
@@ -265,7 +265,7 @@ def sides(name):
                                                   cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.LocatorBarClient']
     return lock, build, vanilla_server, horizon_server, client
 

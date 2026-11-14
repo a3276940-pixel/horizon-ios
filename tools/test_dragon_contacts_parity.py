@@ -78,8 +78,8 @@ def main():
         ops = []
         def cmd(text):
             ops.append({'op': 'cmd', 'cmd': text, 'record': False})
-        for c in ['/gamemode creative', '/gamerule spawn_mobs false',
-                  '/gamerule mob_griefing false',
+        for c in ['/gamemode creative', '/gamerule doMobSpawning false',
+                  '/gamerule mobGriefing false',
                   '/execute in minecraft:the_end run tp @s 8.5 205 8.5']:
             cmd(c)
         ops += [{'op': 'settle'}, {'op': 'tick', 'n': 260}]

@@ -25,10 +25,10 @@ BOX = (-24, 24, 2, 40, FLOOR_Y - 9, FLOOR_Y + 26)
 
 SETTINGS = [
     # The setup's own commands and the command blocks would fill the chat.
-    "gamerule send_command_feedback false",
-    "gamerule command_block_output false",
-    "gamerule advance_time false",
-    "gamerule spawn_mobs false",
+    "gamerule sendCommandFeedback false",
+    "gamerule commandBlockOutput false",
+    "gamerule doDaylightCycle false",
+    "gamerule doMobSpawning false",
     "time set 6000",
 ]
 MOBS = ["husk", "creeper", "cow", "pig", "sheep", "chicken", "villager", "spider"]

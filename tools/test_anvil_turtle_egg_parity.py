@@ -39,8 +39,8 @@ def anvil(x, extra=''):
     return cmd(f'summon minecraft:falling_block {x}.5 86 0.5 {{BlockState:"minecraft:anvil",Time:1{extra}}}')
 
 
-SCRIPT = [('setup', ['chat on', cmd('gamerule spawn_mobs false'),
-                     cmd('gamerule random_tick_speed 0'), cmd('gamerule mob_griefing true'),
+SCRIPT = [('setup', ['chat on', cmd('gamerule doMobSpawning false'),
+                     cmd('gamerule randomTickSpeed 0'), cmd('gamerule mobGriefing true'),
                      cmd('fill -2 79 -4 42 79 2 minecraft:stone'),
                      cmd('fill -2 80 -4 42 90 2 minecraft:air'),
                      cmd('tp @s 18.5 80 -3.5')])]

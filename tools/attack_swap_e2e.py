@@ -101,7 +101,7 @@ def main():
                 '--resources', args.resources.resolve(), '--render-distance', 2, '--width', 960, '--height', 720)
             ctl('connect', f'127.0.0.1:{port}', NAME)
             ctl('wait-ready', 400)
-            for line in (f'op {NAME}', 'gamerule spawn_mobs false', f'gamemode survival {NAME}',
+            for line in (f'op {NAME}', 'gamerule doMobSpawning false', f'gamemode survival {NAME}',
                          'kill @e[type=!minecraft:player]',
                          'fill -3 79 -3 8 79 3 minecraft:stone', 'fill -3 80 -3 8 84 3 minecraft:air',
                          f'tp {NAME} 0.5 80 0.5 -90 0',

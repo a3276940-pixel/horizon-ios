@@ -61,18 +61,18 @@ SEEDED = [
 ]
 # (console command, the reply it waits for)
 OFFLINE = [
-    ('whitelist add SEEDED', r'System chat: (Added|Player is already)'),
-    ('whitelist add Notch', r'System chat: (Added|Player is already)'),
-    ('op expired', r'System chat: (Made|Nothing changed)'),
-    ('ban Nobody_Here', r'System chat: (Banned|Nothing changed)'),
-    ('whitelist add NameMuchTooLongForMinecraft', r'System chat: (Added|Player is already)'),
-    ('deop NOTCH', r'System chat: (Made|Nothing changed)'),
-    ('whitelist add later', r'System chat: (Added|Player is already)'),
-    ('whitelist remove notch', r'System chat: (Removed|Player is not)'),
+    ('whitelist add SEEDED', r'(?:System chat: )?(Added|Player is already)'),
+    ('whitelist add Notch', r'(?:System chat: )?(Added|Player is already)'),
+    ('op expired', r'(?:System chat: )?(Made|Nothing changed)'),
+    ('ban Nobody_Here', r'(?:System chat: )?(Banned|Nothing changed)'),
+    ('whitelist add NameMuchTooLongForMinecraft', r'(?:System chat: )?(Added|Player is already)'),
+    ('deop NOTCH', r'(?:System chat: )?(Made|Nothing changed)'),
+    ('whitelist add later', r'(?:System chat: )?(Added|Player is already)'),
+    ('whitelist remove notch', r'(?:System chat: )?(Removed|Player is not)'),
 ]
 ONLINE = [
-    ('whitelist add Somebody_Else', r'System chat: (Added|That player does not exist)'),
-    ('whitelist add nobody_here', r'System chat: (Added|Player is already)'),
+    ('whitelist add Somebody_Else', r'(?:System chat: )?(Added|That player does not exist)'),
+    ('whitelist add nobody_here', r'(?:System chat: )?(Added|Player is already)'),
 ]
 FILES = ['usercache.json', 'whitelist.json', 'ops.json', 'banned-players.json']
 
@@ -177,9 +177,10 @@ def run(label, command, build, services, steps, online, transcript):
             seen = len(server.lines)
             server.console(line)
             wait_after(server, seen, reply)
-            replies = [l for l in server.lines[seen:] if 'System chat:' in l]
+            # 1.21.5 logs a command's reply as a plain INFO line (26.x prefixes "System chat: ").
+            replies = [l for l in server.lines[seen:] if re.search(reply, l)]
             transcript.append(f'> {line}')
-            transcript += [re.sub(r'^\[[^]]*\] ', '', l) for l in replies]
+            transcript += [re.sub(r'^\[[^]]*\] ', '', l).replace('System chat: ', '') for l in replies]
             transcript.append(f'asked: {services.take()}')
     finally:
         server.stop()
@@ -195,7 +196,9 @@ def run_side(label, command, build, services):
     (directory / 'usercache.json').write_text(json.dumps(SEEDED), encoding='utf-8')
     transcript = []
     run(label, command, build, services, OFFLINE, False, transcript)
-    run(label, command, build, services, ONLINE, True, transcript)
+    # 1.21.5's authlib ignores minecraft.api.discovery.host: the online half runs only with HORIZON_PARITY_ONLINE=1.
+    if os.environ.get('HORIZON_PARITY_ONLINE'):
+        run(label, command, build, services, ONLINE, True, transcript)
     return transcript
 
 
@@ -215,7 +218,7 @@ def main():
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', f'-Dminecraft.api.discovery.host={discovery}',
                       '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     os.environ['HORIZON_API_DISCOVERY'] = discovery
     try:
         vanilla = run_side('vanilla', vanilla_server, build, services)
@@ -228,7 +231,7 @@ def main():
         import difflib
         diff = '\n'.join(difflib.unified_diff(vanilla, horizon, 'vanilla', 'horizon', n=1, lineterm=''))
         raise AssertionError(f'transcripts differ (see {build}/vanilla.txt and horizon.txt):\n' + diff[:6000])
-    if not any('Notch' in l for l in vanilla if l.startswith('usercache.json')):
+    if os.environ.get('HORIZON_PARITY_ONLINE') and not any('Notch' in l for l in vanilla if l.startswith('usercache.json')):
         raise AssertionError(f'the cache never held the looked-up account (see {build})')
     lab.write_json(report, dict(
         schema=1, minecraft=lock['minecraft']['version'], platform=platform.platform(),

@@ -128,7 +128,7 @@ def run(bins, folder, out):
     server = Server(command, folder, out / 'server.log')
     try:
         server.wait_for(DONE, 300)
-        for line in ('setworldspawn 0 -60 0', 'gamerule respawn_radius 0', 'worldborder center 0 0',
+        for line in ('setworldspawn 0 -60 0', 'gamerule spawnRadius 0', 'worldborder center 0 0',
                      'worldborder set 20', 'worldborder damage amount 0',
                      'setblock {} {} {} minecraft:beacon'.format(*BEACON),
                      # The boats' chunks, so the boats are there before the bots come and after

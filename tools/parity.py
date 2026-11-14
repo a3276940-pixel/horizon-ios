@@ -65,7 +65,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".local"
 STATE_DIR = LOCAL / "parity-runner"
 STATE = STATE_DIR / "state.json"
-TARGET = LOCAL / "parity-target"
+TARGET = Path(os.environ.get("PARITY_TARGET") or LOCAL / "parity-target")  # PARITY_TARGET: a Cargo target folder outside the checkout
 PROFILE = {
     "CARGO_PROFILE_RELEASE_LTO": "false",
     "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",

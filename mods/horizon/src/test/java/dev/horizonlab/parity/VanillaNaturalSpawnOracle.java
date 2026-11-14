@@ -42,7 +42,7 @@ import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.entity.EntityTypeTest;
-import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.FlatLevelSource;
 import net.minecraft.util.Mth;
@@ -138,7 +138,7 @@ public final class VanillaNaturalSpawnOracle {
     }
 
     static final class Lvl extends ServerLevel {
-        Lvl() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        Lvl() { super(null, null, null, null, null, null, null, false, 0L, List.of(), false, null); }
         RegistryAccess registries;
         net.minecraft.server.MinecraftServer fake;
         @Override public net.minecraft.server.MinecraftServer getServer() { return fake; }
@@ -152,12 +152,10 @@ public final class VanillaNaturalSpawnOracle {
         Difficulty difficulty;
         DimensionType dimensionType;
         ResourceKey<Level> dimensionKey;
-        LevelData.RespawnData respawn;
         Set<Long> unloaded = new HashSet<>();
         List<Start> starts = new ArrayList<>();
         List<Entity> entities = new ArrayList<>();
         List<ServerPlayer> playerList = new ArrayList<>();
-        net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
         BiomeManager biomeManager;
         WorldBorder border = new WorldBorder();
         GameRules rules;
@@ -181,14 +179,7 @@ public final class VanillaNaturalSpawnOracle {
         net.minecraft.world.level.block.entity.BlockEntity trial;
         /** Trial cases: the mobs added so far, which name their UUIDs. */
         int trialMobs;
-        /** Mobs a trial spawner discards stop being tracked as waypoints. */
-        net.minecraft.server.waypoints.ServerWaypointManager waypoints;
-        @Override public net.minecraft.server.waypoints.ServerWaypointManager getWaypointManager() {
-            if (waypoints == null) waypoints = new net.minecraft.server.waypoints.ServerWaypointManager();
-            return waypoints;
-        }
         @Override public long getGameTime() { return time; }
-        @Override public int getNextEntityId() { return next++; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags(); }
         @Override public BlockState getBlockState(BlockPos pos) {
             for (int i = blocks.size() - 1; i >= 0; i--)
@@ -222,7 +213,6 @@ public final class VanillaNaturalSpawnOracle {
         }
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biomeAt(pos.getX(), pos.getY(), pos.getZ()); }
         @Override public BiomeManager getBiomeManager() { return biomeManager; }
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() { return attributes; }
         @Override public WorldBorder getWorldBorder() { return border; }
         @Override public GameRules getGameRules() { return rules; }
         @Override public RandomSource getRandom() {
@@ -269,8 +259,7 @@ public final class VanillaNaturalSpawnOracle {
         @Override public void broadcastEntityEvent(Entity entity, byte event) { if (tick >= 0) log.add(tick + " eevent " + event); }
         @Override public ServerChunkCache getChunkSource() { return chunkSource; }
         @Override public StructureManager structureManager() { return structures; }
-        @Override public LevelData.RespawnData getRespawnData() { return respawn; }
-        @Override public boolean canSpawnEntitiesInChunk(ChunkPos pos) { return !unloaded.contains(pos.pack()); }
+        @Override public boolean canSpawnEntitiesInChunk(ChunkPos pos) { return !unloaded.contains(pos.toLong()); }
         @Override public DifficultyInstance getCurrentDifficultyAt(BlockPos pos) { return new DifficultyInstance(difficulty, 0L, 0L, 0.0F); }
         @Override public BlockGetter getChunkForCollisions(int chunkX, int chunkZ) { return this; }
         @Override public boolean containsAnyLiquid(AABB box) {
@@ -334,12 +323,10 @@ public final class VanillaNaturalSpawnOracle {
 
     /** The server: loot tables and random sequences for trial spawner rewards. */
     static final class OracleServer extends net.minecraft.server.dedicated.DedicatedServer {
-        OracleServer() { super(null, null, null, null, null, null, null, null, null, null); }
+        OracleServer() { super(null, null, null, null, null, null, null, null); }
         net.minecraft.server.ReloadableServerRegistries.Holder registries;
-        net.minecraft.world.RandomSequences sequences;
         long seed;
         @Override public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() { return registries; }
-        @Override public RandomSource getRandomSequence(ResourceLocation key) { return sequences.get(key, seed); }
     }
 
     static final class Chunk extends LevelChunk {
@@ -347,31 +334,33 @@ public final class VanillaNaturalSpawnOracle {
         Lvl level;
         ChunkPos at;
         @Override public ChunkPos getPos() { return at; }
+        @Override public int getMinY() { return level.getMinY(); }
+        @Override public int getHeight() { return level.getHeight(); }
         @Override public BlockState getBlockState(BlockPos pos) { return level.getBlockState(pos); }
         @Override public FluidState getFluidState(BlockPos pos) { return level.getFluidState(pos); }
         @Override public int getHeight(Heightmap.Types type, int x, int z) { return level.getHeight(type, x, z); }
     }
 
     static final class Source extends ServerChunkCache {
-        Source() { super(null, null, null, null, null, null, 0, 0, false, null); }
+        Source() { super(null, null, null, null, null, null, 0, 0, false, null, null, null); }
         ChunkGenerator generator;
         @Override public ChunkGenerator getGenerator() { return generator; }
     }
 
     /** getPlayersCloseForSpawning: none past the natural spawn chunk tracker's 8 chunks, else non-spectators within 128 blocks of the chunk centre. */
     static final class Map2 extends ChunkMap {
-        Map2() { super(null, null, null, null, null, null, null, null, null, null, 0, false); }
+        Map2() { super(null, null, null, null, null, null, null, null, null, null, null, null, 0, false); }
         Lvl level;
         @Override public List<ServerPlayer> getPlayersCloseForSpawning(ChunkPos pos) {
             boolean tracked = false;
             for (ServerPlayer p : level.playerList) {
                 int px = Mth.floor(p.getX()) >> 4, pz = Mth.floor(p.getZ()) >> 4;
-                if (Math.max(Math.abs(px - pos.x()), Math.abs(pz - pos.z())) <= 8) tracked = true;
+                if (Math.max(Math.abs(px - pos.x), Math.abs(pz - pos.z)) <= 8) tracked = true;
             }
             if (!tracked) return List.of();
             List<ServerPlayer> out = new ArrayList<>();
             for (ServerPlayer p : level.playerList) {
-                double xd = pos.x() * 16 + 8 - p.getX(), zd = pos.z() * 16 + 8 - p.getZ();
+                double xd = pos.x * 16 + 8 - p.getX(), zd = pos.z * 16 + 8 - p.getZ();
                 if (!p.isSpectator() && xd * xd + zd * zd < 16384.0) out.add(p);
             }
             return out;
@@ -390,9 +379,9 @@ public final class VanillaNaturalSpawnOracle {
             }
             return out;
         }
-        @Override public Map<Structure, LongSet> getAllStructuresAt(int x, int y, int z) {
+        @Override public Map<Structure, LongSet> getAllStructuresAt(BlockPos at) {
             Map<Structure, LongSet> out = new LinkedHashMap<>();
-            for (Start s : referenced(x, z)) out.computeIfAbsent(s.structure(), k -> new LongOpenHashSet()).add(level.starts.indexOf(s));
+            for (Start s : referenced(at.getX(), at.getZ())) out.computeIfAbsent(s.structure(), k -> new LongOpenHashSet()).add(level.starts.indexOf(s));
             return out;
         }
         @Override public void fillStartsForStructure(Structure structure, LongSet references, Consumer<StructureStart> consumer) {
@@ -401,9 +390,9 @@ public final class VanillaNaturalSpawnOracle {
                 if (start.isValid()) consumer.accept(start);
             }
         }
-        @Override public List<StructureStart> startsForStructure(int sectionX, int sectionZ, Structure structure) {
+        @Override public List<StructureStart> startsForStructure(net.minecraft.core.SectionPos section, Structure structure) {
             List<StructureStart> out = new ArrayList<>();
-            for (Start s : referenced(sectionX << 4, sectionZ << 4)) if (s.structure() == structure) out.add(s.start());
+            for (Start s : referenced(section.x() << 4, section.z() << 4)) if (s.structure() == structure) out.add(s.start());
             return out;
         }
         @Override public RegistryAccess registryAccess() { return level.registries; }
@@ -478,7 +467,7 @@ public final class VanillaNaturalSpawnOracle {
         var entity = new net.minecraft.world.level.block.entity.vault.VaultBlockEntity(at, block);
         entity.setLevel(level);
         level.trial = entity;
-        entity.loadWithComponents(net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, access, nbt));
+        entity.loadWithComponents(nbt, access);
         Map<Integer, List<String[]>> uses = new HashMap<>(), moves = new HashMap<>();
         for (String u : c.getOrDefault("use", "").split(";")) if (!u.isEmpty()) uses.computeIfAbsent(Integer.parseInt(u.split("/")[0]), k -> new ArrayList<>()).add(u.split("/"));
         for (String m : c.getOrDefault("move", "").split(";")) if (!m.isEmpty()) moves.computeIfAbsent(Integer.parseInt(m.split("/")[0]), k -> new ArrayList<>()).add(m.split("/"));
@@ -533,7 +522,7 @@ public final class VanillaNaturalSpawnOracle {
      * from the entity's own unseeded random: not reproducible, so not compared.
      */
     static String yaw(Entity e) {
-        if (e instanceof net.minecraft.world.entity.monster.cubemob.AbstractCubeMob cube && cube.getSize() != 1) return "head";
+        if (e instanceof net.minecraft.world.entity.monster.Slime cube && cube.getSize() != 1) return "head";
         return bits(e.getYRot());
     }
     static String bits(float v) { return Integer.toHexString(Float.floatToRawIntBits(v)); }
@@ -557,7 +546,7 @@ public final class VanillaNaturalSpawnOracle {
         entity.setLevel(level);
         level.trial = entity;
         level.trialMobs = 0;
-        entity.getTrialSpawner().load(net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, access, nbt));
+        entity.loadWithComponents(nbt, access);
         int ticks = Integer.parseInt(c.getOrDefault("ticks", "1"));
         long t0 = Long.parseLong(c.getOrDefault("t0", "0"));
         int kill = Integer.parseInt(c.getOrDefault("kill", "0"));
@@ -582,9 +571,7 @@ public final class VanillaNaturalSpawnOracle {
             level.tick = -1;
             level.spawnerRandom = null;
         }
-        var out = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, access);
-        entity.getTrialSpawner().store(out);
-        CompoundTag saved = out.buildResult();
+        CompoundTag saved = entity.saveWithoutMetadata(access);
         String next = saved.getCompound("spawn_data").flatMap(d -> d.getCompound("entity")).flatMap(e -> e.getString("id")).orElse("-");
         log.add("end state=" + level.getBlockState(at).getValue(net.minecraft.world.level.block.TrialSpawnerBlock.STATE).getSerializedName()
             + " players=" + saved.getListOrEmpty("registered_players").size() + " mobs=" + saved.getListOrEmpty("current_mobs").size()
@@ -602,21 +589,9 @@ public final class VanillaNaturalSpawnOracle {
         allocate = unsafe.getClass().getMethod("allocateInstance", Class.class);
         putObject = unsafe.getClass().getMethod("putObject", Object.class, long.class, Object.class);
         objectFieldOffset = unsafe.getClass().getMethod("objectFieldOffset", Field.class);
-        var repo = ServerPacksSource.createVanillaTrustedRepository();
-        repo.reload();
-        repo.setSelected(List.of("vanilla"));
-        var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
-        var layers = RegistryLayer.createRegistryAccess();
-        var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        var worldLayers = layers.replaceFrom(RegistryLayer.WORLD, world);
-        var loaded = net.minecraft.server.ReloadableServerRegistries.reload(worldLayers, staticTags, resources, Runnable::run).join();
-        HolderLookup.Provider lookup = loaded.lookupWithUpdatedTags();
-        var components = BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup);
-        staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
-        RegistryAccess access = loaded.layers().compositeAccess();
+        ParityData.init();
+        HolderLookup.Provider lookup = ParityData.lookup;
+        RegistryAccess access = ParityData.access;
         var biomes = access.lookupOrThrow(Registries.BIOME);
         var dimensions = access.lookupOrThrow(Registries.DIMENSION_TYPE);
         var blockLookup = access.lookupOrThrow(Registries.BLOCK);
@@ -625,9 +600,9 @@ public final class VanillaNaturalSpawnOracle {
         // A server that only answers debug subscribers (path navigation asks).
         var server = (OracleServer) alloc(OracleServer.class);
         server.registries = new net.minecraft.server.ReloadableServerRegistries.Holder(lookup);
-        put(server, net.minecraft.server.MinecraftServer.class, "debugSubscribers", alloc(net.minecraft.util.debug.ServerDebugSubscribers.class));
         Lvl level = (Lvl) alloc(Lvl.class);
         level.fake = server;
+        put(level, ServerLevel.class, "randomSequences", new net.minecraft.world.RandomSequences(0L));
         put(level, ServerLevel.class, "server", server);
         level.registries = access;
         level.blocks = new ArrayList<>();
@@ -643,7 +618,6 @@ public final class VanillaNaturalSpawnOracle {
         level.rules = new GameRules(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
         level.biomeManager = new BiomeManager((x, y, z) -> level.biome, 0L) {
             @Override public Holder<Biome> getBiome(BlockPos pos) { return level.biomeAt(pos.getX(), pos.getY(), pos.getZ()); }
-            @Override public Holder<Biome> getBiome(int x, int y, int z) { return level.biomeAt(x, y, z); }
         };
         Source source = (Source) alloc(Source.class);
         source.generator = (ChunkGenerator) alloc(FlatLevelSource.class);
@@ -654,8 +628,8 @@ public final class VanillaNaturalSpawnOracle {
         Map2 chunkMap = (Map2) alloc(Map2.class);
         chunkMap.level = level;
 
-        Method createState = NaturalSpawner.class.getMethod("createState", int.class, ServerLevel.class, NaturalSpawner.ChunkGetter.class, LocalMobCapCalculator.class);
-        Method canSpawn = NaturalSpawner.SpawnState.class.getDeclaredMethod("canSpawn", EntityType.class, Level.class, BlockPos.class, net.minecraft.world.level.chunk.ChunkAccess.class);
+        Method createState = NaturalSpawner.class.getMethod("createState", int.class, Iterable.class, NaturalSpawner.ChunkGetter.class, LocalMobCapCalculator.class);
+        Method canSpawn = NaturalSpawner.SpawnState.class.getDeclaredMethod("canSpawn", EntityType.class, BlockPos.class, net.minecraft.world.level.chunk.ChunkAccess.class);
         canSpawn.setAccessible(true);
         Method afterSpawn = NaturalSpawner.SpawnState.class.getDeclaredMethod("afterSpawn", Mob.class, net.minecraft.world.level.chunk.ChunkAccess.class);
         afterSpawn.setAccessible(true);
@@ -707,17 +681,11 @@ public final class VanillaNaturalSpawnOracle {
                     level.sea = Integer.parseInt(c.getOrDefault("sea", "63"));
                     level.seed = Long.parseLong(c.getOrDefault("wseed", "0"));
                     level.difficulty = Difficulty.byName(c.getOrDefault("difficulty", "normal"));
-                    level.rules.set(net.minecraft.world.level.gamerules.GameRules.SPAWN_MOBS, !c.getOrDefault("rules", "1").equals("0"), null);
-                    level.rules.set(net.minecraft.world.level.gamerules.GameRules.SPAWNER_BLOCKS_WORK, !c.getOrDefault("spawners", "1").equals("0"), null);
-                    // The dimension and biome layers; the moon timeline's surface slime chance as a constant.
-                    level.attributes = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().addStaticLayers(level)
-                        .addConstantLayer(net.minecraft.world.attribute.EnvironmentAttributeMap.builder()
-                            .set(net.minecraft.world.attribute.EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE, Float.parseFloat(c.getOrDefault("slime", "0.0"))).build())
-                        .build();
+                    level.rules.getRule(GameRules.RULE_DOMOBSPAWNING).set(!c.getOrDefault("rules", "1").equals("0"), null);
                     level.unloaded.clear();
                     if (c.containsKey("unloaded")) for (String u : c.get("unloaded").split(";")) {
                         String[] p = u.split(",");
-                        level.unloaded.add(ChunkPos.pack(Integer.parseInt(p[0]), Integer.parseInt(p[1])));
+                        level.unloaded.add(ChunkPos.asLong(Integer.parseInt(p[0]), Integer.parseInt(p[1])));
                     }
                     level.starts.clear();
                     for (int i = 0; c.containsKey("s" + i); i++) {
@@ -730,10 +698,6 @@ public final class VanillaNaturalSpawnOracle {
                         }
                         level.starts.add(new Start(structure, new StructureStart(structure, new ChunkPos(0, 0), 0, new PiecesContainer(pieces))));
                     }
-                    String[] r = c.getOrDefault("respawn", "0,-1000,0/minecraft:overworld").split("/");
-                    String[] rp = r[0].split(",");
-                    level.respawn = new LevelData.RespawnData(GlobalPos.of(ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(r[1])),
-                        new BlockPos(Integer.parseInt(rp[0]), Integer.parseInt(rp[1]), Integer.parseInt(rp[2]))), 0.0F, 0.0F);
                     level.playerList.clear();
                     for (int i = 0; c.containsKey("p" + i); i++) {
                         String[] p = c.get("p" + i).split("/");
@@ -747,7 +711,7 @@ public final class VanillaNaturalSpawnOracle {
                         put(player, Entity.class, "uuid", new UUID(0L, i + 1));
                         eyeHeight.setFloat(player, 1.62F);
                         put(player, LivingEntity.class, "activeEffects", new HashMap<>());
-                        put(player, Entity.class, "dimensions", EntityTypes.PLAYER.getDimensions());
+                        put(player, Entity.class, "dimensions", EntityType.PLAYER.getDimensions());
                         player.lvl = level;
                         if (p.length > 2) {
                             // An omen: trial_omen or bad_omen, with its amplifier.
@@ -768,7 +732,6 @@ public final class VanillaNaturalSpawnOracle {
                         level.entities.add(e);
                     }
                     put(level, ServerLevel.class, "players", level.playerList);
-                    server.sequences = new net.minecraft.world.RandomSequences();
                     server.seed = level.seed;
                     level.time = 0L;
                     level.trial = null;
@@ -787,7 +750,7 @@ public final class VanillaNaturalSpawnOracle {
                         BlockPos at = new BlockPos(Integer.parseInt(sp[0]), Integer.parseInt(sp[1]), Integer.parseInt(sp[2]));
                         var nbt = net.minecraft.nbt.TagParser.parseCompoundFully(new String(Base64.getDecoder().decode(c.get("snbt")), StandardCharsets.UTF_8));
                         var spawner = new net.minecraft.world.level.block.entity.SpawnerBlockEntity(at, Blocks.SPAWNER.defaultBlockState());
-                        spawner.getSpawner().load(level, at, net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, access, nbt));
+                        spawner.getSpawner().load(level, at, nbt);
                         int ticks = Integer.parseInt(c.getOrDefault("ticks", "1"));
                         try {
                             for (int t = 0; t < ticks; t++) {
@@ -798,9 +761,7 @@ public final class VanillaNaturalSpawnOracle {
                             level.tick = -1;
                             level.spawnerRandom = null;
                         }
-                        var out = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, access);
-                        spawner.getSpawner().save(out);
-                        CompoundTag saved = out.buildResult();
+                        CompoundTag saved = spawner.getSpawner().save(new CompoundTag());
                         String next = saved.getCompound("SpawnData").flatMap(d -> d.getCompound("entity")).flatMap(e -> e.getString("id")).orElse("-");
                         StringBuilder pots = new StringBuilder();
                         for (var p : saved.getListOrEmpty("SpawnPotentials")) {
@@ -819,7 +780,7 @@ public final class VanillaNaturalSpawnOracle {
                         int n = level.entities.size();
                         RandomSource random = RandomSource.create(Long.parseLong(c.getOrDefault("gseed", "0")));
                         BlockPos sourcePos = new BlockPos(chunk.at.getMinBlockX(), level.getMaxY(), chunk.at.getMinBlockZ());
-                        NaturalSpawner.spawnMobsForChunkGeneration(level, sourcePos, chunk.at, random);
+                        NaturalSpawner.spawnMobsForChunkGeneration(level, level.getBiome(sourcePos), chunk.at, random);
                         level.logColumns = false;
                         level.generationRegion = false;
                         for (Entity e : level.entities.subList(n, level.entities.size()))
@@ -834,16 +795,16 @@ public final class VanillaNaturalSpawnOracle {
                                 try {
                                     Chunk made = (Chunk) alloc(Chunk.class);
                                     made.level = level;
-                                    made.at = ChunkPos.unpack(kk);
+                                    made.at = new ChunkPos(kk);
                                     return made;
                                 } catch (Exception ex) { throw new RuntimeException(ex); }
                             });
                             consumer.accept(k);
                         };
-                        var state = (NaturalSpawner.SpawnState) createState.invoke(null, Integer.parseInt(c.getOrDefault("chunkcount", "289")), level, getter, new LocalMobCapCalculator(chunkMap));
-                        NaturalSpawner.SpawnPredicate extra = (type, lvl, pos, ch) -> {
+                        var state = (NaturalSpawner.SpawnState) createState.invoke(null, Integer.parseInt(c.getOrDefault("chunkcount", "289")), level.entities, getter, new LocalMobCapCalculator(chunkMap));
+                        NaturalSpawner.SpawnPredicate extra = (type, pos, ch) -> {
                             try {
-                                boolean ok = (boolean) canSpawn.invoke(state, type, lvl, pos, ch);
+                                boolean ok = (boolean) canSpawn.invoke(state, type, pos, ch);
                                 log.add("test " + BuiltInRegistries.ENTITY_TYPE.getKey(type) + " " + pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + ok);
                                 return ok;
                             } catch (Exception ex) { throw new RuntimeException(ex); }
@@ -858,7 +819,7 @@ public final class VanillaNaturalSpawnOracle {
                             BlockPos start = new BlockPos(Integer.parseInt(sp[0]), Integer.parseInt(sp[1]), Integer.parseInt(sp[2]));
                             NaturalSpawner.spawnCategoryForPosition(category, level, chunk, start, extra, after);
                         } else {
-                            List<MobCategory> categories = NaturalSpawner.getFilteredSpawningCategories(state, c.getOrDefault("enemies", "1").equals("1"), c.getOrDefault("persistent", "1").equals("1"));
+                            List<MobCategory> categories = NaturalSpawner.getFilteredSpawningCategories(state, c.getOrDefault("friendlies", "1").equals("1"), c.getOrDefault("enemies", "1").equals("1"), c.getOrDefault("persistent", "1").equals("1"));
                             StringBuilder names = new StringBuilder();
                             for (MobCategory m : categories) names.append(names.isEmpty() ? "" : ",").append(m.getSerializedName());
                             log.add("cats " + names);

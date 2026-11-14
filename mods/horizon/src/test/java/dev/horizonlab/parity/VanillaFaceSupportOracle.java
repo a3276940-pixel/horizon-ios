@@ -42,7 +42,7 @@ public final class VanillaFaceSupportOracle {
                     var coords=f.getAsJsonArray("coords");double[] x=numbers(coords.get(0).getAsJsonArray()),y=numbers(coords.get(1).getAsJsonArray()),z=numbers(coords.get(2).getAsJsonArray());
                     int nx=x.length-1,ny=y.length-1,nz=z.length-1;var bits=new BitSetDiscreteVoxelShape(nx,ny,nz);var occupied=f.getAsJsonArray("occupied");
                     for(int i=0;i<nx;i++)for(int j=0;j<ny;j++)for(int k=0;k<nz;k++)if(occupied.get((i*ny+j)*nz+k).getAsBoolean())bits.fill(i,j,k);
-                    shape=f.get("cube").getAsBoolean()?new CubeVoxelShape(bits):array.newInstance(bits,x,y,z);
+                    shape=f.get("cube").getAsBoolean()?cube(bits):array.newInstance(bits,x,y,z);
                 } else {shape=Shapes.empty();for(var v:f.getAsJsonArray("boxes")){var b=numbers(v.getAsJsonArray());shape=Shapes.or(shape,Shapes.create(new AABB(b[0],b[1],b[2],b[3],b[4],b[5])));}}
                 if(f.has("move")){var v=numbers(f.getAsJsonArray("move"));shape=shape.move(v[0],v[1],v[2]);}
                 for(var direction:Direction.values()) {
@@ -51,6 +51,15 @@ public final class VanillaFaceSupportOracle {
                     for(var nested:Direction.values()){var second=face.getFaceShape(nested);out.println("nested "+nested.ordinal()+" "+(second==face));emit(out,second);}
                 }
             }
+        }
+    }
+    private static VoxelShape cube(BitSetDiscreteVoxelShape bits) {
+        try {
+            var constructor = CubeVoxelShape.class.getDeclaredConstructor(net.minecraft.world.phys.shapes.DiscreteVoxelShape.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(bits);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
         }
     }
 }

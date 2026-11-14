@@ -626,8 +626,8 @@ def check_combat(bins, scratch, out, seconds):
     server, port = start(bins, folder, None, out, 'combat', gamemode='survival', difficulty='peaceful')
     try:
         # Everyone spawns on one spot, within reach of the others, and a hit's damage stays.
-        server.console('gamerule respawn_radius 0')
-        server.console('gamerule natural_health_regeneration false')
+        server.console('gamerule spawnRadius 0')
+        server.console('gamerule naturalRegeneration false')
         with ThreadPoolExecutor(4) as pool:
             targets = pool.submit(bots, bins, port, out, 'Target', 3, 'stand', seconds + 10)
             server.wait_for('Target2 joined the game', 120)

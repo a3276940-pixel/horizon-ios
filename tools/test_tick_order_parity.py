@@ -312,7 +312,7 @@ def run_side(label, command, build, world, all_cells):
                 console.one(f'forceload add {x0} {z0} {min(x0 + 159, x_end)} {min(z0 + 159, z_end)}')
         time.sleep(3)
         console.one('tick freeze')
-        console.one('gamerule mob_griefing true')
+        console.one('gamerule mobGriefing true')
         for x0 in range(-16, x_end, 120):
             console.one(f'fill {x0} 99 -16 {min(x0 + 119, x_end)} 99 {z_end} minecraft:bedrock')
             console.one(f'fill {x0} 100 -16 {min(x0 + 119, x_end)} 108 {z_end} minecraft:air')
@@ -418,7 +418,7 @@ def main():
     binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
 
     all_cells = cells()
     world = generate_world(vanilla_server, build)

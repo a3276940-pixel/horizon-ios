@@ -26,8 +26,8 @@ def boots(level):
     return f'minecraft:leather_boots[minecraft:enchantments={{"minecraft:frost_walker":{level}}}]'
 
 
-SCRIPT = [('setup', ['chat on', cmd('gamerule spawn_mobs false'),
-                     cmd('gamerule random_tick_speed 0'), cmd('tp @s 4.5 83 -3.5')])]
+SCRIPT = [('setup', ['chat on', cmd('gamerule doMobSpawning false'),
+                     cmd('gamerule randomTickSpeed 0'), cmd('tp @s 4.5 83 -3.5')])]
 EXPECTED = []
 
 

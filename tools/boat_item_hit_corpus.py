@@ -3,7 +3,7 @@ from command_exec_corpus import cmd, setup
 
 
 def boat_item_hits(motion_diagnostic=False):
-    out = setup('/tick freeze', '/gamerule spawn_mobs false', '/gamerule advance_time false',
+    out = setup('/tick freeze', '/gamerule doMobSpawning false', '/gamerule doDaylightCycle false',
                 '/scoreboard objectives add boat_hit dummy')
     out += [cmd('/forceload add 0 0 15 15', expect_result=1), {'op':'settle'},
             cmd('/execute if loaded 5 200 5',expect_result=1)]

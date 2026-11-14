@@ -51,7 +51,7 @@ def entity_data(s, player, path):
 def check(bins, scratch, out):
     s, port = server(bins, scratch / 'server', out, 'server', {})
     try:
-        for line in ('setworldspawn 0 -60 0', 'gamerule respawn_radius 0',
+        for line in ('setworldspawn 0 -60 0', 'gamerule spawnRadius 0',
                      'setblock {} {} {} minecraft:chest'.format(*CHEST)):
             s.console(line)
         click = '{},{},{}:{}:1:{}'.format(*CHEST, 63, THROW)

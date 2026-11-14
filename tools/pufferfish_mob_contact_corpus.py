@@ -12,8 +12,8 @@ def mob_contacts(durations=False):
         out.append(op)
 
     run('/tick freeze', 1)
-    for command in ['/gamerule spawn_mobs false', '/gamerule advance_time false',
-                    '/gamerule advance_weather false', '/difficulty normal',
+    for command in ['/gamerule doMobSpawning false', '/gamerule doDaylightCycle false',
+                    '/gamerule doWeatherCycle false', '/difficulty normal',
                     '/gamemode creative', '/tp @s 10.5 200 20.5 0 0']:
         run(command)
     run('/scoreboard objectives add sting_clock dummy', 1)
@@ -106,7 +106,7 @@ def overlapping_cod_control():
         ops.append(cmd(command, expect_result=expected, record=record))
 
     run('/tick freeze', 1)
-    for command in ['/gamerule spawn_mobs false', '/gamerule advance_time false',
+    for command in ['/gamerule doMobSpawning false', '/gamerule doDaylightCycle false',
                     '/gamemode creative', '/forceload add 0 0 15 15']:
         run(command)
     ops.append({'op': 'settle', 'required_chunks': [[0, 0]]})

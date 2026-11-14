@@ -56,7 +56,7 @@ public final class VanillaSpawnRulesOracle {
     }
 
     static final class Lvl extends ServerLevel {
-        Lvl() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        Lvl() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
         RegistryAccess registries;
         Map<Integer, BlockState> column = new HashMap<>();
         int x0, z0, sky, block, darken, sea, surface;
@@ -65,14 +65,24 @@ public final class VanillaSpawnRulesOracle {
         Difficulty difficulty;
         DimensionType dimension;
         Holder<Biome> biome;
-        net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
         List<Player> playerList = new ArrayList<>();
         WorldBorder border = new WorldBorder();
         int next = 1;
         @Override public RegistryAccess registryAccess() { return registries; }
+        /** 1.21.5 derives the moon phase from the level data's day time (26.x's slime attribute: 0.5 full moon, 0 new moon). */
+        long dayTime;
+        @Override public net.minecraft.world.level.storage.ServerLevelData getLevelData() {
+            return (net.minecraft.world.level.storage.ServerLevelData) java.lang.reflect.Proxy.newProxyInstance(
+                Lvl.class.getClassLoader(), new Class<?>[] {net.minecraft.world.level.storage.ServerLevelData.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("getDayTime")) return dayTime;
+                    Class<?> type = method.getReturnType();
+                    if (type == long.class) return 0L; if (type == int.class) return 0; if (type == boolean.class) return false;
+                    if (type == float.class) return 0f; if (type == double.class) return 0d;
+                    return null;
+                });
+        }
         @Override public Difficulty getDifficulty() { return difficulty; }
         @Override public long getGameTime() { return 0L; }
-        @Override public int getNextEntityId() { return next++; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags(); }
         @Override public BlockState getBlockState(BlockPos pos) {
             if (pos.getX() != x0 || pos.getZ() != z0) return Blocks.AIR.defaultBlockState();
@@ -88,7 +98,6 @@ public final class VanillaSpawnRulesOracle {
         @Override public long getSeed() { return seed; }
         @Override public DimensionType dimensionType() { return dimension; }
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biome; }
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() { return attributes; }
         @Override public WorldBorder getWorldBorder() { return border; }
         @SuppressWarnings({"unchecked", "rawtypes"})
         @Override public List players() { return playerList; }
@@ -96,11 +105,10 @@ public final class VanillaSpawnRulesOracle {
 
     static final class OraclePlayer extends Player {
         final GameType mode;
-        OraclePlayer(Level level, GameType mode) { super(level, new GameProfile(new UUID(1L, 2L), "oracle")); this.mode = mode; }
+        OraclePlayer(Level level, GameType mode) { super(level, BlockPos.ZERO, 0.0F, new GameProfile(new UUID(1L, 2L), "oracle")); this.mode = mode; }
         @Override public GameType gameMode() { return mode; }
         @Override public boolean isCreative() { return mode == GameType.CREATIVE; }
         @Override public boolean isSpectator() { return mode == GameType.SPECTATOR; }
-        @Override public net.minecraft.world.item.component.ResolvableProfile getProfile() { return net.minecraft.world.item.component.ResolvableProfile.createResolved(this.getGameProfile()); }
     }
 
     public static void main(String[] args) throws Exception {
@@ -112,16 +120,8 @@ public final class VanillaSpawnRulesOracle {
         allocate = unsafe.getClass().getMethod("allocateInstance", Class.class);
         putObject = unsafe.getClass().getMethod("putObject", Object.class, long.class, Object.class);
         objectFieldOffset = unsafe.getClass().getMethod("objectFieldOffset", Field.class);
-        var repo = ServerPacksSource.createVanillaTrustedRepository();
-        repo.reload();
-        repo.setSelected(List.of("vanilla"));
-        var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
-        var layers = RegistryLayer.createRegistryAccess();
-        var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        staticTags.forEach(Registry.PendingTags::apply);
-        var access = layers.replaceFrom(RegistryLayer.WORLD, world).compositeAccess();
+        ParityData.init();
+        var access = ParityData.access;
 
         Lvl level = (Lvl) alloc(Lvl.class);
         level.registries = access;
@@ -136,7 +136,7 @@ public final class VanillaSpawnRulesOracle {
         if (args.length > 2 && args[2].equals("facts")) {
             try (var w = new PrintWriter(Files.newBufferedWriter(Path.of(args[1]), StandardCharsets.UTF_8))) {
                 for (var type : BuiltInRegistries.ENTITY_TYPE)
-                    w.println(BuiltInRegistries.ENTITY_TYPE.getKey(type) + " peaceful=" + type.isAllowedInPeaceful() + " fire_immune=" + type.fireImmune()
+                    w.println(BuiltInRegistries.ENTITY_TYPE.getKey(type) + " peaceful=" + (type.getCategory() != net.minecraft.world.entity.MobCategory.MONSTER) + " fire_immune=" + type.fireImmune()
                         + " placement=" + SpawnPlacements.getPlacementType(type) + " heightmap=" + SpawnPlacements.getHeightmapType(type));
             }
             System.exit(0);
@@ -172,11 +172,7 @@ public final class VanillaSpawnRulesOracle {
                     level.difficulty = Difficulty.byName(c.getOrDefault("difficulty", "normal"));
                     level.dimension = dimensions.getOrThrow(ResourceKey.create(Registries.DIMENSION_TYPE, ResourceLocation.parse(c.getOrDefault("dim", "minecraft:overworld")))).value();
                     level.biome = biomes.getOrThrow(ResourceKey.create(Registries.BIOME, ResourceLocation.parse(c.getOrDefault("biome", "minecraft:plains"))));
-                    level.attributes = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder()
-                        .addConstantLayer(net.minecraft.world.attribute.EnvironmentAttributeMap.builder()
-                            .set(net.minecraft.world.attribute.EnvironmentAttributes.SURFACE_SLIME_SPAWN_CHANCE, Float.parseFloat(c.getOrDefault("slime", "0.0")))
-                            .build())
-                        .build();
+                    { float slime = Float.parseFloat(c.getOrDefault("slime", "0.0")); level.dayTime = slime >= 0.5f ? 0L : slime > 0f ? 24000L * 2 : 24000L * 4; }
                     level.playerList.clear();
                     if (c.containsKey("player")) {
                         String[] p = c.get("player").split(",");

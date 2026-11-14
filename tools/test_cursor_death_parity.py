@@ -21,7 +21,7 @@ NAME = 'cursor-death-parity'
 # server_dir and generate_world write these server.properties.
 locator.PROPERTIES = dict(locator.PROPERTIES, gamemode='survival')
 SCRIPT = [
-    ('setup', ['cmd Alice gamerule keep_inventory false', 'cmd Alice clear @s',
+    ('setup', ['cmd Alice gamerule keepInventory false', 'cmd Alice clear @s',
                'cmd Alice give @s minecraft:diamond 7', 'cmd Alice tp @s 10.5 -60 0.5']),
     # Hotbar slot 0 is the inventory menu's slot 36.
     ('pickup', ['pickup Alice 36']),

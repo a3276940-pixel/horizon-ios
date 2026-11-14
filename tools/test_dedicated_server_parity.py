@@ -263,7 +263,7 @@ def console_lines(lines):
     i = 0
     while i < len(out):
         j = i
-        while j < len(out) and 'Saving chunks for level' in out[j]:
+        while j < len(out) and ('Saving chunks for level' in out[j] or 'chunks are saved' in out[j]):
             j += 1
         out[i:j] = sorted(out[i:j])
         i = j + 1 if j == i else j
@@ -443,16 +443,16 @@ def main():
     server = Server(vanilla_server, generate, 'generate')
     try:
         server.wait_for(r'Done \(')
-        server.console('gamerule respawn_radius 0')
-        server.wait_for(r'respawn_radius', timeout=30)
+        server.console('gamerule spawnRadius 0')
+        server.wait_for(r'spawnRadius', timeout=30)
         # Vanilla keeps no spawn chunks: force-load the area the client is
         # sent and its neighbours (the console stands at the world spawn) so
         # both servers load full chunks instead of finishing proto-chunks.
         # Random ticks change blocks while the client is being sent its
         # chunks, more of them the busier the machine: none, so both servers
         # send the world as it was saved.
-        server.console('gamerule random_tick_speed 0')
-        server.wait_for(r'random_tick_speed', timeout=30)
+        server.console('gamerule randomTickSpeed 0')
+        server.wait_for(r'randomTickSpeed', timeout=30)
         server.console('forceload add ~-80 ~-80 ~80 ~80')
         server.wait_for(r'chunks in the Overworld are now force loaded|forceloaded|force loaded', timeout=60)
         settle(server)

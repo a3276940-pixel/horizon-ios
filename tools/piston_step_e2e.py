@@ -100,7 +100,7 @@ def main():
                 '--resources', args.resources.resolve(), '--render-distance', 2, '--width', 960, '--height', 720)
             ctl('connect', f'127.0.0.1:{port}', 'PistonTester')
             ctl('wait-ready', 400)
-            for line in ('op PistonTester', 'gamerule spawn_mobs false',
+            for line in ('op PistonTester', 'gamerule doMobSpawning false',
                          'fill -5 79 -6 8 79 6 minecraft:stone', 'setblock 4 80 -4 minecraft:stone',
                          'tp PistonTester 4.5 81 -3.5'):
                 server.console(line)

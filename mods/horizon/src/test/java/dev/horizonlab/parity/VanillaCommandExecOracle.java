@@ -5,7 +5,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.authlib.GameProfile;
-import com.mojang.authlib.services.ServicesKeySet;
 import com.mojang.serialization.Lifecycle;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.IOException;
@@ -41,19 +40,10 @@ import net.minecraft.server.WorldStem;
 import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.level.progress.LoggingLevelLoadListener;
 import net.minecraft.server.network.CommonListenerCookie;
-import net.minecraft.server.notifications.EmptyNotificationService;
-import net.minecraft.server.notifications.NotificationManager;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.repository.ServerPacksSource;
-import net.minecraft.server.permissions.LevelBasedPermissionSet;
-import net.minecraft.server.permissions.PermissionSet;
-import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.PlayerList;
-import net.minecraft.server.players.ProfileResolver;
-import net.minecraft.server.players.UserNameToIdResolver;
-import net.minecraft.util.Util;
 import net.minecraft.util.datafix.DataFixers;
 import net.minecraft.util.debugchart.LocalSampleLogger;
 import net.minecraft.util.debugchart.SampleLogger;
@@ -61,12 +51,13 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.LevelSettings;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.dimension.LevelStem;
-import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.WorldDimensions;
 import net.minecraft.world.level.levelgen.WorldGenSettings;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
-import net.minecraft.world.level.storage.LevelDataAndDimensions;
+import net.minecraft.Util;
+import net.minecraft.world.level.GameRules;
+import net.minecraft.server.level.progress.LoggerChunkProgressListener;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
 
@@ -82,16 +73,6 @@ import net.minecraft.world.level.storage.PrimaryLevelData;
 public final class VanillaCommandExecOracle {
     static final List<JsonArray> messages = new ArrayList<>();
 
-    static final class Resolver implements ProfileResolver, UserNameToIdResolver {
-        @Override public Optional<GameProfile> fetchByName(String name) { return Optional.empty(); }
-        @Override public Optional<GameProfile> fetchById(UUID id) { return Optional.empty(); }
-        @Override public void add(NameAndId nameAndId) {}
-        @Override public Optional<NameAndId> get(String name) { return Optional.empty(); }
-        @Override public Optional<NameAndId> get(UUID id) { return Optional.empty(); }
-        @Override public void resolveOfflineUsers(boolean value) {}
-        @Override public void save() {}
-    }
-
     static final class Server extends MinecraftServer {
         final Path script;
         final Path output;
@@ -101,34 +82,33 @@ public final class VanillaCommandExecOracle {
         static Server create(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, long seed, Path script, Path output) throws Exception {
             packs.reload();
             WorldDataConfiguration config = WorldDataConfiguration.DEFAULT;
-            LevelSettings settings = new LevelSettings("Harness", GameType.SURVIVAL, LevelSettings.DifficultySettings.DEFAULT, true, config);
+            LevelSettings settings = new LevelSettings("Harness", GameType.SURVIVAL, false, net.minecraft.world.Difficulty.NORMAL, true, new GameRules(config.enabledFeatures()), config);
             WorldLoader.PackConfig packConfig = new WorldLoader.PackConfig(packs, config, false, true);
-            WorldLoader.InitConfig init = new WorldLoader.InitConfig(packConfig, Commands.CommandSelection.INTEGRATED, LevelBasedPermissionSet.OWNER);
+            WorldLoader.InitConfig init = new WorldLoader.InitConfig(packConfig, Commands.CommandSelection.INTEGRATED, 4);
             boolean flat = Boolean.getBoolean("horizon.parity.flat");
             WorldOptions options = new WorldOptions(seed, !flat, false);
             WorldStem stem = Util.<WorldStem>blockUntilDone(executor -> WorldLoader.load(init, context -> {
                 Registry<LevelStem> noDatapackDimensions = new MappedRegistry<>(Registries.LEVEL_STEM, Lifecycle.stable()).freeze();
-                WorldDimensions dimensions = context.datapackWorldRegistries().lookupOrThrow(Registries.WORLD_PRESET)
+                WorldDimensions dimensions = context.datapackWorldgen().lookupOrThrow(Registries.WORLD_PRESET)
                     .getOrThrow(flat ? WorldPresets.FLAT : WorldPresets.NORMAL).value().createWorldDimensions();
                 WorldDimensions.Complete complete = dimensions.bake(noDatapackDimensions);
-                PrimaryLevelData data = new PrimaryLevelData(settings, complete.specialWorldProperty(), complete.lifecycle());
-                return new WorldLoader.DataLoadOutput<>(
-                    new LevelDataAndDimensions.WorldDataAndGenSettings(data, new WorldGenSettings(options, dimensions)),
-                    complete.dimensionsRegistryAccess());
+                PrimaryLevelData data = new PrimaryLevelData(settings, options, complete.specialWorldProperty(), complete.lifecycle());
+                return new WorldLoader.DataLoadOutput<>(data, complete.dimensionsRegistryAccess());
             }, WorldStem::new, Util.backgroundExecutor(), executor)).get();
             return new Server(thread, access, packs, stem, script, output);
         }
 
         Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, Path script, Path output) {
-            super(thread, access, packs, stem, Optional.of(new GameRules(WorldDataConfiguration.DEFAULT.enabledFeatures())), Proxy.NO_PROXY,
-                DataFixers.getDataFixer(), new Services(null, ServicesKeySet.EMPTY, null, new Resolver(), new Resolver()),
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+            super(thread, access, packs, stem, Proxy.NO_PROXY,
+                DataFixers.getDataFixer(), new Services(null, com.mojang.authlib.yggdrasil.ServicesKeySet.EMPTY, null,
+                    new net.minecraft.server.players.GameProfileCache(null, access.getLevelDirectory().path().resolve("usercache.json").toFile())),
+                LoggerChunkProgressListener::create);
             this.script = script;
             this.output = output;
         }
 
         @Override protected boolean initServer() {
-            this.setPlayerList(new PlayerList(this, this.registries(), this.playerDataStorage, new EmptyNotificationService()) {});
+            this.setPlayerList(new PlayerList(this, this.registries(), this.playerDataStorage, 8) {});
             if (Boolean.getBoolean("horizon.loadedFixture")) {
                 this.getPlayerList().setViewDistance(2);
                 this.getPlayerList().setSimulationDistance(2);
@@ -141,7 +121,7 @@ public final class VanillaCommandExecOracle {
             return true;
         }
 
-        @Override protected void tickServer(BooleanSupplier haveTime) {
+        @Override public void tickServer(BooleanSupplier haveTime) {
             if (ran) {
                 return;
             }
@@ -170,7 +150,7 @@ public final class VanillaCommandExecOracle {
                 method.setAccessible(true);
                 for (var entry : JsonParser.parseString(Files.readString(Path.of(input))).getAsJsonArray()) {
                     JsonArray p = entry.getAsJsonArray();
-                    var orb = new net.minecraft.world.entity.ExperienceOrb(net.minecraft.world.entity.EntityTypes.EXPERIENCE_ORB, player.level());
+                    var orb = new net.minecraft.world.entity.ExperienceOrb(net.minecraft.world.entity.EntityType.EXPERIENCE_ORB, player.serverLevel());
                     orb.setDeltaMovement(p.get(0).getAsDouble(), p.get(1).getAsDouble(), p.get(2).getAsDouble());
                     method.invoke(orb);
                     var v = orb.getDeltaMovement();
@@ -224,7 +204,6 @@ public final class VanillaCommandExecOracle {
             if (Boolean.getBoolean("horizon.loadedFixture")) {
                 login.addProperty("server_view", this.getPlayerList().getViewDistance());
                 login.addProperty("server_simulation", this.getPlayerList().getSimulationDistance());
-                login.addProperty("client_loaded", player.connection.hasClientLoaded());
                 Files.writeString(output.resolveSibling("client_config.json"), login.toString());
             }
             writeOrbWaterReference();
@@ -272,9 +251,9 @@ public final class VanillaCommandExecOracle {
                     case "chunk_ready" -> {
                         JsonArray p = op.getAsJsonArray("chunk");
                         int x = p.get(0).getAsInt(), z = p.get(1).getAsInt();
-                        var chunk = player.level().getChunkSource().getChunkNow(x, z);
+                        var chunk = player.serverLevel().getChunkSource().getChunkNow(x, z);
                         boolean[] ready = {chunk != null, chunk != null && chunk.isLightCorrect(),
-                            player.level().areEntitiesLoaded(new net.minecraft.world.level.ChunkPos(x, z).pack())};
+                            player.serverLevel().areEntitiesLoaded(new net.minecraft.world.level.ChunkPos(x, z).toLong())};
                         JsonObject record = new JsonObject(); record.addProperty("cmd", "#chunk_ready " + x + " " + z);
                         record.add("messages", new JsonArray()); JsonArray values = new JsonArray();
                         for (boolean flag : ready) {JsonArray value = new JsonArray(); value.add(true); value.add(flag ? 1 : 0); values.add(value);}
@@ -286,9 +265,9 @@ public final class VanillaCommandExecOracle {
                             tick(); boolean ready = true;
                             for (var target : op.getAsJsonArray("chunks")) {
                                 var p = target.getAsJsonArray(); int x = p.get(0).getAsInt(), z = p.get(1).getAsInt();
-                                var chunk = player.level().getChunkSource().getChunkNow(x, z);
+                                var chunk = player.serverLevel().getChunkSource().getChunkNow(x, z);
                                 ready &= chunk != null && chunk.isLightCorrect()
-                                    && player.level().areEntitiesLoaded(new net.minecraft.world.level.ChunkPos(x, z).pack());
+                                    && player.serverLevel().areEntitiesLoaded(new net.minecraft.world.level.ChunkPos(x, z).toLong());
                             }
                             if (ready) break;
                             if (System.nanoTime() > deadline) throw new IllegalStateException("initial target readiness timed out");
@@ -297,7 +276,7 @@ public final class VanillaCommandExecOracle {
                     }
                     case "weather_state" -> {
                         // Read-only prerequisites for named weather predicates.
-                        var data = level.getWeatherData();
+                        var data = (net.minecraft.world.level.storage.ServerLevelData) level.getLevelData();
                         JsonArray results = new JsonArray();
                         for (int value : new int[] {data.isRaining() ? 1 : 0,
                                 data.isThundering() ? 1 : 0, data.getClearWeatherTime(),
@@ -393,7 +372,7 @@ public final class VanillaCommandExecOracle {
                                 boolean ready = true;
                                 for (var element : op.getAsJsonArray("required_chunks")) {
                                     var pair = element.getAsJsonArray();
-                                    ready &= player.level().areEntitiesActuallyLoadedAndTicking(
+                                    ready &= player.serverLevel().areEntitiesActuallyLoadedAndTicking(
                                         new net.minecraft.world.level.ChunkPos(pair.get(0).getAsInt(), pair.get(1).getAsInt()));
                                 }
                                 if (ready) break;
@@ -405,7 +384,7 @@ public final class VanillaCommandExecOracle {
                     }
                     case "use_item" -> {
                         if (!op.has("sequence")) {
-                            player.gameMode.useItem(player, player.level(), player.getMainHandItem(),
+                            player.gameMode.useItem(player, player.serverLevel(), player.getMainHandItem(),
                                 net.minecraft.world.InteractionHand.MAIN_HAND);
                         } else {
                         player.connection.handleUseItem(new net.minecraft.network.protocol.game.ServerboundUseItemPacket(
@@ -426,12 +405,12 @@ public final class VanillaCommandExecOracle {
                         level.setMapData(new net.minecraft.world.level.saveddata.maps.MapId(31),
                             net.minecraft.world.level.saveddata.maps.MapItemSavedData.createFresh(
                                 0, 0, (byte) 4, true, false, level.dimension()));
-                        level.getServer().getDataStorage().saveAndJoin();
+                        level.getDataStorage().saveAndJoin();
                     }
                     case "map_state" -> {
                         int id = op.get("id").getAsInt();
                         var map = net.minecraft.world.item.MapItem.getSavedData(
-                            new net.minecraft.world.level.saveddata.maps.MapId(id), player.level());
+                            new net.minecraft.world.level.saveddata.maps.MapId(id), player.serverLevel());
                         String value = map == null ? "missing" : "scale=" + map.scale + ",locked=" + map.locked
                             + ",center=" + map.centerX + "," + map.centerZ;
                         JsonObject record = new JsonObject();
@@ -453,7 +432,7 @@ public final class VanillaCommandExecOracle {
                             net.minecraft.world.level.LightLayer.BLOCK, net.minecraft.world.level.LightLayer.SKY}) {
                             JsonArray value = new JsonArray();
                             value.add(true);
-                            value.add(player.level().getBrightness(layer, pos));
+                            value.add(player.serverLevel().getBrightness(layer, pos));
                             results.add(value);
                         }
                         record.add("results", results);
@@ -466,16 +445,16 @@ public final class VanillaCommandExecOracle {
                         var hit = new net.minecraft.world.phys.BlockHitResult(
                             new net.minecraft.world.phys.Vec3(pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5),
                             net.minecraft.core.Direction.from3DDataValue(face), pos, false);
-                        player.gameMode.useItemOn(player, player.level(), player.getMainHandItem(),
+                        player.gameMode.useItemOn(player, player.serverLevel(), player.getMainHandItem(),
                             net.minecraft.world.InteractionHand.MAIN_HAND, hit);
                     }
                     case "crafter_tick" -> {
                         JsonArray p = op.getAsJsonArray("pos");
                         BlockPos pos = new BlockPos(p.get(0).getAsInt(), p.get(1).getAsInt(), p.get(2).getAsInt());
-                        var state = player.level().getBlockState(pos);
+                        var state = player.serverLevel().getBlockState(pos);
                         if (!state.is(net.minecraft.world.level.block.Blocks.CRAFTER))
                             throw new IllegalStateException("crafter tick without a crafter");
-                        state.tick(player.level(), pos, player.level().getRandom());
+                        state.tick(player.serverLevel(), pos, player.serverLevel().getRandom());
                     }
                     case "break" -> {
                         JsonArray pos = op.getAsJsonArray("pos");
@@ -495,7 +474,7 @@ public final class VanillaCommandExecOracle {
                             throw new IllegalStateException(error);
                         }
                         player.setOnGround(true);
-                        float progress = player.level().getBlockState(pos).getDestroyProgress(player, player.level(), pos);
+                        float progress = player.serverLevel().getBlockState(pos).getDestroyProgress(player, player.serverLevel(), pos);
                         JsonObject record = new JsonObject();
                         record.addProperty("cmd", "#destroy_progress");
                         record.add("messages", new JsonArray());
@@ -512,7 +491,7 @@ public final class VanillaCommandExecOracle {
                         String block = op.get("block").getAsString();
                         boolean noGravity = op.get("no_gravity").getAsBoolean();
                         var key = net.minecraft.resources.ResourceKey.create(Registries.DIMENSION,
-                            net.minecraft.resources.Identifier.parse(dimension));
+                            net.minecraft.resources.ResourceLocation.parse(dimension));
                         var portalLevel = this.getLevel(key);
                         var inspected = new ArrayList<net.minecraft.world.entity.item.FallingBlockEntity>();
                         for (var entity : portalLevel.getAllEntities()) {
@@ -596,7 +575,7 @@ public final class VanillaCommandExecOracle {
          * nether portal it stands in (the oracle does not tick the player).
          */
         void portal() {
-            ServerLevel level = player.level();
+            ServerLevel level = player.serverLevel();
             net.minecraft.core.BlockPos entry = player.blockPosition();
             if (!level.getBlockState(entry).is(net.minecraft.world.level.block.Blocks.NETHER_PORTAL)) {
                 throw new IllegalStateException("portal: the player is not in a nether portal");
@@ -604,12 +583,12 @@ public final class VanillaCommandExecOracle {
             var block = (net.minecraft.world.level.block.NetherPortalBlock) net.minecraft.world.level.block.Blocks.NETHER_PORTAL;
             var transition = block.getPortalDestination(level, player, entry);
             if (transition != null) {
-                player.teleportToPortalDestination(level, transition);
+                player.teleport(transition);
             }
         }
 
         void settle() {
-            ServerLevel level = player.level();
+            ServerLevel level = player.serverLevel();
             if (Boolean.getBoolean("horizon.loadedFixture")) {
                 // Use the actual player tickets; no permanent fixture DRAGON tickets.
                 level.getChunkSource().move(player);
@@ -617,15 +596,15 @@ public final class VanillaCommandExecOracle {
                 while (true) {
                     tick(); boolean ready = true;
                     for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
-                        var pos = new net.minecraft.world.level.ChunkPos(player.chunkPosition().x() + dx, player.chunkPosition().z() + dz);
-                        ready &= level.getChunkSource().getChunkNow(pos.x(), pos.z()) != null && level.areEntitiesLoaded(pos.pack());
+                        var pos = new net.minecraft.world.level.ChunkPos(player.chunkPosition().x + dx, player.chunkPosition().z + dz);
+                        ready &= level.getChunkSource().getChunkNow(pos.x, pos.z) != null && level.areEntitiesLoaded(pos.toLong());
                     }
                     if (ready) return;
                     if (System.nanoTime() > deadline) throw new IllegalStateException("real player tickets did not load");
                     try {Thread.sleep(5);} catch (InterruptedException error) {throw new RuntimeException(error);}
                 }
             }
-            int cx = player.chunkPosition().x(), cz = player.chunkPosition().z();
+            int cx = player.chunkPosition().x, cz = player.chunkPosition().z;
             for (int dz = -2; dz <= 2; dz++) {
                 for (int dx = -2; dx <= 2; dx++) {
                     // An entity-ticking ticket that, unlike setChunkForced,
@@ -696,22 +675,21 @@ public final class VanillaCommandExecOracle {
             return key;
         }
 
-        @Override public LevelBasedPermissionSet getProfilePermissions(NameAndId nameAndId) { return LevelBasedPermissionSet.OWNER; }
+        @Override public int getProfilePermissions(GameProfile profile) { return 4; }
         @Override protected SampleLogger getTickTimeLogger() { return sampleLogger; }
         @Override public boolean isTickTimeLoggingEnabled() { return false; }
         @Override public SystemReport fillServerSystemReport(SystemReport report) { return report; }
         @Override public boolean isHardcore() { return false; }
-        @Override public LevelBasedPermissionSet operatorUserPermissions() { return LevelBasedPermissionSet.GAMEMASTER; }
-        @Override public PermissionSet getFunctionCompilationPermissions() { return LevelBasedPermissionSet.GAMEMASTER; }
+        @Override public int getOperatorUserPermissionLevel() { return 2; }
+        @Override public int getFunctionCompilationLevel() { return 2; }
+        @Override public boolean isCommandBlockEnabled() { return true; }
+        @Override public boolean isEpollEnabled() { return false; }
         @Override public boolean shouldRconBroadcast() { return true; }
         @Override public boolean isDedicatedServer() { return false; }
         @Override public int getRateLimitPacketsPerSecond() { return 0; }
-        @Override public int getCommandSpamThresholdSeconds() { return 0; }
-        @Override public int getChatSpamThresholdSeconds() { return 0; }
-        @Override public boolean useNativeTransport() { return false; }
         @Override public boolean isPublished() { return false; }
         @Override public boolean shouldInformAdmins() { return true; }
-        @Override public boolean isSingleplayerOwner(NameAndId nameAndId) { return nameAndId.name().equalsIgnoreCase("Player"); }
+        @Override public boolean isSingleplayerOwner(GameProfile profile) { return profile.getName().equalsIgnoreCase("Player"); }
         @Override public int getMaxPlayers() { return 8; }
     }
 

@@ -16,7 +16,8 @@ import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
-import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * What a player riding a vehicle through a portal sees, in the order the packets arrive: the level change
@@ -84,12 +85,12 @@ final class RideTranscript {
                 counts.clear();
             }
             case ClientboundAddEntityPacket p -> {
-                if (p.getType() == EntityTypes.PLAYER) return;
+                if (p.getType() == EntityType.PLAYER) return;
                 String type = BuiltInRegistries.ENTITY_TYPE.getKey(p.getType()).getPath();
                 int n = counts.merge(type, 1, Integer::sum);
                 names.put(p.getId(), type + n);
                 if (type.endsWith("minecart") || type.endsWith("boat") || type.endsWith("raft")) vehicle = p.getId();
-                add("add " + type + n + " at " + p.getX() + " " + p.getY() + " " + p.getZ() + " motion " + p.getMovement());
+                add("add " + type + n + " at " + p.getX() + " " + p.getY() + " " + p.getZ() + " motion " + new Vec3(p.getXa(), p.getYa(), p.getZa()));
             }
             case ClientboundSetPassengersPacket p -> {
                 List<String> riders = new ArrayList<>();
@@ -98,13 +99,13 @@ final class RideTranscript {
             }
             case ClientboundRemoveEntitiesPacket p -> {
                 List<String> gone = new ArrayList<>();
-                p.entityIds().forEach(id -> gone.add(name(id)));
+                p.getEntityIds().forEach(id -> gone.add(name(id)));
                 add("remove " + gone);
             }
-            case ClientboundSetEntityMotionPacket p -> add("motion " + name(p.id()) + " " + p.movement());
+            case ClientboundSetEntityMotionPacket p -> add("motion " + name(p.getId()) + " " + new Vec3(p.getXa(), p.getYa(), p.getZa()));
             case ClientboundTeleportEntityPacket p -> add("teleport " + name(p.id()) + " " + p.change().position()
                 + " delta " + p.change().deltaMovement());
-            case ClientboundEntityPositionSyncPacket p -> add("sync " + name(p.id()) + " " + p.position().endPosition());
+            case ClientboundEntityPositionSyncPacket p -> add("sync " + name(p.id()) + " " + p.values().position());
             case ClientboundMoveEntityPacket p -> add("move " + name(VanillaProtocolClient.moveEntityId(p)));
             case ClientboundPlayerPositionPacket p -> add("player position " + p.change().position() + " delta "
                 + p.change().deltaMovement());

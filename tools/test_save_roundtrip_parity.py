@@ -271,7 +271,7 @@ def build_world(directory):
     for rule in ('spawn_mobs', 'spawn_monsters', 'spawn_wandering_traders', 'spawn_patrols', 'spawn_phantoms',
                  'spawn_wardens', 'raids'):
         server.run(f'gamerule {rule} false')
-    server.run('gamerule random_tick_speed 0')
+    server.run('gamerule randomTickSpeed 0')
     time.sleep(3)
     server.run('fill 0 -61 0 47 -61 47 minecraft:stone')
     for i, (block, nbt) in enumerate(scene.BLOCK_ENTITIES):
@@ -296,8 +296,8 @@ def build_world(directory):
         if command_failed(out):
             failed.append((command, out))
     server.run('time set 6000')
-    server.run('gamerule advance_time false')
-    server.run('gamerule advance_weather false')
+    server.run('gamerule doDaylightCycle false')
+    server.run('gamerule doWeatherCycle false')
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import vanilla_login
     threading.Thread(target=lambda: vanilla_login.join('127.0.0.1', server.port, 'RoundTrip', 25), daemon=True).start()

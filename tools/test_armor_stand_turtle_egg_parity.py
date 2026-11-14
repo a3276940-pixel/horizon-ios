@@ -24,8 +24,8 @@ def cmd(command):
     return 'cmd Alice ' + command
 
 
-SCRIPT = [('setup', ['chat on', cmd('gamerule spawn_mobs false'),
-                     cmd('gamerule random_tick_speed 0'), cmd('tp @s 4.5 83 -4.5'),
+SCRIPT = [('setup', ['chat on', cmd('gamerule doMobSpawning false'),
+                     cmd('gamerule randomTickSpeed 0'), cmd('tp @s 4.5 83 -4.5'),
                      cmd('fill -2 79 -2 15 79 2 minecraft:stone'),
                      cmd('fill -2 80 -2 15 84 2 minecraft:air')])]
 EXPECTED = []
@@ -46,7 +46,7 @@ def check(name, x, block, result):
 
 
 SCRIPT.append(('griefing-setup', [
-    cmd('gamerule mob_griefing true'),
+    cmd('gamerule mobGriefing true'),
     eggs(0), eggs(3), eggs(6), eggs(9), eggs(12),
     cmd('summon minecraft:armor_stand 0.5 80.5 0.5'),
     cmd('summon minecraft:armor_stand 3.5 80.5 0.5 {Small:1b}'),
@@ -66,7 +66,7 @@ check('no-stand', 9, 'minecraft:turtle_egg[eggs=4]', 'pass')
 
 SCRIPT.append(('no-griefing-setup', [
     cmd('kill @e[type=minecraft:armor_stand]'),
-    cmd('gamerule mob_griefing false'),
+    cmd('gamerule mobGriefing false'),
     eggs(0),
     cmd('summon minecraft:armor_stand 0.5 80.5 0.5'),
 ]))

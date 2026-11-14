@@ -1195,7 +1195,7 @@ def check_player_armor_components(host, guest):
         return float(re.search(r'entity data: ([0-9.]+)f?\s*$', reply).group(1))
 
     guest('command', command='gamemode survival')
-    server_reply(guest, 'gamerule natural_health_regeneration false', 'Game rule', 'false')
+    server_reply(guest, 'gamerule naturalRegeneration false', 'Game rule', 'false')
     guest('command', command='fill ~-1 ~ ~-1 ~1 ~2 ~1 minecraft:air')
     # This must be player-issued, and followed by real player ticks. The
     # command-script oracle does not supply that tick/health setup.
@@ -1241,7 +1241,7 @@ def check_player_armor_components(host, guest):
         guest('command', command='effect give @s minecraft:instant_health 1 10')
         server_ticks(25)
         server_reply(guest, 'effect clear @s minecraft:instant_health', 'effect')
-        server_reply(guest, 'gamerule natural_health_regeneration true', 'Game rule', 'true')
+        server_reply(guest, 'gamerule naturalRegeneration true', 'Game rule', 'true')
     # Same-hit reduction ordering is recorded independently: a component fix
     # must not silently claim to fix the deferred armor-wear health adapter.
     order = {'actual_health': cases['custom_limit']['health'], 'vanilla_health': 996.0}
@@ -1692,7 +1692,7 @@ def check_deaths(host, guest, out):
     said = {}
     try:
         host('command', command='gamerule pvp true')
-        host('command', command='gamerule natural_health_regeneration false')
+        host('command', command='gamerule naturalRegeneration false')
         for g in (host, guest):
             g('command', command='gamemode survival')
             g('command', command='clear @s')
@@ -1772,7 +1772,7 @@ def check_deaths(host, guest, out):
         said['blast_pig'] = host.raw('entities', 6, 'pig')['entities']
         host.shot(out, 'deaths-blast-pig')
     finally:
-        host('command', command='gamerule natural_health_regeneration true')
+        host('command', command='gamerule naturalRegeneration true')
         for g in (host, guest):
             g('command', command='item replace entity @s armor.chest with minecraft:air')
             g('command', command='clear @s')
@@ -3809,7 +3809,7 @@ def check_trials(host, guest, out):
     hx, hy, hz = pos_of(host)
     host('command', command='gamemode spectator')
     host('command', command='difficulty normal')
-    host('command', command='gamerule spawn_mobs true')
+    host('command', command='gamerule doMobSpawning true')
     guest('command', command='gamemode survival')
     x, y, z = (int(v // 1) for v in pos_of(guest))
     spawner, vault = (x, y, z + 3), (x, y, z - 2)
@@ -3831,7 +3831,7 @@ def check_trials(host, guest, out):
         rewarded = host('command', command=f'data get block {vault[0]} {vault[1]} {vault[2]} server_data.rewarded_players')
         host_uuid = host('command', command='data get entity @s UUID')
     finally:
-        host('command', command='gamerule spawn_mobs false')
+        host('command', command='gamerule doMobSpawning false')
         host('command', command='kill @e[type=minecraft:zombie]')
         host('command', command='gamemode survival')
         # Back where it stood: a spectator drifts, and may be inside the ground when it lands.
@@ -5489,7 +5489,7 @@ def check_contacts(host, guest, out):
     and on a lit campfire, walking against a cactus and through grown sweet berry bushes, for the
     host and the guest (#1305, #1311, #1312, #1313); a young bush pricks no one."""
     hx, hy, hz = (int(v // 1) for v in pos_of(host))
-    host('command', command='gamerule natural_health_regeneration false')
+    host('command', command='gamerule naturalRegeneration false')
     seen = {}
     try:
         for game, dz in ((host, -4), (guest, 4)):
@@ -5535,7 +5535,7 @@ def check_contacts(host, guest, out):
                 game.shot(out, f'contacts-{case}')
             host('command', command=f'fill {x - 1} {y} {z - 1} {x + 5} {y + 2} {z + 1} minecraft:air')
     finally:
-        host('command', command='gamerule natural_health_regeneration true')
+        host('command', command='gamerule naturalRegeneration true')
     for case, (before, after) in seen.items():
         safe = case.endswith(('sneaking', 'young'))
         assert (after == before) if safe else (after < before), f'{case}: {before} -> {after} (all: {seen})'
@@ -5552,7 +5552,7 @@ def check_shield(host, guest, out):
     """An axe disables a raised shield for 5 s (100 ticks), counted down once a tick on the
     server: a vindicator's axe hits each player's shield, then the cooldown left falls by about 40
     over 40 ticks (#1316)."""
-    host('command', command='gamerule natural_health_regeneration false')
+    host('command', command='gamerule naturalRegeneration false')
     rates = {}
     try:
         for game, dz in ((host, -4), (guest, 4)):
@@ -5592,7 +5592,7 @@ def check_shield(host, guest, out):
             game('command', command='effect clear @s')
     finally:
         host('command', command='kill @e[type=minecraft:vindicator]')
-        host('command', command='gamerule natural_health_regeneration true')
+        host('command', command='gamerule naturalRegeneration true')
     for name, r in rates.items():
         assert r['first'] <= 100, f'{name}: {rates}'
         # Once a tick: 40 down over 40 ticks, give or take the ticks the two queries straddle.
@@ -5618,7 +5618,7 @@ def check_world_spawn(host, guest, out):
     respawn there once killed (#1310)."""
     hx, hy, hz = (int(v // 1) for v in pos_of(host))
     sx, sz = hx + 24, hz
-    host('command', command='gamerule respawn_radius 0')
+    host('command', command='gamerule spawnRadius 0')
     host('command', command=f'fill {sx - 2} {hy - 1} {sz - 2} {sx + 2} {hy - 1} {sz + 2} minecraft:stone')
     host('command', command=f'fill {sx - 2} {hy} {sz - 2} {sx + 2} {hy + 3} {sz + 2} minecraft:air')
     seen = {}
@@ -5634,7 +5634,7 @@ def check_world_spawn(host, guest, out):
             game.shot(out, 'world-spawn')
     finally:
         host('command', command=f'setworldspawn {hx} {hy} {hz}')
-        host('command', command='gamerule respawn_radius 10')
+        host('command', command='gamerule spawnRadius 10')
         for game in (host, guest):
             game('command', command=f'tp @s {hx + 0.5} {hy} {hz + 0.5}')
         guest.wait(20)
@@ -5648,7 +5648,7 @@ def check_beds(host, guest, out):
     that is gone, or boxed in by stone so there is nowhere to stand up, sends the player to the world
     spawn instead (#1308). The host, then the guest, each for the three beds."""
     hx, hy, hz = (int(v // 1) for v in pos_of(host))
-    host('command', command='gamerule respawn_radius 0')
+    host('command', command='gamerule spawnRadius 0')
     host('command', command=f'setworldspawn {hx} {hy} {hz}')
     host('command', command='time set 1000')
     seen = {}
@@ -5681,7 +5681,7 @@ def check_beds(host, guest, out):
                 seen[f'{game.name}-{case}'] = {'at': at, 'bed': [x + 1, y, z], 'health': own(game)['health']}
                 game.shot(out, f'beds-{case}')
     finally:
-        host('command', command='gamerule respawn_radius 10')
+        host('command', command='gamerule spawnRadius 10')
         host('command', command='time set 1000')
         for game in (host, guest):
             game('command', command=f'tp @s {hx + 0.5} {hy} {hz + 0.5}')
@@ -5700,7 +5700,7 @@ def check_beds(host, guest, out):
 def check_death_mining(host, guest, out):
     """A player who dies while breaking obsidian, and lets go of attack on the death screen, doesn't
     break it once respawned: death forgets the digging (#1315)."""
-    host('command', command='gamerule keep_inventory true')
+    host('command', command='gamerule keepInventory true')
     hx, hy, hz = (int(v // 1) for v in pos_of(host))
     seen = {}
     try:
@@ -5736,7 +5736,7 @@ def check_death_mining(host, guest, out):
             host('command', command=f'setblock {x + 2} {y} {z} minecraft:air')
             game('command', command='item replace entity @s weapon.mainhand with minecraft:air')
     finally:
-        host('command', command='gamerule keep_inventory false')
+        host('command', command='gamerule keepInventory false')
     for name, block in seen.items():
         assert block == 'minecraft:obsidian', f'{name}: {seen}'
     return seen
@@ -6641,7 +6641,7 @@ def check_growth(host, guest, out):
         guest('command', command=f'fill {x - 4} {top} {z - 2} {x + 4} {top} {z + 2} minecraft:stone')
         guest('command', command=f'setblock {wheat[0]} {top} {wheat[2]} minecraft:farmland[moisture=7]')
         guest('command', command=f'setblock {wheat[0]} {wheat[1]} {wheat[2]} minecraft:wheat[age=0]')
-        guest('command', command='gamerule random_tick_speed 1000')
+        guest('command', command='gamerule randomTickSpeed 1000')
         guest('command', command=f'setblock {water[0]} {water[1]} {water[2]} minecraft:water')
         for _ in range(40):
             guest.wait(10)
@@ -6651,7 +6651,7 @@ def check_growth(host, guest, out):
         age = wait_state(guest, wheat, 'age', '7', 2400)
         guest.shot(out, 'growth')
     finally:
-        guest('command', command='gamerule random_tick_speed 3')
+        guest('command', command='gamerule randomTickSpeed 3')
         host('command', command='time set day')
         guest('command', command=f'tp @s {x0:.2f} {y0:.2f} {z0:.2f}')
         guest('command', command='gamemode survival')
@@ -7081,9 +7081,9 @@ def check_raid_captain_fields(host, guest, out):
         for g in (host, guest):
             g('command', command='gamemode creative')
             g('command', command='effect clear @s')
-        for text in ['difficulty normal', 'gamerule spawn_mobs false',
-                     'gamerule spawn_patrols false', 'gamerule advance_time false',
-                     'gamerule mob_griefing false', 'gamerule mob_drops false',
+        for text in ['difficulty normal', 'gamerule doMobSpawning false',
+                     'gamerule doPatrolSpawning false', 'gamerule doDaylightCycle false',
+                     'gamerule mobGriefing false', 'gamerule doMobLoot false',
                      'time set noon', 'forceload add -128 -128 127 127']:
             command(text)
         for x, z in [(-128, -128), (-128, 127), (127, -128), (127, 127)]:
@@ -7183,7 +7183,7 @@ def run(ctl, out, resources, checks):
         # An open stone floor around the host, so the players see each other and nothing is in the way.
         host('command', command='fill ~-8 ~-1 ~-8 ~8 ~-1 ~8 minecraft:stone')
         host('command', command='fill ~-8 ~ ~-8 ~8 ~6 ~8 minecraft:air')
-        host('command', command='gamerule spawn_mobs false')
+        host('command', command='gamerule doMobSpawning false')
         port = host.raw('lan', 'open', 0, 'commands')['port']
         host.player = host.raw('lan', 'status').get('host', 'Player')  # the host's profile name
         guest.pid = guest.raw(*launch)['pid']
@@ -7317,7 +7317,7 @@ def check_keep_inventory(host, guest, out):
         game('command', command='effect clear @s')
         game('command', command='effect give @s minecraft:instant_health 1 5 true')
     host('command', command=f'setworldspawn {hx} {hy} {hz}')
-    host('command', command='gamerule respawn_radius 0')
+    host('command', command='gamerule spawnRadius 0')
     # Keep the inactive player alive and away from the death drops. Earlier
     # fixtures may leave a personal respawn point or an unsafe waiting position.
     host('command', command=f'fill {hx - 6} {hy - 1} {hz - 6} {hx + 6} {hy - 1} {hz + 6} minecraft:stone')
@@ -7329,7 +7329,7 @@ def check_keep_inventory(host, guest, out):
         game.until(lambda: pos_of(game), lambda p: math.dist(p, waiting) < 0.1)
     try:
         for keep in ('false', 'true'):
-            host('command', command=f'gamerule keep_inventory {keep}')
+            host('command', command=f'gamerule keepInventory {keep}')
             for game, dz in ((host, -3), (guest, 3)):
                 # 14 blocks from the world spawn: nothing dropped is picked up on respawning.
                 x, z = hx + 14, hz + dz
@@ -7359,8 +7359,8 @@ def check_keep_inventory(host, guest, out):
                     'kept': {item: server_count(game, item) for item in ('diamond', 'iron_helmet')}}
                 game('command', command='gamemode creative')
     finally:
-        host('command', command='gamerule keep_inventory false')
-        host('command', command='gamerule respawn_radius 10')
+        host('command', command='gamerule keepInventory false')
+        host('command', command='gamerule spawnRadius 10')
         host('command', command='kill @e[type=minecraft:item]')
         for game in (host, guest):
             game('command', command='clear @s')
@@ -7865,7 +7865,7 @@ def check_wind(host, guest, out):
     launches it about six blocks up, and onExplosionHit spares it the fall damage where it lands
     (#1386)."""
     hx, hy, hz = (int(v // 1) for v in pos_of(host))
-    host('command', command='gamerule natural_health_regeneration false')
+    host('command', command='gamerule naturalRegeneration false')
     seen = {}
     try:
         for game, dz in ((host, -4), (guest, 4)):
@@ -7894,7 +7894,7 @@ def check_wind(host, guest, out):
                                'server_health': server_player(host, game)['health'],
                                'charges': server_count(game, 'wind_charge')}
     finally:
-        host('command', command='gamerule natural_health_regeneration true')
+        host('command', command='gamerule naturalRegeneration true')
         for game in (host, guest):
             game('command', command='clear @s')
         face_each_other(host, guest)
@@ -10179,7 +10179,7 @@ def check_farmland(host, guest, out):
     y = max(hy + 12, 100)
     starts = {g.name: pos_of(g) for g in (host, guest)}
     seen = {}
-    host('command', command='gamerule random_tick_speed 0')
+    host('command', command='gamerule randomTickSpeed 0')
     try:
         for game, other, dz in ((host, guest, -3), (guest, host, 3)):
             x, z = hx + 2, hz + dz
@@ -10219,7 +10219,7 @@ def check_farmland(host, guest, out):
                                                 for item in counts}}
             other.shot(out, f'farmland-{game.name}-after')
     finally:
-        host('command', command='gamerule random_tick_speed 3')
+        host('command', command='gamerule randomTickSpeed 3')
         host('command', command='kill @e[type=minecraft:item]')
         for g in (host, guest):
             x0, y0, z0 = starts[g.name]
@@ -10622,7 +10622,7 @@ def check_critical_hits(host, guest, out):
     host('command', command=f'fill {x - 3} {y - 1} {z - 3} {x + 6} {y - 1} {z + 6} minecraft:stone')
     host('command', command=f'fill {x - 3} {y} {z - 3} {x + 6} {y + 5} {z + 6} minecraft:air')
     host('command', command='time set midnight')
-    host('command', command='gamerule natural_health_regeneration false')
+    host('command', command='gamerule naturalRegeneration false')
     try:
         for label, player, other in (('host', host, guest), ('guest', guest, host)):
             for kind in ('zombie', 'player'):
@@ -10689,7 +10689,7 @@ def check_critical_hits(host, guest, out):
     finally:
         host('command', command=f'kill @e[tag={tag}]')
         host('command', command='gamerule pvp true')
-        host('command', command='gamerule natural_health_regeneration true')
+        host('command', command='gamerule naturalRegeneration true')
         host('command', command='time set day')
         for game in (host, guest):
             game.raw('key', 'space', 'up')
@@ -10806,7 +10806,7 @@ def check_replant(host, guest, out):
     """
     spots = apart(host, guest)
     seen = {}
-    host('command', command='gamerule random_tick_speed 0')
+    host('command', command='gamerule randomTickSpeed 0')
     try:
         for label, player in (('host', host), ('guest', guest)):
             x, y, z = spots[label]
@@ -10855,7 +10855,7 @@ def check_replant(host, guest, out):
                 assert seen[key] == [f'minecraft:{block}'] * 2, f'{key}: {seen}'
                 player('command', command=f'setblock {x} {y} {z + 2} minecraft:air')
     finally:
-        host('command', command='gamerule random_tick_speed 3')
+        host('command', command='gamerule randomTickSpeed 3')
     return seen
 
 
@@ -10871,7 +10871,7 @@ def check_guardian_beams(host, guest, out):
     """
     x, y, z = map(math.floor, pos_of(host))
     host('command', command='difficulty normal')
-    host('command', command='gamerule natural_health_regeneration false')
+    host('command', command='gamerule naturalRegeneration false')
     host('command', command=f'fill {x - 10} {y - 2} {z - 10} {x + 10} {y + 4} {z + 10} minecraft:water')
     seen = {}
     try:
@@ -11036,7 +11036,7 @@ def check_sonic(host, guest, out):
     result = {}
     guest('command', command='gamemode creative')
     host('command', command='difficulty normal')
-    host('command', command='gamerule natural_health_regeneration false')
+    host('command', command='gamerule naturalRegeneration false')
     try:
         host('command', command=f'fill {x - 3} {y - 1} {z - 3} {x + 85} {y - 1} {z + 14} minecraft:stone')
         host('command', command=f'fill {x - 3} {y} {z - 3} {x + 15} {y + 4} {z + 14} minecraft:air')
@@ -11069,7 +11069,7 @@ def check_sonic(host, guest, out):
             assert seen['guest'] == (15 if near else 0), result
     finally:
         host('command', command='kill @e[tag=sonic_test]')
-        host('command', command='gamerule natural_health_regeneration true')
+        host('command', command='gamerule naturalRegeneration true')
     return result
 
 
@@ -12886,7 +12886,7 @@ def check_trident_stack_durability(host, guest, out):
 
     try:
         for command in ['tick freeze', 'weather clear', 'difficulty normal',
-                        'gamerule spawn_mobs false', 'forceload add 0 0 15 15',
+                        'gamerule doMobSpawning false', 'forceload add 0 0 15 15',
                         'fill 0 199 0 8 204 8 stone strict',
                         f'scoreboard objectives add {objective} minecraft.custom:minecraft.play_time']:
             player('command', command=command)
@@ -13013,7 +13013,7 @@ def check_pig_saddle_shears(host, guest, out):
             player.wait(1)
 
     try:
-        for text in ['tick freeze', 'gamerule spawn_mobs false', 'difficulty normal',
+        for text in ['tick freeze', 'gamerule doMobSpawning false', 'difficulty normal',
                      'forceload add 0 0 15 15', 'fill 0 98 0 15 99 15 stone',
                      'fill 0 100 0 15 106 15 air', f'scoreboard objectives add {objective} dummy']:
             reply(text)

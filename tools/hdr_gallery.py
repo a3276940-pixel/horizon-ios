@@ -124,17 +124,17 @@ SETUP = """\
 # Always midnight, never rain or thunder.
 time set midnight
 weather clear
-gamerule advance_time false
-gamerule advance_weather false
+gamerule doDaylightCycle false
+gamerule doWeatherCycle false
 # No mobs wandering in front of the light sources (or their glowing eyes).
-gamerule spawn_mobs false
+gamerule doMobSpawning false
 gamerule spawn_monsters false
-gamerule spawn_phantoms false
-gamerule spawn_patrols false
-gamerule spawn_wandering_traders false
-gamerule spawn_wardens false
+gamerule doInsomnia false
+gamerule doPatrolSpawning false
+gamerule doTraderSpawning false
+gamerule doWardenSpawning false
 # No random ticks: lit redstone ore stays lit, nothing grows, decays or spreads.
-gamerule random_tick_speed 0
+gamerule randomTickSpeed 0
 gamerule fire_spread_radius_around_player 0
 # Night vision and other effects change how bright the world is drawn.
 effect clear @s

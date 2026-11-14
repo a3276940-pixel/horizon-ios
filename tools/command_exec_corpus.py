@@ -143,10 +143,10 @@ def named_smoke_predicates():
 
 def group_setup():
     return [
-        *setup('/gamerule spawn_mobs false', '/gamerule mob_drops false', '/gamerule entity_drops false',
-               '/gamerule advance_time false', '/gamerule advance_weather false', '/gamerule spawn_wandering_traders false',
-               '/gamerule spawn_patrols false', '/gamerule spawn_phantoms false', '/gamerule spawn_wardens false',
-               '/gamerule show_advancement_messages false', '/gamemode creative', '/tp @s 8.5 230 8.5 0 0'),
+        *setup('/gamerule doMobSpawning false', '/gamerule doMobLoot false', '/gamerule doEntityDrops false',
+               '/gamerule doDaylightCycle false', '/gamerule doWeatherCycle false', '/gamerule doTraderSpawning false',
+               '/gamerule doPatrolSpawning false', '/gamerule doInsomnia false', '/gamerule doWardenSpawning false',
+               '/gamerule announceAdvancements false', '/gamemode creative', '/tp @s 8.5 230 8.5 0 0'),
         {'op': 'settle'},
         *setup('/kill @e[type=!player]'),
         {'op': 'tick', 'n': 25},
@@ -359,13 +359,13 @@ def game_state():
         cmd('/weather rain'),
         cmd('/weather thunder 600'),
         cmd('/weather clear 1d'),
-        cmd('/gamerule keep_inventory'),
-        cmd('/gamerule keep_inventory true'),
-        cmd('/gamerule keep_inventory'),
-        cmd('/gamerule keep_inventory false'),
-        cmd('/gamerule random_tick_speed 5'),
-        cmd('/gamerule random_tick_speed'),
-        cmd('/gamerule random_tick_speed 3'),
+        cmd('/gamerule keepInventory'),
+        cmd('/gamerule keepInventory true'),
+        cmd('/gamerule keepInventory'),
+        cmd('/gamerule keepInventory false'),
+        cmd('/gamerule randomTickSpeed 5'),
+        cmd('/gamerule randomTickSpeed'),
+        cmd('/gamerule randomTickSpeed 3'),
         cmd('/list'),
         cmd('/say Hello world'),
         cmd('/me waves'),
@@ -1363,7 +1363,7 @@ def summoned_fangs_levels():
 
 def entity_landing_sensors():
     """Entity.checkFallDamage -> real Game dispatch -> a fresh sculk listener."""
-    ops = setup('/gamerule random_tick_speed 0', '/gamerule entity_drops false',
+    ops = setup('/gamerule randomTickSpeed 0', '/gamerule doEntityDrops false',
                 '/tp @s 6.5 200 7.5', '/forceload add 0 0 31 31',
                 '/scoreboard objectives add landing_probe dummy')
     ops += [{'op': 'settle'}]
@@ -1412,13 +1412,13 @@ def entity_landing_sensors():
                     cmd('/data get block 9 200 10 last_vibration_frequency', expect_result=0 if no_gravity else 2)]
     return ops + setup('/setblock 9 200 10 air strict', '/kill @e[tag=landing_actor]',
                        '/scoreboard objectives remove landing_probe',
-                       '/tick unfreeze', '/gamerule random_tick_speed 3')
+                       '/tick unfreeze', '/gamerule randomTickSpeed 3')
 
 
 def bird_flap_sensors():
     # Real mob movement -> Game event dispatch -> sculk sensor. Silent birds
     # still emit vibrations; NoAI controls must keep the same positions too.
-    ops = setup('/gamerule random_tick_speed 0', '/tp @s 1.5 200 1.5')
+    ops = setup('/gamerule randomTickSpeed 0', '/tp @s 1.5 200 1.5')
     target = '@e[tag=flap_bird,limit=1]'
     for species in ('chicken', 'parrot'):
         for no_ai in (0, 1):
@@ -1442,7 +1442,7 @@ def bird_flap_sensors():
                         cmd('/execute if block 9 200 10 sculk_sensor[sculk_sensor_phase=active,power=8]')]
             ops += [cmd('/data get block 9 200 10 last_vibration_frequency')]
     return ops + setup('/kill @e[tag=flap_bird]', '/setblock 9 200 10 air strict',
-                       '/gamerule random_tick_speed 3')
+                       '/gamerule randomTickSpeed 3')
 
 
 def item_nbt_count_bounds():
@@ -2187,7 +2187,7 @@ def inline_execute_predicates():
 
 def end_clock_commands():
     """No observation ticks: independent built-in clocks and command callbacks."""
-    ops = [*setup('/tick freeze', '/gamerule advance_time false',
+    ops = [*setup('/tick freeze', '/gamerule doDaylightCycle false',
                   '/scoreboard objectives add audit_time dummy',
                   '/execute store result score before audit_time run time query gametime')]
     for dimension in ('overworld', 'the_nether', 'the_end'):
@@ -2381,7 +2381,7 @@ def tame_wolf_kills():
     # (Player.killedEntity). A wild wolf's kill is nobody's.
     owner = '[I;-1608632253,-450807400,-1786055591,-2146546415]'
     return [
-        *setup('/gamerule mob_drops true', '/scoreboard objectives add wolf_kills minecraft.killed:minecraft.zombie',
+        *setup('/gamerule doMobLoot true', '/scoreboard objectives add wolf_kills minecraft.killed:minecraft.zombie',
                '/scoreboard objectives add wolf_mob_kills minecraft.custom:minecraft.mob_kills',
                '/scoreboard objectives add wolf_total totalKillCount'),
         cmd('/summon minecraft:wolf 4.5 210 4.5 {NoAI:1b,NoGravity:1b,Tags:["wild"]}'),
@@ -2402,7 +2402,7 @@ def tame_wolf_kills():
         cmd('/scoreboard players get @s wolf_total'),
         *setup('/kill @e[type=!player]', '/scoreboard objectives remove wolf_kills',
                '/scoreboard objectives remove wolf_mob_kills', '/scoreboard objectives remove wolf_total',
-               '/gamerule mob_drops false'),
+               '/gamerule doMobLoot false'),
     ]
 
 
@@ -2451,7 +2451,7 @@ def creative_shulker_drops():
                                     ('creative', True, False), ('survival', True, True),
                                     ('survival', False, True), ('survival', True, False)]:
             out += setup('/kill @e[type=minecraft:item]', f'/gamemode {mode}',
-                         f'/gamerule block_drops {str(drops).lower()}',
+                         f'/gamerule doTileDrops {str(drops).lower()}',
                          f'/setblock 4 210 4 minecraft:{block}'
                          '{' + (contents if filled else '') + 'TestOnly:7}')
             out += [{'op': 'break', 'pos': [4, 210, 4]},
@@ -2462,7 +2462,7 @@ def creative_shulker_drops():
                         cmd(f'/execute if data entity {item} Item.components."minecraft:block_entity_data"')]
                 if mode == 'creative':
                     out += [cmd(f'/data get entity {item} Pos'), cmd(f'/data get entity {item} PickupDelay')]
-    out += setup('/kill @e[type=minecraft:item]', '/gamemode creative', '/gamerule block_drops true')
+    out += setup('/kill @e[type=minecraft:item]', '/gamemode creative', '/gamerule doTileDrops true')
     return out
 
 
@@ -2626,7 +2626,7 @@ def summoned_potions():
 def trial_spawner_passengers():
     """Configured passengers must exist as entities with a vehicle (#7254)."""
     ops = [*setup('/fill 1 219 1 13 219 8 stone',
-                  '/fill 1 220 1 13 224 8 air', '/gamerule spawn_mobs true')]
+                  '/fill 1 220 1 13 224 8 air', '/gamerule doMobSpawning true')]
     # Exercise namespace and position independently, plus the explicit control.
     for i, (kind, pos) in enumerate([
         ('chicken', ''), ('minecraft:chicken', ''),
@@ -2655,7 +2655,7 @@ def trial_spawner_passengers():
             # obstructs the next spawn (`Mob.checkSpawnObstruction`).
             {'op': 'tick', 'n': 25},
         ]
-    return ops + setup('/fill 1 219 1 13 224 8 air', '/gamerule spawn_mobs false')
+    return ops + setup('/fill 1 219 1 13 224 8 air', '/gamerule doMobSpawning false')
 
 
 def villager_command_names():
@@ -2750,7 +2750,7 @@ def item_lifetime_counters():
 
 
 def armor_stand_climbing():
-    ops = setup('/gamerule random_tick_speed 0', '/forceload add 0 0 31 31',
+    ops = setup('/gamerule randomTickSpeed 0', '/forceload add 0 0 31 31',
                 '/fill 0 198 0 31 199 31 stone',
                 '/fill 0 200 0 31 214 31 air', '/fill 10 200 9 10 212 11 stone')
     for block, below in [
@@ -2778,7 +2778,7 @@ def armor_stand_climbing():
                     ops.append(cmd(f'/data get entity @e[tag=climb,limit=1] {path}'))
             ops += setup('/kill @e[tag=climb]')
     ops += setup('/fill 0 198 0 31 214 31 air', '/forceload remove 0 0 31 31',
-                 '/gamerule random_tick_speed 3')
+                 '/gamerule randomTickSpeed 3')
     return ops
 
 
@@ -2790,7 +2790,7 @@ def creeper_cloud_selectors():
     creeper = ('/summon minecraft:creeper 4.5 220 4.5 '
                '{NoAI:1b,NoGravity:1b,ignited:1b,Tags:["source"],'
                'active_effects:[{id:"minecraft:speed",duration:1000,amplifier:1b}]}')
-    ops = [*setup('/gamerule mob_griefing false', creeper,
+    ops = [*setup('/gamerule mobGriefing false', creeper,
                   '/summon minecraft:area_effect_cloud 14.5 220 4.5 '
                   '{Tags:["direct"],Duration:300,Radius:2.5f}'),
            cmd('/execute if entity @e[type=minecraft:creeper,tag=source]')]
@@ -2820,7 +2820,7 @@ def creeper_cloud_selectors():
         cmd(f'/kill {generated}'),
         cmd(f'/execute if entity {generated}'),
         *setup('/scoreboard objectives remove cloud_seen', '/kill @e[tag=direct]',
-               '/gamerule mob_griefing true'),
+               '/gamerule mobGriefing true'),
     ]
     return ops
 
@@ -2927,7 +2927,7 @@ def setblock_destroy_air():
     """Destroy-to-air skips placement, including already-air targets (#7691)."""
     pos = '24 220 10'
     # Keep this section nonempty so strict placement can retain air variants.
-    out = setup('/tick freeze', '/gamerule block_drops true',
+    out = setup('/tick freeze', '/gamerule doTileDrops true',
                 '/scoreboard objectives add destroy_air dummy',
                 '/setblock 24 219 11 minecraft:stone strict')
     for before, after, mode in [
@@ -3004,7 +3004,7 @@ def forceload_query_order():
 
 def creeper_custom_fuse():
     """Observe timed entity removal, rather than just echoed raw Fuse NBT (#7435)."""
-    ops = setup('/gamerule mob_griefing false')
+    ops = setup('/gamerule mobGriefing false')
     for x, tag, fuse in [(4.5, 'fuse_short', ',Fuse:1s'),
                          (14.5, 'fuse_default', ''), (24.5, 'fuse_long', ',Fuse:40s')]:
         ops += setup(f'/summon minecraft:creeper {x} 220 4.5 '
@@ -3016,7 +3016,7 @@ def creeper_custom_fuse():
         for tag in ('fuse_short', 'fuse_default', 'fuse_long'):
             ops.append(cmd(f'/execute if entity @e[tag={tag}]'))
         elapsed = tick
-    return ops + setup('/gamerule mob_griefing true')
+    return ops + setup('/gamerule mobGriefing true')
 
 
 def marker_data_mutation():
@@ -3360,8 +3360,8 @@ def command_minecart_loaded_success():
             ops += setup(f'/kill {target}')
     return ops
 def ravager_noai_counters():
-    ops = setup('/difficulty normal', '/gamerule spawn_mobs false',
-                '/gamerule mob_griefing false', '/forceload add 0 0 31 31',
+    ops = setup('/difficulty normal', '/gamerule doMobSpawning false',
+                '/gamerule mobGriefing false', '/forceload add 0 0 31 31',
                 '/fill 0 199 0 15 199 15 stone', '/fill 0 200 0 15 206 15 air')
     case = 0
     for no_ai in (0, 1):
@@ -3381,7 +3381,7 @@ def ravager_noai_counters():
                     ops.append(cmd(f'/data get entity {target} {field}'))
                 elapsed = tick
             ops += setup(f'/kill {target}')
-    return ops + setup('/gamerule mob_griefing true', '/forceload remove 0 0 31 31')
+    return ops + setup('/gamerule mobGriefing true', '/forceload remove 0 0 31 31')
 
 
 def axolotl_hunting_memory():
@@ -3604,7 +3604,7 @@ def allay_invalid_brain_retention():
 
 def large_fireball_fire():
     """LargeFireball.onHit fire eligibility, not random fire count/positions."""
-    ops = setup('/gamerule random_tick_speed 0', '/gamerule fire_spread_radius_around_player 0',
+    ops = setup('/gamerule randomTickSpeed 0', '/gamerule fire_spread_radius_around_player 0',
                 '/gamemode spectator', '/tp @s 40.5 230 16.5', '/forceload add 0 0 95 31',
                 '/scoreboard objectives add fire_probe dummy')
     # Two bounded entity-ticking settle windows cover all six chunk columns;
@@ -3628,7 +3628,7 @@ def large_fireball_fire():
         y = '200' if tnt else '201.5'
         data = 'fuse:1s' if tnt else 'ExplosionPower:3,Motion:[0d,-0.5d,0d],acceleration_power:0.1d'
         target = f'@e[tag={tag},limit=1]'
-        ops += setup(f'/gamerule mob_griefing {str(griefing).lower()}',
+        ops += setup(f'/gamerule mobGriefing {str(griefing).lower()}',
                      f'/summon {kind} {x + 0.5} {y} 16.5 {{UUID:[I;{uuid}],Tags:["fireball_fire_actor","{tag}"],{data}}}')
         # Projectile UUID serialization is a separate view defect. Resolve
         # the actual fixed UUID and require its unique tag, without that getter.
@@ -3653,14 +3653,14 @@ def large_fireball_fire():
                     comparison='positive_result'),
                 cmd(f'/execute if score #fire fire_probe matches {"1.." if griefing and not tnt else "0"}', expect_result=1)]
     return ops + setup('/kill @e[tag=fireball_fire_actor]', '/scoreboard objectives remove fire_probe',
-                       '/gamerule mob_griefing true', '/gamerule fire_spread_radius_around_player 128',
-                       '/gamerule random_tick_speed 3', '/tick unfreeze',
+                       '/gamerule mobGriefing true', '/gamerule fire_spread_radius_around_player 128',
+                       '/gamerule randomTickSpeed 3', '/tick unfreeze',
                        '/gamemode creative', '/tp @s 8.5 230 8.5')
 
 
 def mob_partial_block_suffocation():
     """Real base ticks: suffocation predicates plus the actual shape at the eye."""
-    ops = setup('/gamerule random_tick_speed 0', '/gamerule mob_griefing false',
+    ops = setup('/gamerule randomTickSpeed 0', '/gamerule mobGriefing false',
                 '/fill 8 198 8 12 199 12 stone')
     ops.append(cmd('/execute if loaded 10 201 10', expect_result=1))
     blocks = ['stone', 'glass', 'red_stained_glass', 'oak_leaves[persistent=true]',
@@ -3689,7 +3689,7 @@ def mob_partial_block_suffocation():
         ops += setup(f'/kill {target}')
         ops.append({'op': 'tick', 'n': 25})
     # Later groups run with the world's rules: piglins pick nothing up without mob_griefing.
-    return ops + setup('/gamerule mob_griefing true', '/gamerule random_tick_speed 3')
+    return ops + setup('/gamerule mobGriefing true', '/gamerule randomTickSpeed 3')
 
 
 
@@ -4004,7 +4004,7 @@ def sulfur_cube_fuse_ticks(immediate_power=False):
     """SulfurCube.tickFuse runs with NoAI; customServerAiStep timers do not (#9018)."""
     ops = setup('/forceload add 0 0 79 15',
                 '/fill 0 199 0 79 199 15 stone', '/fill 0 200 0 79 206 15 air',
-                '/gamerule tnt_explodes false')
+                '/gamerule tntExplodes false')
     ops.append({'op': 'settle'})
     ops.append(cmd('/execute if loaded 68 200 4', expect_result=1))
 
@@ -4053,8 +4053,8 @@ def sulfur_cube_fuse_ticks(immediate_power=False):
             ops.append(cmd(f'/execute if entity {target(n)}', expect_result=1))
             ops.append(cmd(f'/data get entity {target(n)} pickup_timer',
                            expect_result=100 if n == 4 else 100 - tick))
-    ops.extend(setup('/kill @e[tag=sulfur_fuse]', '/gamerule tnt_explodes true',
-                     '/gamerule mob_griefing true'))
+    ops.extend(setup('/kill @e[tag=sulfur_fuse]', '/gamerule tntExplodes true',
+                     '/gamerule mobGriefing true'))
     if immediate_power:
         ops.extend(setup('/setblock 28 199 4 redstone_block'))
     ops.extend(setup('/setblock 6 200 4 dirt'))
@@ -4395,7 +4395,7 @@ def nautilus_saved_sitting():
         check(f'/execute as {uid} if entity @s[nbt={{Sitting:{sitting}b}}]')
 
     check('/tick freeze')
-    check('/gamerule spawn_mobs', 0)
+    check('/gamerule doMobSpawning', 0)
     check('/time set midnight', 18000)
     check('/scoreboard objectives add saved_sit dummy')
     out += setup('/kill @e[type=!player]', '/forceload add 0 0 15 15')
@@ -4465,7 +4465,7 @@ def zombie_nautilus_ignored_age():
             check(f'/execute unless data entity {uid} {field}')
 
     check('/tick freeze')
-    check('/gamerule spawn_mobs', 0)
+    check('/gamerule doMobSpawning', 0)
     check('/time set midnight', 18000)
     check('/scoreboard objectives add ignored_age dummy')
     out += setup('/kill @e[type=!player]', '/forceload add 0 0 15 15')
@@ -5325,8 +5325,8 @@ def mob_team_command_names():
 
 
 def reinforcement_room(legacy=False):
-    ops = setup('/tick freeze', '/gamerule spawn_mobs false', '/gamerule spawn_monsters true',
-                '/gamerule mob_drops false', '/gamerule advance_time false', '/scoreboard objectives add h300 dummy',
+    ops = setup('/tick freeze', '/gamerule doMobSpawning false', '/gamerule spawn_monsters true',
+                '/gamerule doMobLoot false', '/gamerule doDaylightCycle false', '/scoreboard objectives add h300 dummy',
                 '/forceload add -64 -64 63 63', '/tp @s 0.5 -63 3.5 0 0')
     ops += [{'op': 'settle'}]
     for x in range(-64, 64, 16):
@@ -5352,10 +5352,10 @@ def reinforcement_room(legacy=False):
             ops += [cmd(f'/execute if block {pos} {block}', expect_result=1)]
     for x, z in [(0, 0), (-16, -16), (-16, 16), (16, -16), (16, 16)]:
         ops += [{'op': 'light', 'pos': [x, -63, z], 'expect_light': [0, 0]}]
-    ops += setup('/gamerule spawn_mobs true', '/kill @e[type=zombie]', '/kill @e[type=zombified_piglin]',
+    ops += setup('/gamerule doMobSpawning true', '/kill @e[type=zombie]', '/kill @e[type=zombified_piglin]',
                  '/execute store result score start h300 run time query gametime',
                  '/data modify storage h300:actor uuid set from entity @s UUID')
-    ops += [cmd('/gamerule spawn_mobs', expect_result=1), cmd('/gamerule spawn_monsters', expect_result=1),
+    ops += [cmd('/gamerule doMobSpawning', expect_result=1), cmd('/gamerule spawn_monsters', expect_result=1),
             cmd('/execute if entity @s[type=player,nbt={Pos:[0.5d,-63d,3.5d],Health:20f}]', expect_result=1)]
     return ops
 

@@ -20,7 +20,7 @@ NAME = 'pearl-death-parity'
 # server_dir and generate_world write these server.properties.
 locator.PROPERTIES = dict(locator.PROPERTIES, gamemode='survival')
 SCRIPT = [
-    ('setup', ['cmd Alice gamerule ender_pearls_vanish_on_death true', 'cmd Alice give @s minecraft:ender_pearl']),
+    ('setup', ['cmd Alice gamerule enderPearlsVanishOnDeath true', 'cmd Alice give @s minecraft:ender_pearl']),
     # Straight up: it comes down about four seconds later, near where it was thrown.
     ('throw', ['use Alice -90', 'cmd Alice kill @s']),
     ('respawn', ['respawn Alice']),

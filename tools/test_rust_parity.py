@@ -99,6 +99,14 @@ def verify_artifacts():
             if lab.digest(library, "sha256") != checksum:
                 raise ValueError(f"Dependency checksum changed: {relative}")
             libraries.append(library)
+    # 1.21.5 is obfuscated: the oracles use the jars horizon-prepare remapped with Mojang's names.
+    named = lab.named_jars(directory)
+    if named:
+        jars = named
+        # 1.21.5's classes carry javax.annotation.Nullable: javac needs JSR 305 (horizon-prepare fetched it for remapping).
+        jsr = directory / "remap" / "jsr305-3.0.2.jar"
+        if jsr.is_file():
+            libraries.append(jsr)
     return lock, jars, libraries
 
 
@@ -128,7 +136,7 @@ def compare(reference, candidate):
 
 def run(command, **kwargs):
     # A hang guard only: a loaded machine (14 harnesses at once on the Mac mini) can take minutes for one oracle.
-    subprocess.run(command, cwd=lab.ROOT, check=True, timeout=900, **kwargs)
+    subprocess.run(command, cwd=lab.ROOT, check=True, timeout=3600, **kwargs)
 
 
 def repo_path(path):

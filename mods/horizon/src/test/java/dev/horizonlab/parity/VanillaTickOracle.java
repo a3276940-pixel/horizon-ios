@@ -37,13 +37,13 @@ public final class VanillaTickOracle {
         BoundingBox area() { BlockPos a = pos(), b = pos(); return new BoundingBox(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()), Math.max(a.getX(), b.getX()), Math.max(a.getY(), b.getY()), Math.max(a.getZ(), b.getZ())); }
     }
     private int schedule(ScheduledTick<Object> tick) {
-        if (!chunks.containsKey(ChunkPos.pack(tick.pos()))) { level.schedule(tick); return 2; }
+        if (!chunks.containsKey(ChunkPos.asLong(tick.pos()))) { level.schedule(tick); return 2; }
         boolean duplicate = level.hasScheduledTick(tick.pos(), tick.type());
         level.schedule(tick);
         return duplicate ? 0 : 1;
     }
-    private void add(ChunkPos pos, LevelChunkTicks<Object> chunk) { chunks.put(pos.pack(), chunk); level.addContainer(pos, chunk); }
-    private LevelChunkTicks<Object> remove(ChunkPos pos) { level.removeContainer(pos); return chunks.remove(pos.pack()); }
+    private void add(ChunkPos pos, LevelChunkTicks<Object> chunk) { chunks.put(pos.toLong(), chunk); level.addContainer(pos, chunk); }
+    private LevelChunkTicks<Object> remove(ChunkPos pos) { level.removeContainer(pos); return chunks.remove(pos.toLong()); }
     private void scheduled(ScheduledTick<Object> tick) { out.printf("queued %d %d %d %d %d %d %d%n", type(tick.type()), tick.pos().getX(), tick.pos().getY(), tick.pos().getZ(), tick.triggerTick(), tick.priority().getValue(), tick.subTickOrder()); }
     @SuppressWarnings("unchecked")
     private ScheduledTick<Object> running() {
@@ -55,21 +55,21 @@ public final class VanillaTickOracle {
         out.printf("command %d %s%n", lineNumber, operation);
         switch (operation) {
             case "reset" -> { blocked.clear(); chunks.clear(); detached.clear(); level = new LevelTicks<>(key -> !blocked.contains(key)); }
-            case "add" -> { ChunkPos pos = in.chunk(); if (!chunks.containsKey(pos.pack())) add(pos, new LevelChunkTicks<>()); }
+            case "add" -> { ChunkPos pos = in.chunk(); if (!chunks.containsKey(pos.toLong())) add(pos, new LevelChunkTicks<>()); }
             case "load" -> {
                 ChunkPos pos = in.chunk(); int count = in.integer(); List<SavedTick<Object>> ticks = new ArrayList<>();
                 for (int i = 0; i < count; i++) ticks.add(new SavedTick<>(TYPES[in.integer()], in.pos(), in.integer(), TickPriority.byValue(in.integer())));
                 remove(pos); add(pos, new LevelChunkTicks<>(ticks));
             }
-            case "unpack" -> { ChunkPos pos = in.chunk(); long time = in.number(); LevelChunkTicks<Object> chunk = chunks.get(pos.pack()); if (chunk != null) chunk.unpack(time); }
-            case "remove" -> { ChunkPos pos = in.chunk(); LevelChunkTicks<Object> chunk = remove(pos); if (chunk != null) detached.put(pos.pack(), chunk); }
-            case "restore" -> { ChunkPos pos = in.chunk(); if (!chunks.containsKey(pos.pack())) { LevelChunkTicks<Object> chunk = detached.remove(pos.pack()); if (chunk != null) add(pos, chunk); } }
-            case "enable" -> { ChunkPos pos = in.chunk(); if (in.integer() == 0) blocked.add(pos.pack()); else blocked.remove(pos.pack()); }
+            case "unpack" -> { ChunkPos pos = in.chunk(); long time = in.number(); LevelChunkTicks<Object> chunk = chunks.get(pos.toLong()); if (chunk != null) chunk.unpack(time); }
+            case "remove" -> { ChunkPos pos = in.chunk(); LevelChunkTicks<Object> chunk = remove(pos); if (chunk != null) detached.put(pos.toLong(), chunk); }
+            case "restore" -> { ChunkPos pos = in.chunk(); if (!chunks.containsKey(pos.toLong())) { LevelChunkTicks<Object> chunk = detached.remove(pos.toLong()); if (chunk != null) add(pos, chunk); } }
+            case "enable" -> { ChunkPos pos = in.chunk(); if (in.integer() == 0) blocked.add(pos.toLong()); else blocked.remove(pos.toLong()); }
             case "schedule" -> { ScheduledTick<Object> tick = new ScheduledTick<>(TYPES[in.integer()], in.pos(), in.number(), TickPriority.byValue(in.integer()), in.number()); out.printf("schedule %d%n", schedule(tick)); }
             case "query" -> { Object kind = TYPES[in.integer()]; BlockPos pos = in.pos(); out.printf("query %d %d%n", level.hasScheduledTick(pos, kind) ? 1 : 0, level.willTickThisTick(pos, kind) ? 1 : 0); }
-            case "chunk" -> { LevelChunkTicks<Object> chunk = chunks.get(in.chunk().pack()); if (chunk == null) out.println("chunk absent"); else { out.printf("chunk %d%n", chunk.count()); chunk.getAll().forEach(this::scheduled); } }
+            case "chunk" -> { LevelChunkTicks<Object> chunk = chunks.get(in.chunk().toLong()); if (chunk == null) out.println("chunk absent"); else { out.printf("chunk %d%n", chunk.count()); chunk.getAll().forEach(this::scheduled); } }
             case "save" -> {
-                LevelChunkTicks<Object> chunk = chunks.get(in.chunk().pack()); long time = in.number();
+                LevelChunkTicks<Object> chunk = chunks.get(in.chunk().toLong()); long time = in.number();
                 if (chunk == null) out.println("saved absent"); else {
                     List<SavedTick<Object>> ticks = chunk.pack(time); out.printf("saved %d%n", ticks.size());
                     for (SavedTick<Object> tick : ticks) out.printf("saved-value %d %d %d %d %d %d%n", type(tick.type()), tick.pos().getX(), tick.pos().getY(), tick.pos().getZ(), tick.delay(), tick.priority().getValue());
@@ -87,8 +87,8 @@ public final class VanillaTickOracle {
                         case 1 -> out.printf("callback-schedule %d%n", schedule(new ScheduledTick<>(kind, pos, time, tick.priority(), order[0]++)));
                         case 2 -> { level.clearArea(new BoundingBox(pos.getX(), pos.getY(), pos.getZ(), pos.getX() + 1, pos.getY() + 1, pos.getZ() + 1)); out.printf("callback-clear %d%n", level.willTickThisTick(probe, probeKind) ? 1 : 0); }
                         case 3 -> level.copyArea(new BoundingBox(pos.getX() - 2, pos.getY() - 2, pos.getZ() - 2, pos.getX() + 2, pos.getY() + 2, pos.getZ() + 2), new Vec3i(16, 0, 0));
-                        case 4 -> { ChunkPos chunkPos = new ChunkPos(pos.getX() >> 4, pos.getZ() >> 4); LevelChunkTicks<Object> chunk = remove(chunkPos); if (chunk != null) detached.put(chunkPos.pack(), chunk); }
-                        case 5 -> blocked.add(ChunkPos.pack(pos));
+                        case 4 -> { ChunkPos chunkPos = new ChunkPos(pos.getX() >> 4, pos.getZ() >> 4); LevelChunkTicks<Object> chunk = remove(chunkPos); if (chunk != null) detached.put(chunkPos.toLong(), chunk); }
+                        case 5 -> blocked.add(ChunkPos.asLong(pos));
                         case 0 -> {}
                         default -> throw new AssertionError("unknown callback action");
                     }

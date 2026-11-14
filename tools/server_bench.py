@@ -413,7 +413,7 @@ def run_once(kind, bots, behaviour, args, out):
         server.wait_for(PUMPKIN_READY if kind == 'pumpkin' else DONE, 600)
         result['start_seconds'] = round(time.time() - started, 2)
         # Every bot appears on the world spawn itself, not spread around it, so both servers see the same paths.
-        server.console('gamerule respawn_radius 0')
+        server.console('gamerule spawnRadius 0')
         for rule in filter(None, args.gamerule.split(',')):
             server.console('gamerule ' + rule.replace('=', ' '))
         time.sleep(5)

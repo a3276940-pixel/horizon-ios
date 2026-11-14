@@ -478,7 +478,7 @@ def run(bins, out, checks):
     results = {}
     try:
         server.wait_for(r'Done \(')
-        server.console('gamerule spawn_mobs false')
+        server.console('gamerule doMobSpawning false')
         game('launch', wait=False, offscreen=True)
         game.raw('connect', f'127.0.0.1:{proxy.port if proxy else port}', PLAYER)
         game.raw('wait-for', 'loaded', '--timeout', 300)

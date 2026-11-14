@@ -101,7 +101,7 @@ def loaded_clouds(cmd, setup, contract='loader', summary=None):
     def clean():
         out.extend(setup('/kill @e[tag=cloud_subject]', '/kill @e[type=item]'))
 
-    for command in ('/tick freeze', '/gamerule spawn_mobs false', '/time set midnight',
+    for command in ('/tick freeze', '/gamerule doMobSpawning false', '/time set midnight',
                     '/scoreboard objectives add audit dummy', '/forceload add 0 0 15 15'):
         out.append(cmd(command))
     out.append({'op': 'settle'})

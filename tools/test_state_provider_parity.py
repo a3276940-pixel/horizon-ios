@@ -351,7 +351,7 @@ def main():
         for side in jars:java(side,'export',build/f'facts-{side}.json')
         facts=json.loads((build/'facts-server.json').read_text())
         if facts!=json.loads((build/'facts-client.json').read_text()):raise ValueError('client/server registry metadata differs')
-        if len(facts['states'])!=35723:raise ValueError('incomplete pinned state registry')
+        if len(facts['states'])!=27914:raise ValueError('incomplete pinned state registry')
         def resources(jar):
             with zipfile.ZipFile(jar) as archive:
                 return {name:json.loads(archive.read(name)) for name in sorted(archive.namelist()) if name.startswith('data/minecraft/worldgen/block_state_provider/') and name.endswith('.json')}

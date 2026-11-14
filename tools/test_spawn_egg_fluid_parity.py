@@ -25,7 +25,7 @@ CASES = [
      '[minecraft:can_place_on={blocks:"minecraft:lava"}]', True),
     ('peaceful', 'lava', 'zombie', 'survival', '', False),
 ]
-SCRIPT = [("setup", ["chat on", "cmd Alice gamerule spawn_mobs false"])]
+SCRIPT = [("setup", ["chat on", "cmd Alice gamerule doMobSpawning false"])]
 previous_mode = "creative"
 EXPECTED = []
 for name, block, mob, mode, component, spawn in CASES:

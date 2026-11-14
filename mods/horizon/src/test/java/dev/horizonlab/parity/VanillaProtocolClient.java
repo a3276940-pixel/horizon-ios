@@ -33,7 +33,6 @@ import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.world.level.chunk.LevelChunkSection;
-import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
 import net.minecraft.network.chat.LastSeenMessages;
@@ -152,6 +151,8 @@ public final class VanillaProtocolClient {
             // With its causes: a decoder error names the field it could not read there.
             StringBuilder line = new StringBuilder("error " + client.state + " " + e);
             for (Throwable c = e.getCause(); c != null; c = c.getCause()) line.append(" / caused by ").append(c);
+            StackTraceElement[] frames = e.getStackTrace();
+            for (int i = 0; i < Math.min(frames.length, 6); i++) line.append(i == 0 ? " @ " : " < ").append(frames[i]);
             client.lines.add(line.toString());
         } finally {
             if (client.socket != null) client.socket.close();
@@ -372,11 +373,11 @@ public final class VanillaProtocolClient {
                 threshold = p.getCompressionThreshold();
                 record("login", r.type + " " + threshold);
             } else if (r.packet instanceof ClientboundLoginFinishedPacket p) {
-                record("login", r.type + " " + p.gameProfile().id() + " " + p.gameProfile().name() + " " + p.gameProfile().properties().size());
+                record("login", r.type + " " + p.gameProfile().getId() + " " + p.gameProfile().getName() + " " + p.gameProfile().getProperties().size());
                 send(ServerboundLoginAcknowledgedPacket.INSTANCE);
                 break;
             } else if (r.packet instanceof ClientboundLoginDisconnectPacket p) {
-                record("login", r.type + " " + json(p.reason()));
+                record("login", r.type + " " + json(p.getReason()));
                 return;
             } else {
                 record("login", r.type + " " + text(r.packet));
@@ -406,9 +407,9 @@ public final class VanillaProtocolClient {
                 // registries and tags in the order of maps keyed by interned
                 // ResourceKeys (identity hashes), which changes between runs.
                 var registries = new TreeMap<String, String>();
-                for (var e : p.tags().entrySet()) {
+                for (var e : p.getTags().entrySet()) {
                     var tags = new TreeMap<String, String>();
-                    for (var t : e.getValue().tags().entrySet()) {
+                    for (var t : ((Map<?, ?>) field(e.getValue(), "tags")).entrySet()) {
                         tags.put(t.getKey().toString(), t.getValue().toString());
                     }
                     registries.put(e.getKey().location().toString(), tags.size() + " " + sha(tags.toString().getBytes()));
@@ -449,6 +450,30 @@ public final class VanillaProtocolClient {
         return (int) field(p, p.getClass(), "entityId");
     }
 
+    private int timeSeen;
+
+    /**
+     * Using an entity as 1.21.5's client does (MultiPlayerGameMode.interactAt then interact): INTERACT_AT with
+     * where on the entity, then INTERACT, both with the main hand. The packets' constructors need an Entity,
+     * so they are decoded from their wire form.
+     */
+    private void interact(int id, net.minecraft.world.phys.Vec3 at) throws Exception {
+        var codec = net.minecraft.network.protocol.game.ServerboundInteractPacket.STREAM_CODEC;
+        for (int action = 2; action >= 0; action -= 2) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
+            buf.writeVarInt(id);
+            buf.writeVarInt(action);
+            if (action == 2) {
+                buf.writeFloat((float) at.x);
+                buf.writeFloat((float) at.y);
+                buf.writeFloat((float) at.z);
+            }
+            buf.writeVarInt(0);
+            buf.writeBoolean(false);
+            send(codec.decode(buf));
+        }
+    }
+
     private static final String[] REPLIES = {"random value 7..7", "random value x", "trigger nope"};
 
     private void play() throws Exception {
@@ -459,10 +484,6 @@ public final class VanillaProtocolClient {
                 return false;
             }
 
-            @Override
-            public boolean canUseCommandBlocks() {
-                return false;
-            }
         };
         outbound = GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(ParityData.access), context);
         inbound = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(ParityData.access));
@@ -535,8 +556,7 @@ public final class VanillaProtocolClient {
                 if (ride != null && step >= ENTITIES) ride.accept(packet);
                 if (ride != null && ride.takeBoard() >= 0) {
                     // The player right-clicks the vehicle (Entity.interact: it takes the player on).
-                    send(new net.minecraft.network.protocol.game.ServerboundInteractPacket(ride.boarded(),
-                        net.minecraft.world.InteractionHand.MAIN_HAND, new net.minecraft.world.phys.Vec3(0.0, 0.5, 0.0), false));
+                    interact(ride.boarded(), new net.minecraft.world.phys.Vec3(0.0, 0.5, 0.0));
                 }
                 if (ride != null) ride.self(packet);
                 if (phased != null) phased.accept(packet);
@@ -572,13 +592,10 @@ public final class VanillaProtocolClient {
                     if (pearl) pearlTeleports++;
                     else record("play-move", text(position.position()) + " " + position.yRot() + " " + position.xRot());
                     if (respawning) respawnAt = position;
-                    send(new ServerboundAcceptTeleportationPacket(p.id(), position.position().x, position.position().y, position.position().z,
-                        position.yRot(), position.xRot()));
-                    // The 26.3 client answers with the acceptance alone; a second position in the
-                    // same tick is an invalid move to vanilla's server once the player is loaded.
-                    // The entity mode's scene may teleport the player (to another level): the
-                    // acceptance alone, as the 26.3 client sends.
-                    if (!respawning && step < ENTITIES) {
+                    send(new ServerboundAcceptTeleportationPacket(p.id()));
+                    // ClientPacketListener.handleMovePlayerPosition (1.21.5): the acceptance, then the
+                    // position the player now has.
+                    {
                         send(new ServerboundMovePlayerPacket.PosRot(position.position(), position.yRot(), position.xRot(), false, false));
                         positionAt = now;
                     }
@@ -589,13 +606,13 @@ public final class VanillaProtocolClient {
                 } else if (packet instanceof ClientboundChunkBatchFinishedPacket) {
                     send(new ServerboundChunkBatchReceivedPacket(64.0F));
                 } else if (packet instanceof ClientboundLevelChunkWithLightPacket p) {
-                    chunks.put(p.x() + "," + p.z(), chunkHash(p));
-                    layers.put(p.x() + "," + p.z(), lightLayers(p));
+                    chunks.put(p.getX() + "," + p.getZ(), chunkHash(p));
+                    layers.put(p.getX() + "," + p.getZ(), lightLayers(p));
                     lastChunk = now;
                     int px = (int) Math.floor(position.position().x) >> 4;
                     int pz = (int) Math.floor(position.position().z) >> 4;
-                    if (p.x() == px && p.z() == pz && !respawning) chunkParts(p);
-                    if (p.x() == px && p.z() == pz && respawnAt != null) respawnChunk = true;
+                    if (p.getX() == px && p.getZ() == pz && !respawning) chunkParts(p);
+                    if (p.getX() == px && p.getZ() == pz && respawnAt != null) respawnChunk = true;
                 } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket p
                     && furnaceWindow > 0 && p.containerId() == furnaceWindow) {
                     furnaceState = p.stateId();
@@ -631,21 +648,21 @@ public final class VanillaProtocolClient {
                     record("play-chat", "system " + p.overlay() + " " + json(p.content()));
                 } else if (packet instanceof ClientboundPlayerChatPacket p && step > 0 && step < 5 + REPLIES.length) {
                     replies++;
-                    record("play-chat", "player " + p.sender() + " " + p.index() + " " + p.body().content() + " " + p.signature().isPresent()
-                        + " " + p.unsignedContent().map(VanillaProtocolClient::json) + " " + text(p.filterMask()) + " "
+                    record("play-chat", "player " + p.sender() + " " + p.index() + " " + p.body().content() + " " + (p.signature() != null)
+                        + " " + java.util.Optional.ofNullable(p.unsignedContent()).map(VanillaProtocolClient::json) + " " + text(p.filterMask()) + " "
                         + p.chatType().chatType().getRegisteredName() + " " + json(p.chatType().name()) + " "
                         + p.chatType().targetName().map(VanillaProtocolClient::json));
                 } else if (packet instanceof ClientboundDisguisedChatPacket p && step > 0 && step < 5 + REPLIES.length) {
                     replies++;
                     record("play-chat", "disguised " + json(p.message()) + " " + p.chatType().chatType().getRegisteredName());
                 } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket p
-                    && p.getType() == net.minecraft.world.entity.EntityTypes.SNOWBALL) {
+                    && p.getType() == net.minecraft.world.entity.EntityType.SNOWBALL) {
                     snowballs++;
                     if (snowballAt == 0) snowballAt = now;
                     // Projectile.getAddEntityPacket: its owner's id.
                     record("play-use", "snowball owner is the player: " + (p.getData() == playerId));
                 } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket p
-                    && p.getType() == net.minecraft.world.entity.EntityTypes.VILLAGER) {
+                    && p.getType() == net.minecraft.world.entity.EntityType.VILLAGER) {
                     villager = p.getId();
                     villagerAt = new net.minecraft.world.phys.Vec3(p.getX(), p.getY(), p.getZ());
                 } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundOpenScreenPacket p && step > 6 + REPLIES.length) {
@@ -677,8 +694,8 @@ public final class VanillaProtocolClient {
                 // MinecraftServer.tickServer syncs the game time every 20 ticks
                 // (no clocks): whether one lands before the first chunk batch
                 // depends on when the client joined, so it isn't compared.
-                boolean periodicTime = packet instanceof net.minecraft.network.protocol.game.ClientboundSetTimePacket p
-                    && p.clockUpdates().isEmpty();
+                // 1.21.5: only the first time packet (the join's) is compared.
+                boolean periodicTime = packet instanceof net.minecraft.network.protocol.game.ClientboundSetTimePacket && timeSeen++ > 0;
                 if (ordered && !periodicTime) {
                     record("play-start", r.type + " " + summary(r));
                 }
@@ -701,7 +718,7 @@ public final class VanillaProtocolClient {
                 // Entity mode: the harness's console summons the scene once it reads this
                 // line; everything tracked from then on is recorded until the client leaves.
                 record("play-chunks", String.valueOf(chunks.size()));
-                send(new ServerboundChatPacket(phased == null ? "summon the entities" : phased.request(), Instant.now(), 0L, Optional.empty(),
+                send(new ServerboundChatPacket(phased == null ? "summon the entities" : phased.request(), Instant.now(), 0L, null,
                     new LastSeenMessages.Update(0, new BitSet(), (byte) 0)));
                 step = ENTITIES;
                 stepAt = now;
@@ -715,7 +732,7 @@ public final class VanillaProtocolClient {
             }
             if (phased != null) {
                 String ack = phased.acknowledgement();
-                if (ack != null) send(new ServerboundChatPacket(ack, Instant.now(), 0L, Optional.empty(),
+                if (ack != null) send(new ServerboundChatPacket(ack, Instant.now(), 0L, null,
                     new LastSeenMessages.Update(0, new BitSet(), (byte) 0)));
             }
             // Once the chunks stop coming: chat, then /list, then leave.
@@ -736,7 +753,7 @@ public final class VanillaProtocolClient {
                 step = 1;
                 stepAt = now;
                 repliesBefore = replies;
-                send(new ServerboundChatPacket("hello from the parity client", Instant.now(), 0L, Optional.empty(),
+                send(new ServerboundChatPacket("hello from the parity client", Instant.now(), 0L, null,
                     new LastSeenMessages.Update(0, new BitSet(), (byte) 0)));
             } else if (step == 1 && answered(replies, repliesBefore, stepAt, now)) {
                 step = 2;
@@ -756,8 +773,7 @@ public final class VanillaProtocolClient {
                 // Right-click the villager (once the server sent it): the trading screen and its offers.
                 record("play-trade", "villager " + (villager >= 0));
                 if (villager >= 0) {
-                    send(new net.minecraft.network.protocol.game.ServerboundInteractPacket(villager,
-                        net.minecraft.world.InteractionHand.MAIN_HAND, new net.minecraft.world.phys.Vec3(0.0, 1.0, 0.0), false));
+                    interact(villager, new net.minecraft.world.phys.Vec3(0.0, 1.0, 0.0));
                 }
                 step++;
                 stepAt = now;
@@ -769,7 +785,7 @@ public final class VanillaProtocolClient {
                 send(new net.minecraft.network.protocol.game.ServerboundContainerClosePacket(1));
                 record("play-counts", "chunks " + counts.getOrDefault("minecraft:level_chunk_with_light", 0));
                 // The harness's console makes the player an operator once it reads this line.
-                send(new ServerboundChatPacket("ready to respawn", Instant.now(), 0L, Optional.empty(),
+                send(new ServerboundChatPacket("ready to respawn", Instant.now(), 0L, null,
                     new LastSeenMessages.Update(0, new BitSet(), (byte) 0)));
                 step++;
                 stepAt = now;
@@ -814,7 +830,7 @@ public final class VanillaProtocolClient {
                 int slot = step == 8 + REPLIES.length ? 30 : step == 9 + REPLIES.length ? 31 : 2;
                 record("play-furnace", "quick move " + slot);
                 send(new net.minecraft.network.protocol.game.ServerboundContainerClickPacket(furnaceWindow, furnaceState, (short) slot,
-                    (byte) 0, net.minecraft.world.inventory.ContainerInput.QUICK_MOVE,
+                    (byte) 0, net.minecraft.world.inventory.ClickType.QUICK_MOVE,
                     new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(), net.minecraft.network.HashedStack.EMPTY));
                 furnaceBefore = furnaceReplies;
                 step++;
@@ -948,7 +964,7 @@ public final class VanillaProtocolClient {
             || t.equals("minecraft:system_chat") || t.equals("minecraft:player_chat") || t.equals("minecraft:disguised_chat")) {
             return null;
         }
-        if (r.packet instanceof net.minecraft.network.protocol.game.ClientboundSetTimePacket p && p.clockUpdates().isEmpty()) {
+        if (r.packet instanceof net.minecraft.network.protocol.game.ClientboundSetTimePacket) {
             return null;
         }
         if (r.packet instanceof net.minecraft.network.protocol.game.ClientboundEntityEventPacket p) {
@@ -988,7 +1004,7 @@ public final class VanillaProtocolClient {
     private static final Map<String, String> BLOCK_ENTITIES = new TreeMap<>();
 
     private static String chunkHash(ClientboundLevelChunkWithLightPacket p) {
-        var data = p.chunkData();
+        var data = p.getChunkData();
         var heightmaps = new TreeMap<String, String>();
         data.getHeightmaps().forEach((k, v) -> heightmaps.put(k.getSerializedName(), java.util.Arrays.toString(v)));
         FriendlyByteBuf buf = data.getReadBuffer();
@@ -996,11 +1012,21 @@ public final class VanillaProtocolClient {
         buf.getBytes(buf.readerIndex(), sections);
         // What the sections hold, apart from how their palettes encode it.
         FriendlyByteBuf copy = new FriendlyByteBuf(Unpooled.wrappedBuffer(sections));
-        var factory = PalettedContainerFactory.create(ParityData.access);
+        var factory = ParityData.access.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
         StringBuilder content = new StringBuilder();
+        int sectionIndex = 0;
         while (copy.isReadable()) {
             LevelChunkSection section = new LevelChunkSection(factory);
-            section.read(copy);
+            int before = copy.readableBytes();
+            try {
+                section.read(copy);
+            } catch (RuntimeException e) {
+                // The section bytes are still hashed whole below: a parse failure here is only logged.
+                System.err.println("chunk " + p.getX() + "," + p.getZ() + " section " + sectionIndex + " of " + sections.length + " bytes: " + e);
+                content.append("unparsed,");
+                break;
+            }
+            sectionIndex++;
             for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
                 content.append(net.minecraft.world.level.block.Block.getId(section.getBlockState(x, y, z))).append(',');
             }
@@ -1009,26 +1035,26 @@ public final class VanillaProtocolClient {
             }
         }
         StringBuilder entities = new StringBuilder();
-        data.forEachBlockEntityTag(p.x(), p.z(), (pos, type, tag) -> entities.append(pos.toShortString()).append(' ')
+        data.getBlockEntitiesTagsConsumer(p.getX(), p.getZ()).accept((pos, type, tag) -> entities.append(pos.toShortString()).append(' ')
             .append(net.minecraft.core.registries.BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type)).append(' ').append(tag).append(';'));
-        if (entities.length() > 0) BLOCK_ENTITIES.put(p.x() + "," + p.z(), entities.toString());
+        if (entities.length() > 0) BLOCK_ENTITIES.put(p.getX() + "," + p.getZ(), entities.toString());
         return "c" + sha(content.toString().getBytes()).substring(0, 8) + "s" + sha(sections).substring(0, 8) + "h" + sha(heightmaps.toString().getBytes()).substring(0, 8) + "e"
             + sha(entities.toString().getBytes()).substring(0, 8);
     }
 
     /** The light layers a chunk has, sky then block (with data or empty). */
     private static String lightLayers(ClientboundLevelChunkWithLightPacket p) {
-        var light = p.lightData();
-        BitSet sky = (BitSet) light.skyYMask().clone();
-        sky.or(light.emptySkyYMask());
-        BitSet block = (BitSet) light.blockYMask().clone();
-        block.or(light.emptyBlockYMask());
+        var light = p.getLightData();
+        BitSet sky = (BitSet) light.getSkyYMask().clone();
+        sky.or(light.getEmptySkyYMask());
+        BitSet block = (BitSet) light.getBlockYMask().clone();
+        block.or(light.getEmptyBlockYMask());
         return sky + "/" + block;
     }
 
     /** The player's chunk part by part, so a difference in its bytes can be told apart. */
     private void chunkParts(ClientboundLevelChunkWithLightPacket p) {
-        var data = p.chunkData();
+        var data = p.getChunkData();
         for (var e : new TreeMap<>(data.getHeightmaps().entrySet().stream()
             .collect(java.util.stream.Collectors.toMap(x -> x.getKey().getSerializedName(), x -> x.getValue()))).entrySet()) {
             record("chunk-heightmap", e.getKey() + " " + java.util.Arrays.toString(e.getValue()).hashCode());
@@ -1036,12 +1062,17 @@ public final class VanillaProtocolClient {
         FriendlyByteBuf buf = data.getReadBuffer();
         byte[] all = new byte[buf.readableBytes()];
         buf.getBytes(buf.readerIndex(), all);
-        var factory = PalettedContainerFactory.create(ParityData.access);
+        var factory = ParityData.access.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
         int index = 0;
         while (buf.isReadable()) {
             int start = buf.readerIndex();
             LevelChunkSection section = new LevelChunkSection(factory);
-            section.read(buf);
+            try {
+                section.read(buf);
+            } catch (RuntimeException e) {
+                record("chunk-section", index + " unparsed " + e.getClass().getSimpleName());
+                break;
+            }
             StringBuilder states = new StringBuilder();
             for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
                 states.append(net.minecraft.world.level.block.Block.getId(section.getBlockState(x, y, z))).append(',');
@@ -1056,7 +1087,7 @@ public final class VanillaProtocolClient {
                 + " count=" + (((bytes[0] & 0xFF) << 8) | (bytes[1] & 0xFF)) + " bytes=" + sha(bytes));
         }
         StringBuilder entities = new StringBuilder();
-        data.forEachBlockEntityTag(p.x(), p.z(), (pos, type, tag) -> entities.append(pos.toShortString()).append(' ')
+        data.getBlockEntitiesTagsConsumer(p.getX(), p.getZ()).accept((pos, type, tag) -> entities.append(pos.toShortString()).append(' ')
             .append(net.minecraft.core.registries.BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type)).append(' ').append(tag).append(';'));
         record("chunk-block-entities", entities.toString());
     }
@@ -1064,25 +1095,7 @@ public final class VanillaProtocolClient {
     /** The command tree, one line per top-level command with its subtree. */
     private void commandTree(net.minecraft.network.protocol.game.ClientboundCommandsPacket p) {
         var context = net.minecraft.commands.CommandBuildContext.simple(ParityData.access, net.minecraft.world.flag.FeatureFlags.VANILLA_SET);
-        var root = p.getRoot(context, new net.minecraft.network.protocol.game.ClientboundCommandsPacket.NodeBuilder<Object>() {
-            @Override
-            public com.mojang.brigadier.builder.ArgumentBuilder<Object, ?> createLiteral(String id) {
-                return com.mojang.brigadier.builder.LiteralArgumentBuilder.literal(id);
-            }
-
-            @Override
-            public com.mojang.brigadier.builder.ArgumentBuilder<Object, ?> createArgument(String id, com.mojang.brigadier.arguments.ArgumentType<?> type,
-                net.minecraft.resources.ResourceLocation suggestionId) {
-                return com.mojang.brigadier.builder.RequiredArgumentBuilder.argument(id + ":" + type.getClass().getSimpleName() + ":" + suggestionId, type);
-            }
-
-            @Override
-            public com.mojang.brigadier.builder.ArgumentBuilder<Object, ?> configure(com.mojang.brigadier.builder.ArgumentBuilder<Object, ?> input,
-                boolean executable, boolean restricted) {
-                if (executable) input.executes(c -> 0);
-                return input;
-            }
-        });
+        var root = p.getRoot(context);
         // Children in vanilla's registration order, but the game rules', which
         // GameRuleCommand registers in an identity-hashed order: sorted.
         var names = new java.util.ArrayList<String>();
@@ -1095,13 +1108,21 @@ public final class VanillaProtocolClient {
         record("play-command-order", String.join(" ", names));
     }
 
-    private static void describe(com.mojang.brigadier.tree.CommandNode<Object> node, String path, java.util.List<String> out,
+    private static void describe(com.mojang.brigadier.tree.CommandNode<?> node, String path, java.util.List<String> out,
         java.util.IdentityHashMap<Object, Boolean> seen) {
-        String here = path + " " + node.getName() + (node.getCommand() != null ? "*" : "");
+        // 1.21.5 builds the tree from the packet itself: an argument is told by its type and suggestion id.
+        String label = node.getName();
+        if (node instanceof com.mojang.brigadier.tree.ArgumentCommandNode<?, ?> argument) {
+            var suggestions = argument.getCustomSuggestions();
+            label += ":" + argument.getType().getClass().getSimpleName() + ":" + (suggestions == null ? "null"
+                : net.minecraft.commands.synchronization.SuggestionProviders.getName(
+                    (com.mojang.brigadier.suggestion.SuggestionProvider<net.minecraft.commands.SharedSuggestionProvider>) suggestions));
+        }
+        String here = path + " " + label + (node.getCommand() != null ? "*" : "");
         out.add(here + (node.getRedirect() != null ? " -> " + node.getRedirect().getName() : ""));
         if (seen.put(node, true) != null) return;
-        var children = new java.util.ArrayList<>(node.getChildren());
-        if (here.equals(" gamerule")) children.sort(java.util.Comparator.comparing(com.mojang.brigadier.tree.CommandNode::getName));
+        java.util.List<com.mojang.brigadier.tree.CommandNode<?>> children = new java.util.ArrayList<>(node.getChildren());
+        if (here.equals(" gamerule")) children.sort(java.util.Comparator.comparing(c -> c.getName()));
         for (var child : children) describe(child, here, out, seen);
     }
 
@@ -1134,22 +1155,23 @@ public final class VanillaProtocolClient {
         if (t.equals("minecraft:update_advancements")) {
             var p = (net.minecraft.network.protocol.game.ClientboundUpdateAdvancementsPacket) r.packet;
             var added = new TreeMap<String, String>();
-            for (var a : p.added()) {
-                var adv = a.advancement().value();
-                added.put(a.advancement().id().toString(), adv.parent() + " " + adv.display().map(d -> json(d.title()) + " " + json(d.description())
-                    + " " + d.icon() + " " + d.type() + " " + d.background() + " " + d.showToast() + " " + d.hidden()).orElse("-")
-                    + " " + a.x() + "," + a.y() + " " + adv.requirements().requirements() + " " + adv.sendsTelemetryEvent());
+            for (var a : p.getAdded()) {
+                var adv = a.value();
+                added.put(a.id().toString(), adv.parent() + " " + adv.display().map(d -> json(d.getTitle()) + " " + json(d.getDescription())
+                    + " " + d.getIcon() + " " + d.getType() + " " + d.getBackground() + " " + d.shouldShowToast() + " " + d.isHidden()
+                    + " " + d.getX() + "," + d.getY()).orElse("-")
+                    + " " + adv.requirements().requirements() + " " + adv.sendsTelemetryEvent());
             }
             var progress = new TreeMap<String, String>();
-            p.progress().forEach((k, v) -> {
+            p.getProgress().forEach((k, v) -> {
                 var criteria = new TreeMap<String, Boolean>();
                 ((Map<?, ?>) field(v, "criteria")).forEach((c, cp) -> criteria.put((String) c,
                     ((net.minecraft.advancements.CriterionProgress) cp).isDone()));
                 progress.put(k.toString(), criteria.toString());
             });
             added.forEach((k, v) -> record("play-advancement", k + " " + v));
-            return "reset=" + p.shouldReset() + " show=" + p.showAdvancements() + " added=" + added.size()
-                + " removed=" + new java.util.TreeSet<>(p.removed()) + " progress=" + progress;
+            return "reset=" + p.shouldReset() + " show=" + p.shouldShowAdvancements() + " added=" + added.size()
+                + " removed=" + new java.util.TreeSet<>(p.getRemoved()) + " progress=" + progress;
         }
         if (t.equals("minecraft:recipe_book_add")) return text(r.packet) + " sha=" + sha(r.payload);
         if (t.equals("minecraft:set_entity_data")) {

@@ -46,7 +46,6 @@ import net.minecraft.network.protocol.configuration.ServerboundSelectKnownPacks;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
-import net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket;
 import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
@@ -161,7 +160,7 @@ public final class LocatorBarClient {
                     case "arc" -> players.get(w[1]).arc(Integer.parseInt(w[2]));
                     case "sprint" -> players.get(w[1]).sprint();
                     case "pickup" -> players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundContainerClickPacket(
-                        0, 0, Short.parseShort(w[2]), (byte) 0, net.minecraft.world.inventory.ContainerInput.PICKUP,
+                        0, 0, Short.parseShort(w[2]), (byte) 0, net.minecraft.world.inventory.ClickType.PICKUP,
                         new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(), net.minecraft.network.HashedStack.EMPTY));
                     case "sync" -> {
                         try {
@@ -339,9 +338,8 @@ public final class LocatorBarClient {
         }
 
         void stab() throws Exception {
-            send(new net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
-                net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.STAB,
-                net.minecraft.core.BlockPos.ZERO, net.minecraft.core.Direction.DOWN));
+            // 1.21.5 has no spear stab action.
+            throw new UnsupportedOperationException("stab");
         }
 
         /** The packet's constructor wants an entity, which this player doesn't have: read from its own bytes. */
@@ -413,7 +411,7 @@ public final class LocatorBarClient {
                     send(ServerboundLoginAcknowledgedPacket.INSTANCE);
                     break;
                 } else if (p instanceof ClientboundLoginDisconnectPacket d) {
-                    throw new IllegalStateException("login refused: " + d.reason().getString());
+                    throw new IllegalStateException("login refused: " + d.getReason().getString());
                 }
             }
             outbound = ConfigurationProtocols.SERVERBOUND;
@@ -438,11 +436,6 @@ public final class LocatorBarClient {
             GameProtocols.Context context = new GameProtocols.Context() {
                 @Override
                 public boolean hasInfiniteMaterials() {
-                    return true;
-                }
-
-                @Override
-                public boolean canUseCommandBlocks() {
                     return true;
                 }
             };
@@ -492,25 +485,23 @@ public final class LocatorBarClient {
                         }
                     }
                     if (spawns && p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a
-                        && a.getType() != net.minecraft.world.entity.EntityTypes.PLAYER) {
+                        && a.getType() != net.minecraft.world.entity.EntityType.PLAYER) {
                         record(String.format(java.util.Locale.ROOT, "spawn %s %.4f %.4f %.4f",
                             net.minecraft.world.entity.EntityType.getKey(a.getType()), a.getX(), a.getY(), a.getZ()));
                     }
                     if (p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a
-                        && a.getType() == net.minecraft.world.entity.EntityTypes.PLAYER) {
+                        && a.getType() == net.minecraft.world.entity.EntityType.PLAYER) {
                         String who = NAMES.getOrDefault(a.getUUID(), "uuid?");
                         seen.put(a.getId(), who);
                         if (players) record("add " + who + " at " + a.getX() + "," + a.getY() + "," + a.getZ());
                     } else if (p instanceof net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket rm) {
-                        rm.entityIds().forEach(id -> {
+                        rm.getEntityIds().forEach(id -> {
                             String who = seen.remove(id);
                             if (who != null && players) record("remove " + who);
                         });
                     } else if (p instanceof net.minecraft.network.protocol.game.ClientboundRespawnPacket rs) {
                         if (players) record("respawn " + rs.commonPlayerSpawnInfo().dimension().location());
                         seen.clear();
-                    } else if (p instanceof ClientboundTrackedWaypointPacket) {
-                        record(waypoint(r.payload));
                     } else if (p instanceof ClientboundSystemChatPacket c
                         && c.content().getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents t
                         && t.getKey().equals("commands.time.query.gametime")) {
@@ -531,9 +522,9 @@ public final class LocatorBarClient {
                             replies++;
                             replyLock.notifyAll();
                         }
-                    } else if (p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket m && m.id() == id) {
+                    } else if (p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket m && m.getId() == id) {
                         if (state) {
-                            Vec3 v = m.movement();
+                            Vec3 v = new Vec3(m.getXa(), m.getYa(), m.getZa());
                             record(String.format(java.util.Locale.ROOT, "motion %.4f %.4f %.4f", v.x, v.y, v.z));
                         }
                     } else if (p instanceof net.minecraft.network.protocol.game.ClientboundLevelEventPacket e) {
@@ -553,7 +544,7 @@ public final class LocatorBarClient {
                             record(String.format(java.util.Locale.ROOT, "teleport %.3f %.3f %.3f %.1f %.1f",
                                 at.x, at.y, at.z, position.yRot(), position.xRot()));
                         }
-                        send(new ServerboundAcceptTeleportationPacket(t.id(), at.x, at.y, at.z, position.yRot(), position.xRot()));
+                        send(new ServerboundAcceptTeleportationPacket(t.id()));
                         // Only the spawn teleport is answered with a position too (VanillaProtocolClient).
                         if (!loaded) {
                             send(new ServerboundMovePlayerPacket.PosRot(at, position.yRot(), position.xRot(), false, false));

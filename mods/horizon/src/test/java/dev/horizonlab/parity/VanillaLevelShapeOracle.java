@@ -13,7 +13,6 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.*;
 import net.minecraft.util.RandomSource;
-import net.minecraft.world.attribute.EnvironmentAttributeReader;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -79,7 +78,6 @@ public final class VanillaLevelShapeOracle {
                         case "isClientSide": return false;
                         case "registryAccess": return registryAccess;
                         case "enabledFeatures": return net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
-                        case "environmentAttributes": return EnvironmentAttributeReader.EMPTY;
                         case "getMinY": return -64;
                         case "getHeight": return values == null || values.length == 0 ? 384 : null;
                         case "getSkyDarken": return 0;

@@ -46,7 +46,7 @@ def main():
                *sorted((lab.ROOT / "crates/horizon-world").rglob("*.rs")), *sorted((lab.ROOT / "crates/horizon-core/src").rglob("*.rs"))]
     tested_sources = test_rust_parity.source_hashes(sources)
     dependency_path = os.pathsep.join(map(str, libraries))
-    run(["javac", "--release", "25", "-proc:none", "-cp", os.pathsep.join([str(jars["server"]), dependency_path]), "-d", classes, oracle], base / "compile-java.log")
+    run(["javac", "--release", "21", "-proc:none", "-cp", os.pathsep.join([str(jars["server"]), dependency_path]), "-d", classes, oracle], base / "compile-java.log")
 
     def java(side, mode):
         return run(["java", "-Xmx1G", "-cp", os.pathsep.join([str(classes), str(jars[side]), dependency_path]),
@@ -93,7 +93,7 @@ def main():
         marker = "HORIZON_WORLD_RESULT "
         results = [json.loads(line.split(marker, 1)[1]) for line in output.splitlines() if marker in line]
         expected = {"nbt_pairs": 32, "palettes": 44, "palette_values": 123776,
-                    "region_chunks": 48, "registry_states": 35723, "resident_values": 8192}
+                    "region_chunks": 48, "registry_states": 27914, "resident_values": 8192}
         if len(results) != 1 or any(results[0].get(key) != value for key, value in expected.items()):
             raise AssertionError(f"Incomplete world fixture: {results}")
         references.append({"side": side, "jar_sha256": lab.digest(jars[side], "sha256"), **results[0]})

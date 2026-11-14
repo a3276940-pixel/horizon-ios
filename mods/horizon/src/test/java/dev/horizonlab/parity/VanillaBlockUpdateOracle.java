@@ -13,7 +13,7 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.flag.FeatureFlags;
-import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -81,7 +81,7 @@ public final class VanillaBlockUpdateOracle {
             boolean blockChanged = !old.is(newBlock);
             boolean movedByPiston = (flags & 64) != 0;
             boolean sideEffects = (flags & 256) == 0;
-            if (blockChanged && old.hasBlockEntity() && !state.shouldChangedStateKeepBlockEntity(old)) {
+            if (blockChanged && old.hasBlockEntity()) {
                 // A real chunk always holds the block entity of an entity block.
                 BlockEntity blockEntity = world.blockEntityFor(pos.immutable(), old);
                 if (sideEffects && blockEntity != null) {
@@ -133,7 +133,7 @@ public final class VanillaBlockUpdateOracle {
         Server server;
         boolean raining, thundering;
         World() {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);
         }
         java.util.LinkedHashSet<String> blockEvents;
         void emit(String line) {
@@ -167,11 +167,6 @@ public final class VanillaBlockUpdateOracle {
         @Override public LevelChunk getChunkAt(BlockPos p) { return chunk; }
         @Override public LevelChunk getChunk(int x, int z) { return chunk; }
         @Override public net.minecraft.world.level.chunk.ChunkAccess getChunk(int x, int z, net.minecraft.world.level.chunk.status.ChunkStatus status, boolean load) { return chunk; }
-        net.minecraft.server.waypoints.ServerWaypointManager waypoints;
-        @Override public net.minecraft.server.waypoints.ServerWaypointManager getWaypointManager() {
-            if (waypoints == null) waypoints = new net.minecraft.server.waypoints.ServerWaypointManager();
-            return waypoints;
-        }
         net.minecraft.server.ServerScoreboard scoreboard;
         @Override public net.minecraft.server.ServerScoreboard getScoreboard() {
             if (scoreboard == null) scoreboard = new net.minecraft.server.ServerScoreboard(server);
@@ -301,59 +296,12 @@ public final class VanillaBlockUpdateOracle {
         @Override public boolean isPositionEntityTicking(BlockPos p) { return true; }
         @Override public boolean shouldTickBlocksAt(BlockPos p) { return true; }
         @Override public boolean shouldTickBlocksAt(long p) { return true; }
-        @Override public boolean canSpreadFireAround(BlockPos p) { return true; }
         @Override public net.minecraft.world.Difficulty getDifficulty() { return net.minecraft.world.Difficulty.NORMAL; }
-        // 26.3 block scans read chunk sections; this level has none, so scan
-        // the same positions in the same order through getBlockState.
-        @Override public net.minecraft.world.level.blockscan.BlockMatcher findBlocksIn(BlockPos from, BlockPos to) {
-            return new Scan(this, boxOrder(from, to));
-        }
-        @Override public net.minecraft.world.level.blockscan.OrderedBlockMatcher findBlocksIn(Iterable<BlockPos> positions) {
-            return new Scan(this, positions);
-        }
-        /** BlockScanUtils.sectionBasedScan's order: sections by x, z, y, then y, z, x inside; then below and above the world. */
-        List<BlockPos> boxOrder(BlockPos from, BlockPos to) {
-            int minX = Math.min(from.getX(), to.getX()), minY = Math.min(from.getY(), to.getY()), minZ = Math.min(from.getZ(), to.getZ());
-            int maxX = Math.max(from.getX(), to.getX()), maxY = Math.max(from.getY(), to.getY()), maxZ = Math.max(from.getZ(), to.getZ());
-            List<BlockPos> out = new ArrayList<>();
-            for (int sx = minX >> 4; sx <= maxX >> 4; sx++) {
-                for (int sz = minZ >> 4; sz <= maxZ >> 4; sz++) {
-                    for (int sy = Math.max(getMinSectionY(), minY >> 4); sy <= Math.min(getMaxSectionY(), maxY >> 4); sy++) {
-                        for (int y = Math.max(sy << 4, minY); y <= Math.min((sy << 4) + 15, maxY); y++) {
-                            for (int z = Math.max(sz << 4, minZ); z <= Math.min((sz << 4) + 15, maxZ); z++) {
-                                for (int x = Math.max(sx << 4, minX); x <= Math.min((sx << 4) + 15, maxX); x++) {
-                                    out.add(new BlockPos(x, y, z));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (minY < getMinY()) {
-                for (BlockPos q : BlockPos.betweenClosed(minX, minY, minZ, maxX, getMinY() - 1, maxZ)) out.add(q.immutable());
-            }
-            if (maxY > getMaxY()) {
-                for (BlockPos q : BlockPos.betweenClosed(minX, getMaxY() + 1, minZ, maxX, maxY, maxZ)) out.add(q.immutable());
-            }
-            return out;
-        }
         // Allocated without a constructor, so the sound seed generator, attribute
         // system and chunk source are missing. Sound seeds never touch the level
         // RNG, the overworld keeps every attribute default and entity ids are not
         // compared.
-        int nextEntityId;
-        net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
-        @Override public int getNextEntityId() { return ++nextEntityId; }
-        // The overworld's dimension attributes and timelines on a clock at the
-        // fixture's day time (6000); biome and weather layers are not modelled.
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() {
-            if (attributes == null) {
-                var builder = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().addConstantLayer(OVERWORLD_TYPE.attributes());
-                OVERWORLD_TYPE.timelines().forEach(timeline -> builder.addTimelineLayer(timeline, clock -> DAY));
-                attributes = builder.build();
-            }
-            return attributes;
-        }
+        // 1.21.5 has no environment attributes or timelines: the dimension type alone.
         @Override public net.minecraft.world.level.dimension.DimensionType dimensionType() { return type != null ? type : OVERWORLD_TYPE; }
         /**
          * ServerLevel.explode without the players to send the packet to: the
@@ -363,15 +311,14 @@ public final class VanillaBlockUpdateOracle {
         @Override public void explode(Entity source, net.minecraft.world.damagesource.DamageSource damageSource,
             net.minecraft.world.level.ExplosionDamageCalculator calculator, double x, double y, double z, float r, boolean fire,
             net.minecraft.world.level.Level.ExplosionInteraction type, net.minecraft.core.particles.ParticleOptions small,
-            net.minecraft.core.particles.ParticleOptions large, net.minecraft.util.random.WeightedList<net.minecraft.core.particles.ExplosionParticleInfo> blockParticles,
-            net.minecraft.core.Holder<SoundEvent> sound) {
-            java.util.function.Function<net.minecraft.world.level.gamerules.GameRule<Boolean>, net.minecraft.world.level.Explosion.BlockInteraction> destroy =
-                rule -> rules.get(rule) ? net.minecraft.world.level.Explosion.BlockInteraction.DESTROY_WITH_DECAY : net.minecraft.world.level.Explosion.BlockInteraction.DESTROY;
+            net.minecraft.core.particles.ParticleOptions large, net.minecraft.core.Holder<SoundEvent> sound) {
+            java.util.function.Function<GameRules.Key<GameRules.BooleanValue>, net.minecraft.world.level.Explosion.BlockInteraction> destroy =
+                rule -> rules.getBoolean(rule) ? net.minecraft.world.level.Explosion.BlockInteraction.DESTROY_WITH_DECAY : net.minecraft.world.level.Explosion.BlockInteraction.DESTROY;
             var interaction = switch (type) {
                 case NONE -> net.minecraft.world.level.Explosion.BlockInteraction.KEEP;
-                case BLOCK -> destroy.apply(GameRules.BLOCK_EXPLOSION_DROP_DECAY);
-                case MOB -> rules.get(GameRules.MOB_GRIEFING) ? destroy.apply(GameRules.MOB_EXPLOSION_DROP_DECAY) : net.minecraft.world.level.Explosion.BlockInteraction.KEEP;
-                case TNT -> destroy.apply(GameRules.TNT_EXPLOSION_DROP_DECAY);
+                case BLOCK -> destroy.apply(GameRules.RULE_BLOCK_EXPLOSION_DROP_DECAY);
+                case MOB -> rules.getBoolean(GameRules.RULE_MOBGRIEFING) ? destroy.apply(GameRules.RULE_MOB_EXPLOSION_DROP_DECAY) : net.minecraft.world.level.Explosion.BlockInteraction.KEEP;
+                case TNT -> destroy.apply(GameRules.RULE_TNT_EXPLOSION_DROP_DECAY);
                 case TRIGGER -> net.minecraft.world.level.Explosion.BlockInteraction.TRIGGER_BLOCK;
             };
             new net.minecraft.world.level.ServerExplosion(this, source, damageSource, calculator, new Vec3(x, y, z), r, fire, interaction).explode();
@@ -379,9 +326,11 @@ public final class VanillaBlockUpdateOracle {
         }
         /** The overworld (fire in an obsidian frame lights a portal here). */
         @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() { return dimensionKey != null ? dimensionKey : net.minecraft.world.level.Level.OVERWORLD; }
-        @Override public long getOverworldClockTime() { return DAY.totalTicks(); }
-        @Override public float getMoonBrightness(BlockPos p) {
-            return net.minecraft.world.level.dimension.DimensionType.MOON_BRIGHTNESS_PER_PHASE[environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.MOON_PHASE, p).index()];
+        net.minecraft.world.RandomSequences sequences;
+        /** Loot tables with a random_sequence draw from the level's sequences (world seed 0). */
+        @Override public RandomSource getRandomSequence(net.minecraft.resources.ResourceLocation key) {
+            if (sequences == null) sequences = new net.minecraft.world.RandomSequences(0L);
+            return sequences.get(key);
         }
         @Override public net.minecraft.world.level.storage.ServerLevelData getLevelData() { return LEVEL_DATA; }
         @Override public boolean anyPlayerCloseEnoughForSpawning(BlockPos p) { return false; }
@@ -396,55 +345,13 @@ public final class VanillaBlockUpdateOracle {
         }
     }
 
-    /** A block matcher over explicit positions; outside the build height every block reads as air. */
-    static final class Scan extends net.minecraft.world.level.blockscan.OrderedBlockMatcher {
-        final World world;
-        Iterable<BlockPos> positions;
-        Scan(World world, Iterable<BlockPos> positions) {
-            super(world, positions);
-            this.world = world;
-            this.positions = positions;
-        }
-        @Override public Scan filterPos(java.util.function.Predicate<? super BlockPos> predicate) {
-            positions = com.google.common.collect.Iterables.filter(positions, predicate::test);
-            return this;
-        }
-        @Override public Scan filterState(java.util.function.Predicate<BlockState> predicate) {
-            super.filterState(predicate);
-            return this;
-        }
-        boolean scan(java.util.function.Predicate<BlockState> predicate, net.minecraft.world.level.blockscan.BlockStateConsumer consumer) {
-            for (BlockPos p : positions) {
-                BlockState s = p.getY() >= world.getMinY() && p.getY() <= world.getMaxY() ? world.getBlockState(p) : AIR;
-                if (predicate.test(s) && consumer.apply(p, s).shouldAbort()) return true;
-            }
-            return false;
-        }
-        @Override public boolean atLeastMatched(int n) {
-            int[] count = {0};
-            return scan(statePredicate, (p, s) -> net.minecraft.util.Continuation.abortIf(++count[0] >= n));
-        }
-        @Override protected boolean anyMatched(java.util.function.Predicate<BlockState> predicate) {
-            return scan(predicate, (p, s) -> net.minecraft.util.Continuation.ABORT);
-        }
-        @Override public void forEach(java.util.function.BiConsumer<BlockPos, BlockState> consumer) {
-            scan(statePredicate, (p, s) -> { consumer.accept(p, s); return net.minecraft.util.Continuation.CONTINUE; });
-        }
-        @Override public boolean forEachUntil(net.minecraft.world.level.blockscan.BlockStateConsumer consumer) {
-            return scan(statePredicate, consumer);
-        }
-    }
-
     static net.minecraft.world.level.dimension.DimensionType OVERWORLD_TYPE;
-    static final net.minecraft.world.clock.ClockInstance DAY = new net.minecraft.world.clock.ClockInstance() {
-        @Override public long totalTicks() { return 6000L; }
-        @Override public float partialTick() { return 0f; }
-        @Override public float rate() { return 1f; }
-        @Override public boolean isPaused() { return false; }
-    };
+    static World CURRENT;
     static final net.minecraft.world.level.storage.ServerLevelData LEVEL_DATA = (net.minecraft.world.level.storage.ServerLevelData) java.lang.reflect.Proxy.newProxyInstance(
         VanillaBlockUpdateOracle.class.getClassLoader(), new Class<?>[] {net.minecraft.world.level.storage.ServerLevelData.class}, (proxy, method, values) -> {
             Class<?> type = method.getReturnType();
+            // 1.21.5's ServerLevel schedules ticks from the level data's game time (26.x asks the level).
+            if (CURRENT != null && method.getName().equals("getGameTime")) return CURRENT.time;
             if (type == long.class) return 0L;
             if (type == int.class) return 0;
             if (type == boolean.class) return false;
@@ -460,15 +367,8 @@ public final class VanillaBlockUpdateOracle {
     }
 
     static net.minecraft.world.level.dimension.DimensionType loadDimensionType(net.minecraft.resources.ResourceKey<net.minecraft.world.level.dimension.DimensionType> key) {
-        var repo = net.minecraft.server.packs.repository.ServerPacksSource.createVanillaTrustedRepository();
-        repo.reload();
-        repo.setSelected(List.of("vanilla"));
-        var resources = new net.minecraft.server.packs.resources.MultiPackResourceManager(net.minecraft.server.packs.PackType.SERVER_DATA, repo.openAllSelected());
-        var layers = net.minecraft.server.RegistryLayer.createRegistryAccess();
-        var staticTags = net.minecraft.tags.TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(net.minecraft.server.RegistryLayer.STATIC));
-        var context = net.minecraft.tags.TagLoader.buildUpdatedLookups(layers.getAccessForLoading(net.minecraft.server.RegistryLayer.WORLD), staticTags);
-        var world = net.minecraft.resources.RegistryDataLoader.load(resources, context, net.minecraft.resources.RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        staticTags.forEach(net.minecraft.core.Registry.PendingTags::apply);
+        try { if (ParityData.access == null) ParityData.init(); } catch (Exception e) { throw new RuntimeException(e); }
+        var world = ParityData.access;
         return world.lookupOrThrow(net.minecraft.core.registries.Registries.DIMENSION_TYPE).getOrThrow(key).value();
     }
 
@@ -486,7 +386,7 @@ public final class VanillaBlockUpdateOracle {
         }
         /** The registries loot contexts resolve providers in (a composter's compostable layers). */
         @Override
-        public net.minecraft.core.HolderLookup.Provider lookup() {
+        public net.minecraft.core.HolderGetter.Provider lookup() {
             return delegate != null ? delegate.lookup() : ParityData.lookup;
         }
     }
@@ -494,7 +394,7 @@ public final class VanillaBlockUpdateOracle {
     static final class Server extends net.minecraft.server.MinecraftServer {
         Loot loot;
         Server() {
-            super(null, null, null, null, null, null, null, null, null, false, null);
+            super(null, null, null, null, null, null, null, null);
         }
         /** Crafting recipes, for the oracles that craft (the crafter); null elsewhere. */
         static net.minecraft.world.item.crafting.RecipeManager recipes;
@@ -508,26 +408,19 @@ public final class VanillaBlockUpdateOracle {
         static net.minecraft.server.players.PlayerList players;
         @Override public net.minecraft.server.players.PlayerList getPlayerList() { return players; }
         @Override public int getMaxPlayers() { return 0; }
-        @Override public net.minecraft.server.permissions.LevelBasedPermissionSet operatorUserPermissions() { return null; }
-        @Override public net.minecraft.server.permissions.PermissionSet getFunctionCompilationPermissions() { return null; }
+        @Override public int getOperatorUserPermissionLevel() { return 0; }
+        @Override public int getFunctionCompilationLevel() { return 0; }
+        @Override public boolean isCommandBlockEnabled() { return false; }
+        @Override public boolean isEpollEnabled() { return false; }
         @Override public boolean shouldRconBroadcast() { return false; }
         @Override protected net.minecraft.util.debugchart.SampleLogger getTickTimeLogger() { return null; }
         @Override public boolean isTickTimeLoggingEnabled() { return false; }
         @Override public net.minecraft.SystemReport fillServerSystemReport(net.minecraft.SystemReport r) { return r; }
         @Override public boolean isDedicatedServer() { return true; }
         @Override public int getRateLimitPacketsPerSecond() { return 0; }
-        @Override public int getCommandSpamThresholdSeconds() { return 0; }
-        @Override public int getChatSpamThresholdSeconds() { return 0; }
-        @Override public boolean useNativeTransport() { return false; }
         @Override public boolean isPublished() { return false; }
         @Override public boolean shouldInformAdmins() { return false; }
-        @Override public boolean isSingleplayerOwner(net.minecraft.server.players.NameAndId id) { return false; }
-        net.minecraft.world.RandomSequences sequences;
-        /** Loot tables with a random_sequence draw from the server's sequences (world seed 0). */
-        @Override public RandomSource getRandomSequence(net.minecraft.resources.ResourceLocation key) {
-            if (sequences == null) sequences = new net.minecraft.world.RandomSequences();
-            return sequences.get(key, 0L);
-        }
+        @Override public boolean isSingleplayerOwner(com.mojang.authlib.GameProfile id) { return false; }
     }
 
     static List<String> summary(World w, Map<BlockPos, BlockState> before) {
@@ -607,7 +500,7 @@ public final class VanillaBlockUpdateOracle {
         static net.minecraft.world.level.chunk.ChunkGenerator generator;
 
         private Chunks() {
-            super(null, null, null, null, null, null, 0, 0, false, null);
+            super(null, null, null, null, null, null, 0, 0, false, null, null, null);
         }
 
         @Override
@@ -617,12 +510,12 @@ public final class VanillaBlockUpdateOracle {
 
         /** Leads send entity link packets; nobody is tracking. */
         @Override
-        public void sendToTrackingPlayers(final net.minecraft.world.entity.Entity entity, final net.minecraft.network.protocol.Packet<? super net.minecraft.network.protocol.game.ClientGamePacketListener> packet) {
+        public void broadcast(final net.minecraft.world.entity.Entity entity, final net.minecraft.network.protocol.Packet<?> packet) {
         }
 
         /** Entity events (an armor stand's wobble) go to the trackers and the entity itself; nobody is there. */
         @Override
-        public void sendToTrackingPlayersAndSelf(final net.minecraft.world.entity.Entity entity, final net.minecraft.network.protocol.Packet<? super net.minecraft.network.protocol.game.ClientGamePacketListener> packet) {
+        public void broadcastAndSend(final net.minecraft.world.entity.Entity entity, final net.minecraft.network.protocol.Packet<?> packet) {
         }
     }
 
@@ -641,6 +534,7 @@ public final class VanillaBlockUpdateOracle {
         }
         w.rng = new LegacyRandomSource(f.get("seed").getAsLong());
         w.time = f.has("time") ? f.get("time").getAsLong() : 0;
+        CURRENT = w;
         w.rules = new GameRules(FeatureFlags.DEFAULT_FLAGS);
         if (f.has("light")) {
             w.skyLight = f.getAsJsonArray("light").get(0).getAsInt();

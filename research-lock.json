@@ -2,9 +2,9 @@
   "minecraft": {
     "version": "1.21.5",
     "manifest_sha1": "cd7d9c7e497cc3b036ec6aa6e6baba94a4a790df",
-    "accepted_manifest_sha1": [],
+    "accepted_manifest_sha1": ["b341cd0e91419ab72b5d9dadad8d86a045d6b9a7"],
     "accepted_manifest_note": "Other 1.21.5 version JSONs Mojang republished (none known).",
-    "accepted_asset_index_sha1": [],
+    "accepted_asset_index_sha1": ["d3a84a9c68942feeabcc802bc2309ab3311dbe11"],
     "accepted_asset_index_note": "The asset indexes (id 24) of republished version JSONs (none known).",
     "client_sha1": "b88808bbb3da8d9f453694b5d8f74a3396f1a533",
     "server_sha1": "e6ec2f64e6080b9b5d9b471b291c33cc7f509733",

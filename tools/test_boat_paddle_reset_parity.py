@@ -11,7 +11,7 @@ try:
 except ImportError:
     import test_locator_bar_parity as net
 
-SCRIPT = [('setup', ['boats on', 'cmd Alice gamerule spawn_mobs false'])]
+SCRIPT = [('setup', ['boats on', 'cmd Alice gamerule doMobSpawning false'])]
 EXPECTED = []
 for kind in ['oak_boat', 'birch_chest_boat', 'bamboo_raft']:
     SCRIPT.append((kind + '-setup', [
