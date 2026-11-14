@@ -101,8 +101,9 @@ class Services:
                 url = urllib.parse.urlparse(self.path)
                 if url.path == '/minecraft/client':
                     return self.reply(200, services.discovery())
-                if url.path.startswith('/profiles/name/'):
-                    name = urllib.parse.unquote(url.path.removeprefix('/profiles/name/'))
+                prefix = next((p for p in ('/profiles/name/', '/minecraft/profile/lookup/name/') if url.path.startswith(p)), None)
+                if prefix:
+                    name = urllib.parse.unquote(url.path.removeprefix(prefix))
                     with services.lock:
                         services.asked.append(name)
                     if name.lower() == 'notch':
@@ -122,7 +123,7 @@ class Services:
             'session': endpoints(join='/session/minecraft/join', verify='/session/minecraft/hasJoined',
                                  getProfileById='/session/minecraft/profile/{profileId}'),
             'player': endpoints(),
-            'profiles': endpoints(getByName='/profiles/name/{name}'),
+            'profiles': endpoints(getByName='/minecraft/profile/lookup/name/{name}'),
             'telemetry': endpoints(),
         }}
 
@@ -216,7 +217,8 @@ def main():
     services = Services()
     discovery = services.url + '/minecraft/client'
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
-    vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', f'-Dminecraft.api.discovery.host={discovery}',
+    vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', *[f'-Dminecraft.api.{k}={services.url}' for k in ('auth.host', 'account.host', 'session.host', 'services.host')],
+                      '-Dminecraft.api.env=custom',
                       '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
     horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     os.environ['HORIZON_API_DISCOVERY'] = discovery

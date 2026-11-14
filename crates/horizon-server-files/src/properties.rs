@@ -242,10 +242,12 @@ impl Reader {
     fn legacy(&mut self, key: &str) -> Option<String> {
         self.p.remove(key)
     }
+    /// `get(key, int)`: vanilla clamps neither permission level when it parses them (the levels are
+    /// bounded where they are used: a permission check, the entity event for the level).
     fn permission(&mut self, key: &str, default: i32) -> i32 {
         self.get(
             key,
-            |s| s.parse::<i32>().ok().map(|v| v.clamp(0, 4)),
+            |s| s.parse::<i32>().ok(),
             i32::to_string,
             default,
         )
@@ -345,16 +347,12 @@ impl ServerProperties {
         let enable_jmx_monitoring = r.boolean("enable-jmx-monitoring", false);
         let enable_status = r.boolean("enable-status", true);
         let hide_online_players = r.boolean("hide-online-players", false);
-        // Its deserializer is not wrapped: a non-number throws out of the constructor.
-        let entity_broadcast_range_percentage = match r.raw("entity-broadcast-range-percentage") {
-            Some(s) => s.parse::<i32>().map(|v| v.clamp(10, 1000)).map_err(|_| {
-                format!("java.lang.NumberFormatException: For input string: \"{s}\"")
-            })?,
-            None => 100,
-        };
-        r.p.put(
+        // Settings.get(key, UnaryOperator, int): a non-number is the default, as for every int.
+        let entity_broadcast_range_percentage = r.get(
             "entity-broadcast-range-percentage",
-            entity_broadcast_range_percentage.to_string(),
+            |s| s.parse::<i32>().ok().map(|v| v.clamp(10, 1000)),
+            i32::to_string,
+            100,
         );
         let text_filtering_config = r.string("text-filtering-config", "");
         let text_filtering_version = r.int("text-filtering-version", 0);
@@ -725,7 +723,7 @@ mod tests {
         let p = ServerProperties::new(raw, &mut Fixed).unwrap();
         assert_eq!(
             (p.difficulty, p.game_mode, p.op_permission_level),
-            (3, 0, 4)
+            (3, 0, 9)
         );
         assert_eq!(p.seed, 99_162_322);
         assert_eq!(p.level_type, "flat");

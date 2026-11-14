@@ -8,6 +8,7 @@ use crate::{
     profiles::valid_player_name,
     user_lists::{NameAndId, format_date, parse_date},
 };
+use horizon_protocol::crypto::uuid_string;
 use std::{collections::HashMap, path::PathBuf};
 
 const MRU_LIMIT: usize = 1000;
@@ -208,7 +209,9 @@ impl UserCache {
             .take(MRU_LIMIT)
             .map(|info| {
                 let mut o = Json::Object(Vec::new());
-                info.user.append_to(&mut o);
+                // writeGameProfile: name, uuid, expiresOn.
+                o.add("name", Json::String(info.user.name.clone()));
+                o.add("uuid", Json::String(uuid_string(info.user.id)));
                 o.add("expiresOn", Json::String(format_date(info.expires)));
                 o
             })
@@ -270,7 +273,7 @@ mod tests {
         assert_eq!(warnings, vec!["Failed to parse date soon".to_owned()]);
         assert_eq!(
             c.to_json(),
-            r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","expiresOn":"2099-01-01 00:00:00 +0000"},{"uuid":"61699b2e-d327-4a01-9f1e-0ea8c3f06bc6","name":"Alex","expiresOn":"2099-01-01 00:00:00 +0000"}]"#
+            r#"[{"name":"Notch","uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","expiresOn":"2099-01-01 00:00:00 +0000"},{"name":"Alex","uuid":"61699b2e-d327-4a01-9f1e-0ea8c3f06bc6","expiresOn":"2099-01-01 00:00:00 +0000"}]"#
         );
     }
 
@@ -322,6 +325,6 @@ mod tests {
             .map(|s| s.split('"').next().unwrap())
             .collect();
         assert_eq!(names, ["Steve", "a b", "old", "Notch"]);
-        assert!(json.contains(r#""name":"Steve","expiresOn":"2026-11-17 00:00:00 +0000"}"#));
+        assert!(json.contains(r#""name":"Steve","uuid":"00000000-0000-0000-0000-000000000007","expiresOn":"2026-11-17 00:00:00 +0000"}"#));
     }
 }

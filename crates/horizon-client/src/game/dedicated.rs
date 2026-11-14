@@ -1457,7 +1457,7 @@ impl Game<'_> {
             .ops
             .entries()
             .iter()
-            .map(|e| (e.user.id, e.level as u8))
+            .map(|e| (e.user.id, e.level.clamp(0, 4) as u8))
             .collect();
         self.resend_commands_filtered();
     }

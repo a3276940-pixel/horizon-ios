@@ -158,7 +158,7 @@ impl Entry for OpEntry {
         let level = o
             .get("level")
             .and_then(json_int)
-            .map_or(0, |l| l.clamp(0, 4));
+            .unwrap_or(0);
         let bypasses_player_limit = o.get("bypassesPlayerLimit").is_some_and(json_bool);
         Some(Self {
             user,
@@ -198,6 +198,9 @@ impl Entry for WhiteEntry {
     }
 }
 
+/// BanListEntry's default reason (`reason == null`, or a file without one).
+const BAN_REASON: &str = "Banned by an operator.";
+
 /// BanListEntry for players (NameAndId) or addresses (String).
 #[derive(Clone, Debug)]
 pub struct BanEntry<T> {
@@ -227,7 +230,7 @@ impl<T> BanEntry<T> {
             created: now_millis(),
             source: source.unwrap_or_else(|| "(Unknown)".into()),
             expires,
-            reason,
+            reason: Some(reason.unwrap_or_else(|| BAN_REASON.into())),
         }
     }
     fn fields(user: T, o: &Json) -> Self {
@@ -244,7 +247,11 @@ impl<T> BanEntry<T> {
                 .and_then(Json::as_string)
                 .unwrap_or_else(|| "(Unknown)".into()),
             expires: date("expires"),
-            reason: o.get("reason").and_then(Json::as_string),
+            reason: Some(
+                o.get("reason")
+                    .and_then(Json::as_string)
+                    .unwrap_or_else(|| BAN_REASON.into()),
+            ),
         }
     }
     fn serialize_ban(&self, o: &mut Json) {
@@ -256,7 +263,7 @@ impl<T> BanEntry<T> {
         );
         o.add(
             "reason",
-            self.reason.clone().map_or(Json::Null, Json::String),
+            Json::String(self.reason.clone().unwrap_or_else(|| BAN_REASON.into())),
         );
     }
 }

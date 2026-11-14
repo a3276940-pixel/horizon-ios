@@ -167,7 +167,7 @@ fn run_case(dir: &Path, out: &mut String) -> Result<(), Box<dyn std::error::Erro
             let r = match a[0] {
                 "op" => ops.add(OpEntry {
                     user: user(a[1], a[2]),
-                    level: a[3].parse::<i32>()?.clamp(0, 4),
+                    level: a[3].parse::<i32>()?,
                     bypasses_player_limit: a[4].eq_ignore_ascii_case("true"),
                 }),
                 "deop" => ops.remove(&user(a[1], a[2])),
