@@ -530,6 +530,9 @@ static BOOL engineRunning;
         [button addTarget:self action:@selector(executebtn_down:) forControlEvents:UIControlEventTouchDown];
         [button addTarget:self action:@selector(executebtn_up_inside:) forControlEvents:UIControlEventTouchUpInside];
         [button addTarget:self action:@selector(executebtn_up_outside:) forControlEvents:UIControlEventTouchUpOutside];
+        // A touch the system takes away (app switcher swipe, banner, alert) ends with a cancel,
+        // not an up: without this the held key or mouse button stays down.
+        [button addTarget:self action:@selector(executebtn_up_outside:) forControlEvents:UIControlEventTouchCancel];
 
         if (isSwipeable) {
             UIPanGestureRecognizer *panRecognizerButton = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(executebtn_swipe:)];
@@ -712,6 +715,22 @@ static BOOL engineRunning;
 
     if (!handled) {
         [super pressesEnded:presses withEvent:event];
+    }
+}
+
+// A hardware key the system takes away (the app loses the keyboard) ends with a cancel, not an
+// end: release it, or the game keeps holding it.
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    BOOL handled = NO;
+
+    for (UIPress *press in presses) {
+        if (press.key != nil && [KeyboardInput sendKeyEvent:press.key down:NO]) {
+            handled = YES;
+        }
+    }
+
+    if (!handled) {
+        [super pressesCancelled:presses withEvent:event];
     }
 }
 

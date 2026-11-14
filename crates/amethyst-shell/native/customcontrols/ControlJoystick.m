@@ -99,6 +99,15 @@ NSMutableDictionary* createButton(NSString* name, int* keycodes, NSString* dynam
 #endif
 }
 
+// A touch the system takes away (app switcher swipe, banner) sends no end: let go of WASD.
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (isControlModifiable) return;
+
+    lastXValue = lastYValue = 0;
+    self.thumb.center = self.mCenter;
+    [self callbackMoveX:0 Y:0];
+}
+
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
     if (isControlModifiable) return;
 
