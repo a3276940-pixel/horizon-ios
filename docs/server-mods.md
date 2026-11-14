@@ -162,3 +162,8 @@ They are listed by `/carpet` and saved in `carpet.conf`.
   it; ChatGPT task 38 holds its exact update order).
 - 2026-11-14: WorldEdit dropped from the plan (user's call); its verified ChatGPT crates
   (01, 08-10, 21, 23-26, 35a) stay in horizon-1.21.5-data but are not integrated.
+- 2026-11-14: the user needs Servux and Fastback; Axiom and Distant Horizons are dropped
+  (their ChatGPT crates 18, 19, 31-34, 37 stay in horizon-1.21.5-data, not integrated).
+  Remaining mods after the server core: Servux (13, 14, 29, 30), Fastback-style backups (03),
+  Carpet `/player` and `/log` (27, 28), hopper counters (15), TIS lifetime (16), the Carpet
+  wire turbo (38).
