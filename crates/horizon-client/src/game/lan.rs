@@ -339,6 +339,7 @@ pub(super) fn baby_index(species: Species) -> Option<u8> {
 fn mob_variant_meta(
     m: &Mob,
     hub: &Hub,
+    game_time: i64,
     meta: &mut Vec<(u8, i32, Value)>,
     defaults: &mut Vec<(u8, i32, Value)>,
 ) {
@@ -402,11 +403,13 @@ fn mob_variant_meta(
                 meta.push((18, serializer::BYTE, Value::Byte(flags as i8)));
             }
             defaults.push((18, serializer::BYTE, Value::Byte(0)));
-            let anger_end = bee.map_or(-1, |b| b.anger_end);
-            if anger_end != -1 {
-                meta.push((19, serializer::LONG, Value::Long(anger_end)));
+            // 1.21.5 syncs the ticks left (NeutralMob.DATA_REMAINING_ANGER_TIME, an int),
+            // 26.x the game time the anger ends at.
+            let left = bee.map_or(0, |b| b.anger_end - game_time).clamp(0, i64::from(i32::MAX));
+            if left != 0 {
+                meta.push((19, serializer::INT, Value::Int(left as i32)));
             }
-            defaults.push((19, serializer::LONG, Value::Long(-1)));
+            defaults.push((19, serializer::INT, Value::Int(0)));
         }
         // AbstractFish.FROM_BUCKET takes 16: Salmon.DATA_TYPE (small 0,
         // medium 1, large 2; medium is the data's default, so always sent),
@@ -573,7 +576,7 @@ fn mob_meta(
     if matches!(kind, "minecraft:pig" | "minecraft:strider") && e.counter2 > 0 {
         meta.push((18, serializer::INT, Value::Int(e.counter2)));
     }
-    mob_variant_meta(m, hub, meta, defaults);
+    mob_variant_meta(m, hub, game_time, meta, defaults);
     mob_raider_meta(m, meta, defaults);
     match kind {
         "minecraft:guardian" | "minecraft:elder_guardian" => {
@@ -701,10 +704,10 @@ fn mob_meta(
                 }
                 defaults.push((20, serializer::BOOLEAN, Value::Bool(false)));
                 if e.anger > 0 {
-                    let end = game_time + i64::from(e.anger);
-                    meta.push((22, serializer::LONG, Value::Long(end)));
+                    // 1.21.5: the ticks left (DATA_REMAINING_ANGER_TIME), not an end time.
+                    meta.push((22, serializer::INT, Value::Int(e.anger)));
                 }
-                defaults.push((22, serializer::LONG, Value::Long(-1)));
+                defaults.push((22, serializer::INT, Value::Int(0)));
             }
         }
         "minecraft:horse"
@@ -2015,10 +2018,7 @@ impl Game<'_> {
                                 super::dedicated::java_double(z)
                             ),
                         );
-                        super::dedicated::log(
-                            "INFO",
-                            &format!("System chat: {} joined the game", g.name),
-                        );
+                        super::dedicated::log("INFO", &format!("{} joined the game", g.name));
                     } else if self.player.is_some()
                         && let Some(g) = host.hub.guest(conn)
                         && g.placed
@@ -2080,10 +2080,7 @@ impl Game<'_> {
                             "INFO",
                             &format!("{} lost connection: {}", guest.name, guest.left_reason),
                         );
-                        super::dedicated::log(
-                            "INFO",
-                            &format!("System chat: {} left the game", guest.name),
-                        );
+                        super::dedicated::log("INFO", &format!("{} left the game", guest.name));
                     } else if self.player.is_some() && guest.placed {
                         // ServerGamePacketListenerImpl.removePlayerFromWorld.
                         let who = self.player_text(&guest.name, guest.uuid);

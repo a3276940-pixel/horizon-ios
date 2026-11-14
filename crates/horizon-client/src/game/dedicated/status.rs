@@ -54,26 +54,14 @@ impl Game<'_> {
                     self.player_request(verb, rest)
                 }
                 Some(("console", line)) => {
-                    // Command feedback is logged as system chat; the reply carries the text alone.
-                    let output: Vec<String> = capture_log(|| self.console_command(state, line))
-                        .into_iter()
-                        .map(|l| {
-                            l.strip_prefix("System chat: ")
-                                .map_or(l.clone(), str::to_owned)
-                        })
-                        .collect();
+                    // Command feedback is logged as the text alone, as the reply carries it.
+                    let output: Vec<String> = capture_log(|| self.console_command(state, line));
                     json!({ "output": output })
                 }
                 // An RCON command: run as the console, with the `Rcon` source, whose feedback the
                 // operators are told of when `broadcast-rcon-to-ops` is on.
                 Some(("rcon", line)) => {
-                    let output: Vec<String> = capture_log(|| self.rcon_line(state, line))
-                        .into_iter()
-                        .map(|l| {
-                            l.strip_prefix("System chat: ")
-                                .map_or(l.clone(), str::to_owned)
-                        })
-                        .collect();
+                    let output: Vec<String> = capture_log(|| self.rcon_line(state, line));
                     json!({ "output": output })
                 }
                 _ => json!({ "error": format!("unknown request {:?}", request.line) }),

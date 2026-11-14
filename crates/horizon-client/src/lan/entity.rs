@@ -167,6 +167,15 @@ impl Extend<EntityState> for States {
 }
 
 /// `AbstractArrow`: every update sends its position and rotation.
+/// ClientboundSetEntityDataPacket for `values` (Horizon's entries: 26.3's indices) of an entity of
+/// type `kind`, as 1.21.5's class defines them; None when nothing is left for a 1.21.5 client.
+pub fn entity_data(id: i32, kind: &str, values: &[(u8, i32, Value)]) -> Option<play::Clientbound> {
+    let values = horizon_protocol::entity_data_wire::wire_values(kind, values);
+    (!values.is_empty()).then_some(play::Clientbound::SetEntityData(SetEntityData {
+        id,
+        values,
+    }))
+}
 fn is_arrow(kind: &str) -> bool {
     matches!(
         kind,
@@ -360,12 +369,7 @@ impl ServerEntity {
             head_yaw: pack_degrees(e.head_yaw),
             data: e.data,
         }));
-        if !self.meta.is_empty() {
-            out.push(play::Clientbound::SetEntityData(SetEntityData {
-                id: e.id,
-                values: self.meta.clone(),
-            }));
-        }
+        out.extend(entity_data(e.id, &e.kind, &self.meta));
         // getSyncableAttributes: the instances as they are now.
         if !e.attributes.is_empty() {
             out.push(play::Clientbound::UpdateAttributes(UpdateAttributes {
@@ -631,12 +635,7 @@ impl ServerEntity {
                     changed.push((*index, *kind, default));
                 }
             }
-            if !changed.is_empty() {
-                out.push(play::Clientbound::SetEntityData(SetEntityData {
-                    id: e.id,
-                    values: changed,
-                }));
-            }
+            out.extend(entity_data(e.id, &e.kind, &changed));
             self.meta.clone_from(&e.meta);
         }
         if e.attributes != self.attributes {

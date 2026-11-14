@@ -409,6 +409,16 @@ fn apply_registry_data(
                 m.extra.anger = (end - game_time).clamp(0, i64::from(i32::MAX)) as i32;
                 continue;
             }
+            // 1.21.5's NeutralMob.DATA_REMAINING_ANGER_TIME (an int of ticks left).
+            (Species::Wolf, 22, Value::Int(left)) => {
+                m.extra.anger = (*left).max(0);
+                continue;
+            }
+            (Species::Bee, 19, Value::Int(left)) => {
+                let end = if *left > 0 { game_time + i64::from(*left) } else { -1 };
+                bee::set_synced(m, None, Some(end));
+                continue;
+            }
             _ => continue,
         };
         if let Value::Id(id) = value

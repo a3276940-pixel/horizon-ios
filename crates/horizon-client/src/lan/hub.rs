@@ -453,6 +453,11 @@ fn shoulder_meta(state: &mut EntityState, shoulders: [Option<i32>; 2]) {
     }
 }
 
+/// A player's SetEntityData (Horizon's entries) as 1.21.5's player class defines them.
+fn player_data(id: i32, values: &[(u8, i32, Value)]) -> Option<C> {
+    super::entity::entity_data(id, "minecraft:player", values)
+}
+
 /// The shoulder parrot slots that differ from what the player's client was
 /// last sent, as entity data: 0 for none, else the variant's id plus one.
 fn shoulder_changes(now: [Option<i32>; 2], sent: [Option<i32>; 2]) -> Vec<(u8, i32, Value)> {
@@ -2962,14 +2967,16 @@ impl Hub {
         }
         g.sleeping = false;
         g.sleep_timer = 100;
-        if g.sent_bed.take().is_some() {
-            g.send(&C::SetEntityData(play::SetEntityData {
-                id: g.entity_id,
-                values: vec![
+        if g.sent_bed.take().is_some()
+            && let Some(packet) = player_data(
+                g.entity_id,
+                &[
                     (6, serializer::POSE, Value::Id(0)),
                     (14, serializer::OPTIONAL_BLOCK_POS, Value::OptPos(None)),
                 ],
-            }));
+            )
+        {
+            g.send(&packet);
         }
         let (id, at) = (g.entity_id, g.position);
         // ClientboundAnimatePacket.WAKE_UP.
@@ -2991,23 +2998,27 @@ impl Hub {
         if g.bed != g.sent_bed {
             g.sent_bed = g.bed;
             let pose = if g.bed.is_some() { 2 } else { 0 };
-            g.send(&C::SetEntityData(play::SetEntityData {
-                id: g.entity_id,
-                values: vec![
+            if let Some(packet) = player_data(
+                g.entity_id,
+                &[
                     (6, serializer::POSE, Value::Id(pose)),
                     (14, serializer::OPTIONAL_BLOCK_POS, Value::OptPos(g.bed)),
                 ],
-            }));
+            ) {
+                g.send(&packet);
+            }
         }
         // ServerEntity.sendDirtyEntityData on the player's first tick: the
         // health its creation set is still dirty, and goes to the player too.
         let first_tick = self.guests[i].sent_health.is_none();
         if first_tick {
             let g = &self.guests[i];
-            g.send(&C::SetEntityData(play::SetEntityData {
-                id: g.entity_id,
-                values: vec![(9, serializer::FLOAT, Value::Float(g.health))],
-            }));
+            if let Some(packet) = player_data(
+                g.entity_id,
+                &[(9, serializer::FLOAT, Value::Float(g.health))],
+            ) {
+                g.send(&packet);
+            }
             // ServerPlayer.tick's CriteriaTriggers.TICK, then flushDirty. A
             // player who has been here has had the tick's criteria already.
             if !g.advancements_loaded {
@@ -3080,10 +3091,9 @@ impl Hub {
             if !values.is_empty() {
                 g.sent_air = now;
                 g.sent_frozen = frozen;
-                g.send(&C::SetEntityData(play::SetEntityData {
-                    id: g.entity_id,
-                    values,
-                }));
+                if let Some(packet) = player_data(g.entity_id, &values) {
+                    g.send(&packet);
+                }
             }
         }
         // ServerEntity.sendDirtyEntityData: the shared flags go to the player
@@ -3093,10 +3103,11 @@ impl Hub {
         let shared = shared_flags(g.sneaking, g.sprinting, &guest_body(g));
         if shared != g.sent_shared {
             g.sent_shared = shared;
-            g.send(&C::SetEntityData(play::SetEntityData {
-                id: g.entity_id,
-                values: vec![(0, serializer::BYTE, Value::Byte(shared))],
-            }));
+            if let Some(packet) =
+                player_data(g.entity_id, &[(0, serializer::BYTE, Value::Byte(shared))])
+            {
+                g.send(&packet);
+            }
         }
         // ServerEntity.sendDirtyEntityData: the parrots on the player's
         // shoulders go to the player too, whose own model draws them.
@@ -3104,10 +3115,9 @@ impl Hub {
         if g.shoulders != g.sent_shoulders {
             let values = shoulder_changes(g.shoulders, g.sent_shoulders);
             g.sent_shoulders = g.shoulders;
-            g.send(&C::SetEntityData(play::SetEntityData {
-                id: g.entity_id,
-                values,
-            }));
+            if let Some(packet) = player_data(g.entity_id, &values) {
+                g.send(&packet);
+            }
         }
         // Sent when the health or the food level changes, or the saturation
         // reaches or leaves zero; a dead player's health of 0 too.

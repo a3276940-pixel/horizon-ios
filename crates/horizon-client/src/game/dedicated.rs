@@ -1479,7 +1479,7 @@ impl Game<'_> {
         let found = self.resolve_name(name);
         if found.is_none() {
             let unknown = Text::translate("argument.player.unknown", &[]);
-            log("INFO", &format!("System chat: {}", unknown.plain()));
+            log("INFO", &unknown.plain());
         }
         found
     }
@@ -1502,7 +1502,7 @@ impl Game<'_> {
     /// the console runs a command, the replies vanilla broadcasts go to the
     /// operators too.
     fn console_reply(&mut self, text: Text) {
-        log("INFO", &format!("System chat: {}", text.plain()));
+        log("INFO", &text.plain());
         if self.console_broadcast.is_some()
             && text
                 .translation_key()

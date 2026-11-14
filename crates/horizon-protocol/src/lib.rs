@@ -11,6 +11,8 @@ pub mod connection;
 pub mod crypto;
 pub mod entity_data;
 pub mod entity_data_1215;
+pub mod entity_data_wire;
+pub mod entity_layout_1215;
 pub mod frame;
 pub mod hash_ops;
 pub mod ids;

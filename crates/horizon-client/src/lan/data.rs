@@ -14,7 +14,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// RegistryDataLoader.SYNCHRONIZED_REGISTRIES, in vanilla's order.
+/// RegistryDataLoader.SYNCHRONIZED_REGISTRIES of 1.21.5, in vanilla's order (checked against the
+/// named server jar and a vanilla 1.21.5 server's configuration packets). The registries 26.x
+/// added (sound variants, zombie nautilus and sulfur cube data, world clocks, timelines, block
+/// transformers, block state providers, decorated pot patterns) are not sent: 1.21.5 knows no
+/// such registry and refuses the packet.
 pub const SYNCHRONIZED: &[&str] = &[
     "minecraft:worldgen/biome",
     "minecraft:chat_type",
@@ -23,17 +27,11 @@ pub const SYNCHRONIZED: &[&str] = &[
     "minecraft:wolf_variant",
     "minecraft:wolf_sound_variant",
     "minecraft:pig_variant",
-    "minecraft:pig_sound_variant",
     "minecraft:frog_variant",
     "minecraft:cat_variant",
-    "minecraft:cat_sound_variant",
-    "minecraft:cow_sound_variant",
     "minecraft:cow_variant",
-    "minecraft:chicken_sound_variant",
     "minecraft:chicken_variant",
-    "minecraft:zombie_nautilus_variant",
     "minecraft:painting_variant",
-    "minecraft:sulfur_cube_archetype",
     "minecraft:dimension_type",
     "minecraft:damage_type",
     "minecraft:banner_pattern",
@@ -42,11 +40,6 @@ pub const SYNCHRONIZED: &[&str] = &[
     "minecraft:instrument",
     "minecraft:test_environment",
     "minecraft:test_instance",
-    "minecraft:world_clock",
-    "minecraft:timeline",
-    "minecraft:decorated_pot_pattern",
-    "minecraft:block_transformer",
-    "minecraft:worldgen/block_state_provider",
 ];
 pub const BIOME_REGISTRY: &str = "minecraft:worldgen/biome";
 /// The table a client plays a server with: `known` and the biomes of the

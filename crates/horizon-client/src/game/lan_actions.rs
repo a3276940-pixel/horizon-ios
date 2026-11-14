@@ -3411,7 +3411,7 @@ impl Game<'_> {
                 }
             }
             if console {
-                super::dedicated::log("INFO", &format!("System chat: {}", line.plain()));
+                super::dedicated::log("INFO", &line.plain());
             }
         }
     }
@@ -3972,7 +3972,7 @@ impl Game<'_> {
                     if board.players_team(&name).is_none_or(|t| {
                         t.death_message_visibility == horizon_client::scoreboard::Visibility::Always
                     }) {
-                        super::dedicated::log("INFO", &format!("System chat: {}", text.plain()));
+                        super::dedicated::log("INFO", &text.plain());
                     }
                 } else if self.player.is_some()
                     && horizon_client::scoreboard::death_message_reaches(

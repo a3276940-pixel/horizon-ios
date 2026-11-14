@@ -251,6 +251,15 @@ enum To {
     /// A connection on the network threads, and its keep-alive clock.
     Pool(Arc<io_pool::Outbox>, Arc<KeepAliveWatch>),
 }
+/// A packet 1.21.5 lacks (ids.rs gives the 26.x packets negative ids, which encode as a five byte
+/// VarInt): no 1.21.5 client can read it, so it is never sent.
+fn is_absent(body: &[u8]) -> bool {
+    body.len() >= 5
+        && body[..4].iter().all(|b| b & 0x80 != 0)
+        && body[4] & 0x80 == 0
+        && body[4] >= 8
+}
+
 impl PlayerSender {
     /// A sender whose packets go to `tx` (a test's).
     pub fn new(tx: Sender<Out>, pending: Arc<AtomicUsize>) -> Self {
@@ -274,6 +283,9 @@ impl PlayerSender {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn send(&self, body: Vec<u8>) {
+        if is_absent(&body) {
+            return;
+        }
         self.pending.fetch_add(body.len(), Ordering::Relaxed);
         if HOLDING.get() {
             self.held().push(body);
@@ -293,7 +305,7 @@ impl PlayerSender {
             return;
         }
         let mut held = self.held();
-        for body in bodies {
+        for body in bodies.into_iter().filter(|body| !is_absent(body)) {
             self.pending.fetch_add(body.len(), Ordering::Relaxed);
             held.push(body);
         }
