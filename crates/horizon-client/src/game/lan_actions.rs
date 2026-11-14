@@ -4375,8 +4375,11 @@ impl Game<'_> {
         for text in std::mem::take(&mut self.adv.announced) {
             host.hub
                 .system_message(horizon_client::lan::data::component_nbt(&text.component()));
+            // MinecraftServer.sendSystemMessage: the console hears the broadcast too.
             if self.options.dedicated.is_none() {
                 self.system_message(text);
+            } else {
+                super::dedicated::log("INFO", &text.plain());
             }
         }
     }

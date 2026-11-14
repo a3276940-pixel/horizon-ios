@@ -705,7 +705,7 @@ pub(super) fn ban_message(ban: &BanEntry<NameAndId>) -> Tag {
 fn ban_reason(reason: &Option<String>) -> Tag {
     match reason {
         Some(r) => Tag::String(JavaString::from(r.as_str())),
-        None => translatable("multiplayer.disconnect.banned.reason.default", &[]),
+        None => Tag::String(JavaString::from(DEFAULT_BAN_REASON)),
     }
 }
 fn translatable_tag(key: &str, args: Vec<Tag>) -> Tag {
@@ -803,6 +803,9 @@ pub(super) fn set_auto_save(lists: &Mutex<Lists>, enabled: bool) -> bool {
 
 /// The dedicated-only commands' replies vanilla sends with `broadcast`
 /// (`sendSuccess(..., true)`): the operators hear of them.
+/// BanListEntry's reason when the operator gives none (a literal in 1.21.5, not a translation).
+static LEVEL_NAME: OnceLock<String> = OnceLock::new();
+pub(super) const DEFAULT_BAN_REASON: &str = "Banned by an operator.";
 const BROADCAST: &[&str] = &[
     "commands.ban.success",
     "commands.banip.info",
@@ -854,6 +857,7 @@ impl Game<'_> {
             .ok_or("dedicated server not prepared")?;
         // Main's WorldLoader: a new world's dimensions come from
         // server.properties before the server starts.
+        let _ = LEVEL_NAME.set(level_name.clone());
         let world_dir = std::env::current_dir()?.join(&universe).join(&level_name);
         let new_world = !world_dir.join("level.dat").exists();
         // `horizon-server-mods`: Carpet, Alternate Current ... read their config from the world folder
@@ -1195,9 +1199,8 @@ impl Game<'_> {
                 started.elapsed().as_secs_f64()
             ),
         );
-        // DedicatedServer.initServer ends with saveEverything(false, true, true).
+        // 1.21.5's initServer saves nothing and logs no save lines here (26.x saves).
         self.save_game()?;
-        self.log_saved_levels();
         if let Some(host) = self.lan.as_mut() {
             host.hub.entity_range_percent = props.entity_broadcast_range_percentage;
         }
@@ -1732,15 +1735,9 @@ impl Game<'_> {
                         "commands.ban.success",
                         &[
                             lit(&user.name),
-                            reason.as_deref().map_or_else(
-                                || {
-                                    Text::translate(
-                                        "multiplayer.disconnect.banned.reason.default",
-                                        &[],
-                                    )
-                                },
-                                lit,
-                            ),
+                            reason
+                                .as_deref()
+                                .map_or_else(|| Text::literal(DEFAULT_BAN_REASON), lit),
                         ],
                     ));
                     self.kick_uuid(user.id, translatable("multiplayer.disconnect.banned", &[]));
@@ -1780,10 +1777,9 @@ impl Game<'_> {
                     "commands.banip.success",
                     &[
                         lit(&ip),
-                        reason.as_deref().map_or_else(
-                            || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
-                            lit,
-                        ),
+                        reason
+                            .as_deref()
+                            .map_or_else(|| Text::literal(DEFAULT_BAN_REASON), lit),
                     ],
                 ));
                 let banned: Vec<(u128, String)> = self
@@ -1860,15 +1856,9 @@ impl Game<'_> {
                             &[
                                 lit(&name),
                                 lit(&source),
-                                reason.as_deref().map_or_else(
-                                    || {
-                                        Text::translate(
-                                            "multiplayer.disconnect.banned.reason.default",
-                                            &[],
-                                        )
-                                    },
-                                    lit,
-                                ),
+                                reason
+                                    .as_deref()
+                                    .map_or_else(|| Text::literal(DEFAULT_BAN_REASON), lit),
                             ],
                         ));
                     }
@@ -2187,6 +2177,11 @@ impl Game<'_> {
     /// MinecraftServer.saveAllChunks, not silent: one line per level, in
     /// the server's level order.
     fn log_saved_levels(&self) {
+        // The level's name is server.properties' level-name (level.dat's LevelName, the same in
+        // a world the server made).
+        let name = LEVEL_NAME
+            .get()
+            .map_or(self.level.name.as_str(), String::as_str);
         for dimension in [
             "minecraft:overworld",
             "minecraft:the_nether",
@@ -2194,12 +2189,21 @@ impl Game<'_> {
         ] {
             log(
                 "INFO",
-                &format!(
-                    "Saving chunks for level 'ServerLevel[{}]'/{dimension}",
-                    self.level.name
-                ),
+                &format!("Saving chunks for level 'ServerLevel[{name}]'/{dimension}"),
             );
         }
+        // ChunkMap.flushWorker, after the flushing save: one line per level's storage (its
+        // folder: the world's, DIM-1, DIM1) and one for all.
+        for storage in [name, "DIM-1", "DIM1"] {
+            log(
+                "INFO",
+                &format!("ThreadedAnvilChunkStorage ({storage}): All chunks are saved"),
+            );
+        }
+        log(
+            "INFO",
+            "ThreadedAnvilChunkStorage: All dimensions are saved",
+        );
     }
 
     /// `MinecraftServer.runServer`'s `finally`: a tick that panicked still saves. What the panic

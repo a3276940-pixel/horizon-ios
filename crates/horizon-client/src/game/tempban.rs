@@ -133,7 +133,7 @@ fn add_ban(
 
 fn success_reply(ban: &BanEntry<NameAndId>, millis: i64, expires: i64) -> Reply {
     let reason = ban.reason.as_ref().map_or_else(
-        || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
+        || Text::literal(dedicated::DEFAULT_BAN_REASON),
         Text::literal,
     );
     Reply::translated(
@@ -351,9 +351,7 @@ mod tests {
             );
             let expected_reason = match &reason {
                 Some(reason) => serde_json::json!({"text": reason}),
-                None => {
-                    serde_json::json!({"translate": "multiplayer.disconnect.banned.reason.default"})
-                }
+                None => serde_json::json!({"text": dedicated::DEFAULT_BAN_REASON}),
             };
             assert_eq!(component["with"][0]["with"][1], expected_reason);
             assert!(
@@ -381,8 +379,7 @@ mod tests {
             fn read(&self, path: &str) -> Option<Vec<u8>> {
                 (path == "assets/minecraft/lang/en_us.json").then(|| {
                     br#"{
-                    "commands.ban.success": "ban-local %1$s / %2$s",
-                    "multiplayer.disconnect.banned.reason.default": "default-local"
+                    "commands.ban.success": "ban-local %1$s / %2$s"
                 }"#
                     .to_vec()
                 })
@@ -393,7 +390,7 @@ mod tests {
             let reply = success_reply(&ban, 12 * 3_600_000, 0);
             assert_eq!(
                 reply.text().plain(),
-                "ban-local Steve / default-local for 12 hours, until 1970-01-01 00:00:00 +0000"
+                "ban-local Steve / Banned by an operator. for 12 hours, until 1970-01-01 00:00:00 +0000"
             );
         });
     }

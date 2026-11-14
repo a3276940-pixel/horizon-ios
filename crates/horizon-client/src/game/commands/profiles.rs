@@ -206,7 +206,7 @@ impl Game<'_> {
                     count += 1;
                     // BanListEntry.getReasonMessage.
                     let shown = reason.as_deref().map_or_else(
-                        || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
+                        || Text::literal(crate::game::dedicated::DEFAULT_BAN_REASON),
                         lit,
                     );
                     self.feedback(Text::translate(
@@ -453,7 +453,7 @@ impl Game<'_> {
     /// `BanListEntry.getReasonMessage`.
     fn reason_message(reason: Option<&str>) -> Text {
         reason.map_or_else(
-            || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
+            || Text::literal(crate::game::dedicated::DEFAULT_BAN_REASON),
             |r| Text::literal(r.to_owned()),
         )
     }
