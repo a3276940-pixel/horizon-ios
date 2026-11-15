@@ -4133,7 +4133,8 @@ texture=wide",
         for (name, size) in [
             ("mob_effect/levitation", 18),
             ("gui/sprites/hud/effect_background", 24),
-            ("gui/sprites/container/inventory/effect_background", 32),
+            ("gui/sprites/container/inventory/effect_background_large", 32),
+            ("gui/sprites/container/inventory/effect_background_small", 32),
         ] {
             let path = root.join(format!("assets/minecraft/textures/{name}.png"));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4168,27 +4169,34 @@ texture=wide",
             &|_| None,
             &|_| 60,
         );
+        // 1.21.5's EffectsInInventory: one 32x32 `effect_background_small` blit, then the icon at +7.
+        let (px, py) = (panels[0].x as f32, panels[0].y as f32);
+        assert!(panels[0].width < 120);
         batch.vertices.clear();
-        let tooltip = inventory_effects::paint(&mut batch, &atlas, &panels, [257, 44]);
+        let tooltip =
+            inventory_effects::paint(&mut batch, &atlas, &panels, [panels[0].x + 5, panels[0].y + 5]);
         assert_eq!(tooltip.unwrap()[0].0, "levitation");
-        assert_eq!(batch.vertices.len(), 24);
-        assert_eq!(batch.vertices[18].pos, [257.0, 44.0]);
-        assert_eq!(batch.vertices[18].uv, [rect.u0, rect.v0]);
-        assert_eq!(batch.vertices[20].uv, [rect.u1, rect.v1]);
+        assert_eq!(batch.vertices.len(), 12);
+        let small = atlas.sprites["gui/sprites/container/inventory/effect_background_small"];
+        assert_eq!(batch.vertices[0].pos, [px, py]);
+        assert_eq!(batch.vertices[0].uv, [small.u0, small.v0]);
+        assert_eq!(batch.vertices[6].pos, [px + 7.0, py + 7.0]);
+        assert_eq!(batch.vertices[6].uv, [rect.u0, rect.v0]);
+        assert_eq!(batch.vertices[8].uv, [rect.u1, rect.v1]);
 
-        // Wide panels retain the four-pixel border instead of stretching it.
+        // Wide screens: the 120x32 `effect_background_large` stretched as one blit (no nine-slice),
+        // the icon at +6 and the labels at +28, the duration grey.
         let panels =
             inventory_effects::panels(480, [72, 37], 176, &[effect], 20.0, &|_| None, &|_| 60);
+        assert!(panels[0].width >= 120);
+        let (px, py) = (panels[0].x as f32, panels[0].y as f32);
         batch.vertices.clear();
         assert!(inventory_effects::paint(&mut batch, &atlas, &panels, [0, 0]).is_none());
-        assert!(batch.vertices.iter().any(|v| v.color == 0xff808080));
-        assert_eq!(batch.vertices[0].pos, [250.0, 37.0]);
-        assert_eq!(batch.vertices[1].pos, [254.0, 37.0]);
-        let background = atlas.sprites["gui/sprites/container/inventory/effect_background"];
-        assert!(
-            (batch.vertices[1].uv[0] - background.u0 - (background.u1 - background.u0) / 8.0).abs()
-                < 1e-6
-        );
+        let large = atlas.sprites["gui/sprites/container/inventory/effect_background_large"];
+        assert_eq!(batch.vertices[0].pos, [px, py]);
+        assert_eq!(batch.vertices[0].uv, [large.u0, large.v0]);
+        assert_eq!(batch.vertices[6].pos, [px + 6.0, py + 7.0]);
+        assert!(batch.vertices.iter().any(|v| v.color == 0xff7f7f7f));
         fs::remove_dir_all(root).unwrap();
     }
 
