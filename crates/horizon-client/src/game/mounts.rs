@@ -399,9 +399,9 @@ impl Game<'_> {
             Species::CamelHusk => "minecraft:entity.camel_husk.eat",
             Species::Donkey => "minecraft:entity.donkey.eat",
             Species::Mule => "minecraft:entity.mule.eat",
-            Species::Horse if m.is_baby() => "minecraft:entity.baby_horse.eat",
+            Species::Horse if m.is_baby() => "minecraft:entity.horse.eat",
             // ZombieHorse.getEatingSound.
-            Species::ZombieHorse => "minecraft:entity.zombie_horse.eat",
+            Species::ZombieHorse => "minecraft:entity.horse.eat",
             _ => "minecraft:entity.horse.eat",
         };
         let pitch = (self.world.random.next_float() - self.world.random.next_float()) * 0.2 + 1.0;

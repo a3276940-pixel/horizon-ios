@@ -409,9 +409,9 @@ pub fn make_mad(m: &mut Mob, events: &mut Vec<MobEvent>) {
         Species::SkeletonHorse => return,
         Species::Donkey => "entity.donkey.angry",
         Species::Mule => "entity.mule.angry",
-        Species::ZombieHorse => "entity.zombie_horse.angry",
+        Species::ZombieHorse => "entity.horse.angry",
         Species::Llama | Species::TraderLlama => "entity.llama.angry",
-        _ if m.is_baby() => "entity.baby_horse.angry",
+        _ if m.is_baby() => "entity.horse.angry",
         _ => "entity.horse.angry",
     };
     m.voice(sound, events);
@@ -592,7 +592,7 @@ pub fn play_step(
             // Horse.playGallopSound: now and then it breathes too.
             if m.species() == Species::Horse && m.random.next_int_bound(10).unwrap_or(1) == 0 {
                 let breathe = if baby {
-                    "entity.baby_horse.breathe"
+                    "entity.horse.breathe"
                 } else {
                     "entity.horse.breathe"
                 };
@@ -615,7 +615,7 @@ pub fn play_step(
         ));
     } else {
         let step = if baby {
-            "entity.baby_horse.step"
+            "entity.horse.step"
         } else {
             "entity.horse.step"
         };

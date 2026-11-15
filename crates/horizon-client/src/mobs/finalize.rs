@@ -2286,15 +2286,18 @@ pub fn variant_sound(m: &Mob, kind: &str) -> Option<&'static str> {
         Species::Cat => "cat",
         _ => return None,
     };
-    let variant = m
-        .extra
-        .sound_variant
-        .and_then(|i| sound_variants(species).get(i as usize))
-        .copied()
-        .unwrap_or("classic");
-    let id = if m.is_baby() && species != Species::Cow {
-        format!("entity.baby_{name}.{kind}")
-    } else if variant == "classic" || (kind == "step" && species != Species::Cow) {
+    // 1.21.5 has sound variants for wolves only (pigs, cows, chickens and cats got theirs later)
+    // and no baby sound sets: a baby plays the adult's sounds.
+    let variant = if species == Species::Wolf {
+        m.extra
+            .sound_variant
+            .and_then(|i| sound_variants(species).get(i as usize))
+            .copied()
+            .unwrap_or("classic")
+    } else {
+        "classic"
+    };
+    let id = if variant == "classic" || (kind == "step" && species != Species::Cow) {
         format!("entity.{name}.{kind}")
     } else {
         format!("entity.{name}_{variant}.{kind}")

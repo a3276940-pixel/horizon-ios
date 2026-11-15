@@ -1160,7 +1160,7 @@ impl Mob {
         if thud && distance > 1.0 && !self.silent {
             let at = [self.position.x, self.position.y, self.position.z];
             let sound = if self.is_baby() {
-                "entity.baby_horse.land"
+                "entity.horse.land"
             } else {
                 "entity.horse.land"
             };

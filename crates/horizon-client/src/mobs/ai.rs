@@ -2156,9 +2156,9 @@ pub fn voice_sounds(m: &Mob) -> [&'static str; 3] {
         }
         // Horse.getAmbientSound, getHurtSound and getDeathSound by age.
         Species::Horse if m.is_baby() => [
-            "entity.baby_horse.ambient",
-            "entity.baby_horse.hurt",
-            "entity.baby_horse.death",
+            "entity.horse.ambient",
+            "entity.horse.hurt",
+            "entity.horse.death",
         ],
         // Drowned, Guardian and ElderGuardian: the hurt and death sounds by
         // water or land.
