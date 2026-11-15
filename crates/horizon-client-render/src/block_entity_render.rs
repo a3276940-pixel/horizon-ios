@@ -2973,7 +2973,7 @@ impl BlockEntityRenderer {
                 let anim = (scene.anim)(pos);
                 let b = gateway_beam(anim.gateway, scene.partial, scene.max_y, scene.game_time);
                 if b.height > 0
-                    && let Some(s) = sprite("entity/end_portal/end_gateway_beam")
+                    && let Some(s) = sprite("entity/end_gateway_beam")
                 {
                     beam(
                         base,
