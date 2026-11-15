@@ -817,8 +817,10 @@ impl Game<'_> {
         for r in &allowed {
             let list = tree.recipe_criteria(r);
             self.trigger_criteria(&tree, &list, |c, _| {
-                c["recipes"]
+                // 1.21.5's RecipeUnlockedTrigger names `recipe` (26.x: `recipes`).
+                c["recipe"]
                     .as_str()
+                    .or_else(|| c["recipes"].as_str())
                     .is_some_and(|id| adv::full(id) == r.as_str())
             });
         }
@@ -1885,7 +1887,9 @@ impl Game<'_> {
                 block_pos: None,
             };
             adv::conditions(&c["player"], &pctx, w)
-                && adv::id_matches(&c["recipes"], "recipe", &recipe, w)
+                // 1.21.5's RecipeCraftedTrigger names `recipe_id` (26.x: `recipes`); a
+                // criterion naming neither would match every craft.
+                && adv::id_matches(adv::recipe_condition(c), "recipe", &recipe, w)
                 && adv::recipe_ingredients(&c["ingredients"], &used, w)
         });
     }

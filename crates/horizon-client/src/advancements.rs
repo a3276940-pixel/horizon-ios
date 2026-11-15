@@ -235,7 +235,11 @@ impl Tree {
             .flatten()
         {
             // `read`: the index alone keeps none of the criteria read.
-            match self.list[ai].criteria[ci].conditions.read()["recipes"].as_str() {
+            let conditions = self.list[ai].criteria[ci].conditions.read();
+            match conditions["recipe"]
+                .as_str()
+                .or_else(|| conditions["recipes"].as_str())
+            {
                 Some(r) => self
                     .by_recipe
                     .entry(full(r).into_owned())
@@ -701,6 +705,16 @@ fn range_f(v: &Value, x: f64) -> bool {
 }
 pub fn range_i(v: &Value, x: i64) -> bool {
     range_f(v, x as f64)
+}
+/// The recipe a `recipe_crafted` or `crafter_recipe_crafted` criterion names:
+/// 1.21.5's `recipe_id`, else 26.x's `recipes`. A criterion naming none
+/// is the Null the matchers read as "any recipe", as vanilla's optional field.
+pub fn recipe_condition(c: &Value) -> &Value {
+    if c.get("recipe_id").is_some() {
+        &c["recipe_id"]
+    } else {
+        &c["recipes"]
+    }
 }
 /// `Identifier.parse`: an id written without a namespace is a `minecraft:` one.
 pub fn full(id: &str) -> std::borrow::Cow<'_, str> {
@@ -1719,6 +1733,50 @@ mod tests {
     }
 
     /// The criteria an inventory change and a recipe unlock test, on vanilla's tree:
+    /// 1.21.5's recipe triggers name `recipe_id` (recipe_crafted) and `recipe`
+    /// (recipe_unlocked); read as 26.x's `recipes` they named nothing, and a
+    /// criterion with no recipe matches every craft: any craft granted the
+    /// trim advancements.
+    #[test]
+    fn vanilla_recipe_criteria_each_name_their_recipe() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client/1.21.5/data");
+        if !root.join("minecraft/advancement").exists() {
+            return;
+        }
+        let tree = Tree::load(&root);
+        let mut crafted = 0;
+        for (trigger, key) in [
+            ("minecraft:recipe_crafted", "recipe_id"),
+            ("minecraft:recipe_unlocked", "recipe"),
+        ] {
+            for &(ai, ci) in tree.by_trigger.get(trigger).into_iter().flatten() {
+                let conditions = tree.list[ai].criteria[ci].conditions.read();
+                assert!(
+                    conditions[key].is_string(),
+                    "{} {}: {conditions}",
+                    tree.list[ai].id,
+                    tree.list[ai].criteria[ci].name
+                );
+                if trigger == "minecraft:recipe_crafted" {
+                    crafted += 1;
+                    assert!(!recipe_condition(&conditions).is_null());
+                    // Crafting a stick is none of the trims, nor the other crafts.
+                    let w = Flat;
+                    assert!(
+                        !id_matches(recipe_condition(&conditions), "recipe", "minecraft:stick", &w)
+                    );
+                }
+            }
+        }
+        assert!(crafted >= 27);
+        // The unlock index finds a chest boat's criterion by its recipe.
+        let mut tree = tree;
+        tree.index_recipes();
+        assert!(!tree.recipe_criteria("minecraft:jungle_chest_boat").is_empty());
+        assert!(tree.recipes_any.is_empty());
+    }
+
     /// `cargo test -p horizon-client --lib -- --ignored --nocapture index_on_vanilla_tree`
     /// with HORIZON_RESOURCES set to the prepared resources.
     #[test]

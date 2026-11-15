@@ -196,7 +196,7 @@ impl Game<'_> {
                     tool: None,
                     block_pos: None,
                 };
-                adv::conditions(&c["player"], &ctx, w) && recipe_matches(&c["recipes"], &id)
+                adv::conditions(&c["player"], &ctx, w) && recipe_matches(adv::recipe_condition(c), &id)
             });
         }
         self.dispenser_event(1049, pos, 0);
