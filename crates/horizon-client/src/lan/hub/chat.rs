@@ -152,9 +152,9 @@ impl Hub {
         {
             Ok(seen) => Some(seen),
             // Vanilla logs the ValidationException's stack trace after the line.
-            Err(_) => {
+            Err(e) => {
                 events.push(HostEvent::Error(format!(
-                    "Failed to validate message acknowledgements from {}",
+                    "Failed to validate message acknowledgements from {}: {e}",
                     g.name
                 )));
                 let conn = g.conn;
@@ -170,9 +170,9 @@ impl Hub {
     /// handleChatAck.
     pub(super) fn chat_ack(&mut self, i: usize, offset: i32, events: &mut Vec<HostEvent>) {
         let g = &mut self.guests[i];
-        if g.last_seen.apply_offset(offset).is_err() {
+        if let Err(e) = g.last_seen.apply_offset(offset) {
             events.push(HostEvent::Error(format!(
-                "Failed to validate message acknowledgement offset from {}",
+                "Failed to validate message acknowledgement offset from {}: {e}",
                 g.name
             )));
             let conn = g.conn;

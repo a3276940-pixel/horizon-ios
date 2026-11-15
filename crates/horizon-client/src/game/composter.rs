@@ -32,7 +32,14 @@ impl Game<'_> {
             block: Some(pos),
             target: None,
         };
-        let layers = self.provider_int(layers, &context, 0).unwrap_or(0);
+        let layers = if let Some(chance) = layers.get("compost_chance").and_then(|c| c.as_f64()) {
+            // 1.21.5's ComposterBlock.addItem: an empty composter always takes a
+            // layer of a compostable item, else it does with the item's chance.
+            let empty = self.composter_level(pos) == Some(0);
+            i32::from((empty && chance > 0.0) || self.world.random.next_double() < chance)
+        } else {
+            self.provider_int(layers, &context, 0).unwrap_or(0)
+        };
         let before = self.world.block(pos[0], pos[1], pos[2]);
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
         let after = self.with_level(|b, level, ticks| b.composter_insert(level, ticks, at, layers));

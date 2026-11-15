@@ -175,7 +175,15 @@ public final class VanillaBlockUpdateOracle {
         /** The biome every position reads (plains), for the oracles that load the world registries. */
         net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome;
         @Override public net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> getBiome(BlockPos p) {
-            if (biome == null) biome = registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.BIOME).getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS);
+            if (biome == null) {
+                if (registries != null) biome = registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.BIOME).getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS);
+                else biome = net.minecraft.core.Holder.direct(new net.minecraft.world.level.biome.Biome.BiomeBuilder()
+                        .hasPrecipitation(true).temperature(0.8F).downfall(0.4F)
+                        .specialEffects(new net.minecraft.world.level.biome.BiomeSpecialEffects.Builder()
+                                .fogColor(12638463).waterColor(4159204).waterFogColor(329011).skyColor(7907327).build())
+                        .mobSpawnSettings(net.minecraft.world.level.biome.MobSpawnSettings.EMPTY)
+                        .generationSettings(net.minecraft.world.level.biome.BiomeGenerationSettings.EMPTY).build());
+            }
             return biome;
         }
         @Override public boolean isLoaded(BlockPos p) { return true; }
@@ -209,6 +217,7 @@ public final class VanillaBlockUpdateOracle {
             return top + 1;
         }
         @Override public long getGameTime() { return time; }
+        @Override public long getDayTime() { return time; }
         @Override public long nextSubTickCount() { return subTick++; }
         @Override public LevelTicks<Block> getBlockTicks() { return blockTicks; }
         @Override public LevelTicks<Fluid> getFluidTicks() { return fluidTicks; }
@@ -333,7 +342,7 @@ public final class VanillaBlockUpdateOracle {
             return sequences.get(key);
         }
         @Override public net.minecraft.world.level.storage.ServerLevelData getLevelData() { return LEVEL_DATA; }
-        @Override public boolean anyPlayerCloseEnoughForSpawning(BlockPos p) { return false; }
+        @Override public boolean anyPlayerCloseEnoughForSpawning(BlockPos p) { return true; }
         @Override public void playSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch) {
             playSeededSound(except, x, y, z, BuiltInRegistries.SOUND_EVENT.wrapAsHolder(sound), source, volume, pitch, 0L);
         }

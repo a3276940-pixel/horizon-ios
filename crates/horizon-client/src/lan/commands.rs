@@ -63,15 +63,49 @@ struct Node {
     suggestions: Option<&'static str>,
 }
 
-/// PermissionLevel names in the report's requirements.
-fn required_level(node: &Value) -> u8 {
+/// PermissionLevel names in the report's requirements (26.x reports).
+fn report_level(node: &Value) -> Option<u8> {
     match node["permissions"]["permission"]["level"].as_str() {
-        Some("moderators") => 1,
-        Some("gamemasters") => 2,
-        Some("admins") => 3,
-        Some("owners") => 4,
+        Some("moderators") => Some(1),
+        Some("gamemasters") => Some(2),
+        Some("admins") => Some(3),
+        Some("owners") => Some(4),
+        _ => None,
+    }
+}
+
+/// `requires(hasPermission(n))` of 1.21.5's commands, whose report does not
+/// list requirements (the `register` method of each net.minecraft.server.commands
+/// class). The level of a root node by name.
+fn vanilla_level(path: &[String], name: &str) -> u8 {
+    match path {
+        [] => match name {
+            "ban" | "ban-ip" | "banlist" | "deop" | "op" | "pardon" | "pardon-ip" | "debug"
+            | "kick" | "setidletimeout" | "tick" | "transfer" | "whitelist" => 3,
+            "jfr" | "perf" | "publish" | "save-all" | "save-off" | "save-on" | "stop" => 4,
+            "advancement" | "attribute" | "bossbar" | "clear" | "clone" | "damage" | "data"
+            | "datapack" | "defaultgamemode" | "difficulty" | "effect" | "enchant" | "execute"
+            | "experience" | "fill" | "fillbiome" | "forceload" | "function" | "gamemode"
+            | "gamerule" | "give" | "item" | "kill" | "locate" | "loot" | "particle" | "place"
+            | "playsound" | "recipe" | "reload" | "return" | "ride" | "rotate" | "say"
+            | "schedule" | "scoreboard" | "seed" | "setblock" | "setworldspawn" | "spawnpoint"
+            | "spectate" | "spreadplayers" | "stopsound" | "summon" | "tag" | "team"
+            | "teleport" | "tellraw" | "test" | "time" | "title" | "tp" | "weather"
+            | "worldborder" | "xp" => 2,
+            // help, list, me, msg, tell, w, teammsg, tm, trigger, random, and a
+            // server mod's commands, which carry their own requirement.
+            _ => 0,
+        },
+        // RandomCommand: `random reset` changes the world's sequences.
+        [root] if root == "random" && name == "reset" => 2,
+        // ... and the `sequence` argument of `random value|roll <range>`.
+        [root, _, _] if root == "random" && name == "sequence" => 2,
         _ => 0,
     }
+}
+
+fn required_level(path: &[String], node: &Value, name: &str) -> u8 {
+    report_level(node).unwrap_or_else(|| vanilla_level(path, name))
 }
 
 impl CommandTree {
@@ -226,7 +260,7 @@ fn fill(
             if path.is_empty() && !dedicated && OPEN_WHEN_INTEGRATED.contains(&name.as_str()) {
                 0
             } else {
-                required_level(child)
+                required_level(path, child, name)
             };
         if required > level
             || path.len() == 1
@@ -391,7 +425,7 @@ mod tests {
                 "say":{"type":"literal","children":{"message":{"type":"argument","parser":"minecraft:message","executable":true}},
                        "permissions":{"type":"minecraft:require","permission":{"type":"minecraft:command_level","level":"gamemasters"}}},
                 "me":{"type":"literal","children":{"action":{"type":"argument","parser":"minecraft:message","executable":true}}},
-                "stop":{"type":"literal","executable":true},
+                "help":{"type":"literal","executable":true},
                 "tell":{"type":"literal","redirect":["me"]}}}"#,
         )
         .unwrap();
@@ -399,17 +433,17 @@ mod tests {
         let builtin = Builtin::default();
         let guest = tree.packet(0, false, &builtin);
         let names: Vec<_> = guest.nodes.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(names, ["", "me", "tell", "action"]);
+        assert_eq!(names, ["", "help", "me", "tell", "action"]);
         // `tell` redirects to `me` (node 1).
-        assert_eq!(guest.nodes[2].redirect, Some(1));
+        assert_eq!(guest.nodes[3].redirect, Some(2));
         let op = tree.packet(2, true, &builtin);
         let names: Vec<_> = op.nodes.iter().map(|n| n.name.as_str()).collect();
         // The root's children in vanilla's registration order.
         assert_eq!(
             names,
-            ["", "me", "tell", "say", "stop", "action", "message"]
+            ["", "help", "me", "tell", "say", "action", "message"]
         );
-        assert!(op.nodes[3].restricted);
+        assert!(op.nodes[4].restricted);
     }
 
     #[test]

@@ -1666,20 +1666,26 @@ impl LevelAccess for GameLevel<'_> {
     fn difficulty(&self) -> i32 {
         self.difficulty
     }
-    /// `ServerLevel.canSpreadFireAround`: a player (not a spectator) closer
-    /// than the `fire_spread_radius_around_player` rule to the block's corner
-    /// (`ChunkMap.anyPlayerCloseEnoughTo`); -1 spreads everywhere.
+    /// 1.21.5 `FireBlock.tick`: `doFireTick` (radius not 0) and then
+    /// `allowFireTicksAwayFromPlayer` (radius -1) or `ServerLevel.
+    /// anyPlayerCloseEnoughForSpawning(pos)`: a non-spectator whose position
+    /// is closer than 128 blocks, horizontally, to the centre of the block's
+    /// chunk (`ChunkMap.euclideanDistanceSquared`).
     fn can_spread_fire_around(&self, pos: BlockPos) -> bool {
         let radius = self.rules.fire_spread_radius_around_player;
-        radius == -1
-            || self.fire_players.iter().any(|p| {
-                let d = [
-                    p[0] - f64::from(pos.x),
-                    p[1] - f64::from(pos.y),
-                    p[2] - f64::from(pos.z),
-                ];
-                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < f64::from(radius) * f64::from(radius)
+        if radius == 0 {
+            return false;
+        }
+        radius < 0 || {
+            let centre = [
+                f64::from((pos.x >> 4) * 16 + 8),
+                f64::from((pos.z >> 4) * 16 + 8),
+            ];
+            self.fire_players.iter().any(|p| {
+                let d = [centre[0] - p[0], centre[1] - p[2]];
+                d[0] * d[0] + d[1] * d[1] < 16384.0
             })
+        }
     }
     fn increased_fire_burnout(&self, pos: BlockPos) -> bool {
         self.world
@@ -5013,6 +5019,10 @@ impl Game<'_> {
                 // island ticks out to 7 chunks whatever the watcher's
                 // simulation distance. The fight lives in the End only.
                 dragon: (self.dim == Dim::End && self.fight.arena_watched()).then_some((0, 0)),
+                // `ServerLevel.setDefaultSpawnPos`: the Overworld's spawn chunks.
+                spawn: self.spawn_ticket(),
+                // Filled from the `ENDER_PEARL` tickets by `update`.
+                pearl: Vec::new(),
                 view_distance: self.settings.render_distance.clamp(2, 32),
                 simulation_distance: self.settings.simulation_distance.max(2),
             }
@@ -7895,6 +7905,10 @@ impl Game<'_> {
         self.share_spawn_conditions();
         horizon_client::mobs::sulfur_cube::set_tnt_explodes(self.ui.rules.bool("tnt_explodes"));
         self.update_chunk_tickets();
+        // `ServerLevel.tick`: with no player, no forced chunk and the 300 ticks since the
+        // last one (or a teleport in) spent, its entities, block entities and dragon fight
+        // stop; scheduled and random ticks go on.
+        let entities = running && self.level_entities_run();
         self.score_destroyed_entities();
         horizon_client::spans::time("tick_effects", || self.tick_effects(running));
         self.tick_sign_editor();
@@ -7923,7 +7937,7 @@ impl Game<'_> {
             self.lan_mark_synced();
         }
         self.begin_ordered_ticks();
-        if running {
+        if entities {
             horizon_client::spans::time("tick_paintings", || self.tick_paintings());
             horizon_client::spans::time("tick_item_frames", || self.tick_item_frames());
             self.ordered_before(ordered_tick::Batch::ArmorStands)?;
@@ -7955,7 +7969,7 @@ impl Game<'_> {
                 self.tick_ominous_item_spawners()
             });
         }
-        if running {
+        if entities {
             horizon_client::spans::time("entity_portals", || {
                 self.handle_entity_portals();
                 self.handle_end_gateway_portals();
@@ -7973,7 +7987,7 @@ impl Game<'_> {
         horizon_client::spans::time("spawn_loaded_entities", || self.spawn_loaded_entities());
         // The ride the player's file names, once the vehicle is in the world.
         self.restore_root_vehicle();
-        if running {
+        if entities {
             self.ordered_before(ordered_tick::Batch::Mobs)?;
             horizon_client::spans::time("tick_mobs", || self.tick_mobs())?;
             // Dead, despawned or gone into a hive.
@@ -8014,7 +8028,7 @@ impl Game<'_> {
         horizon_client::spans::time("tick_sleep", || self.tick_sleep());
         self.announce_sleep_status();
         self.free_left_beds();
-        if running {
+        if entities {
             horizon_client::spans::time("tick_end", || self.tick_end())?;
             horizon_client::spans::time("end_gateways", || {
                 self.find_end_gateway_portals();
@@ -8022,12 +8036,12 @@ impl Game<'_> {
             })?;
             self.keep_gateway_destinations();
         }
-        if running {
+        if entities {
             // Primed TNT and falling blocks that joined since the spawn packets.
             self.run_ordered_ticks(horizon_client::join_seq::JoinSeq::MAX, true)?;
             self.apply_late_wind_pushes();
         }
-        if running {
+        if entities {
             horizon_client::spans::time("tick_moving_pistons", || self.tick_moving_pistons())?;
             horizon_client::spans::time("tick_block_entities", || self.tick_block_entities())?;
             horizon_client::spans::time("tick_sculk_entities", || self.tick_sculk_entities());

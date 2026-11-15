@@ -85,6 +85,10 @@ impl LevelAccess for Cells {
     fn game_time(&self) -> i64 {
         self.time
     }
+    // The oracle's level answers `getDayTime` with the case's time too.
+    fn day_time(&self) -> i64 {
+        self.time
+    }
     fn block_light(&self, _pos: BlockPos) -> i32 {
         self.block
     }

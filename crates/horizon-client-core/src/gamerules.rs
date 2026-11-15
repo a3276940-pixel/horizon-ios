@@ -154,7 +154,7 @@ pub enum Kind1215 {
     /// `allowFireTicksAwayFromPlayer`: `fire_spread_radius_around_player` is -1 (kept on
     /// its own while fire ticks are off).
     FireTicksAway,
-    /// `spawnChunkRadius` (0..=32, default 2): 26.3 has no spawn chunks; kept for level.dat.
+    /// `spawnChunkRadius` (0..=32, default 2): kept in level.dat; drives the `START` ticket (spawn chunks) as 1.21.5 does.
     SpawnChunkRadius,
 }
 /// A 1.21.5 game rule: its id, how Horizon keeps it and its command argument's bounds

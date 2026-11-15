@@ -176,7 +176,6 @@ pub struct BlockSurvivalRegistry<'r> {
     no_seagrass: BTreeSet<BlockStateId>,
     vegetation: BTreeSet<BlockStateId>,
     dripleaf: BTreeSet<BlockStateId>,
-    maintains_farmland: BTreeSet<BlockStateId>,
     cocoa: BTreeSet<BlockStateId>,
     crops: BTreeSet<BlockStateId>,
     no_snow: BTreeSet<BlockStateId>,
@@ -428,6 +427,12 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 SurvivalRule::SupportsBamboo => Rule::SupportsBamboo,
             }));
         }
+        let block_states = |name: &str| -> BTreeSet<BlockStateId> {
+            (0..registry.len())
+                .map(|i| BlockStateId(i as u32))
+                .filter(|id| registry.state(*id).is_some_and(|s| s.name == name))
+                .collect()
+        };
         let tag_states = |name: &str| -> io::Result<BTreeSet<BlockStateId>> {
             let names = tags
                 .get(name)
@@ -498,7 +503,6 @@ impl<'r> BlockSurvivalRegistry<'r> {
             no_seagrass: tag_states("minecraft:cannot_support_seagrass")?,
             vegetation: tag_states("minecraft:supports_vegetation")?,
             dripleaf: tag_states("minecraft:supports_big_dripleaf")?,
-            maintains_farmland: tag_states("minecraft:maintains_farmland")?,
             cocoa: tag_states("minecraft:supports_cocoa")?,
             crops: tag_states("minecraft:supports_crops")?,
             no_snow: tag_states("minecraft:cannot_support_snow_layer")?,
@@ -520,8 +524,9 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 fluid_tag("minecraft:supports_sugar_cane_adjacently")?,
                 fluid_tag("minecraft:lava")?,
             ],
-            bubble_up: tag_states("minecraft:enables_bubble_column_push_up")?,
-            bubble_down: tag_states("minecraft:enables_bubble_column_drag_down")?,
+            // 1.21.5 `BubbleColumnBlock.canSurvive`: soul sand and magma blocks (no tags yet).
+            bubble_up: block_states("minecraft:soul_sand"),
+            bubble_down: block_states("minecraft:magma_block"),
         })
     }
     fn read<W: SurvivalWorld>(
@@ -1090,8 +1095,12 @@ impl<'r> BlockSurvivalRegistry<'r> {
             }
             Rule::Farmland => {
                 let above = relative(position, Direction::Up);
-                Ok(!self.solid.contains(self.read(world, above)?)
-                    || self.maintains_farmland.contains(&self.read(world, above)?))
+                let id = self.read(world, above)?;
+                let name = self.registry.state(id).unwrap().name.as_str();
+                // 1.21.5 `FarmBlock.canSurvive`.
+                Ok(!self.solid.contains(id)
+                    || name.ends_with("_fence_gate")
+                    || name == "minecraft:moving_piston")
             }
             Rule::Cocoa(direction) => Ok(self
                 .cocoa

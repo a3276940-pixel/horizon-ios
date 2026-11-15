@@ -1400,8 +1400,8 @@ impl Game<'_> {
     }
 
     /// The chunks to keep loaded: the players' (lan_update_streaming). While
-    /// nobody is online a dedicated server keeps none (vanilla has no spawn
-    /// ticket), an integrated one the spawn chunk's.
+    /// nobody is online a dedicated server keeps the Overworld's spawn chunks
+    /// (the `START` ticket, `spawnChunkRadius`) and nothing else.
     pub(super) fn update_dedicated_streaming(&mut self) {
         let rule = self.ui.rules.bool("spectators_generate_chunks");
         let guest = self.lan.as_ref().and_then(|h| {

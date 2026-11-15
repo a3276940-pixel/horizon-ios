@@ -185,7 +185,11 @@ impl PatrolLevel for PatrolCx<'_, '_, '_> {
         self.level.game.ui.rules.bool("spawn_patrols")
     }
     fn bright_outside(&self) -> bool {
-        self.level.game.dim == Dim::Overworld && self.level.game.sky_darken() < 4
+        // 1.21.5's PatrolSpawner.tick: `getDayTime() / 24000 >= 5` first, then
+        // `isBrightOutside`, both before its random draw.
+        self.level.game.world.day_time / 24000 >= 5
+            && self.level.game.dim == Dim::Overworld
+            && self.level.game.sky_darken() < 4
     }
     /// `PatrolSpawner.tick` picks from `level.players()`: the local player
     /// and every guest in the level.

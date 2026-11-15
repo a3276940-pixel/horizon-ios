@@ -329,6 +329,11 @@ impl GameLevel<'_> {
     fn pop_resource(&mut self, pos: [i32; 3], mut stack: ItemStack) {
         self.pending.attach(pos, &mut stack);
         let at = pop_position(&mut self.world.random, pos);
+        // Upstream 5889f96489: the private overload reads the drops rule
+        // (doTileDrops in 1.21.5) after drawing its offsets.
+        if !self.rules.block_drops {
+            return;
+        }
         self.spill.spawns.push(Spawn {
             stack,
             pos: at,

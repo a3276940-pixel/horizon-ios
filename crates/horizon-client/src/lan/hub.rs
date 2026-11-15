@@ -3690,11 +3690,9 @@ impl Hub {
             self.anticheat_moved(i, pos, rot, flags);
         }
         let g = &mut self.guests[i];
+        // handlePlayerKnownMovement's receivedMovementThisTick: 1.21.5 does not
+        // kick a second move in one client tick.
         if pos.is_some() {
-            if g.position_this_tick {
-                self.kick(conn, invalid_movement());
-                return;
-            }
             g.position_this_tick = true;
         }
         // handleMovePlayer: nothing moves before the client has loaded.

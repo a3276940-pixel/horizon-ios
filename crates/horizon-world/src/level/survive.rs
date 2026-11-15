@@ -79,8 +79,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::BubbleColumn => {
                 let below = self.below_state(pos);
                 b.is_block(below, block)
-                    || b.in_set(below, &t.enables_bubble_column_push_up)
-                    || b.in_set(below, &t.enables_bubble_column_drag_down)
+                    || b.is_block(below, n.magma_block)
+                    || b.is_block(below, n.soul_sand)
             }
             Class::Cactus => {
                 for direction in HORIZONTAL {
@@ -193,7 +193,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::PistonHead => self.piston_head_can_survive(state, pos),
             Class::Farmland => {
                 let above = self.above_state(pos);
-                !b.is_solid(above) || b.in_set(above, &t.maintains_farmland)
+                // 1.21.5 `FarmBlock.canSurvive`: not solid, a fence gate or a moving piston.
+                !b.is_solid(above)
+                    || b.instance_of(above, Class::FenceGate)
+                    || b.instance_of(above, Class::MovingPiston)
             }
             Class::Fire => {
                 self.sturdy(below(pos), Direction::Up) || self.is_valid_fire_location(pos)
@@ -304,7 +307,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                             && b.table.int(below_state, p.layers) == 8)
                 }
             }
-            Class::Speleothem => {
+            Class::Speleothem | Class::PointedDripstone => {
                 let tip = b
                     .table
                     .dir(state, p.vertical_direction)
@@ -372,6 +375,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let data = b.data(state);
         for class in &data.chain {
             let result = match class {
+                // 1.21.5 `StemBlock`/`AttachedStemBlock.mayPlaceOn`: farmland (no support tag in the export).
+                Class::AttachedStem | Class::Stem if data.support_tag.is_none() => {
+                    b.is_block(ground, b.named.farmland)
+                }
                 Class::AttachedStem | Class::NetherFungus | Class::NetherRoots | Class::Stem => {
                     data.support_tag
                         .as_ref()

@@ -385,7 +385,27 @@ impl Session {
                 self.level += 1;
                 if let Some(env) = env {
                     let set = Trades::set_for(&self.profession, self.level);
-                    if env.trades.sets.contains_key(&set) {
+                    if env.trades.is_legacy() {
+                        // Villager.increaseMerchantCareer: updateTrades with the
+                        // villager's own random.
+                        let variant = self.variant.clone();
+                        let ctx = TradeContext {
+                            items,
+                            enchantments: env.enchantments,
+                            variant: &variant,
+                            origin: self.origin,
+                            maps: env.maps,
+                        };
+                        let more = env.trades.legacy_level_offers(
+                            &ctx,
+                            &self.profession,
+                            self.level,
+                            &mut self.random,
+                        );
+                        self.offers.extend(more);
+                        self.update_special_prices();
+                        prices = true;
+                    } else if env.trades.sets.contains_key(&set) {
                         let more = self.offers_from_set(env, items, &set);
                         self.offers.extend(more);
                         self.update_special_prices();
@@ -968,6 +988,302 @@ impl Trades {
     }
 }
 
+/// 1.21.5's `VillagerTrades` (`TRADES` and `WANDERING_TRADER_TRADES`, the
+/// trade-rebalance experiment's `EXPERIMENTAL_TRADES` aside): that version keeps
+/// them in code, not in the `villager_trade` / `trade_set` registries of 26.x.
+/// `merchant_1215.json` is what `VanillaTradesDump` reads from the listings'
+/// fields; the listing classes' `getOffer` are [`Trades::listing_offer`].
+fn legacy_table() -> &'static Value {
+    static TABLE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str(include_str!("merchant_1215.json"))
+            .expect("merchant_1215.json is valid")
+    })
+}
+impl Trades {
+    /// No `trade_set` registry: the data is 1.21.5's, whose trades are in code.
+    pub fn is_legacy(&self) -> bool {
+        self.sets.is_empty()
+    }
+    /// `Villager.updateTrades`: two offers drawn from the listings of the
+    /// villager's current level, with the villager's own random.
+    pub fn legacy_level_offers<R: RandomSource>(
+        &self,
+        ctx: &TradeContext<'_>,
+        profession: &str,
+        level: i32,
+        random: &mut R,
+    ) -> Vec<MerchantOffer> {
+        let profession = profession.trim_start_matches("minecraft:");
+        let Some(listings) = legacy_table()["professions"][profession][level.to_string()].as_array()
+        else {
+            return Vec::new();
+        };
+        self.add_offers_from_listings(ctx, listings, 2, random)
+    }
+    /// `WanderingTrader.updateTrades`.
+    pub fn legacy_wandering_offers<R: RandomSource>(
+        &self,
+        ctx: &TradeContext<'_>,
+        random: &mut R,
+    ) -> Vec<MerchantOffer> {
+        let mut out = Vec::new();
+        for pair in legacy_table()["wandering"].as_array().into_iter().flatten() {
+            let count = pair["count"].as_i64().unwrap_or(0) as i32;
+            if let Some(listings) = pair["listings"].as_array() {
+                out.extend(self.add_offers_from_listings(ctx, listings, count, random));
+            }
+        }
+        out
+    }
+    /// `AbstractVillager.addOffersFromItemListings`.
+    fn add_offers_from_listings<R: RandomSource>(
+        &self,
+        ctx: &TradeContext<'_>,
+        listings: &[Value],
+        count: i32,
+        random: &mut R,
+    ) -> Vec<MerchantOffer> {
+        let mut remaining: Vec<&Value> = listings.iter().collect();
+        let mut out = Vec::new();
+        while (out.len() as i32) < count && !remaining.is_empty() {
+            let roll = random.next_int_bound(remaining.len() as i32).unwrap_or(0) as usize;
+            let listing = remaining.remove(roll);
+            if let Some(offer) = self.listing_offer(ctx, listing, random) {
+                out.push(offer);
+            }
+        }
+        out
+    }
+    /// The `ItemListing.getOffer` of one listing class.
+    fn listing_offer<R: RandomSource>(
+        &self,
+        ctx: &TradeContext<'_>,
+        l: &Value,
+        random: &mut R,
+    ) -> Option<MerchantOffer> {
+        let int = |key: &str| l[key].as_i64().unwrap_or(0) as i32;
+        let stack = |v: &Value| {
+            let mut s = ItemStack::new(
+                v["item"].as_str().unwrap_or("minecraft:air"),
+                v["count"].as_u64().unwrap_or(1) as u32,
+            );
+            if let Some(potion) = v["potion"].as_str() {
+                s = s.with_potion(potion);
+            }
+            s
+        };
+        let offer = |a: ItemStack,
+                     b: Option<ItemStack>,
+                     result: ItemStack,
+                     max_uses: i32,
+                     xp: i32,
+                     multiplier: f32| MerchantOffer {
+            base_cost_a: ItemCost { stack: a },
+            cost_b: b.map(|stack| ItemCost { stack }),
+            result,
+            uses: 0,
+            max_uses,
+            reward_exp: true,
+            special_price_diff: 0,
+            demand: 0,
+            price_multiplier: multiplier,
+            xp,
+        };
+        let emeralds = |n: i32| ItemStack::new("minecraft:emerald", n.max(0) as u32);
+        let multiplier = l["priceMultiplier"].as_f64().unwrap_or(0.05) as f32;
+        match l["type"].as_str()? {
+            "EmeraldForItems" => Some(offer(
+                stack(&l["itemStack"]),
+                None,
+                emeralds(int("emeraldAmount")),
+                int("maxUses"),
+                int("villagerXp"),
+                multiplier,
+            )),
+            "ItemsForEmeralds" => Some(offer(
+                emeralds(int("emeraldCost")),
+                None,
+                stack(&l["itemStack"]),
+                int("maxUses"),
+                int("villagerXp"),
+                multiplier,
+            )),
+            "ItemsAndEmeraldsToItems" => Some(offer(
+                emeralds(int("emeraldCost")),
+                Some(stack(&l["fromItem"])),
+                stack(&l["toItem"]),
+                int("maxUses"),
+                int("villagerXp"),
+                multiplier,
+            )),
+            "SuspiciousStewForEmerald" => {
+                let mut result = ItemStack::new("minecraft:suspicious_stew", 1);
+                for e in l["effects"].as_array().into_iter().flatten() {
+                    result.data_mut().stew_effects.push((
+                        Arc::from(e["effect"].as_str().unwrap_or("")),
+                        e["duration"].as_i64().unwrap_or(0) as i32,
+                    ));
+                }
+                Some(offer(emeralds(1), None, result, 12, int("xp"), multiplier))
+            }
+            "TippedArrowForItemsAndEmeralds" => {
+                // Util.getRandom over the brewable potions with effects.
+                let potions = legacy_table()["tipped_arrow_potions"].as_array()?;
+                let pick = random.next_int_bound(potions.len() as i32).unwrap_or(0) as usize;
+                let result = ItemStack::new(
+                    l["toItem"]["item"]
+                        .as_str()
+                        .unwrap_or("minecraft:tipped_arrow"),
+                    int("toCount") as u32,
+                )
+                .with_potion(potions[pick].as_str().unwrap_or("minecraft:water"));
+                Some(offer(
+                    emeralds(int("emeraldCost")),
+                    Some(ItemStack::new(
+                        l["fromItem"].as_str().unwrap_or("minecraft:arrow"),
+                        int("fromCount") as u32,
+                    )),
+                    result,
+                    int("maxUses"),
+                    int("villagerXp"),
+                    multiplier,
+                ))
+            }
+            "EmeraldsForVillagerTypeItem" => {
+                let item = l["trades"][ctx.variant].as_str()?;
+                Some(offer(
+                    ItemStack::new(item, int("cost") as u32),
+                    None,
+                    emeralds(1),
+                    int("maxUses"),
+                    int("villagerXp"),
+                    0.05,
+                ))
+            }
+            "TypeSpecificTrade" => self.listing_offer(ctx, l["trades"].get(ctx.variant)?, random),
+            "EnchantBookForEmeralds" => {
+                let e = ctx.enchantments;
+                let pool = e.tag(l["tradeableEnchantments"].as_str().unwrap_or(""));
+                let (price, result) = if pool.is_empty() {
+                    (1, ItemStack::new("minecraft:book", 1))
+                } else {
+                    // HolderSet.getRandomElement, then Mth.nextInt over the
+                    // enchantment's levels within the listing's.
+                    let id = pool[random.next_int_bound(pool.len() as i32).unwrap_or(0) as usize]
+                        .clone();
+                    let max_level = e.get(&id).map_or(1, |d| d.max_level) as i32;
+                    let low = 1.max(int("minLevel"));
+                    let high = max_level.min(int("maxLevel"));
+                    let level = if low >= high {
+                        low
+                    } else {
+                        random.next_int_bound(high - low + 1).unwrap_or(0) + low
+                    };
+                    let mut book = ItemStack::new("minecraft:enchanted_book", 1);
+                    book.enchant(&id, level as u32);
+                    let mut price =
+                        2 + random.next_int_bound(5 + level * 10).unwrap_or(0) + 3 * level;
+                    if e.in_tag("minecraft:double_trade_price", &id) {
+                        price *= 2;
+                    }
+                    (price.min(64), book)
+                };
+                Some(offer(
+                    emeralds(price),
+                    Some(ItemStack::new("minecraft:book", 1)),
+                    result,
+                    12,
+                    int("villagerXp"),
+                    0.2,
+                ))
+            }
+            "EnchantedItemForEmeralds" => {
+                let levels = 5 + random.next_int_bound(15).unwrap_or(0);
+                let item = l["itemStack"]["item"].as_str()?;
+                let pool = ctx
+                    .enchantments
+                    .tag("minecraft:on_traded_equipment")
+                    .to_vec();
+                let chosen = ctx
+                    .enchantments
+                    .select(ctx.items, random, item, levels, &pool);
+                let mut result = ItemStack::new(item, 1);
+                for (id, level) in chosen {
+                    result.enchant(&id, level);
+                }
+                Some(offer(
+                    emeralds((int("baseEmeraldCost") + levels).min(64)),
+                    None,
+                    result,
+                    int("maxUses"),
+                    int("villagerXp"),
+                    multiplier,
+                ))
+            }
+            "DyedArmorForEmeralds" => {
+                let mut dyes = vec![random.next_int_bound(16).unwrap_or(0) as usize];
+                if random.next_float() > 0.7 {
+                    dyes.push(random.next_int_bound(16).unwrap_or(0) as usize);
+                }
+                if random.next_float() > 0.8 {
+                    dyes.push(random.next_int_bound(16).unwrap_or(0) as usize);
+                }
+                let mut result = ItemStack::new(l["item"].as_str()?, 1);
+                result.data_mut().dyed_color = Some(crate::crafting::apply_dyes(None, &dyes));
+                Some(offer(
+                    emeralds(int("value")),
+                    None,
+                    result,
+                    int("maxUses"),
+                    int("villagerXp"),
+                    0.2,
+                ))
+            }
+            "TreasureMapForEmeralds" => {
+                let maps = ctx.maps?;
+                let map = ExplorationMap {
+                    destination: l["destination"]
+                        .as_str()?
+                        .trim_start_matches('#')
+                        .to_owned(),
+                    decoration: l["destinationType"]
+                        .as_str()
+                        .unwrap_or("minecraft:mansion")
+                        .to_owned(),
+                    zoom: 2,
+                    search_radius: 100,
+                    skip_existing_chunks: true,
+                };
+                let plain = ItemStack::new("minecraft:filled_map", 1);
+                let mut result = maps.exploration_map(plain.clone(), &map, ctx.origin);
+                // The structure was not found: the stack comes back as it was.
+                if result == plain {
+                    return None;
+                }
+                result.data_mut().other.push((
+                    "minecraft:item_name".into(),
+                    horizon_world::nbt::Tag::compound([(
+                        "translate",
+                        horizon_world::nbt::Tag::String(
+                            l["displayName"].as_str().unwrap_or("").into(),
+                        ),
+                    )]),
+                ));
+                Some(offer(
+                    emeralds(int("emeraldCost")),
+                    Some(ItemStack::new("minecraft:compass", 1)),
+                    result,
+                    int("maxUses"),
+                    int("villagerXp"),
+                    0.2,
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1139,6 +1455,76 @@ mod tests {
         assert_eq!(offers[0].special_price_diff, -5 - 3);
         update_special_prices(&mut offers, 0, None);
         assert_eq!(offers[0].special_price_diff, 0);
+    }
+    /// 1.21.5's trades are in code: every profession's levels give offers
+    /// from `getOffer` on the villager's own random, and the type-specific
+    /// listings follow the villager type.
+    #[test]
+    fn legacy_trades_follow_villager_trades() {
+        let items = items();
+        let e = crate::enchant::tests::sample();
+        let t = Trades {
+            trades: HashMap::new(),
+            tags: HashMap::new(),
+            sets: HashMap::new(),
+            potion_tags: HashMap::new(),
+        };
+        assert!(t.is_legacy());
+        let ctx = TradeContext {
+            items: &items,
+            enchantments: &e,
+            variant: "minecraft:desert",
+            origin: [0.0; 3],
+            maps: None,
+        };
+        let mut random = horizon_core::random::LegacyRandom::new(7);
+        // Farmer level 1: wheat, potato, carrot, beetroot for emeralds, bread
+        // for an emerald; two of them.
+        let offers = t.legacy_level_offers(&ctx, "minecraft:farmer", 1, &mut random);
+        assert_eq!(offers.len(), 2);
+        for o in &offers {
+            let emerald = |s: &ItemStack| &*s.item == "minecraft:emerald";
+            assert!(emerald(&o.base_cost_a.stack) || emerald(&o.result));
+            assert_eq!(o.xp, if emerald(&o.result) { 2 } else { 1 });
+            assert!(o.max_uses == 16);
+        }
+        // Level 5 fisherman: the boat follows the villager type.
+        let fisher = legacy_table()["professions"]["fisherman"]["5"].as_array().unwrap();
+        let boat = fisher
+            .iter()
+            .find(|l| l["type"] == "EmeraldsForVillagerTypeItem")
+            .unwrap();
+        let offer = t.listing_offer(&ctx, boat, &mut random).unwrap();
+        assert_eq!(&*offer.base_cost_a.stack.item, "minecraft:jungle_boat");
+        assert_eq!((offer.max_uses, offer.xp), (12, 30));
+        // Every listing of every profession and level is understood.
+        for (profession, levels) in legacy_table()["professions"].as_object().unwrap() {
+            for (level, listings) in levels.as_object().unwrap() {
+                for l in listings.as_array().unwrap() {
+                    let ty = l["type"].as_str().unwrap();
+                    assert!(
+                        matches!(
+                            ty,
+                            "EmeraldForItems"
+                                | "ItemsForEmeralds"
+                                | "ItemsAndEmeraldsToItems"
+                                | "SuspiciousStewForEmerald"
+                                | "EmeraldsForVillagerTypeItem"
+                                | "TypeSpecificTrade"
+                                | "EnchantBookForEmeralds"
+                                | "EnchantedItemForEmeralds"
+                                | "DyedArmorForEmeralds"
+                                | "TreasureMapForEmeralds"
+                                | "TippedArrowForItemsAndEmeralds"
+                        ),
+                        "{profession} {level}: {ty}"
+                    );
+                }
+            }
+        }
+        // The wandering trader: 2 + 2 + 5 offers.
+        let wandering = t.legacy_wandering_offers(&ctx, &mut random);
+        assert_eq!(wandering.len(), 9);
     }
     #[test]
     fn offers_follow_the_trade_data() {

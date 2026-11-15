@@ -65,6 +65,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     let below_state = self.below_state(pos);
                     self.bubble_column_update(pos, state, below_state);
                 }
+                // 1.21.5 `SoulSandBlock`/`MagmaBlock.tick`: `BubbleColumnBlock.updateColumn(level, pos.above(), state)`.
+                Class::SoulSand | Class::Magma => {
+                    let up = above(pos);
+                    let occupy = self.state(up);
+                    let column = self.b.named.bubble_column;
+                    self.bubble_column_update_for(column, up, occupy, state);
+                }
                 Class::Button => self.button_tick(pos, state),
                 Class::Diode => self.diode_tick(pos, state),
                 Class::Composter => {
@@ -241,7 +248,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 Class::SculkSensor => self.sculk_sensor_tick(pos, state),
                 Class::SculkShrieker => self.sculk_shrieker_tick(pos, state),
                 Class::SculkCatalyst => self.sculk_catalyst_tick(pos, state),
-                Class::Speleothem => {
+                Class::Speleothem | Class::PointedDripstone => {
                     let tip = b.table.dir(state, p.vertical_direction);
                     if tip == Some(Direction::Up) && !self.can_survive(state, pos) {
                         self.destroy_block(pos, true, 512);
@@ -427,7 +434,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         self.pitcher_grow(state, pos, 1);
                     }
                 }
-                Class::Speleothem => self.speleothem_random_tick(state, pos),
+                Class::Speleothem | Class::PointedDripstone => self.speleothem_random_tick(state, pos),
                 Class::RedStoneOre => {
                     if b.table.bool(state, p.lit) {
                         self.set_block_and_update(pos, b.table.set_bool(state, p.lit, false));
@@ -440,7 +447,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         }
                         self.drop_resources(state, pos);
                         self.remove_block(pos, false);
-                        self.game_event(pos, "minecraft:block_destroy");
                     }
                 }
                 Class::SpreadingSnowy => self.spreading_snowy_tick(state, pos),
@@ -546,14 +552,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         let column_state = if b.is_block(below_state, column) {
             below_state
-        } else if b.in_set(below_state, &b.tags.enables_bubble_column_push_up) {
+        } else if b.is_block(below_state, b.named.soul_sand) {
             b.table.set_bool(b.default_of(column), b.props.drag, false)
-        } else if b.in_set(below_state, &b.tags.enables_bubble_column_drag_down) {
+        } else if b.is_block(below_state, b.named.magma_block) {
             b.table.set_bool(b.default_of(column), b.props.drag, true)
-        } else if b.is_block(occupy, column) {
-            b.default_of(b.named.water)
         } else {
-            occupy
+            b.default_of(b.named.water)
         };
         self.set_block(pos, column_state, 2);
         let mut up = above(pos);

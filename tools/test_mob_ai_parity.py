@@ -16,6 +16,7 @@ the rng-trace feature and line tables so the report shows Horizon's draws next t
 """
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -97,6 +98,22 @@ def scenarios():
     for i, (x, seed) in enumerate([(0.5, 240), (6.5, 241)]):
         add(f'iron_golem_village_{i}', 400, VILLAGE + [f'mob minecraft:iron_golem {x} -60 3.5 0 {seed} persistent'], 'difficulty=0')
     add('iron_golem_outside_village', 400, VILLAGE + ['mob minecraft:iron_golem 30.5 -60 3.5 0 242 persistent'], 'difficulty=0')
+    # Golems against what they fight: hostile mobs (NearestAttackableTargetGoal of enemies, melee with the
+    # upward knockback), a player-created golem beside a player, a snow golem's snowballs, a creeper nearby.
+    for i, hostile in enumerate(['zombie', 'skeleton', 'spider', 'husk', 'slime']):
+        add(f'iron_golem_vs_{hostile}', 300, [f'mob minecraft:iron_golem 0.5 -60 0.5 0 {250 + i} persistent',
+                                              f'mob minecraft:{hostile} 9.5 -60 0.5 90 {260 + i} persistent'])
+    add('iron_golem_vs_creeper', 300, ['mob minecraft:iron_golem 0.5 -60 0.5 0 270 persistent',
+                                       'mob minecraft:creeper 7.5 -60 0.5 90 271 persistent'])
+    add('iron_golem_player_created', 300, ['player 6.5 -60 0.5', 'mob minecraft:iron_golem 0.5 -60 0.5 0 272 persistent',
+                                           'mob minecraft:zombie 10.5 -60 3.5 90 273 persistent'])
+    add('iron_golem_vs_villager_zombie', 300, ['mob minecraft:iron_golem 0.5 -60 0.5 0 274 persistent',
+                                               'mob minecraft:villager 4.5 -60 0.5 0 275 persistent',
+                                               'mob minecraft:zombie 12.5 -60 0.5 90 276 persistent'])
+    for i, hostile in enumerate(['zombie', 'skeleton', 'spider']):
+        add(f'snow_golem_vs_{hostile}', 300, [f'mob minecraft:snow_golem 0.5 -60 0.5 0 {280 + i} persistent',
+                                              f'mob minecraft:{hostile} 9.5 -60 0.5 90 {290 + i} persistent'])
+    add('snow_golem_alone', 200, ['mob minecraft:snow_golem 0.5 -60 0.5 0 299 persistent'])
     # RandomStandGoal (rearing, with the ambient sound) of every equine, left alone for 800 ticks.
     for i, species in enumerate(['horse', 'donkey', 'mule', 'zombie_horse', 'skeleton_horse', 'llama']):
         # The zombie horse at night: by day it burns, and a burning horse's hurts are another matter.
@@ -521,6 +538,9 @@ def parse(path):
         if line.startswith('== '):
             cur = result.setdefault(line[3:], {'ticks': {}, 'sounds': {}})
             continue
+        if line.startswith('SKIPPED '):
+            print(line)
+            continue
         head, *fields = line.split('\t')
         parts = head.split(' ', 2)
         t = int(parts[0])
@@ -664,6 +684,15 @@ def main():
     build = lab.LOCAL / 'mob-ai-parity'
     build.mkdir(parents=True, exist_ok=True)
     chosen = [(i, s) for i, s in enumerate(scenarios()) if not args.only or any(o in s[0] for o in args.only)]
+    # The scenarios cover 26.x's mobs too (happy_ghast, copper_golem...): the vanilla jar under test has none of them,
+    # so a scenario that places a mob its entity registry lacks cannot be run on either side.
+    known = set(re.findall(r'"(minecraft:[a-z_]+)"', (lab.RESOURCES / 'entity-types.json').read_text()))
+    absent = lambda scenario: any(m.group(1) not in known for line in scenario[3]
+                                  for m in [re.match(r'mob (minecraft:[a-z_]+)', line)] if m)
+    skipped = [s[0] for _, s in chosen if absent(s)]
+    chosen = [(i, s) for i, s in chosen if not absent(s)]
+    if skipped:
+        print(f'skipped {len(skipped)} scenarios with mobs this Minecraft version lacks')
     inputs = build / 'scenarios.txt'
     write_scenarios(inputs, chosen)
     lock, jars, _ = base.verify_artifacts()

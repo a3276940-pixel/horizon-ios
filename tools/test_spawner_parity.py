@@ -210,7 +210,7 @@ def corpus():
         natural.common(w, rng, rng.randrange(-2**47, 2**47))
         w.kv.pop('unloaded', None)
         if rng.random() < 0.05:
-            w.kv['spawners'] = 0
+            pass  # 26.x's spawner_blocks_work rule does not exist in 1.21.5: every spawner works
         snbt = spawner_snbt(rng, mob, spos, pool)
         w.kv['spos'] = f'{spos[0]},{spos[1]},{spos[2]}'
         w.kv['snbt'] = base64.b64encode(snbt.encode()).decode()

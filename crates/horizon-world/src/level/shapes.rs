@@ -274,6 +274,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 sup!()
             }
+            // 1.21.5 `SoulSandBlock`/`MagmaBlock.updateShape`: water above starts the column.
+            Class::SoulSand | Class::Magma => {
+                if dir == Direction::Up && b.is_block(nstate, b.named.water) {
+                    self.schedule_tick(pos, block, 20);
+                }
+                sup!()
+            }
             Class::Cactus | Class::SugarCane => {
                 if !self.can_survive(state, pos) {
                     self.schedule_tick(pos, block, 1);
@@ -615,9 +622,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     let delay = self.fluid_tick_delay(fluid.kind());
                     self.schedule_fluid_tick(pos, fluid.kind(), delay);
                 }
-                if dir == Direction::Down && self.should_bubble_column_occupy(state) {
-                    self.try_schedule_bubble_column(pos, nstate, block);
-                }
                 sup!()
             }
             Class::MangrovePropagule => {
@@ -726,7 +730,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     sup!()
                 }
             }
-            Class::Speleothem => {
+            Class::Speleothem | Class::PointedDripstone => {
                 self.waterlogged_tick(state, pos);
                 if !matches!(dir, Direction::Up | Direction::Down) {
                     return Some(state);
@@ -1140,21 +1144,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             .fluid_in(fluid.kind(), self.b.fluid_tags.bubble_column_can_occupy)
             && fluid.is_source()
             && fluid.is_full()
-    }
-    pub(crate) fn try_schedule_bubble_column(
-        &mut self,
-        pos: BlockPos,
-        below_state: BlockStateId,
-        block: BlockId,
-    ) {
-        let t = &self.b.tags;
-        if self
-            .b
-            .in_set(below_state, &t.enables_bubble_column_drag_down)
-            || self.b.in_set(below_state, &t.enables_bubble_column_push_up)
-        {
-            self.schedule_tick(pos, block, 20);
-        }
     }
     /// `NoteBlock.setInstrument`.
     pub(crate) fn note_block_instrument(&self, pos: BlockPos, state: BlockStateId) -> BlockStateId {

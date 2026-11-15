@@ -657,12 +657,66 @@ impl Game<'_> {
                     // A portal ticket keeps its dimension active
                     // (`TicketType.shouldKeepDimensionActive`).
                     || !self.portal_ticket_chunks(*d).is_empty()
+                    || !self.pearl_ticket_chunks(*d).is_empty()
+                    // The `START` ticket: every level's chunk source ticks, so the
+                    // Overworld's spawn chunks keep running with nobody in it.
+                    || (*d == Dim::Overworld && self.spawn_ticket_at(*d).is_some())
             })
             .collect();
         if dims.is_empty() {
             dims.push(Dim::Overworld);
         }
         dims
+    }
+
+    /// `ServerLevel.tick`'s `emptyTime` gate, once a tick: whether this level's
+    /// entities, block entities and dragon fight tick. With a player in it or a
+    /// forced chunk the counter resets; without, they run for 300 ticks more.
+    /// Only a server's levels count (a game with no server ticks everything).
+    pub(super) fn level_entities_run(&mut self) -> bool {
+        if self.serving.is_none() && self.options.dedicated.is_none() {
+            return true;
+        }
+        let players = match self.lan.as_ref() {
+            Some(h) => h.hub.guests.iter().any(|g| h.hub.here(g)),
+            None => self.player.is_some(),
+        };
+        let forced = !self.streaming.forced.is_empty() || !self.streaming.mod_forced.is_empty();
+        self.tickets.tick_empty(players || forced)
+    }
+
+    /// The `START` ticket of `dim`'s level: `ServerLevel.setDefaultSpawnPos`
+    /// (at boot and whenever the spawn or the `spawnChunkRadius` rule changes)
+    /// holds the Overworld's world spawn chunk with a ticket of radius
+    /// `spawnChunkRadius + 1` (level 33 minus it), none at rule 0. The chunk
+    /// and the radius. Only a server holds it.
+    pub(super) fn spawn_ticket_at(&self, dim: Dim) -> Option<((i32, i32), i32)> {
+        if dim != Dim::Overworld || self.options.execution_role.is_client() {
+            return None;
+        }
+        let [x, _, z] = self.level.world_spawn?;
+        let rule = match self.ui.rules.get_1215("spawnChunkRadius") {
+            Some(horizon_client::gamerules::Value::Int(r)) => r,
+            _ => 2,
+        };
+        (rule > 0).then_some(((x >> 4, z >> 4), rule.min(32) + 1))
+    }
+
+    /// The level in place's `START` ticket (`spawn_ticket_at`).
+    pub(super) fn spawn_ticket(&self) -> Option<((i32, i32), i32)> {
+        self.spawn_ticket_at(self.dim)
+    }
+
+    /// The chunks holding an `ENDER_PEARL` ticket in `dim`'s level.
+    pub(super) fn pearl_ticket_chunks(&self, dim: Dim) -> Vec<(i32, i32)> {
+        if dim == self.dim {
+            self.tickets.pearl_chunks().collect()
+        } else {
+            self.levels
+                .parked
+                .get(&dim)
+                .map_or_else(Vec::new, |p| p.tickets.pearl_chunks().collect())
+        }
     }
 
     /// The chunks holding a portal ticket in `dim`'s level (`placePortalTicket`).

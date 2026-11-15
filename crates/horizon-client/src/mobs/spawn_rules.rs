@@ -57,9 +57,9 @@ impl Dimension {
     /// `monster_spawn_light_level.sample`: uniform 0..=7 in the overworld.
     fn light_test(self, random: &mut impl RandomSource) -> i32 {
         match self {
-            Self::Overworld => random.next_int_bound(8).unwrap_or(0),
+            // 1.21.5's the_end.json: the same uniform 0..=7 as the overworld.
+            Self::Overworld | Self::End => random.next_int_bound(8).unwrap_or(0),
             Self::Nether => 7,
-            Self::End => 15,
         }
     }
 }
@@ -187,15 +187,13 @@ pub fn allowed_in_peaceful(s: Species) -> bool {
     )
 }
 /// The block tag an entity type is `immuneTo`.
-fn immune_tag(s: Species) -> Option<&'static str> {
+fn immune_block(s: Species) -> Option<&'static str> {
     use Species as S;
+    // 1.21.5 `EntityType.Builder.immuneTo` (there are no `*_immune_to` tags yet).
     match s {
-        S::Fox => Some("minecraft:fox_immune_to"),
-        S::PolarBear => Some("minecraft:polar_bear_immune_to"),
-        S::SnowGolem => Some("minecraft:snow_golem_immune_to"),
-        S::Stray => Some("minecraft:stray_immune_to"),
-        S::Wither => Some("minecraft:wither_immune_to"),
-        S::WitherSkeleton => Some("minecraft:wither_skeleton_immune_to"),
+        S::Fox => Some("minecraft:sweet_berry_bush"),
+        S::PolarBear | S::SnowGolem | S::Stray => Some("minecraft:powder_snow"),
+        S::Wither | S::WitherSkeleton => Some("minecraft:wither_rose"),
         _ => None,
     }
 }
@@ -235,7 +233,7 @@ pub fn is_valid_empty_spawn<L: SpawnLevel>(s: Species, l: &L, x: i32, y: i32, z:
     if !burning && !other {
         return false;
     }
-    let immune = immune_tag(s).is_some_and(|t| l.block_tag(t, block));
+    let immune = immune_block(s) == Some(block);
     let dangerous = !immune && (burning && !fire_immune(s) || other);
     !dangerous
         && !f.full_collision
@@ -296,7 +294,8 @@ fn monster_rules<L: SpawnLevel>(
     y: i32,
     z: i32,
 ) -> bool {
-    (reason.ignores_light() || is_dark_enough(l, random, x, y, z))
+    !l.peaceful()
+        && (reason.ignores_light() || is_dark_enough(l, random, x, y, z))
         && mob_rules(s, l, reason, x, y, z)
 }
 /// `Animal.checkAnimalSpawnRules` with the given spawnable-on tag.
@@ -313,7 +312,8 @@ fn surface_water<L: SpawnLevel>(l: &L, x: i32, y: i32, z: i32) -> bool {
         && name(l, x, y + 1, z) == "minecraft:water"
 }
 
-/// `SpawnPlacements.checkSpawnRules`.
+/// `SpawnPlacements.checkSpawnRules`: 1.21.5 asks only the type's placement predicate (peaceful
+/// is handled by the callers: spawn categories, `Mob.checkDespawn`).
 pub fn check_spawn_rules<L: SpawnLevel>(
     s: Species,
     l: &L,
@@ -324,9 +324,6 @@ pub fn check_spawn_rules<L: SpawnLevel>(
     z: i32,
 ) -> bool {
     use Species as S;
-    if !allowed_in_peaceful(s) && l.peaceful() {
-        return false;
-    }
     let below = |l: &L| name(l, x, y - 1, z).to_owned();
     match s {
         S::Axolotl => tag(l, "minecraft:axolotls_spawnable_on", x, y - 1, z),
@@ -380,7 +377,8 @@ pub fn check_spawn_rules<L: SpawnLevel>(
             }
             tag(l, "minecraft:bats_spawnable_on", x, y - 1, z) && mob_rules(s, l, reason, x, y, z)
         }
-        S::Blaze | S::Breeze | S::Zoglin => mob_rules(s, l, reason, x, y, z),
+        // `Monster.checkAnyLightMonsterSpawnRules`.
+        S::Blaze | S::Breeze | S::Zoglin => !l.peaceful() && mob_rules(s, l, reason, x, y, z),
         S::Camel => tag(l, "minecraft:camels_spawnable_on", x, y - 1, z) && bright(l, x, y, z),
         S::CamelHusk | S::Husk | S::Parched => {
             monster_rules(s, l, reason, random, x, y, z)
@@ -399,7 +397,8 @@ pub fn check_spawn_rules<L: SpawnLevel>(
         | S::Panda
         | S::TraderLlama => animal_rules(l, reason, "minecraft:animals_spawnable_on", x, y, z),
         S::Endermite | S::Silverfish => {
-            if !mob_rules(s, l, reason, x, y, z) {
+            // `Endermite`/`Silverfish.check...SpawnRules`: `Monster.checkAnyLightMonsterSpawnRules` first.
+            if l.peaceful() || !mob_rules(s, l, reason, x, y, z) {
                 return false;
             }
             reason.is_spawner()
@@ -443,7 +442,9 @@ pub fn check_spawn_rules<L: SpawnLevel>(
         S::Ocelot => random.next_int_bound(3).unwrap_or(0) != 0,
         S::Parrot => tag(l, "minecraft:parrots_spawnable_on", x, y - 1, z) && bright(l, x, y, z),
         S::Hoglin | S::Piglin => below(l) != "minecraft:nether_wart_block",
-        S::Pillager => l.block_light(x, y, z) <= 8 && mob_rules(s, l, reason, x, y, z),
+        S::Pillager => {
+            l.block_light(x, y, z) <= 8 && !l.peaceful() && mob_rules(s, l, reason, x, y, z)
+        }
         S::PolarBear => {
             if l.biome_tag("minecraft:polar_bears_spawn_on_alternate_blocks", x, y, z) {
                 bright(l, x, y, z)
@@ -459,7 +460,8 @@ pub fn check_spawn_rules<L: SpawnLevel>(
             }
         }
         S::Rabbit => tag(l, "minecraft:rabbits_spawnable_on", x, y - 1, z) && bright(l, x, y, z),
-        S::SkeletonHorse => {
+        // `ZombieHorse.checkZombieHorseSpawnRules` is `SkeletonHorse`'s in 1.21.5.
+        S::SkeletonHorse | S::ZombieHorse => {
             if reason.is_spawner() {
                 reason.ignores_light() || bright(l, x, y, z)
             } else {
@@ -500,7 +502,6 @@ pub fn check_spawn_rules<L: SpawnLevel>(
         | S::WitherSkeleton
         | S::Creaking
         | S::Zombie
-        | S::ZombieHorse
         | S::ZombieVillager
         | S::Evoker
         | S::Illusioner
@@ -529,8 +530,11 @@ fn slime_rules<L: SpawnLevel>(
         return mob_rules(s, l, reason, x, y, z);
     }
     if l.biome_tag("minecraft:allows_surface_slime_spawns", x, y, z) && y > 50 && y < 70 {
-        let chance = l.surface_slime_chance(x, y, z);
-        if random.next_float() < chance
+        // 1.21.5: `nextFloat() < 0.5F && nextFloat() < getMoonBrightness()`; the level
+        // answers 0.5 * moon brightness (both factors are exact in binary).
+        let moon = l.surface_slime_chance(x, y, z) * 2.0;
+        if random.next_float() < 0.5
+            && random.next_float() < moon
             && raw_brightness(l, x, y, z, l.sky_darken()) <= random.next_int_bound(8).unwrap_or(0)
         {
             return mob_rules(s, l, reason, x, y, z);

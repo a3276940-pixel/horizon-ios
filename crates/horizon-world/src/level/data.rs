@@ -338,6 +338,7 @@ named_blocks! {
     big_dripleaf = "big_dripleaf",
     big_dripleaf_stem = "big_dripleaf_stem",
     pointed_dripstone = "pointed_dripstone",
+    dripstone_block = "dripstone_block",
     ladder = "ladder",
     sweet_berry_bush = "sweet_berry_bush",
     torchflower = "torchflower",

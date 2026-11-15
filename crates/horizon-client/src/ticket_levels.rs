@@ -43,12 +43,33 @@ const PORTAL_TIMEOUT: i32 = 300;
 /// `Entity.placePortalTicket`'s radius: the ticket's level is `FULL` (33)
 /// minus it.
 const PORTAL_RADIUS: i32 = 3;
-const PORTAL_LEVEL: i32 = BLOCK_TICKING as i32 + 1 - PORTAL_RADIUS;
 /// `EnderDragonFight.tick`'s radius on the arena it holds a ticket on:
 /// `addTicketWithRadius(TicketType.DRAGON, new ChunkPos(0, 0), 9)`, whose level
 /// is `FULL` (33) minus the radius.
 const ARENA_RADIUS: i32 = 9;
-const ARENA_LEVEL: i32 = BLOCK_TICKING as i32 + 1 - ARENA_RADIUS;
+/// `ServerPlayer.placeEnderPearlTicket`: `addTicketWithRadius(ENDER_PEARL, chunk, 2)`
+/// (level 31 of both kinds), timing out after 40 ticks.
+const PEARL_RADIUS: i32 = 2;
+const PEARL_TIMEOUT: i32 = 40;
+/// `ServerLevel.tick`: an empty level's entities tick while `emptyTime++ < 300`.
+const EMPTY_TIME_LIMIT: i32 = 300;
+
+/// `TicketStorage.addTicketWithRadius`: the level of a ticket of `radius` is
+/// `FULL` (33) minus it, and rises by one a chunk away.
+const fn radius_level(radius: i32) -> i32 {
+    BLOCK_TICKING as i32 + 1 - radius
+}
+
+/// Every ticket with a radius (`addTicketWithRadius`): chunk and radius. Each
+/// has a loading and a simulation part (`LOADING_AND_SIMULATION`).
+fn rings(s: &Sources) -> impl Iterator<Item = ((i32, i32), i32)> + '_ {
+    s.portal
+        .iter()
+        .map(|&p| (p, PORTAL_RADIUS))
+        .chain(s.dragon.map(|arena| (arena, ARENA_RADIUS)))
+        .chain(s.spawn)
+        .chain(s.pearl.iter().map(|&p| (p, PEARL_RADIUS)))
+}
 
 /// The tickets of one level: where its players are, its forced chunks, its
 /// portal tickets, the dragon fight's arena while a player watches it, and the
@@ -62,6 +83,12 @@ pub struct Sources {
     /// its boss bar has a watcher (`EnderDragonFight.tick`), `None` once none
     /// has (its `removeTicketWithRadius`).
     pub dragon: Option<(i32, i32)>,
+    /// The `START` ticket (`ServerLevel.setDefaultSpawnPos`): the world spawn
+    /// chunk and the ticket's radius, the `spawnChunkRadius` rule plus 1; none
+    /// at radius 0 and in the levels that never set the spawn (the Nether, the End).
+    pub spawn: Option<((i32, i32), i32)>,
+    /// The chunks holding an `ENDER_PEARL` ticket of radius 2.
+    pub pearl: Vec<(i32, i32)>,
     pub view_distance: i32,
     pub simulation_distance: i32,
 }
@@ -140,13 +167,10 @@ impl Tiled {
                 i32::from(ENTITY_TICKING),
             );
         }
-        for &p in &s.portal {
-            // The radius-3 ring is level NONE and cannot lower a cell.
-            map.add(p, PORTAL_RADIUS - 1, PORTAL_LEVEL, 0, PORTAL_LEVEL);
-        }
-        if let Some(arena) = s.dragon {
-            // The same for the ring at the ticket's own radius.
-            map.add(arena, ARENA_RADIUS - 1, ARENA_LEVEL, 0, ARENA_LEVEL);
+        for (p, radius) in rings(s) {
+            // The ring at the ticket's own radius is level NONE and cannot lower a cell.
+            let level = radius_level(radius);
+            map.add(p, radius - 1, level, 0, level);
         }
         map
     }
@@ -238,6 +262,12 @@ pub struct ChunkTickets {
     levels: Levels,
     /// The `PORTAL` tickets: the chunk and the ticks it has left.
     portal: Vec<((i32, i32), i32)>,
+    /// The `ENDER_PEARL` tickets: the chunk and the ticks it has left.
+    pearl: Vec<((i32, i32), i32)>,
+    /// Each thrown pearl's `ticketTimer` and the chunk it was in last tick.
+    pearls: FxHashMap<u32, (i32, (i32, i32))>,
+    /// `ServerLevel.emptyTime`.
+    empty_time: i32,
 }
 
 impl ChunkTickets {
@@ -249,6 +279,8 @@ impl ChunkTickets {
             s.forced.sort_unstable();
             s.portal = self.portal.iter().map(|&(c, _)| c).collect();
             s.portal.sort_unstable();
+            s.pearl = self.pearl.iter().map(|&(c, _)| c).collect();
+            s.pearl.sort_unstable();
         }
         if sources == self.sources {
             return;
@@ -270,6 +302,8 @@ impl ChunkTickets {
     /// `TicketStorage.addTicket` of a `PORTAL` ticket: one already on the
     /// chunk only starts its timeout again.
     pub fn add_portal(&mut self, chunk: (i32, i32)) {
+        // `Entity.teleport` also `resetEmptyTime`s the level it arrives in.
+        self.empty_time = 0;
         match self.portal.iter_mut().find(|(c, _)| *c == chunk) {
             Some((_, left)) => *left = PORTAL_TIMEOUT,
             None => self.portal.push((chunk, PORTAL_TIMEOUT)),
@@ -278,10 +312,50 @@ impl ChunkTickets {
     /// `TicketStorage.purgeStaleTickets` for the `PORTAL` tickets, once a
     /// tick: they time out after `PORTAL_TIMEOUT + 1` ticks.
     pub fn tick_portal(&mut self) {
-        for (_, left) in &mut self.portal {
+        for (_, left) in self.portal.iter_mut().chain(self.pearl.iter_mut()) {
             *left -= 1;
         }
         self.portal.retain(|&(_, left)| left >= 0);
+        self.pearl.retain(|&(_, left)| left >= 0);
+    }
+    /// `ThrownEnderpearl.tick` of the players' pearls, once a tick, each with
+    /// the chunk it is in after moving: its `ticketTimer` counts down and,
+    /// spent or with the pearl in another chunk than the last tick's,
+    /// `placeEnderPearlTicket` puts a ticket of radius 2 on the new one for 40
+    /// ticks and the timer is set to 39. `pearls` is every such pearl alive.
+    pub fn tick_pearls(&mut self, pearls: impl IntoIterator<Item = (u32, (i32, i32))>) {
+        let mut seen = FxHashMap::default();
+        for (id, chunk) in pearls {
+            let (mut timer, last) = self.pearls.get(&id).copied().unwrap_or((0, chunk));
+            timer -= 1;
+            if timer <= 0 || last != chunk {
+                match self.pearl.iter_mut().find(|(c, _)| *c == chunk) {
+                    Some((_, left)) => *left = PEARL_TIMEOUT,
+                    None => self.pearl.push((chunk, PEARL_TIMEOUT)),
+                }
+                timer = PEARL_TIMEOUT - 1;
+                // `registerAndUpdateEnderPearlTicket`: `resetEmptyTime`.
+                self.empty_time = 0;
+            }
+            seen.insert(id, (timer, chunk));
+        }
+        self.pearls = seen;
+    }
+    /// `ServerLevel.tick`'s `emptyTime`, once a tick, with whether a player is in
+    /// the level or a chunk is forced: they reset it. Whether entities, block
+    /// entities and the dragon fight tick: with nobody, for 300 ticks only.
+    pub fn tick_empty(&mut self, occupied: bool) -> bool {
+        if occupied {
+            self.empty_time = 0;
+            return true;
+        }
+        let run = self.empty_time < EMPTY_TIME_LIMIT;
+        self.empty_time = self.empty_time.saturating_add(1);
+        run
+    }
+    /// The chunks holding an `ENDER_PEARL` ticket (radius 2).
+    pub fn pearl_chunks(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.pearl.iter().map(|&(c, _)| c)
     }
     /// A `PORTAL` ticket is held (`shouldKeepDimensionActive`), the chunks
     /// it is on.
@@ -302,8 +376,7 @@ fn random_bounds(s: &Sources) -> Option<(i32, i32, i32, i32)> {
         .iter()
         .map(|&p| (p, sim))
         .chain(s.forced.iter().map(|&f| (f, 0)))
-        .chain(s.portal.iter().map(|&p| (p, PORTAL_RADIUS)))
-        .chain(s.dragon.map(|arena| (arena, ARENA_RADIUS)));
+        .chain(rings(s));
     boxes.fold(None, |b, ((x, z), r)| {
         let (lo_x, lo_z, hi_x, hi_z) = (x - r, z - r, x + r, z + r);
         Some(match b {
@@ -331,8 +404,7 @@ fn compute(s: &Sources) -> Map {
         .iter()
         .map(|&p| (p, reach))
         .chain(s.forced.iter().map(|&f| (f, 1)))
-        .chain(s.portal.iter().map(|&p| (p, PORTAL_RADIUS)))
-        .chain(s.dragon.map(|arena| (arena, ARENA_RADIUS)));
+        .chain(rings(s));
     let Some((x0, z0, x1, z1)) = boxes.fold(None, |b, ((x, z), r)| {
         let (lo_x, lo_z, hi_x, hi_z) = (
             i64::from(x) - i64::from(r),
@@ -380,19 +452,11 @@ fn compute(s: &Sources) -> Map {
             }
         }
     }
-    for &(cx, cz) in &s.portal {
-        for dz in -PORTAL_RADIUS..=PORTAL_RADIUS {
-            for dx in -PORTAL_RADIUS..=PORTAL_RADIUS {
-                let level = PORTAL_LEVEL + dx.abs().max(dz.abs());
+    for ((cx, cz), radius) in rings(s) {
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let level = radius_level(radius) + dx.abs().max(dz.abs());
                 lower(cx + dx, cz + dz, level, level);
-            }
-        }
-    }
-    if let Some((ax, az)) = s.dragon {
-        for dz in -ARENA_RADIUS..=ARENA_RADIUS {
-            for dx in -ARENA_RADIUS..=ARENA_RADIUS {
-                let level = ARENA_LEVEL + dx.abs().max(dz.abs());
-                lower(ax + dx, az + dz, level, level);
             }
         }
     }
@@ -435,19 +499,11 @@ fn compute_sparse(s: &Sources) -> FxHashMap<(i32, i32), (u8, u8)> {
             }
         }
     }
-    for &(cx, cz) in &s.portal {
-        for dz in -PORTAL_RADIUS..=PORTAL_RADIUS {
-            for dx in -PORTAL_RADIUS..=PORTAL_RADIUS {
-                let level = PORTAL_LEVEL + dx.abs().max(dz.abs());
+    for ((cx, cz), radius) in rings(s) {
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let level = radius_level(radius) + dx.abs().max(dz.abs());
                 lower((cx + dx, cz + dz), level, level);
-            }
-        }
-    }
-    if let Some((ax, az)) = s.dragon {
-        for dz in -ARENA_RADIUS..=ARENA_RADIUS {
-            for dx in -ARENA_RADIUS..=ARENA_RADIUS {
-                let level = ARENA_LEVEL + dx.abs().max(dz.abs());
-                lower((ax + dx, az + dz), level, level);
             }
         }
     }
@@ -466,6 +522,8 @@ mod tests {
             forced: forced.to_vec(),
             portal: Vec::new(),
             dragon: None,
+            spawn: None,
+            pearl: Vec::new(),
             view_distance: view,
             simulation_distance: sim,
         }));
@@ -534,6 +592,8 @@ mod tests {
                 forced: Vec::new(),
                 portal: Vec::new(),
                 dragon,
+                spawn: None,
+                pearl: Vec::new(),
                 view_distance: 12,
                 simulation_distance: 2,
             })
@@ -566,6 +626,8 @@ mod tests {
                 forced: Vec::new(),
                 portal: Vec::new(),
                 dragon: None,
+                spawn: None,
+                pearl: Vec::new(),
                 view_distance: 2,
                 simulation_distance: 2,
             })
@@ -607,6 +669,8 @@ mod tests {
                 portal: Vec::new(),
                 // Tiled maps hold the arena too.
                 dragon: (case % 3 == 0).then(|| (next(spread), next(spread))),
+                spawn: None,
+                pearl: Vec::new(),
                 view_distance: 2 + next(12).abs(),
                 simulation_distance: 2 + next(12).abs(),
             };
@@ -651,6 +715,8 @@ mod tests {
                 forced: vec![(-30, 17)],
                 portal: Vec::new(),
                 dragon: Some((0, 0)),
+                spawn: None,
+                pearl: Vec::new(),
                 view_distance: 4,
                 simulation_distance: 12,
             })
@@ -702,6 +768,8 @@ mod tests {
                 forced: Vec::new(),
                 portal: Vec::new(),
                 dragon: None,
+                spawn: None,
+                pearl: Vec::new(),
                 view_distance: distance,
                 simulation_distance: distance,
             };
@@ -786,6 +854,8 @@ mod tiled_tests {
                     .chain([(16, -16)])
                     .collect(),
                 dragon: (case % 4 == 0).then(|| (next(100), next(100))),
+                spawn: None,
+                pearl: Vec::new(),
                 view_distance: [0, 2, 10, 32][case % 4],
                 simulation_distance: [32, 10, 2, 0][(case / 4) % 4],
             };
@@ -810,5 +880,88 @@ mod tiled_tests {
             }
             assert_eq!(tiled.get(50_000, -50_000), NONE);
         }
+    }
+
+    fn only(spawn: Option<((i32, i32), i32)>, pearl: Vec<(i32, i32)>) -> Levels {
+        let mut t = ChunkTickets::default();
+        t.update(Some(Sources {
+            spawn,
+            pearl,
+            view_distance: 10,
+            simulation_distance: 10,
+            ..Sources::default()
+        }));
+        t.levels()
+    }
+
+    #[test]
+    fn the_start_ticket_of_the_default_rule_holds_a_lazy_ring() {
+        // `spawnChunkRadius` 2: ticket radius 3, level 30 on the spawn chunk,
+        // so entities tick out to 1 chunk, blocks to 2, the 7x7 is loaded.
+        let l = only(Some(((0, 0), 3)), Vec::new());
+        assert!(l.entity_ticking(1, -1) && !l.entity_ticking(2, 0));
+        assert!(l.block_ticking(2, 2) && !l.block_ticking(3, 0));
+        // Random ticks need entity ticking in the simulation tracker: the 3x3.
+        assert!(l.random_ticking(1, 1) && !l.random_ticking(2, 0));
+        assert!(!l.loaded_ticking(3, 3));
+        // Rule 1: ticket radius 2, level 31: only the chunk itself.
+        let l = only(Some(((5, 5), 2)), Vec::new());
+        assert!(l.entity_ticking(5, 5) && !l.entity_ticking(6, 5));
+        assert!(l.block_ticking(6, 6) && !l.block_ticking(7, 5));
+    }
+
+    #[test]
+    fn a_pearl_ticket_has_radius_two_and_times_out_after_forty_ticks() {
+        let mut t = ChunkTickets::default();
+        let sources = |t: &mut ChunkTickets| {
+            t.update(Some(Sources {
+                view_distance: 10,
+                simulation_distance: 10,
+                ..Sources::default()
+            }));
+            t.levels()
+        };
+        // The first tick of the pearl places a ticket (its timer starts spent).
+        t.tick_pearls([(7, (3, 3))]);
+        let l = sources(&mut t);
+        assert!(l.entity_ticking(3, 3) && !l.entity_ticking(4, 3));
+        assert!(l.block_ticking(4, 4) && !l.block_ticking(5, 3));
+        // It re-registers every 39 ticks and when the chunk changes.
+        for _ in 0..38 {
+            t.tick_portal();
+            t.tick_pearls([(7, (3, 3))]);
+        }
+        assert_eq!(t.pearl, vec![((3, 3), 40 - 38)]);
+        t.tick_portal();
+        t.tick_pearls([(7, (3, 3))]);
+        assert_eq!(t.pearl, vec![((3, 3), 40)]);
+        t.tick_pearls([(7, (4, 3))]);
+        assert_eq!(t.pearl.len(), 2);
+        // Dead: both run out, one after the other.
+        for _ in 0..42 {
+            t.tick_portal();
+            t.tick_pearls([]);
+        }
+        assert!(t.pearl.is_empty());
+        assert!(!sources(&mut t).block_ticking(3, 3));
+    }
+
+    #[test]
+    fn an_empty_level_stops_its_entities_after_three_hundred_ticks() {
+        let mut t = ChunkTickets::default();
+        // `emptyTime++ < 300`: 300 ticks run, the next stops.
+        for _ in 0..300 {
+            assert!(t.tick_empty(false));
+        }
+        assert!(!t.tick_empty(false) && !t.tick_empty(false));
+        // A player (or a forced chunk) resets it, and so does a teleport in.
+        assert!(t.tick_empty(true));
+        assert!(t.tick_empty(false));
+        for _ in 0..299 {
+            t.tick_empty(false);
+        }
+        assert!(!t.tick_empty(false));
+        t.add_portal((0, 0));
+        assert!(t.tick_empty(false));
     }
 }

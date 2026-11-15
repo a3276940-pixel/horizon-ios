@@ -185,6 +185,39 @@ impl Game<'_> {
         self.register_exploration_maps(made);
         offers
     }
+    /// 1.21.5's `updateTrades` (a villager's level or a wandering trader's
+    /// lists) with `random`, the merchant's own, at the merchant's position.
+    fn legacy_offers(
+        &mut self,
+        random: &mut horizon_core::random::LegacyRandom,
+        variant: &str,
+        origin: [f64; 3],
+        make: impl FnOnce(
+            &merchant::Trades,
+            &TradeContext<'_>,
+            &mut horizon_core::random::LegacyRandom,
+        ) -> Vec<MerchantOffer>,
+    ) -> Vec<MerchantOffer> {
+        let next_map = self.peek_map_id();
+        let tag = |t: &str| self.structure_tag(t);
+        let maps = GameMaps {
+            terrain: self.end.locator(),
+            structure_tag: &tag,
+            made: Default::default(),
+            next_id: std::cell::Cell::new(next_map),
+        };
+        let ctx = TradeContext {
+            items: self.items(),
+            enchantments: &self.stations().enchantments,
+            variant,
+            origin,
+            maps: Some(&maps),
+        };
+        let offers = make(&self.res.stations().trades, &ctx, random);
+        let made = maps.made.into_inner();
+        self.register_exploration_maps(made);
+        offers
+    }
     /// `AbstractVillager.getOffers`: generated on first use.
     pub(super) fn ensure_offers(&mut self, index: usize) {
         let species = self.mobs[index].species();
@@ -200,7 +233,24 @@ impl Game<'_> {
                 VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()]
             );
             let origin = [m.position.x, m.position.y, m.position.z];
-            let offers = if species == Species::WanderingTrader {
+            let legacy = self.stations().trades.is_legacy();
+            let offers = if legacy {
+                let mut random = self.mobs[index].random.clone();
+                let offers = if species == Species::WanderingTrader {
+                    self.legacy_offers(&mut random, &variant, origin, |t, ctx, r| {
+                        t.legacy_wandering_offers(ctx, r)
+                    })
+                } else {
+                    let m = &self.mobs[index];
+                    let profession = PROFESSIONS[m.extra.variant2 as usize % PROFESSIONS.len()];
+                    let level = i32::from(m.extra.variant3.max(1));
+                    self.legacy_offers(&mut random, &variant, origin, |t, ctx, r| {
+                        t.legacy_level_offers(ctx, profession, level, r)
+                    })
+                };
+                self.mobs[index].random = random;
+                offers
+            } else if species == Species::WanderingTrader {
                 let mut v = Vec::new();
                 for set in ["buying", "uncommon", "common"] {
                     v.extend(self.offers_from_set(
@@ -352,7 +402,19 @@ impl Game<'_> {
             .as_ref()
             .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
         let mut offers = Vec::new();
+        if self.stations().trades.is_legacy() {
+            let mut random = horizon_core::random::LegacyRandom::new(self.level.seed);
+            for l in 1..=level {
+                let profession = profession.clone();
+                offers.extend(self.legacy_offers(&mut random, &variant, origin, |t, ctx, r| {
+                    t.legacy_level_offers(ctx, &profession, l, r)
+                }));
+            }
+        }
         for l in 1..=level {
+            if self.stations().trades.is_legacy() {
+                break;
+            }
             let set = merchant::Trades::set_for(&profession, l);
             offers.extend(self.offers_from_set(&set, &variant, origin));
         }

@@ -151,6 +151,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 Class::Brushable => {
                     self.schedule_tick(pos, block, 2);
                 }
+                // 1.21.5 `SoulSandBlock`/`MagmaBlock.onPlace`.
+                Class::SoulSand | Class::Magma => {
+                    self.schedule_tick(pos, block, 20);
+                }
                 Class::Composter => {
                     if b.table.int(state, b.props.level) == 7 {
                         self.schedule_tick(pos, block, 20);

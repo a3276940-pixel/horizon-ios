@@ -1511,6 +1511,7 @@ impl Game<'_> {
         for i in 0..host.hub.guests.len() {
             let mut g = host.hub.guests.remove(i);
             self.take_parent_vehicle(host, &mut g);
+            self.take_ender_pearls(&mut g);
             self.save_guest(host, &mut g);
             host.hub.guests.insert(i, g);
         }
@@ -1620,6 +1621,95 @@ impl Game<'_> {
             p.insert("RootVehicle".into(), tag);
         }
         guest.saved_vehicle = Some(attach);
+    }
+    /// `PlayerList.remove`: a leaving player's thrown ender pearls leave the
+    /// world with it (`UNLOADED_WITH_PLAYER`) and its file keeps them
+    /// (`ServerPlayer.saveEnderPearls`: `ender_pearls`, each with its
+    /// `ender_pearl_dimension`). Only the level in place is searched.
+    pub(super) fn take_ender_pearls(
+        &mut self,
+        guest: &mut horizon_client::lan::guest::Guest,
+    ) {
+        if !guest.placed {
+            return;
+        }
+        let owner = playerdata::uuid_ints(guest.uuid);
+        let mut saved = Vec::new();
+        let mut i = 0;
+        while i < self.creatures.projectiles.len() {
+            let p = &self.creatures.projectiles[i];
+            if matches!(p.kind, horizon_client::projectiles::ProjectileKind::EnderPearl)
+                && p.owner_uuid == Some(owner)
+            {
+                let p = self.creatures.projectiles.remove(i);
+                let uuid = self.uuid_for(p.id);
+                if let Some(mut tag) =
+                    horizon_client::entity_nbt::throwable_to_nbt(&p, uuid, p.owner_uuid, None)
+                {
+                    if let horizon_world::nbt::Tag::Compound(c) = &mut tag {
+                        c.insert(
+                            "ender_pearl_dimension".into(),
+                            horizon_world::nbt::Tag::String(self.dim.id().into()),
+                        );
+                    }
+                    saved.push(tag);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if saved.is_empty() {
+            return;
+        }
+        let file = guest
+            .saved
+            .get_or_insert_with(|| horizon_world::nbt::Tag::Compound(Default::default()));
+        if let horizon_world::nbt::Tag::Compound(p) = file {
+            p.insert("ender_pearls".into(), horizon_world::nbt::Tag::List(saved));
+        }
+    }
+    /// `ServerPlayer.loadAndSpawnEnderPearls`: a joining player's saved pearls
+    /// come back in the level they were in, each placing its `ENDER_PEARL`
+    /// ticket (the pearl's first tick does), so a stasis pearl loads its
+    /// chunk again.
+    fn restore_guest_pearls(&mut self, host: &mut LanHost) {
+        let here = self.dim.id();
+        for g in host.hub.guests.iter_mut().filter(|g| g.placed) {
+            let Some(horizon_world::nbt::Tag::Compound(file)) = &mut g.saved else {
+                continue;
+            };
+            let Some(horizon_world::nbt::Tag::List(list)) = file.get(&"ender_pearls".into()).cloned()
+            else {
+                continue;
+            };
+            let owner = playerdata::uuid_ints(g.uuid);
+            let is_host = host.owner.as_ref().is_some_and(|o| o.uuid == g.uuid);
+            let mut kept = Vec::new();
+            for tag in list {
+                let dim = match &tag {
+                    horizon_world::nbt::Tag::Compound(c) => match c.get(&"ender_pearl_dimension".into()) {
+                        Some(horizon_world::nbt::Tag::String(s)) => s.to_string_lossy(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                if dim != here {
+                    kept.push(tag);
+                    continue;
+                }
+                if let Some(mut p) = horizon_client::entity_nbt::throwable_from_nbt(&tag, Some(owner)) {
+                    p.guest = (!is_host).then_some(g.conn);
+                    self.add_projectile(p);
+                }
+            }
+            if let Some(horizon_world::nbt::Tag::Compound(file)) = &mut g.saved {
+                if kept.is_empty() {
+                    file.remove(&"ender_pearls".into());
+                } else {
+                    file.insert("ender_pearls".into(), horizon_world::nbt::Tag::List(kept));
+                }
+            }
+        }
     }
     /// `ServerPlayer.loadAndSpawnParentVehicle`: a guest whose file names the
     /// vehicle it rode rides it again, once the vehicle is in the world.
@@ -2065,6 +2155,7 @@ impl Game<'_> {
                     }
                     // PlayerList.remove: the vehicle it alone rides goes too.
                     self.take_parent_vehicle(&mut host, &mut guest);
+                    self.take_ender_pearls(&mut guest);
                     self.save_guest(&host, &mut guest);
                     self.guest_attachments.remove(&guest.uuid);
                     host.play.remove(&guest.conn);
@@ -2416,6 +2507,7 @@ impl Game<'_> {
         }
         // A guest whose file names the vehicle it rode rides it again.
         self.restore_guest_vehicles(&mut host);
+        self.restore_guest_pearls(&mut host);
         // Finish the players' mining, item use and pickups before describing
         // this tick to their clients. Otherwise a newly broken block and its
         // drops remain absent from the snapshot until the following tick.
@@ -3083,6 +3175,20 @@ impl Game<'_> {
                 self.portal_ticket_chunks(self.dim)
                     .into_iter()
                     .map(|chunk| (chunk, 1)),
+            )
+            // An `ENDER_PEARL` ticket (radius 2, level 31): its chunk ticks.
+            .chain(
+                self.pearl_ticket_chunks(self.dim)
+                    .into_iter()
+                    .map(|chunk| (chunk, 0)),
+            )
+            // The `START` ticket (`setDefaultSpawnPos`), radius `spawnChunkRadius
+            // + 1` at level 33 minus it: kept loaded, entity ticking within
+            // radius - 2 chunks, with nobody near.
+            .chain(
+                self.spawn_ticket()
+                    .into_iter()
+                    .map(|(chunk, radius)| (chunk, radius - 2)),
             )
             .collect();
     }

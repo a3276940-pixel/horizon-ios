@@ -291,6 +291,28 @@ impl GameplayAttributes {
                 }
             }
         }
+        // 1.21.5 has no environment attributes: `DimensionType.hasRaids` (Raids
+        // .createOrExtendRaid), the `without_patrol_spawns` biome tag and
+        // `PatrolSpawner`'s "day count below 5: no patrol" decide.
+        for (dim, v) in list("dimension_type") {
+            if let Some(b) = v["has_raids"].as_bool() {
+                out.dimensions
+                    .entry(CAN_START_RAID.into())
+                    .or_default()
+                    .entry(dim.clone())
+                    .or_insert(b);
+            }
+        }
+        if out.biomes.get(CAN_PILLAGER_PATROL_SPAWN).is_none()
+            && let Some(v) = read(data.join("tags/worldgen/biome/without_patrol_spawns.json"))
+        {
+            for biome in v["values"].as_array().into_iter().flatten().filter_map(|b| b.as_str()) {
+                out.biomes
+                    .entry(CAN_PILLAGER_PATROL_SPAWN.into())
+                    .or_default()
+                    .insert(biome.to_owned(), false);
+            }
+        }
         out
     }
     /// The attribute in a dimension type and biome at an overworld clock time.

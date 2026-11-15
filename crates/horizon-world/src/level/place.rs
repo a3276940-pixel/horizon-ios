@@ -1154,7 +1154,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let snowy = b.in_set(self.above_state(pos), &t.snow);
                 Some(table.set_bool(default, p.snowy, snowy))
             }
-            Class::Speleothem => {
+            Class::Speleothem | Class::PointedDripstone => {
                 let default_tip = ctx.nearest_looking_vertical().opposite();
                 let tip = if self.is_valid_speleothem_placement(block, pos, default_tip) {
                     default_tip

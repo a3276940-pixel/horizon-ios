@@ -167,7 +167,7 @@ def corpus():
         w.kv.pop('unloaded', None)
         w.kv.pop('respawn', None)
         if rng.random() < 0.05:
-            w.kv['spawners'] = 0
+            pass  # 26.x's spawner_blocks_work rule does not exist in 1.21.5: every spawner works
         if rng.random() < 0.05:
             w.kv['rules'] = 0
         t0 = rng.choice([0, 1, 19, 1000, rng.randrange(0, 10**6), rng.randrange(10**9, 10**12)])

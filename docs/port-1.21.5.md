@@ -192,8 +192,8 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
     sound source; `time set day|noon|night|midnight|<time>`, `add`, `query daytime|gametime|day`
     ("Set the time to %s", "The time is %s"); `gamerule` by 1.21.5's ids
     (`gamerules::RULES_1215`, mapped onto the 26.x rules Horizon keeps; `doFireTick` and
-    `allowFireTicksAwayFromPlayer` onto the fire spread radius, `spawnChunkRadius` kept for
-    level.dat; unbounded integers, no "already set" error); `worldborder` times in whole
+    `allowFireTicksAwayFromPlayer` onto the fire spread radius, `spawnChunkRadius` kept in
+    level.dat and driving the Overworld's `START` spawn-chunk ticket (`game/levels.rs spawn_ticket_at`); unbounded integers, no "already set" error); `worldborder` times in whole
     seconds (and the border packets in 1.21.5's units: lerp milliseconds, warning seconds);
     `spawnpoint`/`setworldspawn` with an `angle` (the latter Overworld only); `publish
     [allowCommands [gamemode [port]]]` (the published mode is forced on joining guests, as

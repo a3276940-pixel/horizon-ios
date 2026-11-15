@@ -482,9 +482,10 @@ impl LastSeenValidator {
                 self.tracked[i] = Some((s, false));
                 seen.push(s);
             } else {
-                if let Some((_, false)) = entry {
+                if let Some((sig, false)) = entry {
                     return Err(format!(
-                        "Last seen update ignored previously acknowledged message at index {i}"
+                        "Last seen update ignored previously acknowledged message at index {i} and signature {}",
+                        base64(&sig)
                     ));
                 }
                 self.tracked[i] = None;
@@ -498,6 +499,25 @@ impl LastSeenValidator {
         }
         Ok(seen)
     }
+}
+
+/// java.util.Base64.getEncoder (MessageSignature.toString).
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(char::from(T[(n >> (18 - 6 * k) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// MessageSignatureCache: the 128 signatures a connection's client also

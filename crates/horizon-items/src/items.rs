@@ -138,6 +138,95 @@ fn parse_consume_effect(effect: &serde_json::Value) -> Option<ConsumeEffect> {
     }
 }
 
+/// 1.21.5's `FuelValues.vanillaBurnTimes`: the furnace fuel table that
+/// version keeps in code (26.x has it as the `minecraft:cooking_fuel` default
+/// component, which 1.21.5's item report lacks). Item id to burn time in ticks.
+fn vanilla_fuel_values(tags: &HashMap<String, HashSet<String>>) -> HashMap<String, i64> {
+    const T: i64 = 200;
+    const ITEMS_AND_TAGS: &[(&str, i64)] = &[
+        ("minecraft:lava_bucket", T * 100),
+        ("minecraft:coal_block", T * 8 * 10),
+        ("minecraft:blaze_rod", T * 12),
+        ("minecraft:coal", T * 8),
+        ("minecraft:charcoal", T * 8),
+        ("#minecraft:logs", T * 3 / 2),
+        ("#minecraft:bamboo_blocks", T * 3 / 2),
+        ("#minecraft:planks", T * 3 / 2),
+        ("minecraft:bamboo_mosaic", T * 3 / 2),
+        ("#minecraft:wooden_stairs", T * 3 / 2),
+        ("minecraft:bamboo_mosaic_stairs", T * 3 / 2),
+        ("#minecraft:wooden_slabs", T * 3 / 4),
+        ("minecraft:bamboo_mosaic_slab", T * 3 / 4),
+        ("#minecraft:wooden_trapdoors", T * 3 / 2),
+        ("#minecraft:wooden_pressure_plates", T * 3 / 2),
+        ("#minecraft:wooden_fences", T * 3 / 2),
+        ("#minecraft:fence_gates", T * 3 / 2),
+        ("minecraft:note_block", T * 3 / 2),
+        ("minecraft:bookshelf", T * 3 / 2),
+        ("minecraft:chiseled_bookshelf", T * 3 / 2),
+        ("minecraft:lectern", T * 3 / 2),
+        ("minecraft:jukebox", T * 3 / 2),
+        ("minecraft:chest", T * 3 / 2),
+        ("minecraft:trapped_chest", T * 3 / 2),
+        ("minecraft:crafting_table", T * 3 / 2),
+        ("minecraft:daylight_detector", T * 3 / 2),
+        ("#minecraft:banners", T * 3 / 2),
+        ("minecraft:bow", T * 3 / 2),
+        ("minecraft:fishing_rod", T * 3 / 2),
+        ("minecraft:ladder", T * 3 / 2),
+        ("#minecraft:signs", T),
+        ("#minecraft:hanging_signs", T * 4),
+        ("minecraft:wooden_shovel", T),
+        ("minecraft:wooden_sword", T),
+        ("minecraft:wooden_hoe", T),
+        ("minecraft:wooden_axe", T),
+        ("minecraft:wooden_pickaxe", T),
+        ("#minecraft:wooden_doors", T),
+        ("#minecraft:boats", T * 6),
+        ("#minecraft:wool", T / 2),
+        ("#minecraft:wooden_buttons", T / 2),
+        ("minecraft:stick", T / 2),
+        ("#minecraft:saplings", T / 2),
+        ("minecraft:bowl", T / 2),
+        ("#minecraft:wool_carpets", 1 + T / 3),
+        ("minecraft:dried_kelp_block", 1 + T * 20),
+        ("minecraft:crossbow", T * 3 / 2),
+        ("minecraft:bamboo", T / 4),
+        ("minecraft:dead_bush", T / 2),
+        ("minecraft:short_dry_grass", T / 2),
+        ("minecraft:tall_dry_grass", T / 2),
+        ("minecraft:scaffolding", T / 4),
+        ("minecraft:loom", T * 3 / 2),
+        ("minecraft:barrel", T * 3 / 2),
+        ("minecraft:cartography_table", T * 3 / 2),
+        ("minecraft:fletching_table", T * 3 / 2),
+        ("minecraft:smithing_table", T * 3 / 2),
+        ("minecraft:composter", T * 3 / 2),
+        ("minecraft:azalea", T / 2),
+        ("minecraft:flowering_azalea", T / 2),
+        ("minecraft:mangrove_roots", T * 3 / 2),
+        ("minecraft:leaf_litter", T / 2),
+    ];
+    let mut fuel = HashMap::new();
+    for (what, time) in ITEMS_AND_TAGS {
+        match what.strip_prefix('#') {
+            Some(tag) => {
+                for item in tags.get(tag).into_iter().flatten() {
+                    fuel.insert(item.clone(), *time);
+                }
+            }
+            None => {
+                fuel.insert((*what).to_owned(), *time);
+            }
+        }
+    }
+    // `.remove(ItemTags.NON_FLAMMABLE_WOOD)`.
+    for item in tags.get("minecraft:non_flammable_wood").into_iter().flatten() {
+        fuel.remove(item);
+    }
+    fuel
+}
+
 #[derive(Clone, Debug)]
 pub struct ItemInfo {
     pub fire_resistant: bool,
@@ -749,6 +838,13 @@ impl Items {
     ) -> Result<Self> {
         let raw = horizon_world::item_defaults::shared(root)?;
         let entity_tags = load_tags(root, "entity_type", overlay)?;
+        // 1.21.5's item report has no `cooking_fuel` components: its fuels are
+        // a table in code.
+        let code_fuel = if raw.values().any(|c| c.get("minecraft:cooking_fuel").is_some()) {
+            HashMap::new()
+        } else {
+            vanilla_fuel_values(&load_tags(root, "item", overlay)?)
+        };
         let path = root.join(MOD_CRAFT_REMAINDERS);
         let mod_remainders: HashMap<String, String> = match fs::read(&path) {
             Ok(bytes) => {
@@ -760,8 +856,12 @@ impl Items {
         let mut items = HashMap::new();
         let mut order = Vec::new();
         let mut mob_visibility = HashMap::new();
-        for (name, c) in raw.iter() {
+        for (name, defaults) in raw.iter() {
             let id: Arc<str> = Arc::from(name.as_str());
+            // What 1.21.5 keeps in Java and 26.x in components (dye, compost,
+            // brewing fuel, villager food, tool transformers, head visibility).
+            let patched = crate::compat_1215::patch(name, defaults);
+            let c = patched.as_ref().unwrap_or(defaults);
             let tool = c["minecraft:tool"]["rules"]
                 .as_array()
                 .into_iter()
@@ -887,11 +987,11 @@ impl Items {
                     cushion_color: c["minecraft:cushion/color"].as_str().map(str::to_owned),
                     block_transformer: c["minecraft:block_transformer"].as_str().map(str::to_owned),
                     bundle: c.get("minecraft:bundle_contents").is_some(),
-                    components: c
+                    components: defaults
                         .as_object()
                         .map(|c| c.keys().cloned().collect())
                         .unwrap_or_default(),
-                    custom_components: c
+                    custom_components: defaults
                         .as_object()
                         .into_iter()
                         .flatten()
@@ -951,7 +1051,12 @@ impl Items {
                         .collect(),
                     fuel: c
                         .get("minecraft:cooking_fuel")
-                        .map(|f| (f["burn_time"].clone(), f["speed_multiplier"].clone())),
+                        .map(|f| (f["burn_time"].clone(), f["speed_multiplier"].clone()))
+                        .or_else(|| {
+                            code_fuel
+                                .get(name.as_str())
+                                .map(|time| (Value::from(*time), Value::from(1.0)))
+                        }),
                     brewing_fuel: c
                         .get("minecraft:brewing_fuel")
                         .map(|f| (f["uses"].clone(), f["speed_multiplier"].clone())),
@@ -2313,7 +2418,7 @@ mod bucket_use_tests {
 #[cfg(test)]
 pub(crate) fn prepared_items() -> Option<Items> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/horizon-client/26.3");
+        .join("../../.local/horizon-client/1.21.5");
     if !root.join("items.json").exists() {
         return None;
     }
@@ -2954,5 +3059,99 @@ mod villager_food_tests {
         // Loading the registry hands the mobs the same table.
         assert_eq!(villager_food("minecraft:bread"), Some(4));
         assert_eq!(villager_food("minecraft:apple"), Some(0));
+    }
+}
+
+/// 1.21.5's own loot tables (`functions`, `condition`) through the engine:
+/// the blocks a survival player breaks drop what vanilla drops.
+#[cfg(test)]
+mod block_drops_1215_tests {
+    use super::*;
+    use horizon_core::random::LegacyRandom;
+
+    fn stack(item: &str) -> ItemStack {
+        ItemStack {
+            item: Arc::from(item),
+            count: 1,
+            damage: 0,
+            extra: None,
+        }
+    }
+
+    fn drops(items: &Items, registry: &BlockRegistry, block: &str, tool: &str) -> Vec<String> {
+        let state = registry.default_state(block).expect(block);
+        let held = (!tool.is_empty()).then(|| stack(tool));
+        let mut random = LegacyRandom::new(7);
+        let mut out: Vec<String> = items
+            .block_drops_by_player(registry, state, held.as_ref(), &[], &mut random)
+            .iter()
+            .map(|d| format!("{}x{}", d.item, d.count))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn survival_breaks_drop_what_vanilla_drops() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client/1.21.5");
+        if !root.join("items.json").exists() {
+            return;
+        }
+        let (registry, _) = BlockRegistry::from_facts_json_with_flags(
+            fs::File::open(root.join("facts.json")).unwrap(),
+        )
+        .unwrap();
+        let facts = BlockFacts::load(&root, &registry).unwrap();
+        let items = Items::load(&root, &registry, &facts, &PackOverlay::NONE).unwrap();
+        let d = |b: &str, t: &str| drops(&items, &registry, b, t);
+        // Block.playerDestroy's gate: `requiresCorrectToolForDrops` and the
+        // tool component's `correct_for_drops` rules.
+        let harvests = |b: &str, t: &str| {
+            let tool = (!t.is_empty()).then(|| stack(t));
+            let state = registry.default_state(b).unwrap();
+            !facts.get(state).requires_tool || items.correct_for_drops(tool.as_ref(), b)
+        };
+        assert!(!harvests("minecraft:stone", ""));
+        assert!(harvests("minecraft:stone", "minecraft:wooden_pickaxe"));
+        assert!(harvests("minecraft:dirt", ""));
+        assert!(harvests("minecraft:coal_ore", "minecraft:wooden_pickaxe"));
+        assert!(!harvests("minecraft:iron_ore", "minecraft:wooden_pickaxe"));
+        assert!(harvests("minecraft:iron_ore", "minecraft:stone_pickaxe"));
+        assert!(!harvests("minecraft:diamond_ore", "minecraft:stone_pickaxe"));
+        assert!(harvests("minecraft:diamond_ore", "minecraft:iron_pickaxe"));
+        assert!(!harvests("minecraft:obsidian", "minecraft:iron_pickaxe"));
+        assert!(harvests("minecraft:obsidian", "minecraft:diamond_pickaxe"));
+        assert!(harvests("minecraft:oak_log", ""));
+        // What 1.21.5 keeps in Java rather than in 26.x's default components.
+        let info = |i: &str| items.get(i).unwrap();
+        assert_eq!(info("minecraft:red_dye").dye.as_deref(), Some("red"));
+        assert_eq!(info("minecraft:iron_hoe").block_transformer.as_deref(), Some("minecraft:hoe"));
+        assert_eq!(info("minecraft:diamond_axe").block_transformer.as_deref(), Some("minecraft:axe"));
+        assert_eq!(info("minecraft:wooden_shovel").block_transformer.as_deref(), Some("minecraft:shovel"));
+        assert_eq!(info("minecraft:bread").villager_food, Some(4));
+        assert!(info("minecraft:wheat").compostable.is_some());
+        assert!(info("minecraft:stone").compostable.is_none());
+        assert!(info("minecraft:blaze_powder").brewing_fuel.is_some());
+        assert!(info("minecraft:coal").fuel.is_some());
+        assert!(info("minecraft:skeleton_skull").components.iter().all(|c| &**c != "minecraft:mob_visibility"));
+        assert_eq!(d("minecraft:stone", "minecraft:wooden_pickaxe"), ["minecraft:cobblestonex1"]);
+        assert_eq!(d("minecraft:stone", ""), ["minecraft:cobblestonex1"]);
+        assert_eq!(d("minecraft:dirt", ""), ["minecraft:dirtx1"]);
+        assert_eq!(d("minecraft:grass_block", ""), ["minecraft:dirtx1"]);
+        assert_eq!(d("minecraft:oak_log", ""), ["minecraft:oak_logx1"]);
+        assert_eq!(d("minecraft:diamond_ore", "minecraft:iron_pickaxe"), ["minecraft:diamondx1"]);
+        assert_eq!(d("minecraft:coal_ore", "minecraft:wooden_pickaxe"), ["minecraft:coalx1"]);
+        assert_eq!(d("minecraft:iron_ore", "minecraft:stone_pickaxe"), ["minecraft:raw_ironx1"]);
+        assert_eq!(d("minecraft:chest", ""), ["minecraft:chestx1"]);
+        // Silk touch is a tool predicate on an enchantment component.
+        assert_eq!(d("minecraft:oak_leaves", "minecraft:shears"), ["minecraft:oak_leavesx1"]);
+        let melon = d("minecraft:melon", "");
+        assert_eq!(melon.len(), 1);
+        assert!(melon[0].starts_with("minecraft:melon_slicex"), "{melon:?}");
+        let lapis = d("minecraft:lapis_ore", "minecraft:stone_pickaxe");
+        assert!(lapis[0].starts_with("minecraft:lapis_lazulix"), "{lapis:?}");
+        let wheat = drops(&items, &registry, "minecraft:wheat", "");
+        assert!(wheat.is_empty() || wheat.iter().any(|w| w.contains("wheat_seeds")), "{wheat:?}");
     }
 }

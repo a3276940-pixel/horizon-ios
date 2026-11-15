@@ -260,7 +260,11 @@ impl Enchantments {
         // The folder's own files, not its subfolders'.
         if let Ok(folder) = horizon_world::json_folder::read(&data.join("enchantment")) {
             for file in folder.files.iter().filter(|f| !f.name.contains('/')) {
-                if let Ok(v) = serde_json::from_slice(file.bytes().unwrap_or_default()) {
+                if let Ok(mut v) =
+                    serde_json::from_slice::<Value>(file.bytes().unwrap_or_default())
+                {
+                    // 1.21.5's condition and entity predicate spellings, as the engine reads.
+                    horizon_world::loot::normalize_1215(&mut v);
                     files.insert(format!("minecraft:{}", file.name), v);
                 }
             }

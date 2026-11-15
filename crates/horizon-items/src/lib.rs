@@ -7,6 +7,7 @@
 pub mod banner_layer;
 pub mod blocks;
 pub mod bundle;
+pub mod compat_1215;
 pub mod content_namespaces;
 pub mod cooldowns;
 pub mod enchant;

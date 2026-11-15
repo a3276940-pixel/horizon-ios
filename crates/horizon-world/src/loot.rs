@@ -459,6 +459,118 @@ fn int_value(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
 }
 
+/// 1.21.5's loot JSON as the engine reads it: a function is `{"function": id}`
+/// in `"functions"` and a condition `{"condition": id}` (26.x writes both as
+/// `"type"`, a list as `"modifier"`). Idempotent, so 26.x-shaped pack files still read.
+pub fn normalize_1215(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(normalize_1215),
+        Value::Object(o) => {
+            match o
+                .get("condition")
+                .or_else(|| o.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("minecraft:entity_properties") => {
+                    o.get_mut("predicate").map(entity_predicate_1215);
+                }
+                Some("minecraft:damage_source_properties") => {
+                    if let Some(Value::Object(p)) = o.get_mut("predicate") {
+                        for key in ["source_entity", "direct_entity"] {
+                            p.get_mut(key).map(entity_predicate_1215);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !o.contains_key("type") {
+                for key in ["function", "condition"] {
+                    if o.get(key).is_some_and(Value::is_string)
+                        && let Some(id) = o.remove(key)
+                    {
+                        o.insert("type".into(), id);
+                        break;
+                    }
+                }
+            }
+            if !o.contains_key("modifier")
+                && let Some(list) = o.remove("functions")
+            {
+                o.insert("modifier".into(), list);
+            }
+            o.values_mut().for_each(normalize_1215);
+        }
+        _ => {}
+    }
+}
+
+/// 1.21.5's `EntityPredicate` fields (`type`, `flags`, `equipment`, `components`,
+/// `movement`, `vehicle`, `type_specific` with its `type`) under the names the engine
+/// reads (26.x writes them as components: `minecraft:entity_type`, `minecraft:flags`, ...).
+fn entity_predicate_1215(p: &mut Value) {
+    let Value::Object(o) = p else { return };
+    for (old, new) in [
+        ("type", "minecraft:entity_type"),
+        ("flags", "minecraft:flags"),
+        ("equipment", "minecraft:equipment"),
+        ("components", "minecraft:components"),
+        ("movement", "minecraft:movement"),
+        ("vehicle", "minecraft:vehicle"),
+    ] {
+        if !o.contains_key(new)
+            && let Some(v) = o.remove(old)
+        {
+            o.insert(new.into(), v);
+        }
+    }
+    if let Some(Value::Object(inner)) = o.get_mut("minecraft:vehicle") {
+        let mut vehicle = Value::Object(std::mem::take(inner));
+        entity_predicate_1215(&mut vehicle);
+        o.insert("minecraft:vehicle".into(), vehicle);
+    }
+    if let Some(Value::Object(mut specific)) = o.remove("type_specific") {
+        let kind = specific
+            .remove("type")
+            .and_then(|t| t.as_str().map(|t| t.trim_start_matches("minecraft:").to_owned()))
+            .unwrap_or_default();
+        // 1.21.5's slime predicate is 26.x's cube mob.
+        let kind = if kind == "slime" { "cube_mob" } else { &kind };
+        o.insert(
+            format!("minecraft:type_specific/{kind}"),
+            Value::Object(specific),
+        );
+    }
+}
+
+const COMPAT_1215_TABLES: &[(&str, &str)] = &[
+    (
+        "minecraft:harvest/sweet_berry_bush",
+        r#"{"type":"minecraft:block_interact","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:sweet_berries","functions":[
+        {"function":"minecraft:set_count","count":{"type":"minecraft:uniform","min":1,"max":2}},
+        {"function":"minecraft:set_count","add":true,"count":1,"conditions":[{"condition":"minecraft:block_state_property","block":"minecraft:sweet_berry_bush","properties":{"age":"3"}}]}]}]}]}"#,
+    ),
+    (
+        "minecraft:harvest/cave_vine",
+        r#"{"type":"minecraft:block_interact","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:glow_berries"}]}]}"#,
+    ),
+    (
+        "minecraft:harvest/beehive",
+        r#"{"type":"minecraft:block_interact","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:honeycomb","functions":[{"function":"minecraft:set_count","count":3}]}]}]}"#,
+    ),
+    (
+        "minecraft:carve/pumpkin",
+        r#"{"type":"minecraft:block_interact","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:pumpkin_seeds","functions":[{"function":"minecraft:set_count","count":4}]}]}]}"#,
+    ),
+    (
+        "minecraft:brush/armadillo",
+        r#"{"type":"minecraft:entity_interact","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:armadillo_scute"}]}]}"#,
+    ),
+    (
+        "minecraft:gameplay/turtle_grow",
+        r#"{"type":"minecraft:gift","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:turtle_scute"}]}]}"#,
+    ),
+];
+
 /// `data/<ns>/<kind>/` of every namespace, as `ns:path`: vanilla's, and in
 /// a content mods' root theirs (docs/modpacks.md), whose chests name their
 /// own loot tables.
@@ -557,9 +669,22 @@ pub fn shared_tables(root: &Path, overlay: &PackOverlay) -> io::Result<Arc<LootT
     // The mods' hooks run outside the lock.
     let mut each: Vec<_> = tables.into_iter().collect();
     each.sort_by(|a, b| a.0.cmp(&b.0));
+    // 1.21.5 keeps these in Java (`SweetBerryBushBlock`, `CaveVines.use`,
+    // `BeehiveBlock.dropHoneycomb`, `PumpkinBlock`, `Armadillo.brushOffScute`,
+    // `Turtle`): the tables 26.x moved to data, with no random sequence (the
+    // level random draws, as 1.21.5's `random.nextInt(2)`).
+    for (id, text) in COMPAT_1215_TABLES {
+        if !each.iter().any(|(have, _)| have == id)
+            && let Ok(table) = serde_json::from_str(text)
+        {
+            each.push(((*id).to_owned(), table));
+        }
+    }
+    each.sort_by(|a, b| a.0.cmp(&b.0));
     let tables: LootTables = each
         .into_iter()
         .map(|(id, mut table)| {
+            normalize_1215(&mut table);
             native_loot_table_load(&id, &mut table);
             (id, table)
         })
@@ -666,9 +791,11 @@ impl LootData {
         let mut modifiers = HashMap::new();
         load_kind(&all, "item_modifier", &mut modifiers)?;
         overlay_map(overlay, "item_modifier", &mut modifiers);
+        modifiers.values_mut().for_each(normalize_1215);
         let mut predicates = HashMap::new();
         load_kind(&all, "predicate", &mut predicates)?;
         overlay_map(overlay, "predicate", &mut predicates);
+        predicates.values_mut().for_each(normalize_1215);
         let raw = crate::item_defaults::shared(root)?;
         let items = raw
             .iter()
@@ -692,6 +819,7 @@ impl LootData {
             "",
             &mut raw_enchantments,
         )?;
+        raw_enchantments.values_mut().for_each(normalize_1215);
         let mut names: Vec<&String> = raw_enchantments.keys().collect();
         names.sort();
         let enchantments = names
@@ -1970,9 +2098,10 @@ mod namespace_tests {
             "z": null, "a": [true, false, "\u00e9\n"]}"#;
         fs::write(dir.join("stone.json"), table).unwrap();
         let tables = shared_tables(&root, &PackOverlay::NONE).unwrap();
-        let expected: Value = serde_json::from_str(table).unwrap();
+        let mut expected: Value = serde_json::from_str(table).unwrap();
+        normalize_1215(&mut expected);
         assert_eq!(tables.get("minecraft:blocks/stone"), Some(&expected));
-        assert_eq!(tables.len(), 1);
+        assert_eq!(tables.len(), 1 + COMPAT_1215_TABLES.len());
         assert!(tables.get("minecraft:blocks/dirt").is_none());
         drop(tables);
         fs::write(dir.join("dirt.json"), r#"{"pools": [}"#).unwrap();
@@ -2391,5 +2520,44 @@ mod location_check_biome_tests {
         assert!(drops(&data, Some("minecraft:bamboo_jungle")));
         assert!(drops(&data, Some("minecraft:desert")));
         assert!(!drops(&data, Some("minecraft:savanna")));
+    }
+}
+
+#[cfg(test)]
+mod loot_1215_tests {
+    use super::*;
+
+    #[test]
+    fn functions_and_conditions_read_as_the_engine_expects() {
+        let mut table: Value = serde_json::from_str(
+            r#"{"pools":[{"conditions":[{"condition":"minecraft:survives_explosion"}],
+            "entries":[{"type":"minecraft:item","name":"minecraft:dirt",
+            "functions":[{"function":"minecraft:set_count","count":2}]}]}]}"#,
+        )
+        .unwrap();
+        normalize_1215(&mut table);
+        normalize_1215(&mut table);
+        let pool = &table["pools"][0];
+        assert_eq!(pool["conditions"][0]["type"], "minecraft:survives_explosion");
+        assert_eq!(pool["entries"][0]["modifier"][0]["type"], "minecraft:set_count");
+        assert!(pool["entries"][0].get("functions").is_none());
+    }
+
+    /// 1.21.5's own tables, loaded from the prepared resources: a chest fills
+    /// and a cow drops (its `functions` run, `on_fire` smelting included).
+    #[test]
+    fn prepared_1215_tables_roll() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5");
+        if !root.join("items.json").exists() {
+            return;
+        }
+        let data = LootData::load(&root, &PackOverlay::NONE).unwrap();
+        let filled = data.fill("minecraft:chests/simple_dungeon", 1, 27, None);
+        assert!(filled.iter().flatten().count() >= 3);
+        let mut random = LegacyRandom::new(5);
+        let cow = data.roll_split("minecraft:entities/cow", &mut random);
+        let items: Vec<_> = cow.iter().map(|s| s.item.as_str()).collect();
+        assert!(items.iter().any(|i| i.ends_with("beef")), "{items:?}");
+        assert!(items.contains(&"minecraft:leather"), "{items:?}");
     }
 }

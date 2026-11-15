@@ -25,8 +25,6 @@ const PROPERTY_SETS: &[(&str, &str, &[&str])] = &[
         "minecraft:campfire_cooking",
         &["ingredient"],
     ),
-    ("brewing_input", "minecraft:brewing", &["input"]),
-    ("brewing_reagent", "minecraft:brewing", &["reagent"]),
 ];
 
 /// An ingredient as its HolderSet: a tag, or the items listed.
@@ -286,11 +284,12 @@ pub fn update_recipes(all: &BTreeMap<String, Box<str>>, sync: &SyncData) -> Vec<
             None => w.varint(1),
         }
         w.varint(item_stack);
+        // ItemStack.STREAM_CODEC: the count, the item, the patch.
+        w.varint(r["result"]["count"].as_i64().unwrap_or(1) as i32);
         w.varint(
             item(horizon_world::loot::recipe_result_id(&r["result"]).unwrap_or("minecraft:air"))
                 .unwrap_or(0),
         );
-        w.varint(r["result"]["count"].as_i64().unwrap_or(1) as i32);
         w.varint(0); // no components added
         w.varint(0); // nor removed
     }

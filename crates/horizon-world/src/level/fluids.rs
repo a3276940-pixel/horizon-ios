@@ -709,11 +709,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             let delay = self.fluid_tick_delay(kind);
             self.schedule_fluid_tick(pos, kind, delay);
         }
-        if self.should_bubble_column_occupy(state) {
-            let below_state = self.below_state(pos);
-            let block = self.b.block(state);
-            self.try_schedule_bubble_column(pos, below_state, block);
-        }
     }
 
     /// `LavaFluid.randomTick`.
