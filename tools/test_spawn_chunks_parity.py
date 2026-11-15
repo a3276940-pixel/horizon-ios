@@ -95,6 +95,10 @@ def run_side(label, command, build, world):
         answer(server, 'gamerule spawnChunkRadius 4', 'rule')
         wait_ticks(server, 400)
         results['radius4-idle'] = phase(server, 'c', 2, counter)
+        # Random ticks right after the ticket changes are sporadic in vanilla itself (two runs, two different
+        # columns grew): not compared.
+        for r in results['radius4-idle'].values():
+            r.pop('cactus_age0')
         return results
     finally:
         server.stop()
