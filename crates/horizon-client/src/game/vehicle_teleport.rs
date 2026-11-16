@@ -79,9 +79,14 @@ fn vehicle_id(t: Target) -> Option<u32> {
 impl Game<'_> {
     /// `AbstractMinecart.getDismountLocationForPassenger` for a standing mob.
     pub(super) fn cart_dismount_point(&self, vehicle: u32, rider: usize) -> Option<Vec3> {
-        use horizon_core::geometry::Aabb;
         let cart = self.carts.iter().find(|c| c.id == vehicle)?;
-        let rider = &self.mobs[rider];
+        Some(self.cart_dismount_point_of(cart, &self.mobs[rider]))
+    }
+
+    /// `AbstractMinecart.getDismountLocationForPassenger` of `cart` (which need
+    /// not be in the cart list: the one being ticked) for the standing `rider`.
+    pub(super) fn cart_dismount_point_of(&self, cart: &super::minecarts::Minecart, rider: &horizon_client::mobs::Mob) -> Vec3 {
+        use horizon_core::geometry::Aabb;
         let direction =
             (f64::from(cart.yaw) / 90.0 + 0.5).floor() as i32 + if cart.flipped { 3 } else { 1 };
         let (fx, fz) = [(0, 1), (-1, 0), (0, -1), (1, 0)][(direction & 3) as usize];
@@ -116,16 +121,16 @@ impl Game<'_> {
                         Vec3::new(at.x + half, at.y + f64::from(rider.height()), at.z + half),
                     );
                     if self.can_dismount_to(bounds) {
-                        return Some(at);
+                        return at;
                     }
                 }
             }
         }
-        Some(Vec3::new(
+        Vec3::new(
             cart.position.x,
             cart.position.y + super::minecarts::HEIGHT,
             cart.position.z,
-        ))
+        )
     }
 
     /// `AbstractHorse.getDismountLocationForPassenger`: try either side

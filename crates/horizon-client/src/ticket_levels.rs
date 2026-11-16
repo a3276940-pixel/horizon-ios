@@ -545,6 +545,34 @@ mod tests {
     }
 
     #[test]
+    fn portal_ring_has_no_entity_tick_list_entities() {
+        // A PORTAL ticket (level 30): its chunk and the next ring are entity
+        // ticking (their mobs check despawning and tick); the ring after is
+        // only block ticking: no entity tick list entry, so no despawn check
+        // either (#16553).
+        let mut t = ChunkTickets::default();
+        t.add_portal((100, 100));
+        t.update(Some(Sources {
+            players: vec![(0, 0)],
+            forced: Vec::new(),
+            portal: Vec::new(),
+            dragon: None,
+            spawn: None,
+            pearl: Vec::new(),
+            view_distance: 4,
+            simulation_distance: 4,
+        }));
+        let l = t.levels();
+        assert!(l.entity_ticking(101, 100) && l.loaded_entity_ticking(101, 100));
+        assert!(!l.entity_ticking(102, 100) && !l.loaded_entity_ticking(102, 100));
+        assert!(l.loaded_ticking(102, 100) && !l.loaded_ticking(103, 100));
+        // Between the simulation and the view distance a player's chunk is in
+        // the tick list but does not tick.
+        let p = levels(&[(0, 0)], &[], 8, 4);
+        assert!(!p.entity_ticking(6, 0) && p.loaded_entity_ticking(6, 0));
+    }
+
+    #[test]
     fn view_distance_inside_the_simulation() {
         // view 4, simulation 10: what isn't loaded at entity ticking (beyond
         // the view distance) runs no entities, and block ticks stop where the

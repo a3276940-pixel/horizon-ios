@@ -2183,9 +2183,10 @@ pub fn mob_from_nbt(
     }
     crate::mobs::raider::read_nbt(&mut m, tag);
     crate::mobs::riders::read_nbt(&mut m, tag);
-    // A mob saved mid-death finishes dying; one saved dead is dropped.
-    if m.health <= 0.0 && m.death_time == 0 {
-        return None;
+    // LivingEntity.readAdditionalSaveData: setHealth clamps a negative health
+    // to 0; a dead mob keeps its body and tickDeath removes it (#13199).
+    if m.health < 0.0 {
+        m.health = 0.0;
     }
     // DeathTime only counts while dead.
     if m.health > 0.0 {
@@ -3978,6 +3979,29 @@ mod tests {
         }
         let unknown = Tag::compound([("id", string("other:cow")), ("Pos", pos())]);
         assert!(mob_from_nbt(&unknown, &types, 8, None).is_none());
+    }
+
+    /// #13199/#14805: `readAdditionalSaveData` only clamps a negative `Health`
+    /// to 0 (`setHealth`); a body saved dead is loaded and finishes dying.
+    #[test]
+    fn a_mob_saved_dead_keeps_its_body() {
+        let cow = crate::mobs::sensor_scan_tests::kind();
+        let types = [("minecraft:cow".into(), cow)].into();
+        let pos = Tag::List(
+            [4.5_f64, 220.0, 6.5]
+                .map(|v| Tag::Double(v.to_bits()))
+                .to_vec(),
+        );
+        for health in [0.0_f32, -3.0] {
+            let tag = Tag::compound([
+                ("id", string("minecraft:cow")),
+                ("Pos", pos.clone()),
+                ("Health", Tag::Float(health.to_bits())),
+            ]);
+            let mob = mob_from_nbt(&tag, &types, 7, None).expect("a dead body loads");
+            assert_eq!(mob.health, 0.0);
+            assert!(!mob.alive());
+        }
     }
 
     /// A saved rocket and trident come back with their own Life, LifeTime,

@@ -298,6 +298,39 @@ pub trait ProjectileWorld {
     fn ignites(&self, _p: [i32; 3]) -> bool {
         false
     }
+    /// The block at `p` is a honey block (`HoneyBlock.entityInside`).
+    fn honey(&self, _p: [i32; 3]) -> bool {
+        false
+    }
+}
+/// `HoneyBlock.isSlidingDown` then `doSlideMovement` for the honey block at
+/// `pos` and an entity `width` wide (a float in vanilla) at `position` moving
+/// at `velocity`, never on the ground (a projectile moves with `setPos`): below
+/// the block's top, falling faster than -0.08 by `getOldDeltaY` and outside its
+/// inset shape, it slides at `getNewDeltaY(-0.05)`, its horizontal motion scaled
+/// by `-0.05 / getOldDeltaY` below -0.13. The new motion, or None. The slide's
+/// sound and entity event are not a projectile's
+/// (`doesEntityDoHoneyBlockSlideEffects`).
+pub fn honey_slide(velocity: Vec3, position: Vec3, width: f64, pos: [i32; 3]) -> Option<Vec3> {
+    let old_delta_y = |dy: f64| dy / f64::from(0.98_f32) + 0.08;
+    let new_delta_y = |dy: f64| (dy - 0.08) * f64::from(0.98_f32);
+    let [x, y, z] = pos.map(f64::from);
+    let old = old_delta_y(velocity.y);
+    if position.y > y + 0.9375 - 1.0e-7 || old >= -0.08 {
+        return None;
+    }
+    let dx = (x + 0.5 - position.x).abs();
+    let dz = (z + 0.5 - position.z).abs();
+    let overlap = 0.4375 + f64::from(width as f32 / 2.0);
+    if dx + 1.0e-7 <= overlap && dz + 1.0e-7 <= overlap {
+        return None;
+    }
+    Some(if old < -0.13 {
+        let factor = -0.05 / old;
+        Vec3::new(velocity.x * factor, new_delta_y(-0.05), velocity.z * factor)
+    } else {
+        Vec3::new(velocity.x, new_delta_y(-0.05), velocity.z)
+    })
 }
 /// `CollisionGetter.clipIncludingBorder` over a block clip's result: a ray
 /// from inside the world border whose hit (or end, on a miss) lies outside it
@@ -521,6 +554,51 @@ impl Projectile {
                 | ProjectileKind::Potion(..)
                 | ProjectileKind::Thrown(_)
         )
+    }
+    /// The projectiles whose tick calls `applyEffectsFromBlocks` after moving
+    /// with `setPos`: `ThrowableProjectile` (not a llama's spit) and
+    /// `AbstractHurtingProjectile`.
+    fn slides_on_honey(&self) -> bool {
+        (self.is_thrown() && self.kind != ProjectileKind::LlamaSpit)
+            || matches!(
+                self.kind,
+                ProjectileKind::SmallFireball
+                    | ProjectileKind::LargeFireball { .. }
+                    | ProjectileKind::WitherSkull { .. }
+                    | ProjectileKind::WindCharge
+                    | ProjectileKind::BreezeWindCharge
+            )
+    }
+    /// `Entity.checkInsideBlocks` for the one move `from` -> its position (no
+    /// recorded movement, so one segment): each honey block the box went
+    /// through, once, slides it (`HoneyBlock.entityInside` ignores whether the
+    /// box ends inside it).
+    fn honey_along(&mut self, w: &impl ProjectileWorld, from: Vec3) {
+        let d = f64::from(1.0e-5_f32);
+        let target = self.bounds().deflate(Vec3::new(d, d, d));
+        let mut cells: Vec<BlockPos> = Vec::new();
+        let _ = horizon_core::geometry::sweep_intersected_blocks(
+            from,
+            self.position,
+            target,
+            1_000_000,
+            |p, iteration| {
+                if iteration >= 16 {
+                    return false;
+                }
+                if !cells.contains(&p) {
+                    cells.push(p);
+                }
+                true
+            },
+        );
+        for p in cells {
+            if w.honey([p.x, p.y, p.z])
+                && let Some(v) = honey_slide(self.velocity, self.position, self.kind.size(), [p.x, p.y, p.z])
+            {
+                self.velocity = v;
+            }
+        }
     }
     /// `Entity.isOnFire`.
     pub fn on_fire(&self) -> bool {
@@ -1203,6 +1281,10 @@ impl Projectile {
         if !self.is_fireball() {
             self.update_rotation();
         }
+        // applyEffectsFromBlocks: HoneyBlock.entityInside.
+        if self.slides_on_honey() {
+            self.honey_along(w, from);
+        }
         // Entity.baseTick's updateFluidInteraction, after the move.
         self.touching_water = w.in_water(self.bounds());
         let alive =
@@ -1347,6 +1429,51 @@ mod tests {
         fn ignites(&self, p: [i32; 3]) -> bool {
             p == [0, 99, 0]
         }
+    }
+    /// A column of honey blocks at x 5, z 10, y 200..=209.
+    struct Honey;
+    impl ProjectileWorld for Honey {
+        fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+            None
+        }
+        fn in_water(&self, _: Aabb) -> bool {
+            false
+        }
+        fn targets(&self) -> &[(Who, Aabb)] {
+            &[]
+        }
+        fn honey(&self, p: [i32; 3]) -> bool {
+            p[0] == 5 && p[2] == 10 && (200..=209).contains(&p[1])
+        }
+    }
+    /// `HoneyBlock.entityInside` from `applyEffectsFromBlocks` (#14469): a
+    /// snowball falling beside honey, 0.6 east of its centre (outside the inset
+    /// shape, inside the cell), slides at `getNewDeltaY(-0.05)`, its horizontal
+    /// scaled by `-0.05 / getOldDeltaY`. A slow one and one beyond the cell keep
+    /// their motion. Values from upstream's official-server harness (26.3; the
+    /// rule is the same in 1.21.5's HoneyBlock).
+    #[test]
+    fn a_snowball_beside_honey_slides_down_it() {
+        let snowball = |x: f64, velocity: Vec3| {
+            let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(x, 209.0, 10.5), None);
+            p.velocity = velocity;
+            p.tick_through(&Honey);
+            p.velocity
+        };
+        assert_eq!(
+            snowball(6.1, Vec3::new(0.0, -0.5, 0.0)),
+            Vec3::new(0.0, -0.12740000247955321, 0.0)
+        );
+        assert_eq!(
+            snowball(6.1, Vec3::new(0.1, -0.6, 0.05)),
+            Vec3::new(0.008896020724866017, -0.12740000247955321, 0.004448010362433009)
+        );
+        let air = f64::from(0.99_f32);
+        assert_eq!(snowball(6.1, Vec3::ZERO), Vec3::new(0.0, -0.03 * air, 0.0));
+        assert_eq!(
+            snowball(6.2, Vec3::new(0.0, -0.5, 0.0)),
+            Vec3::new(0.0, (-0.5 - 0.03) * air, 0.0)
+        );
     }
     /// `ThrowableProjectile.tick` calls `applyEffectsFromBlocks`, so a snowball
     /// thrown through a fire block burns for `BaseFireBlock.fireIgnite`'s 160

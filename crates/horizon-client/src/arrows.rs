@@ -1113,6 +1113,18 @@ impl Ticker<'_, '_, '_, '_> {
                 if name == "minecraft:bubble_column" && precise {
                     self.bubble_column(state, p);
                 }
+                // HoneyBlock.entityInside: the slide resets the fall.
+                if name == "minecraft:honey_block"
+                    && let Some(v) = crate::projectiles::honey_slide(
+                        self.p.velocity,
+                        self.p.position,
+                        self.p.kind.size(),
+                        [p.x, p.y, p.z],
+                    )
+                {
+                    self.p.velocity = v;
+                    self.st.fall_distance = 0.0;
+                }
             });
         self.st.fire_ticks = fire_ticks;
         if extinguished {

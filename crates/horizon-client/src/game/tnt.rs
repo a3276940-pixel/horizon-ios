@@ -129,12 +129,29 @@ impl PrimedTnt {
                 horizon_client::motion::block_speed_factor_at(world, blocks, self.position, None);
             self.velocity = horizon_world::entity_move::scale_by_block_speed(self.velocity, factor);
         }
-        // Entity.applyEffectsFromBlocks: a bubble column lifts or drags it, and the
-        // columns it is at the top of send their surface particles.
+        // Entity.applyEffectsFromBlocks: `checkInsideBlocks` follows the move (its
+        // axes in order), so a bubble column lifts or drags it from every block
+        // the move went through, not only those its box ends in (#16279); the
+        // columns it is at the top of send their surface particles. Entity.move
+        // records the move unless it was blocked short of a tiny one.
         let mut tops = Vec::new();
-        self.push_by_bubble_column_over(world, assets.registry, facts, collision, |pos| {
-            tops.push(pos)
-        });
+        let recorded = moved.length_squared() > 1.0e-7
+            || wanted.length_squared() - moved.length_squared() < 1.0e-7;
+        horizon_client::falling_block::apply_effects_from_blocks(
+            self.previous,
+            self.position,
+            recorded.then_some(wanted),
+            &mut self.velocity,
+            &mut 0.0,
+            &mut tops,
+            |p| {
+                horizon_client::motion::bubble_column_at(world, assets.registry, facts, collision, p)
+                    .map_or(
+                        horizon_client::falling_block::Inside::Nothing,
+                        horizon_client::falling_block::Inside::BubbleColumn,
+                    )
+            },
+        );
         if self.on_ground {
             // Entity.applyEffectsFromBlocks -> SlimeBlock.stepOn.
             let under = world.block(
@@ -954,6 +971,66 @@ mod tests {
             "water alone does not lift it, got {}",
             tnt.position.y
         );
+    }
+
+    /// #16279: `Entity.checkInsideBlocks` follows the recorded move, so a column
+    /// the TNT crosses in one move (its box ending clear of it) still lifts it.
+    #[test]
+    fn a_bubble_column_crossed_by_the_move_lifts_primed_tnt() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("movement-properties.nbt").exists() {
+            return;
+        }
+        let assets = horizon_client::assets::Assets::load(&root).unwrap();
+        let render = assets.reload(&root).unwrap();
+        let facts = horizon_client::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        let fluids = horizon_client::motion::FluidResources::new(&assets, &facts).unwrap();
+        let collision = horizon_client::collisions::load(&root, assets.registry).unwrap();
+        let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
+        let water = assets.registry.default_state("minecraft:water").unwrap();
+        let default = assets
+            .registry
+            .default_state("minecraft:bubble_column")
+            .unwrap();
+        let mut up = assets.registry.state(default).unwrap().clone();
+        up.properties.insert("drag".into(), "false".into());
+        let column = assets.registry.resolve(&up).unwrap();
+        for y in 3..=8 {
+            world.set(20, y, 20, column).unwrap();
+        }
+        world.set(20, 9, 20, water).unwrap();
+        let tnt_moving = |from: Vec3, velocity: Vec3| PrimedTnt {
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            no_gravity: true,
+            id: 0,
+            position: from,
+            previous: from,
+            velocity,
+            fuse: 80,
+            on_ground: false,
+            owner: None,
+            guest: None,
+            power: 4.0,
+            block_state: None,
+        };
+        // Four blocks west in one move, through the column.
+        let mut tnt = tnt_moving(Vec3::new(22.5, 6.0, 20.5), Vec3::new(-4.0, 0.0, 0.0));
+        tnt.tick(&world, &collision, &assets, &facts, &fluids, None, None)
+            .unwrap();
+        assert!(tnt.position.x < 19.0, "the move went past the column");
+        assert!(
+            tnt.velocity.y > 0.0,
+            "the column it crossed lifts it, got {:?}",
+            tnt.velocity
+        );
+        // A move beside the column is not pushed.
+        let mut tnt = tnt_moving(Vec3::new(22.5, 6.0, 20.5), Vec3::new(-0.5, 0.0, 0.0));
+        tnt.tick(&world, &collision, &assets, &facts, &fluids, None, None)
+            .unwrap();
+        assert_eq!(tnt.velocity.y, 0.0);
     }
 
     /// `Entity.onAboveBubbleColumn` sends the surface particles only from the top of

@@ -176,6 +176,9 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
             "minecraft:fire" | "minecraft:soul_fire"
         )
     }
+    fn honey(&self, p: [i32; 3]) -> bool {
+        &*self.w.facts.get(self.w.world.block(p[0], p[1], p[2])).name == "minecraft:honey_block"
+    }
     fn empty(&self, p: [i32; 3]) -> bool {
         self.w.facts.is_air(self.w.world.block(p[0], p[1], p[2]))
     }
@@ -973,6 +976,25 @@ impl Game<'_> {
         // waiting any more.
         self.combat.charged_exploders.clear();
         self.combat.exploded.clear();
+        // LivingEntity.baseTick: a tick that finds `lastHurtByPlayerMemoryTime`
+        // already at 0 clears `lastHurtByPlayer`, so a mob that dies long after
+        // a player's hit (or to lava) has no kill credit (#16760).
+        if !self.last_hurt_by_player.is_empty() {
+            let ticking = self.entity_ticking_area();
+            let expired: Vec<u32> = self
+                .mobs
+                .iter()
+                .filter(|m| {
+                    m.alive()
+                        && m.ai.last_hurt_by_player <= 0
+                        && ticking(m.position.x.floor() as i32, m.position.z.floor() as i32)
+                })
+                .map(|m| m.id)
+                .collect();
+            for id in expired {
+                self.last_hurt_by_player.remove(&id);
+            }
+        }
         // EntityTickEvent.Pre for the mobs about to tick, before the loop holds them.
         let mut round = self.native_tick_round();
         if round.listening() {
@@ -995,6 +1017,13 @@ impl Game<'_> {
         let mut corpses = Vec::new();
         let mut died = std::mem::take(&mut self.died);
         let ticking = self.entity_ticking_area();
+        // `EntityTickList`: the entities of chunks whose loading level is
+        // entity ticking (`ChunkHolder.getFullStatus`), whatever the simulation
+        // level says. Only those check despawning (`ServerLevel.tick`).
+        let in_tick_list = {
+            let levels = self.tickets.levels();
+            move |x: i32, z: i32| levels.loaded_entity_ticking(x >> 4, z >> 4)
+        };
         // With guests on, each mob sees its nearest player (game/lan_mobs.rs).
         let guests = self.lan_guest_views();
         let players = self.level_players();
@@ -1091,10 +1120,16 @@ impl Game<'_> {
                             })
                     })
                     .flatten();
-                // ServerLevel.tick: every loaded entity checks despawning, but
-                // only those in entity-ticking chunks (within the simulation
-                // distance) tick.
+                // ServerLevel.tick: every entity of the entity tick list
+                // checks despawning, but only those in entity-ticking chunks
+                // (within the simulation distance) tick. A loaded chunk that
+                // is not in entity-ticking status (a portal ticket's outer
+                // ring) has neither: its mobs stay, and count for the mob cap.
                 if !ticking(bx, bz) {
+                    if !in_tick_list(bx, bz) {
+                        keep.push(true);
+                        continue;
+                    }
                     let active_player = match seen_guest {
                         Some(conn) => guests.iter().find(|g| g.0 == conn).map(|g| g.1.clone()),
                         None => base.player.take(),
@@ -1412,10 +1447,12 @@ impl Game<'_> {
         // Raider.die's hero and Villager.tellWitnessesThatIWasMurdered go to
         // the causing entity, not the credited player: a tame wolf's kill is
         // neither its owner's heroism nor a murder by them.
-        let slain_by_player = by_player && !killed_by_mob(m);
+        // Raider.die and Villager.die read the damage source's entity, which
+        // must be a player: lava or fire long after a player's hit has none.
+        let slain_by_player = killed_by_player(m);
         self.raider_died(m, slain_by_player, killer.flatten());
         self.villager_murdered(m, slain_by_player, killer.flatten());
-        let pos = [m.position.x, m.position.y + 0.5, m.position.z];
+        let pos = [m.position.x, m.position.y, m.position.z];
         let killer_entity = self.killer_loot_entity(killer.flatten());
         // LAST_DAMAGE_PLAYER only while the player-hurt memory lasts
         // (LivingEntity.dropFromLootTable's playerKilled): a mob that dies to
@@ -1426,7 +1463,11 @@ impl Game<'_> {
         if let Some(player) = player.filter(|_| m.extra.leash.is_some()) {
             self.lead_killers.insert(m.id, (player, self.dim));
         }
-        self.drop_death_loot(&mut dying, player, by_player, killer_entity, consumed, pos);
+        // dropAllDeathLoot and dropExperience read `lastHurtByPlayerMemoryTime
+        // > 0`, not the credited reference `getKillCredit` reads (which
+        // `baseTick` clears only a tick after the timer has run out).
+        let loot_by_player = by_player && m.ai.last_hurt_by_player > 0;
+        self.drop_death_loot(&mut dying, player, loot_by_player, killer_entity, consumed, pos);
         self.create_wither_rose(m);
         if m.species() == Species::CopperGolem {
             // CopperGolem.dropEquipment: the preserved equipment too.
@@ -5224,6 +5265,8 @@ impl Game<'_> {
                         pl.position = to;
                         pl.velocity = Vec3::ZERO;
                         pl.fall_distance = 0.0;
+                        // ThrownEnderpearl.onHit: resetCurrentImpulseContext.
+                        pl.impulse.reset();
                         pl.teleported = true;
                     }
                     self.previous_position = to;
@@ -7979,6 +8022,13 @@ mod tests {
         let (right, _) = thrown_item_axes(CameraType::ThirdPersonBack, 0.0, 0.0);
         assert!(right.abs_diff_eq(glam::Vec3::NEG_X, 1e-5), "{right}");
     }
+}
+
+/// Whether the killing blow's causing entity (`DamageSource.getEntity`) was a
+/// player (a thrown trident or a shot arrow name their owner).
+fn killed_by_player(m: &Mob) -> bool {
+    m.last_damage
+        .is_some_and(|(d, _)| matches!(d.attacker, Some(Who::Player)))
 }
 
 /// Whether the killing blow's causing entity (`DamageSource.getEntity`) was a

@@ -1453,11 +1453,21 @@ impl Game<'_> {
                 if self.riding == Some(c.id) {
                     self.riding = None;
                 }
-                let y = c.position.y;
-                for m in self.mobs.iter_mut().filter(|m| m.extra.mount == Some(c.id)) {
-                    let at = Vec3::new(m.position.x, m.position.y.max(y), m.position.z);
-                    riders::stop_riding(m, Some(at));
-                    m.previous = at;
+                // Entity.ejectPassengers -> LivingEntity.stopRiding ->
+                // dismountVehicle: the cart's own collision-based dismount
+                // search (AbstractMinecart.getDismountLocationForPassenger),
+                // not the rider's seat x/z (#16907).
+                let spots: Vec<(u32, Vec3)> = self
+                    .mobs
+                    .iter()
+                    .filter(|m| m.extra.mount == Some(c.id))
+                    .map(|m| (m.id, self.cart_dismount_point_of(c, m)))
+                    .collect();
+                for (id, at) in spots {
+                    if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                        riders::stop_riding(m, Some(at));
+                        m.previous = at;
+                    }
                 }
                 if c.hurt_time == 0 {
                     c.hurt_dir = -c.hurt_dir;

@@ -845,6 +845,12 @@ impl Game<'_> {
             }
         }
         let id = m.id;
+        // A body saved mid-death is already dead: `die()` ran when it was
+        // killed, so only the death animation continues, with no second drop
+        // (#14805).
+        if !m.alive() {
+            self.died.insert(id);
+        }
         self.remember(id, uuid, tag);
         self.mobs.push(m);
         if finalize {
@@ -1686,7 +1692,8 @@ impl Game<'_> {
                 self.boats.iter().all(|b| b.id != v) && self.carts.iter().all(|c| c.id != v)
             })
             && keys.contains(&chunk_of(m.position))
-            && m.alive()
+            // `Entity.shouldBeSaved` never looks at health: a body in its
+            // death animation is saved (#14805).
             && !m.removed;
         saves.then(|| (chunk_of(self.mobs[i].position), self.mob_tree_nbt(i)))
     }
