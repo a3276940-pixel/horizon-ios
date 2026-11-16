@@ -1511,7 +1511,7 @@ impl Game<'_> {
         for i in 0..host.hub.guests.len() {
             let mut g = host.hub.guests.remove(i);
             self.take_parent_vehicle(host, &mut g);
-            self.take_ender_pearls(&mut g);
+            self.take_ender_pearls_everywhere(host, &mut g);
             self.save_guest(host, &mut g);
             host.hub.guests.insert(i, g);
         }
@@ -1625,7 +1625,8 @@ impl Game<'_> {
     /// `PlayerList.remove`: a leaving player's thrown ender pearls leave the
     /// world with it (`UNLOADED_WITH_PLAYER`) and its file keeps them
     /// (`ServerPlayer.saveEnderPearls`: `ender_pearls`, each with its
-    /// `ender_pearl_dimension`). Only the level in place is searched.
+    /// `ender_pearl_dimension`). Only the level in place is searched; see
+    /// `take_ender_pearls_everywhere` for the player's pearls in every level.
     pub(super) fn take_ender_pearls(
         &mut self,
         guest: &mut horizon_client::lan::guest::Guest,
@@ -1665,15 +1666,50 @@ impl Game<'_> {
             .saved
             .get_or_insert_with(|| horizon_world::nbt::Tag::Compound(Default::default()));
         if let horizon_world::nbt::Tag::Compound(p) = file {
+            // The pearls of the levels searched before, or those of the file
+            // still waiting for their level, stay.
+            if let Some(horizon_world::nbt::Tag::List(earlier)) = p.get(&"ender_pearls".into()) {
+                saved.splice(0..0, earlier.iter().cloned());
+            }
             p.insert("ender_pearls".into(), horizon_world::nbt::Tag::List(saved));
+        }
+    }
+    /// `ServerPlayer.saveEnderPearls` keeps every pearl the player has
+    /// thrown, whatever level it is in: `take_ender_pearls` in the level in
+    /// place, then in each level not in place, which are put in place in turn
+    /// and the first one back after.
+    pub(super) fn take_ender_pearls_everywhere(
+        &mut self,
+        host: &mut LanHost,
+        guest: &mut horizon_client::lan::guest::Guest,
+    ) {
+        if !guest.placed {
+            return;
+        }
+        let back = self.dim;
+        self.take_ender_pearls(guest);
+        let mut parked = self.levels.parked_dims();
+        parked.sort_by_key(|d| d.id());
+        for dim in parked {
+            if self.enter_level(Some(host), dim).is_ok() {
+                self.take_ender_pearls(guest);
+            }
+        }
+        if self.dim != back
+            && let Err(e) = self.enter_level(Some(host), back)
+        {
+            log::error!("could not reopen {}: {e}", back.id());
         }
     }
     /// `ServerPlayer.loadAndSpawnEnderPearls`: a joining player's saved pearls
     /// come back in the level they were in, each placing its `ENDER_PEARL`
-    /// ticket (the pearl's first tick does), so a stasis pearl loads its
-    /// chunk again.
+    /// ticket, so a stasis pearl loads its chunk again. A pearl of another
+    /// level than the one in place is spawned there (the level is put in place
+    /// for it, then the first one back): vanilla's levels are all loaded.
     fn restore_guest_pearls(&mut self, host: &mut LanHost) {
+        use super::Dim;
         let here = self.dim.id();
+        let mut elsewhere: Vec<(Dim, [i32; 4], u32, horizon_world::nbt::Tag)> = Vec::new();
         for g in host.hub.guests.iter_mut().filter(|g| g.placed) {
             let Some(horizon_world::nbt::Tag::Compound(file)) = &mut g.saved else {
                 continue;
@@ -1694,7 +1730,13 @@ impl Game<'_> {
                     _ => String::new(),
                 };
                 if dim != here {
-                    kept.push(tag);
+                    match [Dim::Overworld, Dim::Nether, Dim::End]
+                        .into_iter()
+                        .find(|d| d.id() == dim)
+                    {
+                        Some(d) => elsewhere.push((d, owner, g.conn, tag)),
+                        None => kept.push(tag),
+                    }
                     continue;
                 }
                 if let Some(mut p) = horizon_client::entity_nbt::throwable_from_nbt(&tag, Some(owner)) {
@@ -1708,6 +1750,50 @@ impl Game<'_> {
                 } else {
                     file.insert("ender_pearls".into(), horizon_world::nbt::Tag::List(kept));
                 }
+            }
+        }
+        if elsewhere.is_empty() {
+            return;
+        }
+        elsewhere.sort_by_key(|(d, ..)| d.id());
+        let back = self.dim;
+        let mut failed: Vec<(u32, horizon_world::nbt::Tag)> = Vec::new();
+        for (dim, owner, conn, tag) in elsewhere {
+            if self.dim != dim
+                && let Err(e) = self.enter_level(Some(host), dim)
+            {
+                log::error!("could not open {} for a saved ender pearl: {e}", dim.id());
+                failed.push((conn, tag));
+                continue;
+            }
+            if let Some(mut p) = horizon_client::entity_nbt::throwable_from_nbt(&tag, Some(owner)) {
+                // The owner is not in this level: the pearl lands as theirs
+                // through their own turn.
+                p.guest = Some(conn);
+                let chunk = (
+                    (p.position.x.floor() as i32) >> 4,
+                    (p.position.z.floor() as i32) >> 4,
+                );
+                self.add_projectile(p);
+                self.tickets.place_pearl_ticket(chunk);
+            }
+        }
+        if self.dim != back
+            && let Err(e) = self.enter_level(Some(host), back)
+        {
+            log::error!("could not reopen {}: {e}", back.id());
+        }
+        // A pearl whose level would not open waits in the file.
+        for (conn, tag) in failed {
+            if let Some(g) = host.hub.guests.iter_mut().find(|g| g.conn == conn)
+                && let Some(horizon_world::nbt::Tag::Compound(file)) = &mut g.saved
+            {
+                let mut list = match file.get(&"ender_pearls".into()) {
+                    Some(horizon_world::nbt::Tag::List(l)) => l.clone(),
+                    _ => Vec::new(),
+                };
+                list.push(tag);
+                file.insert("ender_pearls".into(), horizon_world::nbt::Tag::List(list));
             }
         }
     }
@@ -2155,7 +2241,7 @@ impl Game<'_> {
                     }
                     // PlayerList.remove: the vehicle it alone rides goes too.
                     self.take_parent_vehicle(&mut host, &mut guest);
-                    self.take_ender_pearls(&mut guest);
+                    self.take_ender_pearls_everywhere(&mut host, &mut guest);
                     self.save_guest(&host, &mut guest);
                     self.guest_attachments.remove(&guest.uuid);
                     host.play.remove(&guest.conn);

@@ -122,16 +122,15 @@ pub(super) fn is_arrow(p: &horizon_client::projectiles::Projectile) -> bool {
     )
 }
 /// The projectiles besides arrows that a portal sends on: the thrown items
-/// and fireballs a chunk saves. A pearl has its own rules (it keeps its owner's
-/// dimension) and a wind charge is not saved, so both stay.
+/// and fireballs a chunk saves, an ender pearl among them
+/// (`ThrowableProjectile.canUsePortal` is true in 1.21.5). A wind charge is
+/// not saved, so it stays.
 pub(super) fn is_portal_projectile(p: &horizon_client::projectiles::Projectile) -> bool {
     use horizon_client::projectiles::ProjectileKind;
     !is_arrow(p)
         && !matches!(
             p.kind,
-            ProjectileKind::EnderPearl
-                | ProjectileKind::WindCharge
-                | ProjectileKind::BreezeWindCharge
+            ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
         )
         && horizon_client::entity_nbt::saved_with_chunk(p)
 }
@@ -1094,6 +1093,16 @@ impl Game<'_> {
             if !self.may_enter(plan.dim) {
                 return;
             }
+            if matches!(p.kind, horizon_client::projectiles::ProjectileKind::EnderPearl)
+                && !horizon_client::projectiles::pearl_may_cross(
+                    self.dim == Dim::End,
+                    plan.dim == Dim::Overworld,
+                    self.pearl_owner_seen_credits(p.owner_uuid),
+                )
+            {
+                // ThrownEnderpearl.canTeleport: it stays in the End.
+                return;
+            }
             let uuid = self.uuid_for(id);
             let p = &self.creatures.projectiles[i];
             let in_block = p
@@ -1121,6 +1130,20 @@ impl Game<'_> {
         if self.portals.arrivals.len() > arrivals {
             self.native_entity_portal(self.dim.id(), id, [entry.x, entry.y, entry.z]);
         }
+    }
+    /// `ServerPlayer.seenCredits` of the player whose UUID a pearl names as
+    /// its owner, when that player is online (`Projectile.getOwner`, which a
+    /// pearl looks for in every level); None for any other owner.
+    fn pearl_owner_seen_credits(&self, owner: Option<[i32; 4]>) -> Option<bool> {
+        let owner = owner?;
+        let ints = horizon_client::lan::playerdata::uuid_ints;
+        self.lan
+            .as_ref()?
+            .hub
+            .guests
+            .iter()
+            .find(|g| ints(g.uuid) == owner)
+            .map(|g| g.seen_credits)
     }
     /// Removes the mobs riding `vehicle`, and those riding them, from the
     /// level: `Entity.teleportCrossDimension` takes the whole tree with its
@@ -1342,6 +1365,25 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ThrowableProjectile.canUsePortal` is true in 1.21.5: an ender pearl
+    /// (like the other thrown items) goes through a portal, with its box of
+    /// 0.25; a wind charge, which no chunk saves, stays.
+    #[test]
+    fn an_ender_pearl_goes_through_portals_like_the_other_thrown_items() {
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        let of = |kind| Projectile::new(kind, at, None);
+        for kind in [
+            ProjectileKind::EnderPearl,
+            ProjectileKind::Snowball,
+            ProjectileKind::Egg,
+        ] {
+            assert!(is_portal_projectile(&of(kind.clone())), "{kind:?}");
+        }
+        assert!(!is_portal_projectile(&of(ProjectileKind::WindCharge)));
+        assert_eq!(projectile_box(&of(ProjectileKind::EnderPearl)), (0.25, 0.25));
+    }
 
     #[test]
     fn end_portals_lead_to_the_end_spawn_and_back_to_the_world_spawn() {

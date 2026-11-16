@@ -2,6 +2,7 @@
 //! chunk-generation spawning (`NaturalSpawner`), mob events (attacks,
 //! breeding, conversions, drops), projectiles, player interactions
 //! (feeding, shearing, milking, spawn eggs, throwing) and rendering.
+mod pearl_owner;
 mod pufferfish_player;
 
 use super::{
@@ -4370,7 +4371,26 @@ impl Game<'_> {
         let Some(mut host) = self.lan.take() else {
             return self.projectile_hit(p, hit);
         };
-        let result = self.as_guest(&mut host, conn, |g| g.projectile_hit(p, hit));
+        // A pearl takes its owner from their own level (ThrownEnderpearl.onHit).
+        let level = matches!(p.kind, ProjectileKind::EnderPearl)
+            .then(|| host.hub.guest(conn).map(|g| Dim::from_id(&g.dimension)))
+            .flatten();
+        let result = pearl_owner::with_owner_level(level, || {
+            self.as_guest(&mut host, conn, |g| g.projectile_hit(p, hit))
+        });
+        // ThrownEnderpearl.onHit: a pearl on a portal cooldown gives it to its
+        // owner (`setPortalCooldown`: 10 ticks for a player).
+        if matches!(p.kind, ProjectileKind::EnderPearl)
+            && result.is_some()
+            && self
+                .portals
+                .entities
+                .get(&p.id)
+                .is_some_and(|state| state.cooldown > 0)
+            && let Some(play) = host.play.get_mut(&conn)
+        {
+            play.portal.cooldown = super::nether_portal::PLAYER_DELAY;
+        }
         // The mob hit now answers to the guest (LivingEntity.lastHurtByPlayer).
         if result.is_some()
             && let Hit::Entity {
@@ -5242,43 +5262,59 @@ impl Game<'_> {
                 // ThrownEnderpearl.isAllowedToTeleportOwner: an owner who is
                 // dead or asleep cannot take the pearl, so it is discarded
                 // where it lands (no teleport and no 5 damage).
+                // An owner in another level than the pearl (a pearl that went
+                // through a portal, or waits in another level's chamber) only
+                // has to be alive (`canUsePortal(true)`) and goes to the
+                // pearl's level.
+                let across = pearl_owner::owner_elsewhere(self.dim);
                 let taken = self.player.as_ref().is_some_and(|pl| {
-                    horizon_client::projectiles::owner_can_take_pearl(
-                        !pl.health.dead_or_dying(),
-                        self.sleeping.is_some(),
-                    )
+                    if across.is_some() {
+                        horizon_client::projectiles::owner_can_take_pearl_across(
+                            !pl.health.dead_or_dying(),
+                        )
+                    } else {
+                        horizon_client::projectiles::owner_can_take_pearl(
+                            !pl.health.dead_or_dying(),
+                            self.sleeping.is_some(),
+                        )
+                    }
                 });
                 if p.owner == Some(Who::Player) && taken && !cancel {
                     // ThrownEnderpearl: 5% endermite where the player was
-                    // (when monsters spawn), teleport, 5 damage.
+                    // (when mobs spawn; at the owner's coordinates in the
+                    // pearl's level), teleport, 5 damage.
                     if self.world.random.next_float() < 0.05
-                        && self.ui.rules.bool("spawn_monsters")
+                        && self.ui.rules.bool("spawn_mobs")
                         && self.ui.difficulty != 0
                         && let Some(pl) = self.player.as_ref()
                     {
                         let from = pl.position;
                         self.spawn_mob("minecraft:endermite", [from.x, from.y, from.z], false);
                     }
-                    // ServerPlayer.teleport: removeVehicle before the placement.
-                    self.stop_riding();
-                    if let Some(pl) = self.player.as_mut() {
-                        pl.position = to;
-                        pl.velocity = Vec3::ZERO;
-                        pl.fall_distance = 0.0;
-                        // ThrownEnderpearl.onHit: resetCurrentImpulseContext.
-                        pl.impulse.reset();
-                        pl.teleported = true;
+                    if across.is_some() {
+                        self.pearl_takes_owner_across(to, damage);
+                    } else {
+                        // ServerPlayer.teleport: removeVehicle before the placement.
+                        self.stop_riding();
+                        if let Some(pl) = self.player.as_mut() {
+                            pl.position = to;
+                            pl.velocity = Vec3::ZERO;
+                            pl.fall_distance = 0.0;
+                            // ThrownEnderpearl.onHit: resetCurrentImpulseContext.
+                            pl.impulse.reset();
+                            pl.teleported = true;
+                        }
+                        self.previous_position = to;
+                        if damage > 0.0 {
+                            self.hurt_player_by("minecraft:ender_pearl", damage);
+                        }
+                        self.audio.play(
+                            "minecraft:entity.player.teleport",
+                            Some([to.x, to.y, to.z]),
+                            1.0,
+                            1.0,
+                        );
                     }
-                    self.previous_position = to;
-                    if damage > 0.0 {
-                        self.hurt_player_by("minecraft:ender_pearl", damage);
-                    }
-                    self.audio.play(
-                        "minecraft:entity.player.teleport",
-                        Some([to.x, to.y, to.z]),
-                        1.0,
-                        1.0,
-                    );
                 }
             }
             (ProjectileKind::SmallFireball, hit) => match hit {

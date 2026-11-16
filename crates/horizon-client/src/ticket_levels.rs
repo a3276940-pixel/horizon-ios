@@ -318,6 +318,15 @@ impl ChunkTickets {
         self.portal.retain(|&(_, left)| left >= 0);
         self.pearl.retain(|&(_, left)| left >= 0);
     }
+    /// `ServerPlayer.placeEnderPearlTicket` for a pearl that was just loaded
+    /// into the level (`loadAndSpawnEnderPearl`): a ticket of radius 2 for 40
+    /// ticks on its chunk, before the pearl's own first tick.
+    pub fn place_pearl_ticket(&mut self, chunk: (i32, i32)) {
+        match self.pearl.iter_mut().find(|(c, _)| *c == chunk) {
+            Some((_, left)) => *left = PEARL_TIMEOUT,
+            None => self.pearl.push((chunk, PEARL_TIMEOUT)),
+        }
+    }
     /// `ThrownEnderpearl.tick` of the players' pearls, once a tick, each with
     /// the chunk it is in after moving: its `ticketTimer` counts down and,
     /// spent or with the pearl in another chunk than the last tick's,
@@ -936,6 +945,21 @@ mod tiled_tests {
         let l = only(Some(((5, 5), 2)), Vec::new());
         assert!(l.entity_ticking(5, 5) && !l.entity_ticking(6, 5));
         assert!(l.block_ticking(6, 6) && !l.block_ticking(7, 5));
+    }
+
+    /// A pearl loaded with its owner's file holds its chunk before it has
+    /// ticked once, as `loadAndSpawnEnderPearl` does, and the ticket times out
+    /// when the pearl never ticks.
+    #[test]
+    fn a_loaded_pearl_places_its_ticket_at_once() {
+        let mut t = ChunkTickets::default();
+        t.place_pearl_ticket((5, -2));
+        t.place_pearl_ticket((5, -2));
+        assert_eq!(t.pearl, vec![((5, -2), 40)]);
+        for _ in 0..41 {
+            t.tick_portal();
+        }
+        assert!(t.pearl.is_empty());
     }
 
     #[test]

@@ -260,6 +260,24 @@ pub struct Projectile {
 pub fn owner_can_take_pearl(alive: bool, sleeping: bool) -> bool {
     alive && !sleeping
 }
+/// `ThrownEnderpearl.isAllowedToTeleportOwner(owner, level)` for an owner in
+/// another level than the pearl's: `owner.canUsePortal(true)`, which is
+/// `isAlive()` (a passenger may, and so may a sleeper).
+pub fn owner_can_take_pearl_across(alive: bool) -> bool {
+    alive
+}
+/// `ThrownEnderpearl.canTeleport(from, to)`: a pearl leaving the End for the
+/// Overworld with a player as its owner needs that player to have seen the
+/// credits (`ServerPlayer.seenCredits`); `owner_seen_credits` is None when the
+/// owner is no player in a loaded level (`getOwner()` is null). Every other
+/// trip is allowed (`Entity.canTeleport`: no passengers).
+pub fn pearl_may_cross(
+    from_end: bool,
+    to_overworld: bool,
+    owner_seen_credits: Option<bool>,
+) -> bool {
+    !(from_end && to_overworld) || owner_seen_credits.unwrap_or(true)
+}
 /// What a projectile struck this tick.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
@@ -2066,6 +2084,26 @@ mod pearl_owner_tests {
         assert!(!owner_can_take_pearl(false, false), "a dead owner");
         assert!(!owner_can_take_pearl(true, true), "a sleeping owner");
         assert!(!owner_can_take_pearl(false, true), "dead in bed");
+    }
+
+    /// An owner in another level only needs to be alive (`canUsePortal(true)`):
+    /// a sleeping one is taken from its bed.
+    #[test]
+    fn an_owner_in_another_level_needs_only_to_be_alive() {
+        assert!(owner_can_take_pearl_across(true));
+        assert!(!owner_can_take_pearl_across(false));
+    }
+
+    /// `ThrownEnderpearl.canTeleport`: End to Overworld asks the owner player's
+    /// `seenCredits`; nothing else is held back.
+    #[test]
+    fn a_pearl_leaves_the_end_only_for_an_owner_who_saw_the_credits() {
+        assert!(!pearl_may_cross(true, true, Some(false)));
+        assert!(pearl_may_cross(true, true, Some(true)));
+        assert!(pearl_may_cross(true, true, None), "no player owner loaded");
+        assert!(pearl_may_cross(false, true, Some(false)), "Nether to Overworld");
+        assert!(pearl_may_cross(true, false, Some(false)), "End to Nether");
+        assert!(pearl_may_cross(false, false, Some(false)), "into the End");
     }
 }
 #[cfg(test)]
