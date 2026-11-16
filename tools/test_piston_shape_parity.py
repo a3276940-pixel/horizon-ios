@@ -24,13 +24,13 @@ def corpus(facts):
         result={'state':state,'position':positions[index%3],'direction':index%6,'extending':index%2==0,'source':False,'progress':steps[index%len(steps)],'previous':bits(0.25),'partial':partials[index%len(partials)],'noclip':-1,'fail':-1,'kinematic':False};result.update(kwargs);return result
     for state in range(len(facts['states'])):yield fixture(state,state)
     for state,value in enumerate(facts['states']):
-        if value['id'] in ['minecraft:piston','minecraft:sticky_piston']:
+        if (value.get('id') or value['Name']) in ['minecraft:piston','minecraft:sticky_piston']:
             for direction in range(6):
                 for extending in [False,True]:
                     for source in [False,True]:
                         for progress in steps:
                             for noclip in range(-1,6):yield fixture(state,direction,extending=extending,source=source,progress=progress,noclip=noclip)
-        if value['id'].endswith('shulker_box') or value['id']=='minecraft:moving_piston':
+        if (value.get('id') or value['Name']).endswith('shulker_box') or (value.get('id') or value['Name'])=='minecraft:moving_piston':
             for extending in [False,True]:
                 for direction in range(6):
                     for noclip in [-1,direction,direction^1]:

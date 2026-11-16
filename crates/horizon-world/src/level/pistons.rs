@@ -342,6 +342,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if b.is_air(state) {
             return true;
         }
+        if b.is_block(state, b.named.obsidian)
+            || b.is_block(state, b.named.crying_obsidian)
+            || b.is_block(state, b.named.respawn_anchor)
+            || b.is_block(state, b.named.reinforced_deepslate)
+        {
+            return false;
+        }
         if direction == Direction::Down && pos.y == min_y {
             return false;
         }
