@@ -118,10 +118,9 @@ fn write_mob_leash_tag(
 }
 
 impl Game<'_> {
-    pub(super) fn lead_sound(&mut self, sound: &str, at: [f64; 3]) {
-        self.audio
-            .play(&format!("minecraft:item.lead.{sound}"), Some(at), 1.0, 1.0);
-    }
+    /// Vanilla 1.21.5 has no lead sounds (`item.lead.tied`, `.untied` and `.break`
+    /// came later), so nothing plays.
+    pub(super) fn lead_sound(&mut self, _sound: &str, _at: [f64; 3]) {}
     /// `Leashable.canHaveALeashAttachedTo` for the mob at `index` and a
     /// holder whose box centre is `center`: within snapping range and
     /// leashable.
@@ -143,26 +142,6 @@ impl Game<'_> {
     pub(super) fn lead_game_event(&mut self, event: &'static str, at: [f64; 3]) {
         let ctx = self.player_context(None);
         self.post_game_event(event, at, ctx);
-    }
-    /// `Entity.interact`'s sneak branch: the mobs and boats on the player's
-    /// lead within reach of `center` that `canHaveALeashAttachedTo` the
-    /// entity (`skip` is the entity itself) are re-tied to `to`. Whether any
-    /// was.
-    pub(super) fn tie_player_leads(
-        &mut self,
-        center: glam::DVec3,
-        to: Holder,
-        skip: Option<usize>,
-    ) -> bool {
-        let mut any = false;
-        for j in self.player_leashed(center) {
-            if Some(j) != skip && self.can_attach_lead(j, center) {
-                self.mobs[j].extra.leash = Some(to);
-                any = true;
-            }
-        }
-        // The boats on the player's lead too (game/boat_leads.rs).
-        any | self.tie_player_boats(center, to)
     }
     pub(super) fn player_center(&self) -> glam::DVec3 {
         self.player.as_ref().map_or(glam::DVec3::ZERO, |p| {
@@ -196,38 +175,6 @@ impl Game<'_> {
     /// `Leashable.dropLeash` / `removeLeash`: the lead falls as an item.
     pub(super) fn break_leash(&mut self, id: u32, drop: bool, sound: bool) {
         self.drop_leash(id, drop, sound, false);
-    }
-    /// `Entity.dropAllLeashConnections`: every mob and boat leashed to the
-    /// acting player, inside the 32-block box around the player's centre,
-    /// drops its lead. Then `GameEvent.SHEAR`. Whether anything dropped.
-    /// The player is not `Leashable`, so there is no lead of their own.
-    pub(super) fn drop_all_leash_connections(&mut self) -> bool {
-        let center = self.player_center();
-        let mobs: Vec<u32> = self
-            .player_leashed(center)
-            .into_iter()
-            .map(|i| self.mobs[i].id)
-            .collect();
-        let boats = self.player_led_boats(center);
-        if mobs.is_empty() && boats.is_empty() {
-            return false;
-        }
-        for id in mobs {
-            // One snap is played by the caller (`SoundEvents.LEAD_BREAK`),
-            // not a break sound on each leashed entity.
-            self.break_leash(id, true, false);
-        }
-        self.drop_boat_leashes(&boats);
-        let at = self
-            .player
-            .as_ref()
-            .map_or([center.x, center.y, center.z], |p| {
-                [p.position.x, p.position.y, p.position.z]
-            });
-        // `gameEvent(GameEvent.SHEAR, null)`: the player is the position, not the source.
-        let ctx = self.who_context(None, None);
-        self.post_game_event("minecraft:shear", at, ctx);
-        true
     }
     /// `break_leash` by the acting player's use (untying it, shears).
     fn break_leash_used(&mut self, id: u32, drop: bool) {
@@ -357,54 +304,14 @@ impl Game<'_> {
     }
     /// `Entity.interact`'s leash part for a mob. Returns whether it was used.
     pub(super) fn interact_leash(&mut self, index: usize, item: &str) -> bool {
-        let sneaking = self.keys.contains(&winit::keyboard::KeyCode::ShiftLeft);
         let id = self.mobs[index].id;
         let at = self.mobs[index].center();
         if !self.mobs[index].alive() {
             return false;
         }
-        // Sneaking with mobs in hand: tie them to this one.
-        if sneaking && leash::can_be_leashed(&self.mobs[index]) && !self.mobs[index].is_baby() {
-            let b = self.mobs[index].bounds();
-            let (lo, hi) = (b.min_position(), b.max_position());
-            let center = glam::DVec3::new(
-                (lo.x + hi.x) / 2.0,
-                (lo.y + hi.y) / 2.0,
-                (lo.z + hi.z) / 2.0,
-            );
-            if self.tie_player_leads(center, Holder::Mob(id), Some(index)) {
-                self.lead_game_event("minecraft:entity_action", at);
-                self.lead_sound("tied", at);
-                return true;
-            }
-        }
-        if item == "minecraft:shears" {
-            let mut dropped = false;
-            if self.mobs[index].extra.leash.is_some() {
-                self.break_leash_used(id, true);
-                dropped = true;
-            }
-            let others: Vec<u32> = self
-                .mobs
-                .iter()
-                .filter(|m| m.extra.leash == Some(Holder::Mob(id)))
-                .map(|m| m.id)
-                .collect();
-            for o in others {
-                self.break_leash_used(o, true);
-                dropped = true;
-            }
-            let boats = self.boats_on(Holder::Mob(id));
-            dropped |= !boats.is_empty();
-            self.drop_boat_leashes(&boats);
-            if dropped {
-                self.lead_game_event("minecraft:shear", at);
-                self.audio
-                    .play("minecraft:item.shears.snip", Some(at), 1.0, 1.0);
-                self.damage_held_tool();
-                return true;
-            }
-        }
+        // 1.21.5's `Entity.interact` has no sneak click that ties the player's mobs to
+        // this one and no shears that cut a lead: only the lead the player holds
+        // comes off, and a lead item goes on.
         // Mob.checkAndHandleImportantInteractions: only the player the lead
         // is tied to unties it (`getLeashHolder() == player`).
         let acting = self.acting_player_uuid();
@@ -476,19 +383,6 @@ impl Game<'_> {
             .collect();
         let existing_boats = self.boats_on(Holder::Knot(knot_pos));
         let held_item = self.held().map(|s| s.item.to_string());
-        let sneaking = self.keys.contains(&winit::keyboard::KeyCode::ShiftLeft);
-        // Shears snip every lead on the knot.
-        if knot_hit && held_item.as_deref() == Some("minecraft:shears") {
-            for i in existing {
-                let id = self.mobs[i].id;
-                self.break_leash_used(id, true);
-            }
-            self.drop_boat_leashes(&existing_boats);
-            self.audio
-                .play("minecraft:item.shears.snip", Some(at), 1.0, 1.0);
-            self.damage_held_tool();
-            return true;
-        }
         let in_hand = self.player_leashed(center);
         let boats_in_hand = self.player_led_boats(center);
         // The knot is only made for the lead item, or when mobs already hang on it.
@@ -515,17 +409,19 @@ impl Game<'_> {
                 attached = true;
             }
         }
-        if !attached && !sneaking && knot_hit {
-            let player = self.player_center();
-            let holder = self.acting_player_uuid();
+        if !attached && knot_hit {
+            // LeashFenceKnotEntity.interact with none of the player's leads to
+            // tie: the knot is discarded. In creative the leads on it come off
+            // (`removeLeash`); otherwise their holder is gone and
+            // `Leashable.tickLeash` drops each lead (`dropLeash` with
+            // entity_drops, else `removeLeash`). They are not taken back.
+            let drop = !self.creative && self.ui.rules.bool("entity_drops");
             for i in existing {
-                if self.can_attach_lead(i, player) {
-                    self.mobs[i].extra.leash = Some(Holder::Player);
-                    self.mobs[i].extra.leash_player = Some(holder);
-                    attached = true;
-                }
+                let id = self.mobs[i].id;
+                self.drop_leash(id, drop, false, false);
             }
-            attached |= self.take_knot_boats(knot_pos);
+            self.release_boat_leashes(&existing_boats, drop);
+            attached = true;
         }
         if attached {
             self.lead_sound("tied", at);

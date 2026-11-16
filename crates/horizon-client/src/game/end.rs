@@ -142,6 +142,10 @@ pub(super) struct EndState {
     flash: EndFlash,
 }
 
+/// The End flash (`EndFlashState`, `weather.end_flash`) is a later version's:
+/// 1.21.5's End has none, so it never ticks and its intensity stays 0.
+const END_FLASH: bool = false;
+
 /// EndFlashState: a purple flash in the End sky every 600 ticks that also
 /// lights the world (the lightmap's sky factor).
 #[derive(Default)]
@@ -528,7 +532,7 @@ impl Game<'_> {
         self.native_joins_flush(false, 0);
         self.tick_crystals();
         self.tick_eyes();
-        if self.dim == Dim::End {
+        if END_FLASH && self.dim == Dim::End {
             self.end.flash.tick(self.world.game_time);
             if let Some(n) = self.end.flash.sound_in.as_mut() {
                 *n = n.saturating_sub(1);

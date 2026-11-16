@@ -345,22 +345,13 @@ impl Game<'_> {
         self.particles
             .add(&ParticleOptions::simple(ParticleType::Firework), at, v);
     }
-    /// `FireworkRocketItem.use` while gliding: drop the player's leads, then a
-    /// rocket attached to the player.
+    /// `FireworkRocketItem.use` while gliding: a rocket attached to the player. 1.21.5
+    /// does not drop the player's leads (no `dropAllLeashConnections`) or play a sound.
     pub(super) fn boost_firework(&mut self, stack: &ItemStack) -> bool {
         if &*stack.item != "minecraft:firework_rocket"
             || !self.player.as_ref().is_some_and(|p| p.fall_flying)
         {
             return false;
-        }
-        // Server path of `use`: `dropAllLeashConnections(null)`, and when that
-        // drops anything `playSound(null, player, LEAD_BREAK, NEUTRAL, 1, 1)`.
-        // `SoundEvents.LEAD_BREAK` is `minecraft:item.lead.break`. A position
-        // is what the server thread forwards, so the window hears the snap.
-        if self.drop_all_leash_connections()
-            && let Some(p) = self.player.as_ref()
-        {
-            self.lead_sound("break", [p.position.x, p.position.y, p.position.z]);
         }
         let at = self.player.as_ref().map_or(Vec3::ZERO, |p| p.position);
         let mut rocket = self.new_rocket(at, stack, true);
@@ -770,13 +761,12 @@ mod tests {
         assert!(!super::use_on_passes(false));
     }
 
-    /// `FireworkRocketItem.use` on the server, while fall-flying: a lead on a
-    /// mob within the 32-block box drops as an item and one
-    /// `minecraft:item.lead.break` plays at the player's feet. A lead outside
-    /// that box, or held for another player, stays. Standing still does neither.
+    /// `FireworkRocketItem.use` on the server, while fall-flying, in 1.21.5: no
+    /// lead drops and no `item.lead.break` plays (those are 26.x). Standing
+    /// still does nothing either.
     #[test]
     #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
-    fn a_gliding_firework_drops_leads_and_plays_lead_break() {
+    fn a_gliding_firework_leaves_leads_alone() {
         use crate::game::{Audio, Options, Progress, Settings, load_resources};
         use horizon_client::mobs::{Mob, leash::Holder};
         use horizon_core::geometry::Vec3;
@@ -846,25 +836,24 @@ mod tests {
 
         game.player.as_mut().unwrap().fall_flying = true;
         assert!(game.boost_firework(&stack));
-        assert!(
-            game.mobs[0].extra.leash.is_none(),
-            "the mob on the lead comes free"
+        assert_eq!(
+            game.mobs[0].extra.leash,
+            Some(Holder::Player),
+            "1.21.5 has no dropAllLeashConnections: the lead stays"
         );
         assert_eq!(game.mobs[1].extra.leash, Some(Holder::Player));
         assert_eq!(game.mobs[2].extra.leash, Some(Holder::Player));
-        let leads: Vec<_> = game
-            .dropped
-            .iter()
-            .filter(|d| &*d.stack.item == "minecraft:lead")
-            .collect();
-        assert_eq!(leads.len(), 1);
+        assert!(
+            game.dropped
+                .iter()
+                .all(|d| &*d.stack.item != "minecraft:lead"),
+            "no lead item drops"
+        );
         let heard = game.audio.capture.take().unwrap_or_default();
-        let snaps: Vec<_> = heard
-            .into_iter()
-            .filter(|s| s.event == "minecraft:item.lead.break")
-            .map(|s| (s.position, s.volume, s.pitch))
-            .collect();
-        assert_eq!(snaps, vec![(feet, 1.0, 1.0)]);
+        assert!(
+            heard.iter().all(|s| s.event != "minecraft:item.lead.break"),
+            "no lead sound in 1.21.5"
+        );
     }
 }
 horizon_client::impl_joined!(Rocket);

@@ -384,27 +384,11 @@ impl Game<'_> {
         any
     }
 
-    /// `LeashFenceKnotEntity.interact`: the boats on the knot go back on the
-    /// acting player's lead. Whether any did.
-    pub(super) fn take_knot_boats(&mut self, knot: [i32; 3]) -> bool {
-        let me = self.acting_player_uuid();
-        let player = self.player_center();
-        let mut any = false;
-        for i in self.boats_on(Holder::Knot(knot)) {
-            if self.boat_can_attach(i, player) {
-                self.boats[i].leash = Some(Holder::Player);
-                self.boats[i].leash_player = Some(me);
-                any = true;
-            }
-        }
-        any
-    }
-
-    /// `Leashable.dropLeash` for each boat in `list`.
-    pub(super) fn drop_boat_leashes(&mut self, list: &[usize]) {
+    /// `Leashable.dropLeash` (`drop`) or `removeLeash` for each boat in `list`.
+    pub(super) fn release_boat_leashes(&mut self, list: &[usize], drop: bool) {
         for &i in list {
             let mut b = self.boats[i].clone();
-            self.release_boat_leash(&mut b, true);
+            self.release_boat_leash(&mut b, drop);
             self.boats[i] = b;
         }
     }
@@ -415,42 +399,9 @@ impl Game<'_> {
         let item = self.held().map(|s| s.item.to_string());
         let c = center(&self.boats[i]);
         let at = [c.x, c.y, c.z];
-        let id = self.boats[i].id;
-        // The sneak branch: the player's mobs and boats on leads are re-tied
-        // to this boat.
-        let sneaking = self.keys.contains(&winit::keyboard::KeyCode::ShiftLeft);
-        if sneaking
-            && self.tie_player_leads(glam::DVec3::new(c.x, c.y, c.z), Holder::Boat(id), None)
-        {
-            self.lead_game_event("minecraft:entity_action", at);
-            self.lead_sound("tied", at);
-            return true;
-        }
-        // Entity.shearOffAllLeashConnections: its own lead and every one
-        // hanging on it.
-        if item.as_deref() == Some("minecraft:shears") {
-            let held_mobs: Vec<u32> = self
-                .mobs
-                .iter()
-                .filter(|m| m.extra.leash == Some(Holder::Boat(id)))
-                .map(|m| m.id)
-                .collect();
-            let mut held_boats = self.boats_on(Holder::Boat(id));
-            if self.boats[i].leash.is_some() {
-                held_boats.push(i);
-            }
-            if !held_mobs.is_empty() || !held_boats.is_empty() {
-                for m in held_mobs {
-                    self.break_leash(m, true, false);
-                }
-                self.drop_boat_leashes(&held_boats);
-                self.lead_game_event("minecraft:shear", at);
-                self.audio
-                    .play("minecraft:item.shears.snip", Some(at), 1.0, 1.0);
-                self.damage_held_tool();
-                return true;
-            }
-        }
+        // 1.21.5's `Entity.interact` has no sneak click that re-ties leads to a boat
+        // and no shears that cut them: only the player's own lead comes off, and a
+        // lead item goes on.
         if self.boat_led_by_player(i) {
             // hasInfiniteMaterials: removeLeash, else dropLeash.
             let drop = !self.creative;
