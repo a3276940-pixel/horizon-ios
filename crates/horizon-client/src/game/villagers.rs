@@ -108,6 +108,7 @@ impl Game<'_> {
             &self.mob_world_base(&[]),
             start,
             &mut random,
+            Some(self.border.geometry()),
             |random, at, yaw| {
                 let mut m = Mob::new(id, kind.clone(), at, yaw);
                 villager::finalize_summoned_golem(&mut m, random);

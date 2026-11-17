@@ -1174,6 +1174,37 @@ fn redstone_lever_wire_and_lamp() {
 }
 
 #[test]
+fn lightning_rod_strike_notifies_front_neighbours_without_redstone_experiments() {
+    let mut w = world!();
+    // The rod points east, so vanilla's "front" block is west of the rod.
+    let rod_pos = BlockPos::new(0, 2, 0);
+    let rod = w.id(
+        "lightning_rod",
+        &[
+            ("facing", "east"),
+            ("powered", "false"),
+            ("waterlogged", "false"),
+        ],
+    );
+    let front = BlockPos::new(-1, 2, 0);
+    let wire_pos = BlockPos::new(-1, 2, 1);
+    let wire = w.id("redstone_wire", &[]);
+    let source = w.id("redstone_block", &[]);
+    // Use raw writes so the test only observes the rod's notification.
+    w.put(rod_pos, rod);
+    w.put(front, w.id("stone", &[]));
+    w.put(wire_pos, wire);
+    w.put(BlockPos::new(-2, 2, 1), source);
+    w.put(BlockPos::new(-1, 1, 1), w.id("stone", &[]));
+
+    assert_eq!(w.prop(wire_pos, "power"), "0");
+    assert!(!w.level.redstone_experiments());
+    w.b()
+        .lightning_rod_update_neighbors(&mut w.level, &mut w.ticks, rod_pos, rod);
+    assert_eq!(w.prop(wire_pos, "power"), "15");
+}
+
+#[test]
 fn repeater_delays_and_torch_inverts() {
     let mut w = world!();
     w.floor(0, 10, "stone");

@@ -2209,13 +2209,20 @@ impl Goal for Breed {
         {
             return false;
         }
+        let position = m.position;
         self.partner =
-            cx.w.nearby(m.position, 8.0, move |s| {
+            cx.w.nearby(position, 8.0, move |s| {
                 let same = s.species == species
                     || llama && super::llama::is_llama(s.species)
                     || !llama && equine && matches!(s.species, Species::Horse | Species::Donkey);
+                let dx = s.position.x - position.x;
+                let dy = s.position.y - position.y;
+                let dz = s.position.z - position.z;
                 s.id != id
                     && same
+                    // TargetingConditions.range(8.0) rejects squared distances > 64;
+                    // `nearby` alone only constrains each axis to the range.
+                    && dx * dx + dy * dy + dz * dz <= 64.0
                     && s.in_love
                     && !s.baby
                     && (!tamable || s.tame)
@@ -3219,5 +3226,47 @@ mod move_to_block_tests {
         }
         let goal = MoveToBlock::new(1.0, 24, 2);
         assert_eq!(goal.walk([5, 64, 5], |_| true), Some([5, 63, 5]));
+    }
+}
+
+#[cfg(test)]
+mod breed_targeting_range_tests {
+    use super::*;
+    use crate::mobs::world::with_test_world;
+
+    /// `BreedGoal.PARTNER_TARGETING.range(8.0)` uses Euclidean distance,
+    /// including the boundary at 8 blocks, rather than the nearby query box.
+    #[test]
+    fn breeding_partner_must_be_within_the_eight_block_radius() {
+        let kind = crate::mobs::sensor_scan_tests::kind();
+        let seeker_pos = Vec3::new(0.5, 64.0, 0.5);
+
+        for (partner_pos, expected) in [
+            // Inside the nearby AABB but outside the radius: 6² + 6² > 8².
+            (Vec3::new(6.5, 64.0, 6.5), false),
+            // Exactly on the inclusive TargetingConditions range boundary.
+            (Vec3::new(8.5, 64.0, 0.5), true),
+        ] {
+            let mut seeker = Mob::new(1, kind.clone(), seeker_pos, 0.0);
+            seeker.extra.in_love = 600;
+            let mut partner = Mob::new(2, kind.clone(), partner_pos, 0.0);
+            partner.extra.in_love = 600;
+            let seen = [partner.seen(None)];
+
+            with_test_world(&seen, |w, _| {
+                let mut events = Vec::new();
+                let mut lr = horizon_core::random::LegacyRandom::new(0);
+                let mut cx = Cx {
+                    w,
+                    lr: &mut lr,
+                    events: &mut events,
+                };
+                assert_eq!(
+                    Breed::new(1.0).can_use(&mut seeker, &mut cx),
+                    expected,
+                    "partner at {partner_pos:?}"
+                );
+            });
+        }
     }
 }

@@ -745,29 +745,46 @@ fn golem_attempt<L: super::spawn_rules::SpawnLevel>(
     l: &L,
     start: [i32; 3],
     random: &mut impl RandomSource,
+    border: Option<&horizon_core::geometry::border::BorderGeometry>,
 ) -> Option<[i32; 3]> {
     let dx = random.next_int_bound(17).unwrap_or(8) - 8;
     let dz = random.next_int_bound(17).unwrap_or(8) - 8;
     let (x, z) = (start[0] + dx, start[2] + dz);
-    let name = |y: i32| -> &str { &l.facts().get(l.state(x, y, z)).name };
-    let mut y = start[1] + 6;
-    let mut above = l.state(x, y, z);
-    for _ in 0..=12 {
-        y -= 1;
-        let here = l.state(x, y, z);
-        let above_name = &*l.facts().get(above).name;
-        // BlockState.liquid(): a water or lava block (not a waterlogged one).
-        let open = l.facts().is_air(above)
-            || above_name == "minecraft:water"
-            || above_name == "minecraft:lava";
-        let solid = l.mob_data().state(here).flags & super::data::SOLID != 0
-            || name(y) == "minecraft:powder_snow";
-        if golem_floor_ok(name(y)) && open && solid {
-            return Some([x, y + 1, z]);
+    golem_try_candidate_in_border(border, x, z, || {
+        let name = |y: i32| -> &str { &l.facts().get(l.state(x, y, z)).name };
+        let mut y = start[1] + 6;
+        let mut above = l.state(x, y, z);
+        for _ in 0..=12 {
+            y -= 1;
+            let here = l.state(x, y, z);
+            let above_name = &*l.facts().get(above).name;
+            // BlockState.liquid(): a water or lava block (not a waterlogged one).
+            let open = l.facts().is_air(above)
+                || above_name == "minecraft:water"
+                || above_name == "minecraft:lava";
+            let solid = l.mob_data().state(here).flags & super::data::SOLID != 0
+                || name(y) == "minecraft:powder_snow";
+            if golem_floor_ok(name(y)) && open && solid {
+                return Some([x, y + 1, z]);
+            }
+            above = here;
         }
-        above = here;
+        None
+    })
+}
+
+/// `SpawnUtil.trySpawnMob` checks the randomized block position against the
+/// world border before searching down that column or trying to create a mob.
+fn golem_try_candidate_in_border<T>(
+    border: Option<&horizon_core::geometry::border::BorderGeometry>,
+    x: i32,
+    z: i32,
+    search_column: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if border.is_some_and(|b| !b.is_within_bounds(f64::from(x), f64::from(z), 0.0)) {
+        return None;
     }
-    None
+    search_column()
 }
 /// `IronGolem.checkSpawnObstruction`: a floor with a full top face, its feet
 /// free whatever fluid is there, and the two blocks above free.
@@ -793,10 +810,11 @@ pub fn summon_golem<L: super::spawn_rules::SpawnLevel, R: RandomSource, T>(
     l: &L,
     start: [i32; 3],
     random: &mut R,
+    border: Option<&horizon_core::geometry::border::BorderGeometry>,
     mut create: impl FnMut(&mut R, horizon_core::geometry::Vec3, f32) -> T,
 ) -> Option<T> {
     for _ in 0..10 {
-        let Some([x, y, z]) = golem_attempt(l, start, random) else {
+        let Some([x, y, z]) = golem_attempt(l, start, random, border) else {
             continue;
         };
         // Mth.wrapDegrees(nextFloat() * 360).
@@ -904,6 +922,29 @@ pub fn read_nbt(m: &mut Mob, tag: &horizon_world::nbt::Tag) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn golem_spawn_skips_candidates_outside_the_world_border() {
+        let border =
+            horizon_core::geometry::border::BorderGeometry::new([0.0, 0.0], 2.0, 100).unwrap();
+        let mut search_attempts = 0;
+
+        for (x, z) in [(1, 0), (0, 2)] {
+            let found = golem_try_candidate_in_border(Some(&border), x, z, || {
+                search_attempts += 1;
+                Some([x, 64, z])
+            });
+            assert_eq!(found, None, "candidate ({x}, {z}) is beyond the border");
+        }
+        assert_eq!(search_attempts, 0, "out-of-border columns are not searched");
+
+        let inside = golem_try_candidate_in_border(Some(&border), 0, 0, || {
+            search_attempts += 1;
+            Some([0, 64, 0])
+        });
+        assert_eq!(inside, Some([0, 64, 0]));
+        assert_eq!(search_attempts, 1, "an in-border spawn fixture is searched");
+    }
 
     fn villager() -> Mob {
         use crate::mobs::{Anim, Brain, Flags, MobType, Part, Species};
