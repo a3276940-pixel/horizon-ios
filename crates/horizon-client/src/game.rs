@@ -185,6 +185,10 @@ mod locator_bar;
 mod loom;
 mod mace;
 mod machines;
+#[path = "malilib_configs_runtime.rs"]
+mod malilib_configs;
+mod malilib_json;
+mod malilib_screen;
 mod maps;
 mod memory;
 mod minecarts;
@@ -890,6 +894,8 @@ enum Screen {
     /// A screen of a native mod's own (`native_mod_screen_open`): it draws and
     /// takes its input through the screen hooks.
     Mod,
+    /// Horizon's MaLiLib mod list and configuration screen.
+    Mods,
 }
 impl Screen {
     /// The id native mods see for this screen (`NativeScreenView.id`, the
@@ -916,6 +922,7 @@ impl Screen {
             Screen::ConfirmLockDifficulty => "confirm_lock_difficulty",
             Screen::Win => "win",
             Screen::Mod => "mod",
+            Screen::Mods => "mods",
         }
     }
 }
@@ -3073,6 +3080,8 @@ struct Game<'a> {
     native_lifecycle: native_lifecycle::NativeLifecycle,
     /// Native mods' config files this game loaded (game/native_configs.rs).
     native_configs: native_configs::NativeConfigs,
+    malilib_configs: malilib_configs::MalilibConfigs,
+    malilib_screen: malilib_screen::ModsUi,
     /// Native mods' messages waiting (`game/native_net.rs`).
     native_net: native_net::NativeNet,
     /// The mod whose own screen is open (`Screen::Mod`).
@@ -8305,6 +8314,7 @@ impl Game<'_> {
                     | Screen::WorldOptions
                     | Screen::Social
                     | Screen::ServerLinks
+                    | Screen::Mods
                     | Screen::ConfirmLink
                     | Screen::ConfirmLockDifficulty
                     | Screen::CommandBlock
@@ -9091,6 +9101,12 @@ impl Game<'_> {
             Screen::Dead => self.draw_death_screen(&mut batch),
             Screen::Stats => self.draw_stats(&mut batch),
             Screen::Advancements => self.draw_advancements(&mut batch),
+            Screen::Mods => self.malilib_screen.draw(
+                &self.gui.atlas,
+                self.cursor,
+                &self.malilib_configs,
+                &mut batch,
+            ),
             Screen::Mod => {}
             Screen::WorldOptions => self.draw_world_options(&mut batch),
             Screen::Social => self.draw_social_screen(&mut batch),
@@ -12906,6 +12922,7 @@ impl Game<'_> {
     }
 
     pub(super) fn save_for_exit(&mut self) -> Result<()> {
+        self.malilib_configs.save_if_dirty();
         if self.native_window() && !self.native_client_stopped {
             self.native_client_stopped = true;
             self.native_client_stopping();
@@ -16800,6 +16817,7 @@ impl Game<'_> {
                     }
                 }
                 Screen::Stats => self.screen = Screen::Paused,
+                Screen::Mods => self.malilib_screen.escape(&mut self.screen),
                 Screen::Social => self.close_social(),
                 Screen::ServerLinks => self.screen = Screen::Paused,
                 // ConfirmScreen.keyPressed: Escape answers no; both return to
@@ -16974,6 +16992,12 @@ impl Game<'_> {
             _ if self.screen == Screen::Paused && self.pause_menu => {
                 self.pause_key(key)?;
             }
+            _ if self.screen == Screen::Mods => self.malilib_screen.key(
+                key,
+                self.gui_size().1,
+                &mut self.malilib_configs,
+                &mut self.audio,
+            ),
             _ if self.screen == Screen::Dead => {
                 self.death_key(key)?;
             }
@@ -17585,6 +17609,34 @@ impl Game<'_> {
         } else {
             None
         };
+        // Native keyboard and mouse transitions feed the optional mod dispatcher. Touch input
+        // is handled above and never reaches this path as a mouse click on iPad.
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } = &event
+        {
+            if let PhysicalKey::Code(code) = event.physical_key {
+                horizon_client_input::mod_hotkeys::dispatch(
+                    code as i32,
+                    event.state == ElementState::Pressed,
+                );
+            }
+        } else if let WindowEvent::MouseInput { state, button, .. } = &event {
+            let index = match button {
+                MouseButton::Left => 0,
+                MouseButton::Right => 1,
+                MouseButton::Middle => 2,
+                MouseButton::Back => 3,
+                MouseButton::Forward => 4,
+                MouseButton::Other(n) => i32::from(*n),
+            };
+            horizon_client_input::mod_hotkeys::dispatch(
+                -100 - index,
+                *state == ElementState::Pressed,
+            );
+        }
         self.handle_window_event(event_loop, id, event, input_trace::InputOrigin::User);
         if let Some((event, modifiers)) = key {
             self.native_input_key(&event, modifiers);
@@ -18289,6 +18341,9 @@ impl Game<'_> {
                     if self.screen == Screen::ServerLinks && d != 0.0 {
                         self.server_links_scroll(d);
                     }
+                    if self.screen == Screen::Mods && d != 0.0 {
+                        self.malilib_screen.scroll(self.gui_size().1, d);
+                    }
                     if self.screen == Screen::Advancements {
                         self.advancements_scroll(scaled(raw_x) as f32, d);
                     }
@@ -18485,6 +18540,15 @@ impl Game<'_> {
                             if pressed && button == MouseButton::Left && self.pause_menu =>
                         {
                             self.pause_click()?
+                        }
+                        Screen::Mods if pressed && button == MouseButton::Left => {
+                            self.malilib_screen.click(
+                                self.cursor,
+                                self.gui_size(),
+                                &mut self.screen,
+                                &mut self.malilib_configs,
+                                &mut self.audio,
+                            )
                         }
                         Screen::WorldOptions if pressed && button == MouseButton::Left => {
                             self.world_options_click()
@@ -18869,6 +18933,7 @@ impl Game<'_> {
                         }
                         self.tick_win_screen()?;
                         self.native_configs_tick_client();
+                        self.malilib_configs_client_start();
                         // Gui.tick runs ChatListener.tick paused or not.
                         self.tick_chat_queue();
                         self.tick_music();
@@ -19638,6 +19703,8 @@ impl<'a> Game<'a> {
             native_input: Default::default(),
             native_lifecycle: Default::default(),
             native_configs: Default::default(),
+            malilib_configs: Default::default(),
+            malilib_screen: Default::default(),
             native_net: Default::default(),
             native_mod_screen: None,
             sky_darken_memo: Default::default(),
@@ -22752,6 +22819,7 @@ mod tests {
             Screen::CommandBlock,
             Screen::BlockEditor,
             Screen::ServerLinks,
+            Screen::Mods,
             Screen::ConfirmLink,
             Screen::ConfirmLockDifficulty,
             Screen::Win,

@@ -23,6 +23,7 @@ impl Screen {
             | Self::WorldOptions
             | Self::Social
             | Self::ServerLinks
+            | Self::Mods
             | Self::ConfirmLink
             | Self::ConfirmLockDifficulty => true,
             Self::Playing
@@ -92,7 +93,15 @@ fn pause_buttons(
         (
             x0 + 4.0,
             y0 + 146.0 + down,
-            204.0,
+            98.0,
+            "horizon.menu.mods",
+            31,
+            true,
+        ),
+        (
+            x0 + 110.0,
+            y0 + 146.0 + down,
+            98.0,
             if remote {
                 "menu.disconnect"
             } else {
@@ -218,7 +227,9 @@ impl Game<'_> {
         for (x, y, bw, key, id, active) in buttons {
             let is_focused = self.pause_focus == Some(id);
             let hover = active && (ui::hovered(self.cursor, x, y, bw, 20.0) || is_focused);
-            let label = if self.options.split_guest && key == "menu.disconnect" {
+            let label = if id == 31 {
+                Text::literal("Mods")
+            } else if self.options.split_guest && key == "menu.disconnect" {
                 Text::translate("horizon.split.leave", &[])
             } else {
                 Text::translate(key, &[])
@@ -263,6 +274,10 @@ impl Game<'_> {
                 self.pause_focus = None;
             }
             30 => self.open_split_settings(),
+            31 => {
+                self.malilib_screen.open();
+                self.screen = Screen::Mods;
+            }
             2 => self.close_world()?,
             _ => {}
         }
@@ -680,7 +695,8 @@ mod tests {
         assert_eq!(row(12), (217.0, 116.0, 98.0, "menu.reportBugs"));
         assert_eq!(row(1), (111.0, 140.0, 98.0, "menu.options"));
         assert_eq!(row(9), (217.0, 140.0, 98.0, "menu.shareToLan"));
-        assert_eq!(row(2), (111.0, 164.0, 204.0, "menu.returnToMenu"));
+        assert_eq!(row(31), (111.0, 164.0, 98.0, "horizon.menu.mods"));
+        assert_eq!(row(2), (111.0, 188.0, 204.0, "menu.returnToMenu"));
         assert!(b.iter().all(|b| b.5));
     }
 

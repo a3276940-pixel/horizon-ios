@@ -430,6 +430,7 @@ impl Game<'_> {
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",
             Screen::Mod => "mod",
+            Screen::Mods => "mods",
         }
     }
     pub(super) fn inventory_counts(&self) -> BTreeMap<String, i64> {

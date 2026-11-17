@@ -982,3 +982,10 @@ mod tests {
         dispatch_use_item_on(&mut host, &mods, &stick(), [0; 3], [0, 1, 0], &mut claimed);
     }
 }
+
+/// Mod hotkey callback actions.
+pub use horizon_client_input::mod_hotkeys::HotkeyAction;
+/// Register/unregister client mod hotkeys through the runtime dispatcher.
+pub use horizon_client_input::mod_hotkeys::{
+    register as register_client_hotkey, unregister as unregister_client_hotkey,
+};

@@ -1228,6 +1228,7 @@ impl Game<'_> {
             Screen::WorldOptions => "world-options",
             Screen::Social => "social",
             Screen::ServerLinks => "server-links",
+            Screen::Mods => "mods",
             Screen::ConfirmLink => "confirm-link",
             Screen::ConfirmLockDifficulty => "confirm-lock-difficulty",
             Screen::CommandBlock => "command-block",

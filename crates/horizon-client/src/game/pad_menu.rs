@@ -1933,6 +1933,21 @@ impl Game<'_> {
                 return;
             }
         };
+        // The on-screen keyboard is the only touch path allowed to activate mod hotkeys.
+        // Text emits a press/release pair because OSK characters are discrete taps.
+        if let Some(code) = key {
+            let code = code as i32;
+            horizon_client_input::mod_hotkeys::dispatch(code, true);
+            horizon_client_input::mod_hotkeys::dispatch(code, false);
+        } else if let Some(text) = text {
+            for ch in text.chars() {
+                let name = format!("key.keyboard.{}", ch.to_ascii_lowercase());
+                if let Some(code) = horizon_client::keybinds::key_code(&name) {
+                    horizon_client_input::mod_hotkeys::dispatch(code as i32, true);
+                    horizon_client_input::mod_hotkeys::dispatch(code as i32, false);
+                }
+            }
+        }
         let backspace = key == Some(KeyCode::Backspace);
         if self.screen == Screen::Chat && self.title.is_none() {
             match text {

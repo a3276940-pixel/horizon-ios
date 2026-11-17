@@ -173,3 +173,4 @@ pub use horizon_items::flowers;
 pub use horizon_items::item_data;
 pub use horizon_items::items;
 pub use horizon_items::random_sequences;
+pub use horizon_client_input::mod_config;
