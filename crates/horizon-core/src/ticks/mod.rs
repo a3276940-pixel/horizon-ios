@@ -143,10 +143,10 @@ impl ChunkTicks {
         );
     }
     pub fn pack(&self, game_time: i64) -> Vec<SavedTick> {
+        // 1.21.5 `LevelChunkTicks.pack`: the not yet unpacked saved list, then the queue in the
+        // order its PriorityQueue iterates (the heap array, not sorted).
         let mut saved = self.pending.clone().unwrap_or_default();
-        let mut queued = self.queue.values.clone();
-        queued.sort_by_key(|t| t.sub_tick_order);
-        saved.extend(queued.into_iter().map(|t| t.saved(game_time)));
+        saved.extend(self.queue.values.iter().map(|t| t.saved(game_time)));
         saved
     }
     pub fn unpack(&mut self, game_time: i64) {

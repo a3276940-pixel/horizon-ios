@@ -100,7 +100,7 @@ public final class VanillaTickOracle {
         out.printf("count %d%n", level.count());
     }
     public static void main(String[] args) throws Exception {
-        SharedConstants.tryDetectVersion();
+        SharedConstants.tryDetectVersion(); net.minecraft.server.Bootstrap.bootStrap();
         try (BufferedReader input = Files.newBufferedReader(Path.of(args[0])); PrintWriter out = new PrintWriter(Files.newBufferedWriter(Path.of(args[1])))) {
             VanillaTickOracle oracle = new VanillaTickOracle(out); String line; int index = 0;
             while ((line = input.readLine()) != null) oracle.command(line, index++);
