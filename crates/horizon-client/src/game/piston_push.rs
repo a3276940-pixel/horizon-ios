@@ -58,13 +58,22 @@ struct Body {
     supported: bool,
 }
 
+/// How far this tick's pistons have moved each entity on each axis
+/// (`Entity.limitPistonMovement`), across the runs of one tick.
+#[derive(Default)]
+pub(super) struct PistonDeltas(std::collections::HashMap<Target, PistonMovement>);
+
 impl Game<'_> {
-    /// Push whatever this tick's moving pistons ran into, in the order the
-    /// pistons ticked: vanilla pushes from each block entity's own tick.
+    /// [`Self::push_piston_entities_in`] for a client that ticks all its pistons at once.
     pub(super) fn push_piston_entities(&mut self, pushes: Vec<Push>) {
-        let mut accumulators = std::collections::HashMap::new();
+        self.push_piston_entities_in(pushes, &mut PistonDeltas::default());
+    }
+    /// Push whatever the moving pistons that just ticked ran into, in the
+    /// order they ticked: vanilla pushes from each block entity's own tick.
+    /// `deltas` carries what the earlier pistons of the tick moved.
+    pub(super) fn push_piston_entities_in(&mut self, pushes: Vec<Push>, deltas: &mut PistonDeltas) {
         for push in pushes {
-            self.push_for_piston(push, &mut accumulators);
+            self.push_for_piston(push, &mut deltas.0);
         }
     }
 

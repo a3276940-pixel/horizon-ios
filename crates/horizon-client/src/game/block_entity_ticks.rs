@@ -2,8 +2,10 @@
 //! (hoppers, crafters, jukeboxes, beacons, creaking hearts, spawners, trial
 //! spawners, vaults, beehives, furnaces and potent sulfur): only those whose state has a
 //! ticker, in vanilla's list order (`horizon_client::block_entities`), in
-//! chunks that tick blocks. Sculk, brewing stands and pistons tick in their
-//! own passes.
+//! chunks that tick blocks. Sculk, brewing stands and shulker boxes tick in
+//! their own passes. The moving pistons tick in this one, between the others
+//! by the number each joined the list with ([`horizon_core::ticker_seq`]): one
+//! list in join order, as `Level.tickBlockEntities` has it.
 use super::Game;
 use horizon_client::{
     Result,
@@ -15,7 +17,61 @@ use horizon_client::{
 use horizon_core::position::BlockPos;
 use horizon_world::registry::BlockStateId;
 
+/// The moving pistons of one pass over `Level.blockEntityTickers`, as the
+/// level held them when it began (the ones made during it wait for the next),
+/// and what they have pushed so far.
+struct PistonPass {
+    pistons: Vec<(BlockPos, u64)>,
+    next: usize,
+    deltas: super::piston_push::PistonDeltas,
+}
+
 impl Game<'_> {
+    fn begin_piston_pass(&self) -> PistonPass {
+        PistonPass {
+            pistons: self
+                .block_ticks
+                .moving_pistons
+                .iter()
+                .map(|(p, m)| (*p, m.id))
+                .collect(),
+            next: 0,
+            deltas: Default::default(),
+        }
+    }
+    /// Ticks the moving pistons that joined the list before the ticker
+    /// numbered `joined` (all that are left with `None`): each one's block
+    /// changes and level events, then the pushes of the ones that ran
+    /// (`PistonMovingBlockEntity.tick`'s `moveCollidedEntities`), before the
+    /// ticker after them.
+    fn tick_pistons_before(&mut self, pass: &mut PistonPass, joined: Option<u64>) -> Result<()> {
+        let rest = &pass.pistons[pass.next..];
+        let count = match joined {
+            Some(joined) => rest.iter().take_while(|(_, id)| *id < joined).count(),
+            None => rest.len(),
+        };
+        if count == 0 {
+            // The end of the pass still copies the pistons to the world: blocks
+            // changed since the last pass (a piston broken, a chunk loaded) took
+            // some out of the list.
+            if joined.is_none() {
+                self.sync_moving_pistons();
+            }
+            return Ok(());
+        }
+        let run = &rest[..count];
+        self.with_level(|b, level, ticks| {
+            for &(pos, id) in run {
+                b.tick_moving_piston(level, ticks, pos, id);
+            }
+        });
+        pass.next += count;
+        let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
+        self.push_piston_entities_in(pushes, &mut pass.deltas);
+        self.process_level_events()?;
+        self.sync_moving_pistons();
+        Ok(())
+    }
     pub(super) fn tick_block_entities(&mut self) -> Result<()> {
         self.tick_mount_menu();
         self.tick_craft_table();
@@ -40,8 +96,14 @@ impl Game<'_> {
         let mut spawners = Vec::new();
         let mut trial_spawners = Vec::new();
         self.item_columns = Some(Default::default());
-        for slot in self.world.block_entity_tickers().iter().copied() {
+        let tickers = self.world.block_entity_tickers();
+        let mut pistons = self.begin_piston_pass();
+        for slot in tickers.iter().copied() {
             let pos = slot.0;
+            // The moving pistons that joined the list before this ticker.
+            if let Some(joined) = self.world.block_entities.joined(&pos) {
+                self.tick_pistons_before(&mut pistons, Some(joined))?;
+            }
             // Ticks before this one can remove it (`TickingBlockEntity.isRemoved`).
             if self.world.block_entities.is_asleep(&pos)
                 || !self.world.block_entities.is_live(slot)
@@ -84,6 +146,7 @@ impl Game<'_> {
                 _ => {}
             }
         }
+        self.tick_pistons_before(&mut pistons, None)?;
         // Items move between passes: the columns hold for this one only.
         self.item_columns = None;
         self.update_song_volumes();

@@ -51,10 +51,15 @@ pub struct BlockEntities {
     tickers: Arc<Vec<(Pos, u32)>>,
     /// `LevelChunk.tickersInLevel`: the live slot of each ticking position.
     live: FxHashMap<Pos, u32>,
+    /// When each live slot joined the list ([`horizon_core::ticker_seq`]), to
+    /// order it against the moving pistons, which tick from their own list
+    /// and carry the same numbers.
+    joined: FxHashMap<Pos, u64>,
     /// Positions that may need a slot, in the order vanilla would have made
-    /// it (`pendingBlockEntityTickers`), each with a token; decided at the
-    /// next promotion from the block state then.
-    added: Vec<(Pos, u32)>,
+    /// it (`pendingBlockEntityTickers`), each with a token and the join
+    /// number it was made with; decided at the next promotion from the block
+    /// state then.
+    added: Vec<(Pos, u32, u64)>,
     /// The token of each position's pending entry: an entry whose token is
     /// not here any more was cancelled.
     pending: FxHashMap<Pos, u32>,
@@ -226,12 +231,13 @@ impl BlockEntities {
     fn add(&mut self, pos: Pos) {
         let token = self.next();
         self.pending.insert(pos, token);
-        self.added.push((pos, token));
+        self.added.push((pos, token, horizon_core::ticker_seq::next()));
     }
     /// `removeBlockEntityTicker`: no slot, made or pending.
     fn cancel(&mut self, pos: &Pos) {
         self.asleep.remove(pos);
         self.freed |= self.live.remove(pos).is_some();
+        self.joined.remove(pos);
         self.pending.remove(pos);
     }
 
@@ -420,8 +426,9 @@ impl BlockEntities {
     /// Removes the block entities `keep` refuses, and their slots
     /// (`clearAllBlockEntities` of unloaded chunks).
     pub fn retain(&mut self, mut keep: impl FnMut(&Pos, &mut BlockEntity) -> bool) {
-        let (live, pending, freed, attachments) = (
+        let (live, joined, pending, freed, attachments) = (
             &mut self.live,
+            &mut self.joined,
             &mut self.pending,
             &mut self.freed,
             &mut self.attachments,
@@ -433,6 +440,7 @@ impl BlockEntities {
             if !kept {
                 attachments.remove(p);
                 *freed |= live.remove(p).is_some();
+                joined.remove(p);
                 pending.remove(p);
                 forget_mod(mods, *p);
                 boxes.remove(p);
@@ -448,6 +456,7 @@ impl BlockEntities {
         self.asleep.clear();
         self.tickers = Arc::default();
         self.live.clear();
+        self.joined.clear();
         self.added.clear();
         self.pending.clear();
         self.out.clear();
@@ -504,7 +513,7 @@ impl BlockEntities {
     /// Returns the slots to tick, in order; check each with `is_live` before
     /// ticking it, as the ticks before it can free it.
     pub fn tickers(&mut self, state: impl Fn(Pos) -> u32) -> Arc<Vec<(Pos, u32)>> {
-        for (pos, token) in std::mem::take(&mut self.added) {
+        for (pos, token, seq) in std::mem::take(&mut self.added) {
             if self.pending.get(&pos) != Some(&token) {
                 continue;
             }
@@ -517,6 +526,7 @@ impl BlockEntities {
             }
             let slot = self.next();
             self.live.insert(pos, slot);
+            self.joined.insert(pos, seq);
             Arc::make_mut(&mut self.tickers).push((pos, slot));
         }
         for pos in std::mem::take(&mut self.replaced) {
@@ -528,15 +538,21 @@ impl BlockEntities {
             return Arc::clone(&self.tickers);
         }
         self.out.clear();
-        let (live, map) = (&mut self.live, &self.map);
+        let (live, joined, map) = (&mut self.live, &mut self.joined, &self.map);
         Arc::make_mut(&mut self.tickers).retain(|(p, slot)| {
             let mine = live.get(p) == Some(slot);
             if mine && !map.contains_key(p) {
                 live.remove(p);
+                joined.remove(p);
             }
             mine && map.contains_key(p)
         });
         Arc::clone(&self.tickers)
+    }
+    /// When the live slot at `pos` joined the list, as a
+    /// [`horizon_core::ticker_seq`] number (a moving piston's `id` is one).
+    pub fn joined(&self, pos: &Pos) -> Option<u64> {
+        self.joined.get(pos).copied()
     }
     /// Whether a slot from `tickers` still ticks.
     pub fn is_live(&self, (pos, slot): (Pos, u32)) -> bool {
@@ -742,6 +758,26 @@ mod tests {
         b.take(&(0, 0, 0));
         assert_eq!(order(&mut b, &s), [(2, 0, 0)]);
         assert_eq!(order(&mut b, &s), [(2, 0, 0)]);
+    }
+
+    /// A slot is numbered when its block entity is made, and a moving piston
+    /// made in between (its `id` is the next number) goes between the two.
+    #[test]
+    fn slots_join_in_the_order_the_block_entities_were_made() {
+        let mut b = level();
+        let s: HashMap<Pos, u32> = [((0, 0, 0), 1), ((1, 0, 0), 1)].into();
+        b.insert((0, 0, 0), hopper());
+        let piston = horizon_core::ticker_seq::next();
+        b.insert((1, 0, 0), hopper());
+        order(&mut b, &s);
+        let (first, second) = (b.joined(&(0, 0, 0)).unwrap(), b.joined(&(1, 0, 0)).unwrap());
+        assert!(first < piston && piston < second);
+        // Freed, it has no number; made again, a later one.
+        b.remove(&(0, 0, 0));
+        assert_eq!(b.joined(&(0, 0, 0)), None);
+        b.insert((0, 0, 0), hopper());
+        order(&mut b, &s);
+        assert!(b.joined(&(0, 0, 0)).unwrap() > second);
     }
 
     #[test]

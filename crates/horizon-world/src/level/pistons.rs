@@ -170,8 +170,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     fn set_moving_piston(&mut self, pos: BlockPos, mut piston: MovingPiston) {
         self.ticks.moving_pistons.retain(|(p, _)| *p != pos);
-        self.ticks.next_block_entity_id += 1;
-        piston.id = self.ticks.next_block_entity_id;
+        piston.id = horizon_core::ticker_seq::next();
         self.ticks.moving_pistons.push((pos, piston));
     }
     pub(crate) fn remove_moving_piston(&mut self, pos: BlockPos) -> Option<MovingPiston> {
@@ -860,22 +859,40 @@ impl Behaviours {
     /// whose ticking changes blocks). Entries added during the pass wait for
     /// the next tick, as vanilla's pending tickers do.
     pub fn tick_block_entities<L: LevelAccess + ?Sized>(&self, level: &mut L, ticks: &mut Ticks) {
-        let tickers: Vec<(BlockPos, u64)> = ticks
+        for (pos, id) in self.moving_piston_tickers(ticks) {
+            self.tick_moving_piston(level, ticks, pos, id);
+        }
+    }
+    /// The moving pistons in the order they joined `Level.blockEntityTickers`
+    /// (their `id` is the join number, [`horizon_core::ticker_seq`]), as the
+    /// level holds them at the start of a pass: the ones made during it wait
+    /// for the next.
+    pub fn moving_piston_tickers(&self, ticks: &Ticks) -> Vec<(BlockPos, u64)> {
+        ticks
             .moving_pistons
             .iter()
             .map(|(p, m)| (*p, m.id))
-            .collect();
-        for (pos, id) in tickers {
-            if !level.is_ticking_chunk(pos.chunk())
-                || !ticks
-                    .moving_pistons
-                    .iter()
-                    .any(|(p, m)| *p == pos && m.id == id)
-            {
-                continue;
-            }
-            self.sim(level, ticks).moving_piston_tick(pos);
+            .collect()
+    }
+    /// One moving piston's `TickingBlockEntity.tick`, unless an earlier tick
+    /// of the pass removed it or replaced it with another block entity
+    /// (`isRemoved`), or its chunk does not tick.
+    pub fn tick_moving_piston<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        id: u64,
+    ) {
+        if !level.is_ticking_chunk(pos.chunk())
+            || !ticks
+                .moving_pistons
+                .iter()
+                .any(|(p, m)| *p == pos && m.id == id)
+        {
+            return;
         }
+        self.sim(level, ticks).moving_piston_tick(pos);
     }
     /// `ClientLevel.blockEvent`: the client re-runs the block's
     /// `triggerEvent` on its own level (a piston's `moveBlocks` builds the

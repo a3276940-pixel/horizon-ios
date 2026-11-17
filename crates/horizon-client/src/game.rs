@@ -5304,15 +5304,6 @@ impl Game<'_> {
         self.sync_moving_pistons();
         Ok(sent)
     }
-    /// `ServerLevel.tick`: moving block entities push after entity travel.
-    fn tick_moving_pistons(&mut self) -> Result<()> {
-        self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
-        let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
-        self.push_piston_entities(pushes);
-        self.process_level_events()?;
-        self.sync_moving_pistons();
-        Ok(())
-    }
     /// Copies the moving-piston block entities into the world, where the
     /// collision queries and the renderer read them.
     fn sync_moving_pistons(&mut self) {
@@ -8051,7 +8042,8 @@ impl Game<'_> {
             self.apply_late_wind_pushes();
         }
         if entities {
-            horizon_client::spans::time("tick_moving_pistons", || self.tick_moving_pistons())?;
+            // `Level.tickBlockEntities`: one list in the order its tickers joined, the moving
+            // pistons among the others (#14624).
             horizon_client::spans::time("tick_block_entities", || self.tick_block_entities())?;
             horizon_client::spans::time("tick_sculk_entities", || self.tick_sculk_entities());
             horizon_client::spans::time("tick_sculk_blocks", || self.tick_sculk_blocks())?;
