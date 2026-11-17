@@ -127,7 +127,7 @@ fn walk_target(s: Species) -> WalkTarget {
             W::NotPathfinder
         }
         // Monster subclasses that override it with 0.
-        S::Enderman | S::Creaking | S::Pillager | S::Warden => W::Zero,
+        S::Creaking | S::Pillager | S::Warden => W::Zero,
         S::Giant => W::Giant,
         S::Guardian | S::ElderGuardian => W::Guardian,
         S::Silverfish => W::Silverfish,
@@ -141,6 +141,7 @@ fn walk_target(s: Species) -> WalkTarget {
         | S::Bogged
         | S::Parched
         | S::WitherSkeleton
+        | S::Enderman
         | S::Creeper
         | S::Spider
         | S::CaveSpider
