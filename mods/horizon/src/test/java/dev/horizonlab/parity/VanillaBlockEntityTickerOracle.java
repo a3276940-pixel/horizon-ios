@@ -11,7 +11,6 @@ import java.util.Map;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.util.debug.LevelDebugSynchronizers;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -65,14 +64,11 @@ public final class VanillaBlockEntityTickerOracle {
 
     static final class World extends net.minecraft.server.level.ServerLevel {
         TickRateManager rate;
-        LevelDebugSynchronizers debug;
         World() {
             super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);
         }
         @Override public boolean isClientSide() { return false; }
         @Override public TickRateManager tickRateManager() { return rate; }
-        @Override public LevelDebugSynchronizers debugSynchronizers() { return debug; }
-        @Override public void onBlockEntityAdded(BlockEntity blockEntity) { }
         @Override public void levelEvent(net.minecraft.world.entity.Entity source, int type, BlockPos at, int data) { }
         @Override public void gameEvent(net.minecraft.core.Holder<net.minecraft.world.level.gameevent.GameEvent> event,
                 net.minecraft.world.phys.Vec3 at, net.minecraft.world.level.gameevent.GameEvent.Context context) { }
@@ -82,6 +78,7 @@ public final class VanillaBlockEntityTickerOracle {
                 float volume, float pitch, long seed) { }
         @Override public int getMinY() { return -64; }
         @Override public int getHeight() { return 384; }
+        void tickBlockEntitiesForParity() { super.tickBlockEntities(); }
     }
 
     static final class Chunk extends LevelChunk {
@@ -98,17 +95,14 @@ public final class VanillaBlockEntityTickerOracle {
         world = alloc(World.class);
         set(Level.class, world, "blockEntityTickers", new ArrayList<TickingBlockEntity>());
         set(Level.class, world, "pendingBlockEntityTickers", new ArrayList<TickingBlockEntity>());
-        set(Level.class, world, "soundSeedGenerator", net.minecraft.util.RandomSource.create(0));
+        set(Level.class, world, "threadSafeRandom", net.minecraft.util.RandomSource.createThreadSafe());
         TickRateManager rate = new TickRateManager();
         set(TickRateManager.class, rate, "runGameElements", false);
         world.rate = rate;
-        LevelDebugSynchronizers debug = alloc(LevelDebugSynchronizers.class);
-        set(LevelDebugSynchronizers.class, debug, "sleeping", true);
-        world.debug = debug;
     }
 
     static Chunk chunk(int cx, int cz) throws Exception {
-        Chunk c = chunks.get(ChunkPos.pack(cx, cz));
+        Chunk c = chunks.get(ChunkPos.asLong(cx, cz));
         if (c != null) return c;
         c = alloc(Chunk.class);
         set(ChunkAccess.class, c, "blockEntities", new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<BlockPos, BlockEntity>());
@@ -116,7 +110,7 @@ public final class VanillaBlockEntityTickerOracle {
         set(ChunkAccess.class, c, "chunkPos", new ChunkPos(cx, cz));
         set(LevelChunk.class, c, "level", world);
         set(LevelChunk.class, c, "tickersInLevel", new HashMap<>());
-        chunks.put(ChunkPos.pack(cx, cz), c);
+        chunks.put(ChunkPos.asLong(cx, cz), c);
         return c;
     }
 
@@ -195,11 +189,11 @@ public final class VanillaBlockEntityTickerOracle {
                     update.invoke(at(p), be);
                 }
                 case "unload" -> {
-                    Chunk c = chunks.remove(ChunkPos.pack(Integer.parseInt(w[1]), Integer.parseInt(w[2])));
+                    Chunk c = chunks.remove(ChunkPos.asLong(Integer.parseInt(w[1]), Integer.parseInt(w[2])));
                     if (c != null) c.clearAllBlockEntities();
                 }
                 case "tick" -> {
-                    world.tickBlockEntities();
+                    world.tickBlockEntitiesForParity();
                     @SuppressWarnings("unchecked")
                     List<TickingBlockEntity> list = (List<TickingBlockEntity>) get(Level.class, world, "blockEntityTickers");
                     out.append("tick");
