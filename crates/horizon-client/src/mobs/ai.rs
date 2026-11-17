@@ -1549,6 +1549,8 @@ fn ageable_step(
 
 /// LivingEntity.aiStep (and Mob/AgeableMob/Animal additions).
 fn ai_step(m: &mut Mob, w: &MobWorld, level_random: &mut LegacyRandom, events: &mut Vec<MobEvent>) {
+    // Zombie, AbstractSkeleton and Phantom.aiStep burn in daylight (isSunBurnTick) before super.aiStep.
+    burn_undead(m, w, events);
     if m.species() == Species::Parrot {
         super::parrot::ai_step(m, w, level_random, events);
     }
@@ -1620,7 +1622,6 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level_random: &mut LegacyRandom, events: &
     }
     ageable_step(m, w, level_random, events);
     animal_step(m, events);
-    burn_undead(m, w, events);
     species_ai_step(m, w, level_random, events);
 }
 impl Mob {
