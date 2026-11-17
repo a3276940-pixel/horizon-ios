@@ -353,7 +353,7 @@ fn summon_golem(
     let index = mobs.len() + born.len();
     let p = mobs[a].position;
     let start = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
-    let golem = villager::summon_golem(w, start, level_random, |random, at, yaw| {
+    let golem = villager::summon_golem(w, start, level_random, w.border, |random, at, yaw| {
         let mut m = Mob::new(100_000 + index as u32, kind.clone(), at, yaw);
         villager::finalize_summoned_golem(&mut m, random);
         m
