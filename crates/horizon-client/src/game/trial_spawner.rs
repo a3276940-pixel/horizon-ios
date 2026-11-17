@@ -188,7 +188,12 @@ impl Game<'_> {
                     None => loot.roll_split(table, random),
                 };
                 for stack in &drops {
-                    // The power, which only scales the direction's x and z (0 going up).
+                    // ItemEntity's constructor draws two initial horizontal
+                    // velocities before DefaultDispenseItemBehavior replaces
+                    // them. Then spawnItem draws its power (which only scales
+                    // x and z for direction UP) before the three triangle draws.
+                    random.next_double();
+                    random.next_double();
                     random.next_double();
                     let spread = 0.017_227_5 * 2.0;
                     let v = [

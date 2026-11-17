@@ -1413,6 +1413,17 @@ impl<R: RandomSource> Context<'_, R> {
             _ => 0.,
         }
     }
+    /// Pool, entry, and modifier codecs store their conditions as lists in
+    /// 1.21.5. Keep accepting the singular shape used by older packs.
+    fn conditions_pass(&mut self, value: &Value) -> bool {
+        if let Some(conditions) = value["conditions"].as_array() {
+            conditions.iter().all(|condition| self.condition(condition))
+        } else if !value["condition"].is_null() {
+            self.condition(&value["condition"])
+        } else {
+            true
+        }
+    }
     fn condition(&mut self, c: &Value) -> bool {
         let data = self.data;
         match c {
@@ -1533,7 +1544,7 @@ impl<R: RandomSource> Context<'_, R> {
                 None => stack,
             },
             Value::Object(_) => {
-                if !m["condition"].is_null() && !self.condition(&m["condition"]) {
+                if !self.conditions_pass(m) {
                     return stack;
                 }
                 self.run(m, stack)
@@ -1889,7 +1900,7 @@ impl<R: RandomSource> Context<'_, R> {
         self.visited.push(name.to_owned());
         let table_modifier = &table["modifier"];
         for pool in table["pools"].as_array().into_iter().flatten() {
-            if !pool["condition"].is_null() && !self.condition(&pool["condition"]) {
+            if !self.conditions_pass(pool) {
                 continue;
             }
             let bonus = if pool["bonus_rolls"].is_null() {
@@ -1926,8 +1937,10 @@ impl<R: RandomSource> Context<'_, R> {
         if total == 0 || valid.is_empty() {
             return;
         }
-        let chosen = if valid.len() == 1 {
-            valid.swap_remove(0)
+        // LootPool.addRandomItem bypasses the random draw for a single
+        // positive-weight entry; it only calls nextInt for multiple entries.
+        let at = if valid.len() == 1 {
+            0
         } else {
             let mut index = self.random.next_int_bound(total).unwrap_or(0);
             let Some(at) = valid.iter().position(|e| {
@@ -1936,13 +1949,14 @@ impl<R: RandomSource> Context<'_, R> {
             }) else {
                 return;
             };
-            valid.swap_remove(at)
+            at
         };
+        let chosen = valid.swap_remove(at);
         self.create(&chosen, sink);
     }
     /// LootPoolEntryContainer.expand: the singleton entries that can run.
     fn expand<'v>(&mut self, entry: &'v Value, out: &mut Vec<Choice<'v>>) -> bool {
-        if !entry["condition"].is_null() && !self.condition(&entry["condition"]) {
+        if !self.conditions_pass(entry) {
             return false;
         }
         let children = || entry["children"].as_array().into_iter().flatten();

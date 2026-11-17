@@ -656,8 +656,9 @@ impl TrialSpawnerExt for TrialSpawner {
         events: &mut Vec<TrialEvent>,
     ) -> bool {
         self.next_or_create(random, events).id().is_some()
-            // WeightedList.isEmpty: a total weight of 0.
-            || self.active_config().spawn_potentials.iter().any(|(_, w)| *w > 0)
+            // WeightedList.isEmpty checks whether it has entries, even when
+            // every entry has zero weight.
+            || !self.active_config().spawn_potentials.is_empty()
     }
     fn can_spawn_in_level<L: TrialSpawnerLevel>(l: &L) -> bool {
         l.spawner_blocks_work() && !l.peaceful() && l.mob_spawning()

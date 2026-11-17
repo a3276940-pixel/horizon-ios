@@ -456,6 +456,7 @@ public final class VanillaNaturalSpawnOracle {
      */
     static void vaultCase(Lvl level, Map<String, String> c, RegistryAccess access, HolderLookup<net.minecraft.world.level.block.Block> blockLookup,
                           RandomSource mainRandom, List<String> log) throws Exception {
+        put(level, ServerLevel.class, "randomSequences", new net.minecraft.world.RandomSequences(Long.parseLong(c.getOrDefault("wseed", "0"))));
         level.spawnerRandom = mainRandom;
         level.tick = -1;
         String[] sp = c.get("spos").split(",");
@@ -534,6 +535,7 @@ public final class VanillaNaturalSpawnOracle {
      */
     static void trialCase(Lvl level, Map<String, String> c, RegistryAccess access, HolderLookup<net.minecraft.world.level.block.Block> blockLookup,
                           RandomSource mainRandom, List<String> log) throws Exception {
+        put(level, ServerLevel.class, "randomSequences", new net.minecraft.world.RandomSequences(Long.parseLong(c.getOrDefault("wseed", "0"))));
         level.spawnerRandom = mainRandom;
         level.tick = -1;
         String[] sp = c.get("spos").split(",");

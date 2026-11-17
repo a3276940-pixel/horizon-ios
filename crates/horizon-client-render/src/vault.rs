@@ -463,8 +463,11 @@ impl Vault {
                         self.config.deactivation_range,
                     );
                 };
-                // DefaultDispenseItemBehavior.spawnItem going up, accuracy 2: the
-                // power only scales x and z, which are 0.
+                // ItemEntity's constructor draws initial x and z velocities;
+                // spawnItem replaces those after drawing its power. Going up,
+                // accuracy 2: the power only scales x and z, which are 0.
+                random.next_double();
+                random.next_double();
                 random.next_double();
                 let spread = 0.017_227_5 * 2.0;
                 let v = [

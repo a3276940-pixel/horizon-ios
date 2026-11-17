@@ -1085,6 +1085,10 @@ fn trial_case(
                 None => loot.roll_split(table, random),
             };
             for stack in &drops {
+                // ItemEntity's constructor draws initial x and z velocities;
+                // spawnItem replaces those velocities after drawing its power.
+                random.next_double();
+                random.next_double();
                 random.next_double();
                 let spread = 0.017_227_5 * 2.0;
                 let v = [
