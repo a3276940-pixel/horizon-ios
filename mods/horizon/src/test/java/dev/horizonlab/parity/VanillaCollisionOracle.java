@@ -90,7 +90,7 @@ public final class VanillaCollisionOracle {
             int id = states.size();
             if (Block.BLOCK_STATE_REGISTRY.getId(state) != id) throw new AssertionError("non-dense states");
             Tag encoded = encode(state); states.add(encoded);
-            if (state == state.getBlock().defaultBlockState()) defaults.putInt(((CompoundTag)encoded).getStringOr("id", ""), id);
+            if (state == state.getBlock().defaultBlockState()) defaults.putInt(((CompoundTag)encoded).getStringOr("Name", ((CompoundTag)encoded).getStringOr("id", "")), id);
             VoxelShape shape = cached(state);
             if (shape == null) mapping[id] = -1;
             else {
