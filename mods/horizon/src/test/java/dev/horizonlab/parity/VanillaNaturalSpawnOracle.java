@@ -129,7 +129,7 @@ public final class VanillaNaturalSpawnOracle {
         @Override public net.minecraft.world.level.levelgen.PositionalRandomFactory forkPositional() { throw new UnsupportedOperationException(); }
         @Override public void setSeed(long seed) {}
         @Override public int nextInt() { return 0; }
-        @Override public int nextInt(int bound) { return bound == 100 ? 99 : 0; }
+        @Override public int nextInt(int bound) { return bound == 100 ? 99 : bound == 30 || bound == 10 ? 1 : 0; }
         @Override public long nextLong() { return 0L; }
         @Override public boolean nextBoolean() { return false; }
         @Override public float nextFloat() { return 0.75F; }

@@ -21,8 +21,8 @@ included), custom light rules, fixed `Pos`, configured entities (no
 finalizeSpawn), ids without a namespace, unknown, invalid and missing ids, and
 delays, counts, caps and ranges from the edge values up.
 
-finalizeSpawn runs with a fixed random in the oracle (nextInt(100) answers 99
-so spiders do not grow skeleton jockeys); its own outcomes are not compared.
+finalizeSpawn runs with a fixed random in the oracle (nextInt(100) answers 99, nextInt(30) and nextInt(10) answer 1 so
+striders get no jockey and spiders do not grow skeleton jockeys); its own outcomes are not compared.
 Entity types that are not mobs (Horizon creates only mobs from a spawner) are
 not in the corpus.
 """
