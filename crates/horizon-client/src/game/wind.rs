@@ -107,9 +107,12 @@ impl Game<'_> {
             (PLAYER_RADIUS, PLAYER_KNOCKBACK)
         };
         let center = match hit {
-            Hit::Entity { who, at } => {
+            Hit::Entity { who, .. } => {
                 self.wind_charge_damage(p, who);
-                [at.x, at.y, at.z]
+                // AbstractWindCharge.onHitEntity calls detonate() at the
+                // projectile's position. The entity hit location is used to
+                // damage the target, not as the explosion center.
+                [p.position.x, p.position.y, p.position.z]
             }
             // onHitBlock: a quarter of a block out along the face.
             Hit::Block { at, face, .. } => [
