@@ -264,7 +264,10 @@ impl Rules for ItemRules<'_> {
     }
     fn stack_max(&self, stack: &horizon_client::items::ItemStack) -> u32 {
         // Carpet `stackableShulkerBoxes` (ItemStack mixin).
-        horizon_client::shulker_stack::effective_max(stack, self.max_stack(&stack.item))
+        let base = stack
+            .own_max_stack_size()
+            .unwrap_or_else(|| self.max_stack(&stack.item));
+        horizon_client::shulker_stack::effective_max(stack, base)
     }
     fn armor_index(&self, item: &str) -> Option<usize> {
         match self.0.get(item)?.equip_slot.as_deref()? {

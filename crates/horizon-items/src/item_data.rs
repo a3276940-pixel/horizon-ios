@@ -267,6 +267,26 @@ impl ItemStack {
     pub fn data(&self) -> Option<&StackData> {
         self.extra.as_deref()
     }
+    /// The stack's own `max_stack_size` component: `Some(1)` when the stack
+    /// removes it (`!minecraft:max_stack_size`, `ItemStack.getMaxStackSize`'s
+    /// `getOrDefault` default of 1), `None` when it leaves the item's.
+    pub fn own_max_stack_size(&self) -> Option<u32> {
+        let data = self.data();
+        if data.is_some_and(|d| d.other("!minecraft:max_stack_size").is_some()) {
+            return Some(1);
+        }
+        match data.and_then(|d| d.other("minecraft:max_stack_size")) {
+            Some(Tag::Int(n)) => Some((*n).clamp(1, 99) as u32),
+            _ => None,
+        }
+    }
+    /// `ItemStack.getMaxStackSize` without Carpet's shulker rule: the stack's
+    /// own `max_stack_size`, else the item's. A removed component is 1, not
+    /// the item's size.
+    pub fn max_stack_size(&self, items: &crate::items::Items) -> u32 {
+        self.own_max_stack_size()
+            .unwrap_or_else(|| items.get(&self.item).map_or(64, |i| i.max_stack))
+    }
     /// The patch the server sent for this stack, while the stack is still what
     /// it decoded to (its count aside); None once anything else changed.
     pub fn wire_patch(&self) -> Option<Arc<[u8]>> {
@@ -1505,5 +1525,37 @@ mod charged_projectile_template_tests {
                 Some(&marker)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod own_max_stack_size_tests {
+    use super::*;
+
+    fn stone(size: Option<i32>) -> ItemStack {
+        let mut stack = ItemStack::new("minecraft:stone", 1);
+        let data = stack.data_mut();
+        match size {
+            Some(n) => data.set_other("minecraft:max_stack_size", Some(Tag::Int(n))),
+            None => data.set_other(
+                "!minecraft:max_stack_size",
+                Some(Tag::Compound(Default::default())),
+            ),
+        };
+        stack.tidy();
+        stack
+    }
+
+    /// `ItemStack.getMaxStackSize` is `getOrDefault(MAX_STACK_SIZE, 1)`: the
+    /// component's own value, and 1 once a stack removes it.
+    #[test]
+    fn a_stack_holds_its_own_max_stack_size() {
+        assert_eq!(stone(Some(4)).own_max_stack_size(), Some(4));
+        assert_eq!(stone(Some(500)).own_max_stack_size(), Some(99));
+        assert_eq!(stone(None).own_max_stack_size(), Some(1));
+        assert_eq!(
+            ItemStack::new("minecraft:stone", 1).own_max_stack_size(),
+            None
+        );
     }
 }

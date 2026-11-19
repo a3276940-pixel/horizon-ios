@@ -18,7 +18,9 @@ pub trait Rules {
     /// `ItemStack.getMaxStackSize`: `max_stack` of the item, with Carpet's
     /// `stackableShulkerBoxes` for an empty shulker box.
     fn stack_max(&self, stack: &ItemStack) -> u32 {
-        self.max_stack(&stack.item)
+        stack
+            .own_max_stack_size()
+            .unwrap_or_else(|| self.max_stack(&stack.item))
     }
     /// The armor slot (0 head .. 3 feet) an item can be worn in.
     fn armor_index(&self, item: &str) -> Option<usize>;

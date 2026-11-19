@@ -767,11 +767,7 @@ impl Game<'_> {
         self.station = Some(s);
     }
     pub(super) fn max_stack(&self, stack: &ItemStack) -> u32 {
-        let base = self
-            .res
-            .items()
-            .get(&stack.item)
-            .map_or(64, |i| i.max_stack);
+        let base = stack.max_stack_size(self.res.items());
         // Carpet `stackableShulkerBoxes` (ItemStack mixin).
         horizon_client::shulker_stack::effective_max(stack, base)
     }

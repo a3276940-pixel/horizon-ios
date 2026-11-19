@@ -1342,18 +1342,9 @@ impl Menu {
 
     fn max_stack(env: &Env, stack: &ItemStack) -> u32 {
         // `ItemStack.getMaxStackSize`: the stack's component, else the item's.
-        // A removed component falls back to the item (`!minecraft:max_stack_size`).
-        let patched = stack.data().and_then(|d| {
-            if d.other("!minecraft:max_stack_size").is_some() {
-                return None;
-            }
-            match d.other("minecraft:max_stack_size") {
-                Some(horizon_world::nbt::Tag::Int(n)) if (1..=99).contains(n) => Some(*n as u32),
-                _ => None,
-            }
-        });
-        let base =
-            patched.unwrap_or_else(|| env.items.get(&stack.item).map_or(64, |i| i.max_stack));
+        // A removed component (`!minecraft:max_stack_size`) is vanilla's
+        // `getOrDefault` default of 1.
+        let base = stack.max_stack_size(env.items);
         // Carpet `stackableShulkerBoxes` (ItemStack mixin).
         crate::shulker_stack::effective_max(stack, base)
     }
