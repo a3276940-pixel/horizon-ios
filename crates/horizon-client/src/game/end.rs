@@ -1613,7 +1613,9 @@ impl Game<'_> {
             Arriving::Saved(mut tag) => {
                 if let Tag::Compound(c) = &mut tag {
                     c.insert("Pos".into(), doubles([at.x, at.y, at.z]));
-                    c.insert("Motion".into(), doubles([0.0, 0.0, 0.0]));
+                    // The gateway's transition is `Relative.DELTA | ROTATION`
+                    // (EndGatewayBlock.getPortalDestination): the entity keeps
+                    // its motion (and angles) and only its position changes.
                     // setPortalCooldown before the teleport.
                     c.insert("PortalCooldown".into(), Tag::Int(ENTITY_DELAY));
                 }
