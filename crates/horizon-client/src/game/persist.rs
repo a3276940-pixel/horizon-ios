@@ -169,6 +169,15 @@ fn block_entity_pos(tag: &Tag) -> [i32; 3] {
     [tag.get("x"), tag.get("y"), tag.get("z")]
         .map(|v| horizon_client::save::number(v).unwrap_or(0) as i32)
 }
+/// `EntitySectionStorage.getExistingSectionsInChunk`: a chunk's sections in
+/// packed `SectionPos` order, whose low 20 bits are the section Y: section 0
+/// upward, then the negative sections. A record without a position goes last.
+fn section_order(tag: &Tag) -> u32 {
+    entity_nbt::position(tag).map_or(u32::MAX, |at| {
+        ((at.y.floor() as i32 >> 4) as u32) & 0xF_FFFF
+    })
+}
+
 fn chunk_of(p: Vec3) -> (i32, i32) {
     ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4)
 }
@@ -1431,6 +1440,11 @@ impl Game<'_> {
                 out.entry(chunk_of(o.position)).or_default().push(tag);
             }
         }
+        // `PersistentEntitySectionManager.storeChunkSections`: section by
+        // section (stable, so each keeps the order its kinds joined in).
+        for tags in out.values_mut() {
+            tags.sort_by_cached_key(section_order);
+        }
         for key in keys {
             let unknown = if remove {
                 self.persist.unknown.remove(key)
@@ -2306,5 +2320,48 @@ mod tests {
         assert!(take_fresh(&mut fresh));
         assert!(!take_fresh(&mut fresh));
         assert_eq!(fresh, Tag::Compound(Default::default()));
+    }
+}
+
+#[cfg(test)]
+mod section_order_tests {
+    use super::*;
+
+    fn at(y: f64) -> Tag {
+        let pos = [0.5, y, 0.5].map(|v| Tag::Double(v.to_bits())).to_vec();
+        Tag::compound([("Pos", Tag::List(pos))])
+    }
+
+    /// `EntitySectionStorage.getExistingSectionsInChunk`: section 0 upward,
+    /// then the negative sections (packed `SectionPos` order); a record with
+    /// no position goes last, and the sort keeps the order within a section.
+    #[test]
+    fn a_chunks_entities_store_section_by_section() {
+        let mut tags = [
+            at(-5.0),
+            at(70.0),
+            Tag::compound([("id", Tag::String("minecraft:pig".into()))]),
+            at(10.0),
+            at(75.0),
+            at(-20.0),
+            at(12.0),
+        ];
+        tags.sort_by_cached_key(section_order);
+        let ys: Vec<Option<i32>> = tags
+            .iter()
+            .map(|t| entity_nbt::position(t).map(|p| p.y as i32))
+            .collect();
+        assert_eq!(
+            ys,
+            [
+                Some(10),
+                Some(12),
+                Some(70),
+                Some(75),
+                Some(-20),
+                Some(-5),
+                None
+            ]
+        );
     }
 }
