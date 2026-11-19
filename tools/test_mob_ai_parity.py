@@ -712,7 +712,7 @@ def main():
         command = ['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe']
         target, env = lab.cargo_target(), None
         if args.trace:
-            target = lab.LOCAL / 'mob-ai-trace-target'
+            target = Path(os.environ['MOB_AI_TRACE_TARGET']) if os.environ.get('MOB_AI_TRACE_TARGET') else lab.LOCAL / 'mob-ai-trace-target'
             command += ['--features', 'rng-trace']
             env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_PROFILE_RELEASE_DEBUG='line-tables-only',
                        CARGO_PROFILE_RELEASE_LTO='false', CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16')

@@ -6,16 +6,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.util.ProblemReporter;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
-import net.minecraft.world.level.storage.TagValueInput;
 
 /** Original oracle: unpack real loot, empty/replace contents, save and reload a chest. */
 public final class VanillaOpenedLootOracle {
@@ -49,7 +47,7 @@ public final class VanillaOpenedLootOracle {
                 world.server.loot.delegate = ParityData.loot;
                 var chest = new Chest();
                 chest.setLevel(world);
-                chest.setLootTable(ResourceKey.create(Registries.LOOT_TABLE, Identifier.parse(parts[0])));
+                chest.setLootTable(ResourceKey.create(Registries.LOOT_TABLE, ResourceLocation.parse(parts[0])));
                 chest.setLootTableSeed(seed);
                 if (mode != 0) {
                     chest.unpackLootTable(null);
@@ -59,7 +57,7 @@ public final class VanillaOpenedLootOracle {
                 }
                 var saved = chest.saveWithFullMetadata(ParityData.access);
                 var reloaded = new Chest();
-                reloaded.loadWithComponents(TagValueInput.create(ProblemReporter.DISCARDING, ParityData.lookup, saved));
+                reloaded.loadWithComponents(saved, ParityData.lookup);
                 var items = ChestBlockEntity.class.getDeclaredField("items");
                 items.setAccessible(true);
                 @SuppressWarnings("unchecked")

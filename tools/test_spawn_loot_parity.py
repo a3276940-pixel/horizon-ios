@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lab  # noqa: E402
 from test_save_roundtrip_parity import Vanilla  # noqa: E402
 from test_world_reopen_parity import game_env  # noqa: E402
 

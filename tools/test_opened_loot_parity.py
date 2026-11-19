@@ -22,11 +22,18 @@ def cases():
 
 def main():
     lock, directory = lab.config()
-    manifest, client = lab.import_client(lock, directory)
+    manifest, _client = lab.import_client(lock, directory)
+    named = lab.named_jars(directory)
+    if named is None:
+        raise FileNotFoundError('Missing Mojang-named 1.21.5 client jar; run horizon-prepare first')
+    client = named['client']
     natives = {v['downloads']['artifact']['path'] for v in manifest['libraries']
                if v['name'].split(':')[-1].startswith('natives-')}
     libraries = [lab.import_library(a, directory / 'libraries/client')
                  for a in lab.client_library_artifacts(manifest) if a['path'] not in natives]
+    jsr305 = directory / 'remap' / 'jsr305-3.0.2.jar'
+    if jsr305.is_file():
+        libraries.append(jsr305)
     build = lab.LOCAL / 'rust-opened-loot-parity'
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'
