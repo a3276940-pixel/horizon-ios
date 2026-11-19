@@ -900,8 +900,9 @@ impl Ticker<'_, '_, '_, '_> {
             .then(|| self.block_position());
         let block = self.scene.clip(from, to, ignored);
         let end = block.map_or(to, |b| b.0);
-        // findHitEntities: ProjectileUtil.computeMargin and the search box.
-        let margin = f64::from(((self.p.age as i32 - 2) as f32 / 20.0).clamp(0.0, 0.3));
+        // AbstractArrow.findHitEntity (1.21.5): `ProjectileUtil.getEntityHitResult`
+        // with its fixed 0.3 margin and the search box.
+        let margin = f64::from(0.3_f32);
         let area = bounds(from)
             .expand_towards(self.p.velocity)
             .inflate(Vec3::new(1.0, 1.0, 1.0));
@@ -917,10 +918,9 @@ impl Ticker<'_, '_, '_, '_> {
                 continue;
             }
             if let Some(at) = self.entity_hit(b, from, end, margin) {
-                // Sorted by the distance to the entity's position (the
-                // stable sort keeps the first of equals).
-                let c = b.center();
-                let d = from.distance_squared(Vec3::new(c.x, b.min_position().y, c.z));
+                // The nearest entry point wins (`distanceToSqr` of the hit; the
+                // first of equals stays).
+                let d = from.distance_squared(at);
                 if best.is_none_or(|bb| d < bb.2) {
                     best = Some((*who, at, d));
                 }
@@ -965,25 +965,11 @@ impl Ticker<'_, '_, '_, '_> {
             face,
         }
     }
-    /// `ProjectileUtil.getManyEntityHitResult` for one entity box: where the
-    /// path enters it, else where it enters the box grown by `margin`, if a
-    /// line from there towards the centre (stopped by blocks) reaches the box.
+    /// `ProjectileUtil.getEntityHitResult` for one entity box: where the path
+    /// enters the box grown by `margin`. A path that starts inside the grown
+    /// box has no entry (`AABB.clip`), so the arrow flies on through it.
     fn entity_hit(&self, b: &Aabb, from: Vec3, to: Vec3, margin: f64) -> Option<Vec3> {
-        if let Some(at) = b.clip(from, to) {
-            return Some(at);
-        }
-        if margin <= 0.0 {
-            return None;
-        }
-        let outside = b
-            .inflate(Vec3::new(margin, margin, margin))
-            .clip(from, to)?;
-        let centre = b.center();
-        let towards = self
-            .scene
-            .clip(outside, centre, None)
-            .map_or(centre, |h| h.0);
-        b.clip(outside, towards).map(|_| outside)
+        b.inflate(Vec3::new(margin, margin, margin)).clip(from, to)
     }
     /// `playSound(soundEvent, 1, 1.2 / (random * 0.2 + 0.9))`.
     fn hit_sound(&mut self) {
