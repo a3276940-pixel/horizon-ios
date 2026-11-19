@@ -205,6 +205,9 @@ impl Game<'_> {
             count: 7,
             randomization: 0,
         });
+        // DecoratedPotBlock.useItemOn: `setChanged()` before the game event, so
+        // a comparator beside the pot re-reads it (`updateNeighbourForOutputSignal`).
+        self.container_changed((pos[0], pos[1], pos[2]));
         self.post_block_game_event("minecraft:block_change", pos, Some(Who::Player), None);
         self.trigger_block("minecraft:item_used_on_block", pos, &stack);
         true
