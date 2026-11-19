@@ -7,7 +7,7 @@
 //! 0.75); `neutral_box` is the box that leaves a mob with: polar bears,
 //! ocelots and rabbits after the first of their group are babies (chance
 //! 1.0), foxes and axolotls from the third, sulfur cubes have size 2, salmon
-//! are small, slimes and magma cubes keep size 1, tropical fish school.
+//! are small, pufferfish are half size (puff state 0), slimes and magma cubes keep size 1, tropical fish school.
 //!
 //! Spawner cases (`mode=spawner`, tools/test_spawner_parity.py) tick a
 //! `mobs::spawner::Spawner` loaded from the case's SNBT on the same world and
@@ -268,7 +268,8 @@ impl NaturalLevel for World<'_> {
         self.biome_info(x, y, z).map(|b| &b.spawns)
     }
     fn spawn_cost(&self, entity: &str, x: i32, y: i32, z: i32) -> Option<SpawnCost> {
-        self.biome_info(x, y, z)?.spawn_costs.get(entity).copied()
+        // getRoughBiome: the chunk's quart-resolution noise biome (no zoom).
+        self.biome_info(x & !3, y & !3, z & !3)?.spawn_costs.get(entity).copied()
     }
     fn creature_probability(&self, x: i32, y: i32, z: i32) -> f32 {
         self.biome_info(x, y, z)
@@ -338,9 +339,6 @@ impl NaturalLevel for World<'_> {
             .borrow()
             .iter()
             .any(|(_, b)| b.intersects(bounds))
-    }
-    fn spawn_mobs(&self) -> bool {
-        self.spawn_mobs
     }
     fn heightmap(&self, kind: Heightmap, x: i32, z: i32) -> i32 {
         (self.min_y()..=self.max_y())
@@ -476,7 +474,7 @@ fn neutral_box(l: &World, r: &SpawnRequest) -> Aabb {
     }
     match r.species {
         Species::SulfurCube => (w, h) = (w * 2.0, h * 2.0),
-        Species::Salmon => (w, h) = (w * 0.5, h * 0.5),
+        Species::Salmon | Species::Pufferfish => (w, h) = (w * 0.5, h * 0.5),
         _ => {}
     }
     let [x, y, z] = r.position;
@@ -671,9 +669,10 @@ pub fn main() -> horizon_client::Result<()> {
         };
         let respawn = {
             let r = get("respawn", "0,-1000,0/minecraft:overworld");
-            let (p, d) = r.split_once('/').ok_or("bad respawn")?;
+            // The world spawn is the level data's, shared by every dimension.
+            let (p, _) = r.split_once('/').ok_or("bad respawn")?;
             let v: Vec<i32> = p.split(',').map(|n| n.parse().unwrap_or(0)).collect();
-            (d == dimension_id).then_some([v[0], v[1], v[2]])
+            Some([v[0], v[1], v[2]])
         };
         let unloaded = c
             .get("unloaded")
@@ -694,14 +693,7 @@ pub fn main() -> horizon_client::Result<()> {
                 .split(',')
                 .map(|n| n.parse().unwrap_or(0.0))
                 .collect();
-            // EntityType.create makes no monsters in peaceful.
-            if get("difficulty", "normal") == "peaceful"
-                && types.types.get(parts[0]).is_some_and(|t| {
-                    !horizon_client::mobs::spawn_rules::allowed_in_peaceful(t.species)
-                })
-            {
-                continue;
-            }
+            // 1.21.5's EntityType.create makes monsters in peaceful too (they despawn when ticked).
             case_entities.push((
                 parts[0].to_owned(),
                 [v[0], v[1], v[2]],
@@ -750,7 +742,12 @@ pub fn main() -> horizon_client::Result<()> {
                         let p = horizon_client::mobs::spawner::entity_position(t.species, *p);
                         Some((
                             id.clone(),
-                            spawn_box(p[0], p[1], p[2], t.width as f32, t.height as f32),
+                            // A pufferfish (puff state 0) is half its type's size (`getDefaultDimensions`).
+                            if t.species == Species::Pufferfish {
+                                spawn_box(p[0], p[1], p[2], t.width as f32 * 0.5, t.height as f32 * 0.5)
+                            } else {
+                                spawn_box(p[0], p[1], p[2], t.width as f32, t.height as f32)
+                            },
                         ))
                     })
                     .collect(),
@@ -766,7 +763,7 @@ pub fn main() -> horizon_client::Result<()> {
         };
         let mut random = LegacyRandom::new(get("seed", "0").parse()?);
         let mut log: Vec<String> = Vec::new();
-        let mut spawn = |l: &World, r: &SpawnRequest| -> Option<Spawned> {
+        let mut spawn = |l: &World, r: &SpawnRequest, _: &mut LegacyRandom| -> Option<Spawned> {
             let bounds = neutral_box(l, r);
             l.entities.borrow_mut().push((r.entity.to_owned(), bounds));
             Some(Spawned {
@@ -796,7 +793,7 @@ pub fn main() -> horizon_client::Result<()> {
                 chunk,
                 &mut gen_random,
                 &mut rules,
-                &mut |l, r, _| spawn(l, r).is_some(),
+                &mut |l, r, rng| spawn(l, r, rng).is_some(),
                 &mut |e| match e {
                     GenEvent::Column(x, z) => log.push(format!("col {x} {z}")),
                     GenEvent::Spawn(t, p, yaw) => spawns.push(format!(

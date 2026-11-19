@@ -61,74 +61,63 @@ fn in_viewer_box(bolt: [f64; 3], p: [f64; 3]) -> bool {
         && p[1] <= bolt[1] + 21.0
 }
 impl Game<'_> {
-    /// `ServerChunkCache.tickSpawningChunk`: one `tickThunder` roll per
-    /// spawning chunk (within 128 blocks of a player) that is in entity
-    /// ticking range.
-    pub(super) fn tick_thunder(&mut self) {
-        // isRaining (rain level > 0.2) and isThundering (> 0.9) both need
-        // Level.canHaveWeather: sky light, no ceiling and not the End.
+    /// `isRaining` (rain level > 0.2) and `isThundering` (> 0.9), which both
+    /// need `Level.canHaveWeather`: sky light, no ceiling and not the End.
+    pub(super) fn thundering(&self) -> bool {
         let (rain, thunder) = self.world.weather.levels(1.0);
         let weather = self.world.shape.sky_light
             && !self.world.shape.has_ceiling
             && self.dim != super::Dim::End;
-        if rain <= 0.2 || thunder <= 0.9 || !weather || self.world_debug {
+        rain > 0.2 && thunder > 0.9 && weather && !self.world_debug
+    }
+    /// `ServerLevel.tickThunder` after its `random.nextInt(100000) == 0` roll
+    /// came up in the chunk `(cx, cz)`: `ServerChunkCache.tickSpawningChunk`
+    /// makes the roll for each spawning chunk in entity ticking range, in the
+    /// shuffled order, just before it spawns there (`spawn_natural`).
+    pub(super) fn thunder_strike(&mut self, (cx, cz): (i32, i32)) {
+        // getBlockRandomPos(minX, 0, minZ, 15): the level's `randValue`,
+        // the one the random ticks use.
+        let at = self.block_ticks.block_random_pos(cx * 16, 0, cz * 16, 15);
+        let Some(pos) = self.lightning_target(at.x, at.z) else {
+            return;
+        };
+        let p = BlockPos::new(pos[0], pos[1], pos[2]);
+        if !self.with_level(|b, level, _| b.is_raining_at(level, p)) {
             return;
         }
-        let mut scratch = std::mem::take(&mut self.spawn_scratch);
-        self.spawning_chunks(&self.level_players(), &mut scratch);
-        let levels = self.tickets.levels();
-        scratch
-            .candidates
-            .retain(|&(x, z)| levels.random_ticking(x, z));
-        for (cx, cz) in scratch.candidates.drain(..) {
-            if self.world.random.next_int_bound(100_000).unwrap_or(1) != 0 {
-                continue;
-            }
-            // getBlockRandomPos(minX, 0, minZ, 15)
-            let r = self.world.random.next_int();
-            let (x, z) = (cx * 16 + (r & 15), cz * 16 + (r >> 16 & 15));
-            let Some(pos) = self.lightning_target(x, z) else {
-                continue;
-            };
-            let p = BlockPos::new(pos[0], pos[1], pos[2]);
-            if !self.with_level(|b, level, _| b.is_raining_at(level, p)) {
-                continue;
-            }
-            // Skeleton trap: the local effective difficulty / 100
-            // (`getCurrentDifficultyAt(pos)`).
-            let difficulty = f64::from(
-                self.local_difficulty([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])])
-                    .effective,
-            );
-            let below = &self
-                .res
-                .facts()
-                .get(self.world.block(pos[0], pos[1] - 1, pos[2]))
-                .name;
-            let trap = self.ui.rules.bool("spawn_mobs")
-                && self.world.random.next_double() < difficulty * 0.01
-                && !below.ends_with("lightning_rod");
-            if !self.lightning_strike_allowed(None, pos, "weather") {
-                continue;
-            }
-            if trap {
-                let at = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
-                // ServerLevel.tickChunk: a trap horse waits for a player.
-                if let Some(id) = self.spawn_mob("minecraft:skeleton_horse", at, false)
-                    && let Some(h) = self.mobs.iter_mut().find(|m| m.id == id)
-                {
-                    h.extra.trap = true;
-                    h.extra.age = 0;
-                }
-            }
-            let at = [
-                f64::from(pos[0]) + 0.5,
-                f64::from(pos[1]),
-                f64::from(pos[2]) + 0.5,
-            ];
-            self.spawn_bolt(at, trap);
+        // Skeleton trap: the local effective difficulty / 100
+        // (`getCurrentDifficultyAt(pos)`).
+        let difficulty = f64::from(
+            self.local_difficulty([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])])
+                .effective,
+        );
+        let below = &self
+            .res
+            .facts()
+            .get(self.world.block(pos[0], pos[1] - 1, pos[2]))
+            .name;
+        let trap = self.ui.rules.bool("spawn_mobs")
+            && self.world.random.next_double() < difficulty * 0.01
+            && !below.ends_with("lightning_rod");
+        if !self.lightning_strike_allowed(None, pos, "weather") {
+            return;
         }
-        self.spawn_scratch = scratch;
+        if trap {
+            let at = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
+            // ServerLevel.tickChunk: a trap horse waits for a player.
+            if let Some(id) = self.spawn_mob("minecraft:skeleton_horse", at, false)
+                && let Some(h) = self.mobs.iter_mut().find(|m| m.id == id)
+            {
+                h.extra.trap = true;
+                h.extra.age = 0;
+            }
+        }
+        let at = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]),
+            f64::from(pos[2]) + 0.5,
+        ];
+        self.spawn_bolt(at, trap);
     }
     /// `ServerLevel.findLightningRod`: `PoiManager.findClosest` over the
     /// lightning rod points of interest within 128 blocks of `center` whose
@@ -246,7 +235,8 @@ impl Game<'_> {
             let ctx = horizon_client::sculk::Context::default();
             self.post_game_event("minecraft:lightning_strike", at, ctx);
         }
-        let r = &mut self.world.random;
+        // LightningBolt's own `random` (RandomSource.create()), not the level's.
+        let r = &mut super::dispenser::entity_random();
         let seed = r.next_long();
         let flashes = r.next_int_bound(3).unwrap_or(0) + 1;
         self.lightning_seen[0] += 1;
@@ -420,16 +410,17 @@ impl Game<'_> {
             if let Some(powered) = registry.id(&s) {
                 let _ = self.level_set(p, powered);
                 self.with_level(|b, level, ticks| {
-                    // `level.scheduleTick(pos, this, 8)`: the unpowering. A rod struck
+                    // Vanilla order: setBlock(POWERED), updateNeighbours, then
+                    // `level.scheduleTick(pos, this, 8)` (the unpowering). A rod struck
                     // is the same block as before, so its placement does not schedule
                     // it, and without this it stayed powered for good.
-                    b.schedule_tick(level, ticks, BlockPos::new(p[0], p[1], p[2]), 8);
                     b.lightning_rod_update_neighbors(
                         level,
                         ticks,
                         BlockPos::new(p[0], p[1], p[2]),
                         state,
                     );
+                    b.schedule_tick(level, ticks, BlockPos::new(p[0], p[1], p[2]), 8);
                 });
             }
             // Level event 3002 with the rod's axis: sparks along it.

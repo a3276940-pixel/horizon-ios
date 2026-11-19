@@ -303,7 +303,7 @@ pub(super) struct GameLevel<'g, 'a> {
     /// Where the non-spectators among them are (`getNearestPlayer`).
     pub(super) nearest: Vec<[f64; 3]>,
     /// Boxes of the mobs this pass created, not yet in the game's list.
-    pub(super) pending: std::cell::RefCell<Vec<Aabb>>,
+    pub(super) pending: std::rc::Rc<std::cell::RefCell<Vec<Aabb>>>,
     /// The types and boxes of what a spawner created this tick.
     pub(super) pending_ids: std::cell::RefCell<Vec<(String, Aabb)>>,
     /// The game's mobs by box, built once a pass has asked more than
@@ -497,7 +497,8 @@ impl NaturalLevel for GameLevel<'_, '_> {
         if !self.costed.contains(&entity) {
             return None;
         }
-        self.zoomed_biome(x, y, z)?.spawn_costs.get(entity).copied()
+        // `getRoughBiome`: the chunk's own noise biome, not the zoomed `Level.getBiome`.
+        self.biome(x, y, z)?.spawn_costs.get(entity).copied()
     }
     fn creature_probability(&self, x: i32, y: i32, z: i32) -> f32 {
         self.biome(x, y, z).map_or(0.1, |b| b.creature_probability)
@@ -526,10 +527,8 @@ impl NaturalLevel for GameLevel<'_, '_> {
         &self.nearest
     }
     fn respawn(&self) -> Option<[i32; 3]> {
-        // The world spawn point lives in the overworld.
-        if self.game.dim != Dim::Overworld {
-            return None;
-        }
+        // `getSharedSpawnPos`: the level data's spawn, the same in every dimension (the nether
+        // and the end are `DerivedLevelData`s over the overworld's).
         self.game.level.spawn.map(|s| {
             [
                 s[0].floor() as i32,
@@ -538,8 +537,14 @@ impl NaturalLevel for GameLevel<'_, '_> {
             ]
         })
     }
+    // `ServerLevel.canSpawnEntitiesInChunk`: `entityManager.canPositionTick` (an entity-ticking
+    // chunk) and the chunk inside the world border at both corners.
     fn can_spawn_in_chunk(&self, cx: i32, cz: i32) -> bool {
+        let border = &self.game.border;
         self.game.world.chunks.contains_key(&(cx, cz))
+            && self.game.tickets.levels().entity_ticking(cx, cz)
+            && border.contains(f64::from(cx * 16), f64::from(cz * 16))
+            && border.contains(f64::from(cx * 16 + 15), f64::from(cz * 16 + 15))
     }
     fn no_collision(&self, bounds: Aabb) -> bool {
         let mut scene = SceneCollisions {
@@ -569,9 +574,6 @@ impl NaturalLevel for GameLevel<'_, '_> {
             && !self
                 .mobs_near(bounds)
                 .any(|(_, b, alive, _)| alive && b.intersects(bounds))
-    }
-    fn spawn_mobs(&self) -> bool {
-        self.game.ui.rules.bool("spawn_mobs")
     }
     /// WORLD_SURFACE (every spawn attempt's) is the chunk's kept heightmap.
     /// The others are scanned down the column: sections of air alone are
@@ -632,6 +634,12 @@ fn spawn_cost_types(biomes: &horizon_client::biome::Biomes) -> Vec<&str> {
 }
 impl<'a> Game<'a> {
     pub(super) fn natural_level(&self) -> GameLevel<'_, 'a> {
+        self.natural_level_with_pending(Default::default())
+    }
+    fn natural_level_with_pending(
+        &self,
+        pending: std::rc::Rc<std::cell::RefCell<Vec<Aabb>>>,
+    ) -> GameLevel<'_, 'a> {
         let players = self.level_players();
         let nearest = players
             .iter()
@@ -643,7 +651,7 @@ impl<'a> Game<'a> {
             w: self.mob_world_base(&[]),
             players,
             nearest,
-            pending: Default::default(),
+            pending,
             pending_ids: Default::default(),
             boxes: Default::default(),
             box_queries: Default::default(),
@@ -652,23 +660,32 @@ impl<'a> Game<'a> {
     }
     /// Creates a mob the spawner accepted, finalized the game's way; the
     /// caller adds it with [`Game::add_spawned`].
-    fn finalize_spawned(&self, r: &SpawnRequest, pending: &mut Vec<Mob>) -> Option<Spawned> {
+    fn finalize_spawned(
+        &self,
+        r: &SpawnRequest,
+        pending: &mut Vec<Mob>,
+        level_random: &mut LegacyRandom,
+    ) -> Option<Spawned> {
         let kind = self.res.mob_types().get(r.entity)?.clone();
         let [x, y, z] = r.position;
         let mut mob = Mob::new(0, kind, Vec3::new(x, y, z), r.yaw);
         let facts = self.biome_facts(x.floor() as i32, y.floor() as i32, z.floor() as i32);
         let difficulty = self.local_difficulty(r.position);
+        // `finalizeSpawn` rolls from `level.getRandom()` (the random the spawner draws from), so
+        // it advances the next attempts: lend it to the mob for the call.
+        std::mem::swap(&mut mob.random, level_random);
         horizon_client::mobs::spawning::finalize(&mut mob, &facts, &difficulty);
         horizon_client::mobs::raider::finalize(
             &mut mob,
             horizon_client::mobs::raider::Reason::Natural,
         );
+        std::mem::swap(&mut mob.random, level_random);
         let bounds = mob.bounds();
+        // `TropicalFish.isSchool`: finalizeSpawn clears it for a loner, which ends the pack
+        // (`isMaxGroupSizeReached`).
+        let school = !mob.extra.lone;
         pending.push(mob);
-        Some(Spawned {
-            bounds,
-            school: true,
-        })
+        Some(Spawned { bounds, school })
     }
     /// Adds the mobs a spawn pass created: ids, enchanted gear and jockeys.
     fn add_spawned(&mut self, pending: Vec<Mob>, persistent: bool) {
@@ -755,14 +772,17 @@ impl<'a> Game<'a> {
         }
         let mut scratch = std::mem::take(&mut self.spawn_scratch);
         let spawnable = self.spawning_chunks(&players, &mut scratch);
-        for &key in &scratch.candidates {
-            *self.world.inhabited.entry(key).or_insert(0) += 1;
-        }
         let spawn_mobs = self.ui.rules.bool("spawn_mobs");
-        let spawn_enemies = self.ui.rules.bool("spawn_monsters");
+        // `MinecraftServer.isSpawningMonsters` (1.21.5): the difficulty is not peaceful (and the
+        // dedicated server's `spawn-monsters` property, kept as the `spawn_monsters` rule).
+        let spawn_enemies = self.ui.rules.bool("spawn_monsters") && self.ui.difficulty != 0;
+        let thundering = self.thundering();
         let mut random = std::mem::replace(&mut self.world.random, LegacyRandom::new(0));
         let mut pending = Vec::new();
+        let pending_boxes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let last_state;
+        let mut state;
+        let categories;
         {
             let level = self.natural_level();
             let counted: Vec<Counted> = self
@@ -788,11 +808,11 @@ impl<'a> Game<'a> {
                     spectator: p.spectator,
                 })
                 .collect();
-            let mut state = SpawnState::new(&level, spawnable, players, &counted, |cx, cz| {
+            state = SpawnState::new(&level, spawnable, players, &counted, |cx, cz| {
                 self.world.chunks.contains_key(&(cx, cz))
             });
             last_state = state.counts();
-            let categories = if spawn_mobs {
+            categories = if spawn_mobs {
                 state.filtered_categories(spawn_enemies, self.world.game_time % 400 == 0)
             } else {
                 Vec::new()
@@ -802,32 +822,73 @@ impl<'a> Game<'a> {
                 let j = random.next_int_bound(i as i32 + 1).unwrap_or(0) as usize;
                 scratch.candidates.swap(i, j);
             }
-            if !categories.is_empty() {
-                for chunk in scratch.candidates.drain(..) {
-                    let mut spawn = |l: &GameLevel, r: &SpawnRequest| {
-                        let spawned = l.game.finalize_spawned(r, &mut pending);
-                        if let Some(s) = &spawned {
-                            l.pending.borrow_mut().push(s.bounds);
-                        }
-                        spawned
-                    };
-                    spawn_selection::spawn_for_chunk(
-                        &level,
-                        &mut random,
-                        &mut state,
-                        &categories,
-                        chunk,
-                        &mut spawn,
-                        &mut |_| {},
-                    );
-                }
+        }
+        let ticking = self.tickets.levels();
+        for chunk in scratch.candidates.drain(..) {
+            *self.world.inhabited.entry(chunk).or_insert(0) += 1;
+            if thundering
+                && ticking.entity_ticking(chunk.0, chunk.1)
+                && random.next_int_bound(100_000).unwrap_or(1) == 0
+            {
+                self.world.random = random;
+                self.thunder_strike(chunk);
+                random = std::mem::replace(&mut self.world.random, LegacyRandom::new(0));
             }
+            if categories.is_empty() {
+                continue;
+            }
+            let level = self.natural_level_with_pending(pending_boxes.clone());
+            // `tickSpawningChunk`: `canSpawnEntitiesInChunk` before `spawnForChunk`.
+            if !NaturalLevel::can_spawn_in_chunk(&level, chunk.0, chunk.1) {
+                continue;
+            }
+            let mut spawn = |l: &GameLevel, r: &SpawnRequest, rng: &mut LegacyRandom| {
+                let spawned = l.game.finalize_spawned(r, &mut pending, rng);
+                if let Some(s) = &spawned {
+                    l.pending.borrow_mut().push(s.bounds);
+                }
+                spawned
+            };
+            spawn_selection::spawn_for_chunk(
+                &level,
+                &mut random,
+                &mut state,
+                &categories,
+                chunk,
+                &mut spawn,
+                &mut |_| {},
+            );
         }
         self.world.random = random;
         // ServerChunkCache.lastSpawnState, for the debug overlay.
         self.spawn_counts.insert(self.dim, last_state);
         self.add_spawned(pending, false);
         self.spawn_scratch = scratch;
+    }
+    /// `ServerLevel.tick` between the scheduled ticks and the random ticks:
+    /// the raids, then `ServerChunkCache.tickChunks`' spawning chunks (the
+    /// thunder and the natural spawns), which come before the block events
+    /// and every entity.
+    pub(super) fn tick_raids_and_spawning(&mut self) {
+        let from = self.lan_synced_from();
+        self.tick_raids();
+        horizon_client::spans::time("spawn_natural", || self.spawn_natural());
+        self.lan_synced_since(from);
+    }
+    /// `ServerLevel.tickCustomSpawners`, after the random ticks, in vanilla's
+    /// order: phantoms, patrols, cats, the zombie siege, the wandering trader
+    /// (`MinecraftServer.createLevels`). Only with `doMobSpawning`.
+    pub(super) fn tick_custom_spawners(&mut self) {
+        if self.world_debug || !self.ui.rules.bool("spawn_mobs") {
+            return;
+        }
+        let from = self.lan_synced_from();
+        self.spawn_phantoms();
+        self.tick_patrol_spawner();
+        self.tick_cat_spawner();
+        self.tick_village_siege();
+        self.tick_wandering_trader();
+        self.lan_synced_since(from);
     }
     /// `NoiseBasedChunkGenerator.spawnOriginalMobs`: creature packs for a
     /// freshly generated chunk, from the biome at its corner column's top,

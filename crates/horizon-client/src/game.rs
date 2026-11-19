@@ -5067,9 +5067,14 @@ impl Game<'_> {
         self.start_ticking_chunks();
         let levels = self.tickets.levels();
         let bounds = levels.random_tick_bounds();
-        // Keep the world map's chunk order, including empty chunks
-        // (tick_chunk_random still draws for precipitation in those).
-        let ticking: Vec<_> = self
+        // Including empty chunks (tick_chunk_random still draws for precipitation
+        // in those). Vanilla walks `DistanceManager.simulationChunkTracker`'s
+        // fastutil table in slot order, which follows that table's whole history
+        // and is not modelled; the world map's order follows the order the chunks
+        // finished loading in, so two runs of one world drew the level random's
+        // numbers for other blocks (#15164). Chunk position order is the same
+        // every run.
+        let mut ticking: Vec<_> = self
             .world
             .chunks
             .keys()
@@ -5083,6 +5088,7 @@ impl Game<'_> {
                 levels.random_ticking(x, z) && ticking_chunk(&self.world, x, z)
             })
             .collect();
+        ticking.sort_unstable();
         // Entity.checkInsideBlocks for the plates, tripwires, detector rails and
         // buttons under the players (the host and the LAN guests), the minecarts
         // and the arrows (the mobs and other entities are added in `with_level`
@@ -5262,6 +5268,8 @@ impl Game<'_> {
         if !debug {
             self.tick_scheduled()?;
         }
+        // Then the raids and the spawning chunks (thunder and natural spawns).
+        self.tick_raids_and_spawning();
         self.with_level(|b, level, ticks| {
             horizon_client::spans::time("random_ticks", || {
                 for (x, z) in ticking.into_iter().filter(|_| !debug) {
@@ -5296,6 +5304,8 @@ impl Game<'_> {
                 }
             });
         });
+        // `tickChunks` ends with the custom spawners.
+        self.tick_custom_spawners();
         let sent = self.lan_broadcast_changes();
         self.with_level(|b, level, ticks| {
             b.run_block_events(level, ticks);
@@ -7967,9 +7977,6 @@ impl Game<'_> {
             self.ordered_before(ordered_tick::Batch::Carts)?;
             horizon_client::spans::time("tick_carts", || self.tick_carts());
             self.tick_vehicle_watch();
-            let from = self.lan_synced_from();
-            horizon_client::spans::time("tick_thunder", || self.tick_thunder());
-            self.lan_synced_since(from);
             horizon_client::spans::time("tick_lecterns", || self.tick_lecterns());
             horizon_client::spans::time("tick_maps", || self.tick_maps());
             self.tick_lodestone_compasses();
@@ -12377,7 +12384,6 @@ impl Game<'_> {
         self.load_bossbars();
         self.tick_worldborder();
         self.tick_subtitles();
-        self.spawn_phantoms();
         self.tick_advancements();
         self.tick_player_model();
         Ok(())

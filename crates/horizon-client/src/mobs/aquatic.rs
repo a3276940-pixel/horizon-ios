@@ -992,6 +992,8 @@ pub fn finalize(m: &mut Mob) {
                 .next_int_bound(COMMON_TROPICAL.len() as i32)
                 .unwrap_or(0) as usize]
         } else {
+            // `TropicalFish.isSchool = false`.
+            m.extra.lone = true;
             (
                 m.random.next_int_bound(12).unwrap_or(0) as u8,
                 m.random.next_int_bound(16).unwrap_or(0) as u8,

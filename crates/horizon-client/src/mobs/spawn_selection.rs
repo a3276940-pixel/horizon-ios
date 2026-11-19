@@ -351,8 +351,6 @@ pub trait NaturalLevel: SpawnLevel {
     fn no_collision(&self, bounds: Aabb) -> bool;
     /// `isUnobstructed(entity)`: no entity blocking building overlaps.
     fn unobstructed(&self, bounds: Aabb) -> bool;
-    /// The `spawn_mobs` game rule.
-    fn spawn_mobs(&self) -> bool;
     /// `getHeight(heightmap, x, z)`.
     fn heightmap(&self, kind: Heightmap, x: i32, z: i32) -> i32;
     /// `isPathfindable(PathComputationType.LAND)` of the block.
@@ -378,22 +376,22 @@ impl Heightmap {
     }
 }
 
-/// `Heightmap.Types`' predicates: WORLD_SURFACE (not air), OCEAN_FLOOR
-/// (`#blocks_motion_in_heightmap`), MOTION_BLOCKING (that or a fluid) and
-/// MOTION_BLOCKING_NO_LEAVES (`#blocks_motion_in_heightmap_no_leaves` or a fluid).
+/// `Heightmap.Types`' predicates as 1.21.5 states them: WORLD_SURFACE (not air), OCEAN_FLOOR
+/// (`blocksMotion()`), MOTION_BLOCKING (that or a fluid) and MOTION_BLOCKING_NO_LEAVES (that
+/// and not a `LeavesBlock`). `blocksMotion` is the state's legacy solidity, but for cobwebs
+/// and bamboo saplings (26.x's `#blocks_motion_in_heightmap` tags do not exist in 1.21.5).
 pub fn heightmap_blocks<L: SpawnLevel>(l: &L, kind: Heightmap, x: i32, y: i32, z: i32) -> bool {
     let state = l.state(x, y, z);
     let f = l.facts().get(state);
     let fluid = f.fluid != crate::blocks::Fluid::None;
+    let motion = f.legacy_solid
+        && &*f.name != "minecraft:cobweb"
+        && &*f.name != "minecraft:bamboo_sapling";
     match kind {
         Heightmap::WorldSurface => !l.facts().is_air(state),
-        Heightmap::OceanFloor => l.block_tag("minecraft:blocks_motion_in_heightmap", &f.name),
-        Heightmap::MotionBlocking => {
-            fluid || l.block_tag("minecraft:blocks_motion_in_heightmap", &f.name)
-        }
-        Heightmap::MotionBlockingNoLeaves => {
-            fluid || l.block_tag("minecraft:blocks_motion_in_heightmap_no_leaves", &f.name)
-        }
+        Heightmap::OceanFloor => motion,
+        Heightmap::MotionBlocking => motion || fluid,
+        Heightmap::MotionBlockingNoLeaves => (motion || fluid) && !f.has_class("LeavesBlock"),
     }
 }
 /// `LevelReader.getLightLevelDependentMagicValue`.
@@ -656,7 +654,7 @@ pub struct StructureAt {
     pub in_bounds: bool,
 }
 
-/// `NetherFortressStructure.FORTRESS_ENEMIES`.
+/// `NetherFortressStructure.FORTRESS_ENEMIES` (1.21.5's `SpawnerData(type, min, max)` always draws its count).
 pub fn fortress_enemies() -> &'static [SpawnEntry] {
     static ENEMIES: std::sync::LazyLock<Vec<SpawnEntry>> = std::sync::LazyLock::new(|| {
         let e = |entity: &str, weight, min, max, constant| SpawnEntry {
@@ -668,10 +666,10 @@ pub fn fortress_enemies() -> &'static [SpawnEntry] {
         };
         vec![
             e("minecraft:blaze", 10, 2, 3, false),
-            e("minecraft:zombified_piglin", 5, 4, 4, true),
-            e("minecraft:wither_skeleton", 8, 5, 5, true),
-            e("minecraft:skeleton", 2, 5, 5, true),
-            e("minecraft:magma_cube", 3, 4, 4, true),
+            e("minecraft:zombified_piglin", 5, 4, 4, false),
+            e("minecraft:wither_skeleton", 8, 5, 5, false),
+            e("minecraft:skeleton", 2, 5, 5, false),
+            e("minecraft:magma_cube", 3, 4, 4, false),
         ]
     });
     &ENEMIES
@@ -1047,7 +1045,7 @@ pub fn spawn_for_chunk<L: NaturalLevel, R: RandomSource>(
     state: &mut SpawnState,
     categories: &[Category],
     chunk: (i32, i32),
-    spawn: &mut dyn FnMut(&L, &SpawnRequest) -> Option<Spawned>,
+    spawn: &mut dyn FnMut(&L, &SpawnRequest, &mut R) -> Option<Spawned>,
     trace: &mut dyn FnMut(Event),
 ) {
     for &category in categories {
@@ -1066,7 +1064,7 @@ pub fn spawn_category_for_chunk<L: NaturalLevel, R: RandomSource>(
     state: &mut SpawnState,
     category: Category,
     chunk: (i32, i32),
-    spawn: &mut dyn FnMut(&L, &SpawnRequest) -> Option<Spawned>,
+    spawn: &mut dyn FnMut(&L, &SpawnRequest, &mut R) -> Option<Spawned>,
     trace: &mut dyn FnMut(Event),
 ) {
     let x = chunk.0 * 16 + random.next_int_bound(16).unwrap_or(0);
@@ -1089,7 +1087,7 @@ pub fn spawn_category_for_position<L: NaturalLevel, R: RandomSource>(
     category: Category,
     chunk: (i32, i32),
     start: [i32; 3],
-    spawn: &mut dyn FnMut(&L, &SpawnRequest) -> Option<Spawned>,
+    spawn: &mut dyn FnMut(&L, &SpawnRequest, &mut R) -> Option<Spawned>,
     trace: &mut dyn FnMut(Event),
 ) {
     let [x0, y, z0] = start;
@@ -1175,7 +1173,7 @@ pub fn spawn_category_for_position<L: NaturalLevel, R: RandomSource>(
                 group_index,
                 reason: Reason::Natural,
             };
-            let Some(result) = spawn(l, &request) else {
+            let Some(result) = spawn(l, &request, random) else {
                 continue;
             };
             group_index += 1;
@@ -1338,9 +1336,6 @@ pub fn spawn_mobs_for_chunk_generation<L: NaturalLevel, R: RandomSource, Q: Rand
     spawn: &mut dyn FnMut(&L, &SpawnRequest, &mut Q) -> bool,
     trace: &mut dyn FnMut(GenEvent),
 ) {
-    if !l.spawn_mobs() {
-        return;
-    }
     let [sx, sy, sz] = source;
     let mobs = l
         .biome_spawns(sx, sy, sz)
