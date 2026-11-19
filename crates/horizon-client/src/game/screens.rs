@@ -65,6 +65,7 @@ fn pause_buttons(
     links: bool,
     share_lan: bool,
     split: bool,
+    mods: bool,
 ) -> Vec<PauseButton> {
     let (x0, y0) = pause_grid(w, h, u8::from(split));
     let down = if split { 24.0 } else { 0.0 };
@@ -73,9 +74,15 @@ fn pause_buttons(
         (x0 + 4.0, y0 + 74.0, 98.0, "gui.advancements", 4, true),
         (x0 + 110.0, y0 + 74.0, 98.0, "gui.stats", 3, true),
     ];
+    // With the client mods, ModMenu's `game_menu_button_style: replace` (the user's config):
+    // the feedback button becomes "Mods" (full width when it was Send Feedback) and Report
+    // Bugs is hidden (MixinGameMenu.onInitWidgets).
     if links {
-        v.push((x0 + 4.0, y0 + 98.0, 98.0, "menu.feedback", 16, true));
+        let (key, id) = if mods { (MODS, 31) } else { ("menu.feedback", 16) };
+        v.push((x0 + 4.0, y0 + 98.0, 98.0, key, id, true));
         v.push((x0 + 110.0, y0 + 98.0, 98.0, "menu.server_links", 11, true));
+    } else if mods {
+        v.push((x0 + 4.0, y0 + 98.0, 204.0, MODS, 31, true));
     } else {
         v.extend(feedback_buttons(x0, y0 + 98.0));
     }
@@ -93,15 +100,7 @@ fn pause_buttons(
         (
             x0 + 4.0,
             y0 + 146.0 + down,
-            98.0,
-            "horizon.menu.mods",
-            31,
-            true,
-        ),
-        (
-            x0 + 110.0,
-            y0 + 146.0 + down,
-            98.0,
+            204.0,
             if remote {
                 "menu.disconnect"
             } else {
@@ -113,6 +112,8 @@ fn pause_buttons(
     ]);
     v
 }
+/// ModMenu's button text (`modmenu.title`).
+const MODS: &str = "horizon.menu.mods";
 /// PauseScreen.addFeedbackButtons in a row at `y`: Give Feedback, then Report
 /// Bugs (`active = !isSideSeries()`, and 1.21.5 is the main series).
 fn feedback_buttons(x0: f32, y: f32) -> [PauseButton; 2] {
@@ -191,6 +192,7 @@ impl Game<'_> {
             !self.server_links().is_empty(),
             self.pause_offers_lan(),
             self.options.split_guest || self.split_hud.menu,
+            self.malilib_configs.present(),
         )
     }
     pub(super) fn draw_pause_menu(&mut self, batch: &mut HudBatch) {
@@ -683,7 +685,7 @@ mod tests {
     #[test]
     fn pause_menu_rows_follow_1_21_5() {
         // A 427x240 GUI: the grid at ((427 - 212) / 2, (240 - 166) / 4) = (107, 18).
-        let b = pause_buttons(427.0, 240.0, false, false, true, false);
+        let b = pause_buttons(427.0, 240.0, false, false, true, false, false);
         let row = |id: u8| {
             let b = b.iter().find(|b| b.4 == id).unwrap();
             (b.0, b.1, b.2, b.3)
@@ -695,15 +697,30 @@ mod tests {
         assert_eq!(row(12), (217.0, 116.0, 98.0, "menu.reportBugs"));
         assert_eq!(row(1), (111.0, 140.0, 98.0, "menu.options"));
         assert_eq!(row(9), (217.0, 140.0, 98.0, "menu.shareToLan"));
-        assert_eq!(row(31), (111.0, 164.0, 98.0, "horizon.menu.mods"));
-        assert_eq!(row(2), (111.0, 188.0, 204.0, "menu.returnToMenu"));
+        assert_eq!(row(2), (111.0, 164.0, 204.0, "menu.returnToMenu"));
         assert!(b.iter().all(|b| b.5));
+        assert!(!b.iter().any(|b| b.4 == 31));
+    }
+
+    #[test]
+    fn modmenu_replace_style_turns_feedback_into_mods() {
+        let b = pause_buttons(427.0, 240.0, false, false, true, false, true);
+        let find = |id: u8| b.iter().find(|b| b.4 == id).map(|b| (b.0, b.1, b.2));
+        assert_eq!(find(31), Some((111.0, 116.0, 204.0)));
+        assert_eq!(find(13), None);
+        assert_eq!(find(12), None);
+        assert_eq!(find(2), Some((111.0, 164.0, 204.0)));
+        // With server links the short feedback button is replaced at its own width.
+        let b = pause_buttons(427.0, 240.0, true, true, false, false, true);
+        let find = |id: u8| b.iter().find(|b| b.4 == id).map(|b| (b.0, b.1, b.2));
+        assert_eq!(find(31), Some((111.0, 116.0, 98.0)));
+        assert_eq!(find(11), Some((217.0, 116.0, 98.0)));
     }
 
     #[test]
     fn pause_menu_uses_disconnect_and_player_reporting_for_servers() {
         for (remote, label) in [(false, "menu.returnToMenu"), (true, "menu.disconnect")] {
-            let buttons = pause_buttons(427.0, 240.0, remote, false, !remote, false);
+            let buttons = pause_buttons(427.0, 240.0, remote, false, !remote, false, false);
             let quit = buttons.iter().find(|b| b.4 == 2).unwrap();
             assert_eq!(quit.3, label);
             assert_eq!(buttons.iter().any(|b| b.4 == 9), !remote);
@@ -713,8 +730,8 @@ mod tests {
 
     #[test]
     fn server_links_take_the_feedback_row() {
-        let with = pause_buttons(427.0, 240.0, true, true, false, false);
-        let without = pause_buttons(427.0, 240.0, true, false, false, false);
+        let with = pause_buttons(427.0, 240.0, true, true, false, false, false);
+        let without = pause_buttons(427.0, 240.0, true, false, false, false, false);
         fn find(v: &[super::PauseButton], id: u8) -> Option<(f32, f32, &'static str)> {
             v.iter().find(|b| b.4 == id).map(|b| (b.0, b.1, b.3))
         }
@@ -742,12 +759,12 @@ mod tests {
     #[test]
     fn split_settings_take_a_row_above_options() {
         for links in [false, true] {
-            let buttons = pause_buttons(427.0, 300.0, true, links, false, true);
+            let buttons = pause_buttons(427.0, 300.0, true, links, false, true, false);
             let split = buttons.iter().find(|b| b.4 == 30).unwrap();
             let options = buttons.iter().find(|b| b.4 == 1).unwrap();
             assert_eq!(options.1, split.1 + 24.0);
             assert!(
-                !pause_buttons(427.0, 300.0, true, links, false, false)
+                !pause_buttons(427.0, 300.0, true, links, false, false, false)
                     .iter()
                     .any(|b| b.4 == 30)
             );

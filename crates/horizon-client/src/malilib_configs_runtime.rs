@@ -20,6 +20,8 @@ const FILES: [&str; 6] = [
 pub(super) struct MalilibConfigs {
     loaded: bool,
     dirty: bool,
+    /// Whether any of the mods' config files existed: the client mods are in use.
+    present: bool,
     files: Vec<(PathBuf, Json)>,
     schemas: Vec<ModSchema>,
 }
@@ -147,7 +149,10 @@ impl MalilibConfigs {
             let path = config_dir.join(name);
             let parsed = match fs::read_to_string(&path) {
                 Ok(text) => match Json::parse(&text) {
-                    Ok(Json::Obj(root)) => Json::Obj(root),
+                    Ok(Json::Obj(root)) => {
+                        self.present = true;
+                        Json::Obj(root)
+                    }
                     Ok(_) => {
                         log::warn!("MaLiLib config {} root must be an object", path.display());
                         continue;
@@ -168,6 +173,12 @@ impl MalilibConfigs {
             }
             self.files.push((path, parsed));
         }
+    }
+
+    /// Whether the client mods are in use (any of their config files exists). Without them the
+    /// game shows no mod UI, as vanilla.
+    pub(super) fn present(&self) -> bool {
+        self.present
     }
 
     /// Current parsed document for a supported mod (also exposes unknown keys).
