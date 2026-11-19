@@ -818,115 +818,139 @@ fn effects_from_blocks(
             events.push(MobEvent::CrackTurtleEgg { pos: [x, y, z] });
         }
     }
+    // `Entity.applyEffectsFromBlocks` -> `checkInsideBlocks`: the move's
+    // `Movement`s (each axis in `axisStepOrder`, from where the tick started to
+    // where it ended) swept block by block, one visited set, air passed over.
     let mut visited: Vec<[i32; 3]> = Vec::new();
-    let travel = m.position.subtract(m.previous);
-    let longest = travel.x.abs().max(travel.y.abs()).max(travel.z.abs());
-    let steps = ((longest / 0.2).ceil() as i32).clamp(1, 100);
-    for step in 0..=steps {
+    let mut visit = |m: &mut Mob, at: horizon_core::position::BlockPos| -> bool {
         if !m.alive() {
-            return;
+            return false;
         }
-        let at = m
-            .previous
-            .add_vector(travel.scale(f64::from(step) / f64::from(steps)));
-        let b = m.bounds_at(at).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
-        for x in b.min_position().x.floor() as i32..=b.max_position().x.floor() as i32 {
-            for y in b.min_position().y.floor() as i32..=b.max_position().y.floor() as i32 {
-                for z in b.min_position().z.floor() as i32..=b.max_position().z.floor() as i32 {
-                    let p = [x, y, z];
-                    if visited.contains(&p) {
-                        continue;
-                    }
-                    crate::block_contact::emit(crate::block_contact::Event::Inside(
-                        crate::block_contact::Contact {
-                            entity: m.id as i32,
-                            kind: &m.kind.id,
-                            block: w.block_name(x, y, z),
-                            state: w.world.block(x, y, z),
-                            position: horizon_core::position::BlockPos::new(x, y, z),
-                        },
-                    ));
-                    visited.push(p);
-                    match w.block_name(x, y, z) {
-                        "minecraft:cactus" => {
-                            m.damage(1.0, Damage::of(DamageKind::Cactus));
-                        }
-                        // CampfireBlock.entityInside: a lit campfire hurts a
-                        // living entity by its fire damage (1, soul 2).
-                        name @ ("minecraft:campfire" | "minecraft:soul_campfire")
-                            if w.prop(x, y, z, "lit") == Some("true") =>
-                        {
-                            let damage = if name == "minecraft:campfire" {
-                                1.0
-                            } else {
-                                2.0
-                            };
-                            m.damage(damage, Damage::of(DamageKind::Campfire));
-                        }
-                        // WebBlock.entityInside -> makeStuckInBlock, which a
-                        // spider ignores for cobwebs and a wither always.
-                        "minecraft:cobweb"
-                            if !matches!(
-                                m.species(),
-                                Species::Spider | Species::CaveSpider | Species::Wither
-                            ) =>
-                        {
-                            m.fall_distance = 0.0;
-                            m.stuck_multiplier = if m.has_effect("minecraft:weaving") {
-                                Vec3::new(0.5, 0.25, 0.5)
-                            } else {
-                                Vec3::new(0.25, f64::from(0.05_f32), 0.25)
-                            };
-                        }
-                        "minecraft:sweet_berry_bush"
-                            if !matches!(m.species(), Species::Fox | Species::Bee) =>
-                        {
-                            if m.species() != Species::Wither {
-                                m.fall_distance = 0.0;
-                                m.stuck_multiplier =
-                                    Vec3::new(f64::from(0.8_f32), 0.75, f64::from(0.8_f32));
-                            }
-                            let moved = m.previous.subtract(m.position);
-                            if w.prop(x, y, z, "age") != Some("0")
-                                && moved.horizontal_distance_squared() > 0.0
-                                && (moved.x.abs() >= f64::from(0.003_f32)
-                                    || moved.z.abs() >= f64::from(0.003_f32))
-                            {
-                                m.damage(1.0, Damage::of(DamageKind::SweetBerryBush));
-                            }
-                        }
-                        // PowderSnowBlock.entityInside: a living entity is stuck
-                        // (and forgets its fall) only while the block at its
-                        // own feet is powder snow.
-                        "minecraft:powder_snow"
-                            if w.block_name(
-                                m.position.x.floor() as i32,
-                                m.position.y.floor() as i32,
-                                m.position.z.floor() as i32,
-                            ) == "minecraft:powder_snow" =>
-                        {
-                            if m.species() != Species::Wither {
-                                m.fall_distance = 0.0;
-                                m.stuck_multiplier =
-                                    Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32));
-                            }
-                            let known_movement =
-                                w.controlling_player_movement.unwrap_or(m.velocity);
-                            if let Some(velocity) =
-                                powder_snow_particle_velocity(known_movement, level_random)
-                            {
-                                events.push(MobEvent::PowderSnowParticle {
-                                    at: [m.position.x, f64::from(y + 1), m.position.z],
-                                    velocity,
-                                });
-                            }
-                        }
-                        "minecraft:honey_block" => honey_slide(m, p, level_random, events),
-                        _ => continue,
-                    }
+        let (x, y, z) = (at.x, at.y, at.z);
+        let p = [x, y, z];
+        if matches!(
+            w.block_name(x, y, z),
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+        ) || visited.contains(&p)
+        {
+            return true;
+        }
+        crate::block_contact::emit(crate::block_contact::Event::Inside(
+            crate::block_contact::Contact {
+                entity: m.id as i32,
+                kind: &m.kind.id,
+                block: w.block_name(x, y, z),
+                state: w.world.block(x, y, z),
+                position: at,
+            },
+        ));
+        visited.push(p);
+        match w.block_name(x, y, z) {
+            "minecraft:cactus" => {
+                m.damage(1.0, Damage::of(DamageKind::Cactus));
+            }
+            // CampfireBlock.entityInside: a lit campfire hurts a
+            // living entity by its fire damage (1, soul 2).
+            name @ ("minecraft:campfire" | "minecraft:soul_campfire")
+                if w.prop(x, y, z, "lit") == Some("true") =>
+            {
+                let damage = if name == "minecraft:campfire" {
+                    1.0
+                } else {
+                    2.0
+                };
+                m.damage(damage, Damage::of(DamageKind::Campfire));
+            }
+            // WebBlock.entityInside -> makeStuckInBlock, which a
+            // spider ignores for cobwebs and a wither always.
+            "minecraft:cobweb"
+                if !matches!(
+                    m.species(),
+                    Species::Spider | Species::CaveSpider | Species::Wither
+                ) =>
+            {
+                m.fall_distance = 0.0;
+                m.stuck_multiplier = if m.has_effect("minecraft:weaving") {
+                    Vec3::new(0.5, 0.25, 0.5)
+                } else {
+                    Vec3::new(0.25, f64::from(0.05_f32), 0.25)
+                };
+            }
+            "minecraft:sweet_berry_bush" if !matches!(m.species(), Species::Fox | Species::Bee) => {
+                if m.species() != Species::Wither {
+                    m.fall_distance = 0.0;
+                    m.stuck_multiplier = Vec3::new(f64::from(0.8_f32), 0.75, f64::from(0.8_f32));
+                }
+                let moved = m.previous.subtract(m.position);
+                if w.prop(x, y, z, "age") != Some("0")
+                    && moved.horizontal_distance_squared() > 0.0
+                    && (moved.x.abs() >= f64::from(0.003_f32)
+                        || moved.z.abs() >= f64::from(0.003_f32))
+                {
+                    m.damage(1.0, Damage::of(DamageKind::SweetBerryBush));
                 }
             }
+            // PowderSnowBlock.entityInside: a living entity is stuck
+            // (and forgets its fall) only while the block at its
+            // own feet is powder snow.
+            "minecraft:powder_snow"
+                if w.block_name(
+                    m.position.x.floor() as i32,
+                    m.position.y.floor() as i32,
+                    m.position.z.floor() as i32,
+                ) == "minecraft:powder_snow" =>
+            {
+                if m.species() != Species::Wither {
+                    m.fall_distance = 0.0;
+                    m.stuck_multiplier = Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32));
+                }
+                let known_movement = w.controlling_player_movement.unwrap_or(m.velocity);
+                if let Some(velocity) = powder_snow_particle_velocity(known_movement, level_random)
+                {
+                    events.push(MobEvent::PowderSnowParticle {
+                        at: [m.position.x, f64::from(y + 1), m.position.z],
+                        velocity,
+                    });
+                }
+            }
+            "minecraft:honey_block" => honey_slide(m, p, level_random, events),
+            _ => {}
         }
+        true
+    };
+    let travel = m.position.subtract(m.previous);
+    let order: [usize; 3] = if travel.x.abs() < travel.z.abs() {
+        [1, 2, 0]
+    } else {
+        [1, 0, 2]
+    };
+    let mut movements = Vec::new();
+    let mut from = m.previous;
+    for axis in order {
+        let delta = [travel.x, travel.y, travel.z][axis];
+        if delta != 0.0 {
+            let mut to = from;
+            match axis {
+                0 => to.x += delta,
+                1 => to.y += delta,
+                _ => to.z += delta,
+            }
+            movements.push((from, to));
+            from = to;
+        }
+    }
+    if movements.is_empty() {
+        movements.push((m.previous, m.position));
+    } else if from.distance_squared(m.position) > f64::from(1.0e-10_f32) {
+        movements.push((from, m.position));
+    }
+    let shrink = f64::from(1.0e-5_f32);
+    for (from, to) in movements {
+        let area = m.bounds_at(to).deflate(Vec3::new(shrink, shrink, shrink));
+        let _ =
+            horizon_core::geometry::sweep_intersected_blocks(from, to, area, 1_000_000, |at, _| {
+                visit(m, at)
+            });
     }
 }
 
@@ -4579,6 +4603,25 @@ mod wither_block_slowdown_tests {
                 Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32)),
                 "cow powder snow stuck multiplier applied"
             );
+        });
+        let _ = ran;
+    }
+
+    /// `Entity.checkInsideBlocks` sweeps the move: a cow that crossed a cactus
+    /// this tick (and ended 3 blocks past it) is pricked once, and one that
+    /// moved along the row beside it is not.
+    #[test]
+    fn a_cow_crossing_a_cactus_is_hurt_once() {
+        let ran = with_built_test_world(&[], build_with("minecraft:cactus"), |w, types| {
+            let mut random = LegacyRandom::new(42);
+            for (z, hurt) in [(0.5, true), (2.5, false)] {
+                let mut m = mob(types, "minecraft:cow");
+                m.previous = Vec3::new(-3.5, 64.0, z);
+                m.position = Vec3::new(3.5, 64.0, z);
+                let before = m.health;
+                effects_from_blocks(&mut m, w, &mut random, &mut Vec::new());
+                assert_eq!(before - m.health, if hurt { 1.0 } else { 0.0 }, "z {z}");
+            }
         });
         let _ = ran;
     }
