@@ -34,6 +34,16 @@ impl JoinSeq {
     pub fn upcoming() -> Self {
         Self(NEXT.load(Ordering::Relaxed))
     }
+    /// The number just above this one, to cut a walk after the entity that has it.
+    pub fn successor(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+    /// A number above every join so far, for an entity that goes to the end of
+    /// the tick order without joining again (`EntityTickList.add` when it
+    /// starts ticking).
+    pub fn restart() -> Self {
+        Self::next()
+    }
     pub fn is_joined(self) -> bool {
         self.0 != 0
     }

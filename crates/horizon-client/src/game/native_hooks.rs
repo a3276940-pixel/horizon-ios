@@ -7945,7 +7945,7 @@ impl Game<'_> {
     /// does not burst. The projectile flies on and is not discarded, so a mod
     /// that cancels also decides what becomes of it. It continues through its
     /// whole motion and may hit something on a later tick. Covers what
-    /// `tick_projectiles` flies: arrows, tridents, snowballs,
+    /// `tick_one_projectile` flies: arrows, tridents, snowballs,
     /// eggs, pearls, potions, fireballs, wither skulls, wind charges, llama spit and
     /// shulker bullets, from players, mobs and dispensers. It does not fire for
     /// a breeze's deflection, for a hit on a wind charge, for fireworks or for

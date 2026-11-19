@@ -1,5 +1,5 @@
 //! Projectile impacts for native mods (`native_projectile_impact`, NeoForge's
-//! `ProjectileImpactEvent`). `tick_projectiles` flies every projectile first and
+//! `ProjectileImpactEvent`). `tick_one_projectile` flies a projectile and
 //! collects the impacts; once its worlds are let go, the mods hear each one, and a
 //! projectile whose impact a mod canceled flies the tick again from where it was,
 //! through whatever it hit.
@@ -18,7 +18,7 @@ use horizon_client::{
 use horizon_core::geometry::Vec3;
 use std::ops::Range;
 
-/// A projectile's impact in one tick of `tick_projectiles`.
+/// A projectile's impact in one tick of `tick_one_projectile`.
 pub(super) struct Impact {
     /// Where the projectile was in the tick's list.
     pub index: usize,
@@ -81,7 +81,7 @@ impl Game<'_> {
     }
 
     /// `native_projectile_impact` for a player's thrown trident, which
-    /// `tick_tridents` flies rather than `tick_projectiles`: it hit the mob
+    /// `tick_tridents` flies rather than `tick_one_projectile`: it hit the mob
     /// `mob`, or with `mob` None the block at `block` on its `face`, at `at`.
     /// Whether a mod canceled it.
     pub(super) fn native_trident_impact(
@@ -196,7 +196,7 @@ impl Game<'_> {
         canceled
     }
 
-    /// The end of a tick of `tick_projectiles` that met `impacts`, with
+    /// The end of a tick of `tick_one_projectile` that met `impacts`, with
     /// `projectiles` in place (those it keeps, as `listed` says of the tick's
     /// list): the mods hear each, and a projectile one canceled flies the tick
     /// again from before it, through what it hit. Its hit and its arrow events are
@@ -264,7 +264,7 @@ impl Game<'_> {
     ) -> (Projectile, bool, Vec<(Vec3, ArrowEvent)>) {
         let mob_shot = !matches!(p.owner, Some(Who::Player));
         let pvp = !mob_shot && meets_players(&p.kind);
-        // A guest's shot flies from that guest, as in `tick_projectiles`.
+        // A guest's shot flies from that guest, as in `tick_one_projectile`.
         let shooter = p
             .guest
             .filter(|_| pvp)

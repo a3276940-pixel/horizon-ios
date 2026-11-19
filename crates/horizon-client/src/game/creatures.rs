@@ -193,7 +193,7 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
 
 /// `AbstractWindCharge` is pickable, so a thrown pearl's
 /// `ProjectileUtil.getEntityHitResult` can strike it (`ThrownEnderpearl.onHit`).
-/// `WIND_CHARGE_IDS + j` is `projectiles[j]` during `tick_projectiles`, below
+/// `WIND_CHARGE_IDS + j` is `projectiles[j]` during `tick_one_projectile`, below
 /// the dragon's reserved ids.
 const WIND_CHARGE_IDS: u32 = super::dragon::SPECIAL - 0x10000;
 
@@ -1293,8 +1293,11 @@ impl Game<'_> {
         }
         self.handle_mob_events(events)?;
         self.lan_guest_mob_events(guest_events);
-        self.ordered_before(super::ordered_tick::Batch::Projectiles)?;
-        self.tick_projectiles()?;
+        // The projectiles still to tick, in join order among the orbs, TNT and
+        // falling blocks that joined with them (`ordered_tick.rs`), then the
+        // end of the tick's projectiles.
+        self.run_ordered_projectiles()?;
+        self.finish_projectiles()?;
         self.tick_fangs();
         self.tick_allays();
         self.tick_pandas();
@@ -3981,11 +3984,17 @@ impl Game<'_> {
         }
     }
 
-    fn tick_projectiles(&mut self) -> Result<()> {
-        if self.creatures.projectiles.is_empty() {
-            self.flush_lan_explosions();
-            return self.flush_wind_bursts();
-        }
+    /// Ticks the projectile that joined as `join` alone, and applies its hit
+    /// before returning: `ServerLevel.tick` ticks each entity in the tick list
+    /// through to its `onHit` (damage, knockback, a wind charge's burst) before
+    /// the next entity's tick starts (`game/ordered_tick.rs`).
+    pub(super) fn tick_one_projectile(
+        &mut self,
+        join: horizon_client::join_seq::JoinSeq,
+    ) -> Result<()> {
+        let Some(only) = super::ordered_tick::find_join(&self.creatures.projectiles, join) else {
+            return Ok(());
+        };
         let mut projectiles = std::mem::take(&mut self.creatures.projectiles);
         let mut hits = Vec::new();
         let mut deflections: Vec<u32> = Vec::new();
@@ -4011,7 +4020,15 @@ impl Game<'_> {
             let jitter = if breezes.is_empty() {
                 0.0
             } else {
-                self.world.random.next_float()
+                // One draw for the level tick, at its first projectile.
+                match self.ordered.breeze_jitter {
+                    Some(jitter) => jitter,
+                    None => {
+                        let jitter = self.world.random.next_float();
+                        self.ordered.breeze_jitter = Some(jitter);
+                        jitter
+                    }
+                }
             };
             let w = self.mob_world_base(&[]);
             let rain = self.arrow_rain();
@@ -4052,7 +4069,7 @@ impl Game<'_> {
                     .map(|g| g.conn)
                     .collect()
             });
-            for i in 0..projectiles.len() {
+            for i in only..=only {
                 // A wind charge is pickable, so a pearl, an arrow or a trident can
                 // strike it (`Projectile.isPickable`, `Projectile.onHit`).
                 let winds = if matches!(projectiles[i].kind, ProjectileKind::EnderPearl)
@@ -4222,29 +4239,6 @@ impl Game<'_> {
         for (block, position, movement) in snow_contacts {
             self.powder_snow_particle(block, position, movement);
         }
-        // ThrownEnderpearl.tick: a player's live pearl holds an `ENDER_PEARL`
-        // ticket (radius 2, 40 ticks) on the chunk it is in, so it keeps
-        // flying through chunks nobody else keeps ticking.
-        if !self.options.execution_role.is_client() {
-            let pearls: Vec<(u32, (i32, i32))> = projectiles
-                .iter()
-                .enumerate()
-                .filter(|&(i, p)| {
-                    keep_flags[i]
-                        && matches!(p.kind, ProjectileKind::EnderPearl)
-                        && matches!(p.owner, Some(Who::Player))
-                })
-                .map(|(i, p)| {
-                    let id = if p.id == 0 { u32::MAX - i as u32 } else { p.id };
-                    let chunk = (
-                        (p.position.x.floor() as i32) >> 4,
-                        (p.position.z.floor() as i32) >> 4,
-                    );
-                    (id, chunk)
-                })
-                .collect();
-            self.tickets.tick_pearls(pearls);
-        }
         let listed = keep_flags.clone();
         let mut idx = 0;
         projectiles.retain(|_| {
@@ -4324,6 +4318,37 @@ impl Game<'_> {
                 }
                 _ => self.projectile_hit(&p, hit)?,
             }
+        }
+        self.flush_lan_explosions();
+        self.flush_wind_bursts()
+    }
+
+    /// The end of the level tick's projectiles, after the last one ticked: the
+    /// pearl chunk tickets, and the bursts and blasts guests' turns put off.
+    pub(super) fn finish_projectiles(&mut self) -> Result<()> {
+        // ThrownEnderpearl.tick: a player's live pearl holds an `ENDER_PEARL`
+        // ticket (radius 2, 40 ticks) on the chunk it is in, so it keeps
+        // flying through chunks nobody else keeps ticking.
+        if !self.options.execution_role.is_client() {
+            let pearls: Vec<(u32, (i32, i32))> = self
+                .creatures
+                .projectiles
+                .iter()
+                .enumerate()
+                .filter(|&(_, p)| {
+                    matches!(p.kind, ProjectileKind::EnderPearl)
+                        && matches!(p.owner, Some(Who::Player))
+                })
+                .map(|(i, p)| {
+                    let id = if p.id == 0 { u32::MAX - i as u32 } else { p.id };
+                    let chunk = (
+                        (p.position.x.floor() as i32) >> 4,
+                        (p.position.z.floor() as i32) >> 4,
+                    );
+                    (id, chunk)
+                })
+                .collect();
+            self.tickets.tick_pearls(pearls);
         }
         self.flush_lan_explosions();
         self.flush_wind_bursts()

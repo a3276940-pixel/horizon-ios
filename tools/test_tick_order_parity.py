@@ -74,16 +74,10 @@ R_order_other = (
 R_same = (
     "differs the same in both orders, so not a join-order result (vanilla's does not depend on it): placement or damage, left as measured")
 KNOWN = {
-    'wind:wind_charge+trident:a-first': R_order_wind,
-    'wind:wind_charge+firework_rocket:a-first': R_order_wind,
-    'wind:wind_charge+arrow:a-first': R_order_wind,
     'wind:wind_charge+oak_boat:a-first': R_order_wind,
     'wind:wind_charge+minecart:a-first': R_order_wind,
-    'wind:wind_charge+snowball:a-first': R_order_wind,
     'blast:tnt+trident:a-first': R_order_blast,
     'blast:tnt+firework_rocket:a-first': R_order_blast,
-    'blast:tnt+arrow:a-first': R_order_blast,
-    'blast:tnt+snowball:a-first': R_order_blast,
     'blast:tnt+pig:a-first': R_same,
     'hit:arrow+pig:a-first': R_order_other,
     'hit:arrow+oak_boat:a-first': R_same,
