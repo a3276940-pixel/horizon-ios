@@ -702,6 +702,8 @@ pub fn tick(
         // travel, but the motion below 0.003 is still dropped and
         // pushEntities still runs, so a NoAI mob pushes what it overlaps
         // (and is pushed back by its own push).
+        // `!canSimulateMovement()` (Mob: no AI) scales the motion by 0.98 first.
+        m.velocity = m.velocity.scale(0.98);
         drop_tiny_motion(m);
         push_entities(m, w, events);
         ageable_step(m, w, level_random, events);
