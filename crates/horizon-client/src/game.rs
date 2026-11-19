@@ -6197,11 +6197,25 @@ impl Game<'_> {
             });
         }
         if on_ground {
-            return Ok(FallStep::Landed([
+            let at = [
                 f.position.x.floor() as i32,
                 f.position.y.floor() as i32,
                 f.position.z.floor() as i32,
-            ]));
+            ];
+            // FallingBlockEntity.tick: on the ground the motion is scaled by
+            // (0.7, -0.5, 0.7); in a moving piston's cell the place/drop/
+            // discard branch is skipped (cancelDrop too) and the block goes on
+            // to the 0.98 drag below, falling again next tick.
+            let in_moving_piston = &*self
+                .res
+                .facts()
+                .get(self.world.block(at[0], at[1], at[2]))
+                .name
+                == "minecraft:moving_piston";
+            if !in_moving_piston {
+                return Ok(FallStep::Landed(at));
+            }
+            f.velocity = f.velocity.multiply(Vec3::new(0.7, -0.5, 0.7));
         }
         f.velocity = Vec3::new(
             f.velocity.x * 0.98,
