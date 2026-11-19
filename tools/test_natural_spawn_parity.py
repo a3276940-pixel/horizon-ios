@@ -81,7 +81,7 @@ OVERWORLD = {
 OCEANS = ['minecraft:ocean', 'minecraft:deep_ocean', 'minecraft:warm_ocean', 'minecraft:lukewarm_ocean',
           'minecraft:deep_lukewarm_ocean', 'minecraft:cold_ocean', 'minecraft:deep_cold_ocean',
           'minecraft:frozen_ocean', 'minecraft:deep_frozen_ocean', 'minecraft:river', 'minecraft:frozen_river']
-CAVES = ['minecraft:lush_caves', 'minecraft:dripstone_caves', 'minecraft:deep_dark', 'minecraft:sulfur_caves']
+CAVES = ['minecraft:lush_caves', 'minecraft:dripstone_caves', 'minecraft:deep_dark']
 NETHER = {
     'minecraft:nether_wastes': 'minecraft:netherrack',
     'minecraft:crimson_forest': 'minecraft:crimson_nylium',
@@ -93,7 +93,7 @@ END = ['minecraft:the_end', 'minecraft:end_highlands', 'minecraft:end_midlands',
        'minecraft:end_barrens']
 MOBS = {
     'monster': ['zombie', 'skeleton', 'creeper', 'spider', 'enderman', 'witch', 'slime', 'drowned', 'husk', 'stray',
-                'zombie_villager', 'cave_spider', 'bogged', 'parched'],
+                'zombie_villager', 'cave_spider', 'bogged'],
     'creature': ['cow', 'pig', 'sheep', 'chicken', 'horse', 'rabbit', 'wolf', 'fox', 'llama', 'polar_bear', 'goat',
                  'strider'],
     'ambient': ['bat'],
@@ -413,7 +413,7 @@ def common(w, rng, seed):
             w.kv['slime'] = rng.choice([0.0, 0.125, 0.25, 0.5])
     w.kv['difficulty'] = rng.choice(['normal', 'normal', 'hard', 'easy', 'peaceful'])
     if rng.random() < 0.15:
-        w.kv['respawn'] = f'{rng.randrange(-20, 36)},{w.surface},{rng.randrange(-20, 36)}/{w.kv["dim"]}'
+        w.kv['respawn'] = f'{rng.randrange(-20, 36)},{w.surface},{rng.randrange(-20, 36)}/{rng.choice(["minecraft:overworld", w.kv["dim"]])}'
     if rng.random() < 0.2:
         w.kv['unloaded'] = ';'.join(f'{rng.choice([-1, 0, 1])},{rng.choice([-1, 0, 1])}' for _ in range(rng.randrange(1, 5)))
 
@@ -481,7 +481,7 @@ def corpus():
         ('minecraft:badlands', False, 'surface', 'creature'), ('minecraft:warm_ocean', True, 'water', 'water_ambient'),
         ('minecraft:lukewarm_ocean', True, 'water', 'water_creature'), ('minecraft:deep_ocean', True, 'water', 'monster'),
         ('minecraft:frozen_ocean', True, 'water', 'creature'), ('minecraft:lush_caves', None, 'cave', 'axolotls'),
-        ('minecraft:sulfur_caves', None, 'cave', 'monster'), ('minecraft:dripstone_caves', None, 'cave', 'monster'),
+        ('minecraft:deep_dark', None, 'cave', 'monster'), ('minecraft:dripstone_caves', None, 'cave', 'monster'),
         ('minecraft:crimson_forest', 'nether', 'surface', 'monster'), ('slime', None, 'cave', 'monster'),
         ('minecraft:river', True, 'water', 'monster'),
     ]

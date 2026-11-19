@@ -39,7 +39,9 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.level.GameRules;
@@ -204,6 +206,15 @@ public final class VanillaNaturalSpawnOracle {
             return getMinY();
         }
         @Override public long getSeed() { return seed; }
+        /** The level data's spawn, shared by every dimension; the case's `respawn`, else far below the world. */
+        BlockPos sharedSpawn = new BlockPos(0, -1000, 0);
+        @Override public BlockPos getSharedSpawnPos() { return sharedSpawn; }
+        /** The fixture has no level.dat: vanilla's default day time is zero. */
+        /** LevelTimeAccess.getMoonBrightness: the case's `slime` is half of it (the fixture's surface slime chance). */
+        float moon;
+        @Override public float getMoonBrightness() { return moon; }
+        @Override public long getDayTime() { return 0L; }
+        @Override public long dayTime() { return 0L; }
         @Override public DimensionType dimensionType() { return dimensionType; }
         @Override public ResourceKey<Level> dimension() { return dimensionKey; }
         Holder<Biome> biomeAt(int x, int y, int z) {
@@ -339,6 +350,16 @@ public final class VanillaNaturalSpawnOracle {
         @Override public BlockState getBlockState(BlockPos pos) { return level.getBlockState(pos); }
         @Override public FluidState getFluidState(BlockPos pos) { return level.getFluidState(pos); }
         @Override public int getHeight(Heightmap.Types type, int x, int z) { return level.getHeight(type, x, z); }
+        /** getRoughBiome (spawn costs): the chunk's own quart-resolution biome, not the zoomed Level.getBiome. */
+        @Override public Holder<Biome> getNoiseBiome(int qx, int qy, int qz) { return level.biomeAt(qx << 2, qy << 2, qz << 2); }
+    }
+
+    /** Match ChunkAccess.replaceMissingSections for chunks allocated without a constructor. */
+    static void initSections(Chunk chunk, Lvl level) throws Exception {
+        LevelChunkSection[] sections = new LevelChunkSection[level.getSectionsCount()];
+        var biomes = level.registries.lookupOrThrow(Registries.BIOME);
+        java.util.Arrays.setAll(sections, i -> new LevelChunkSection(biomes));
+        put(chunk, ChunkAccess.class, "sections", sections);
     }
 
     static final class Source extends ServerChunkCache {
@@ -617,6 +638,8 @@ public final class VanillaNaturalSpawnOracle {
         level.border = new WorldBorder();
         level.neutral = new Neutral();
         level.spawnerNeutral = new SpawnerNeutral();
+        // alloc() skips the field initializer: no events are logged outside the timed cases.
+        level.tick = -1;
         level.rules = new GameRules(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
         level.biomeManager = new BiomeManager((x, y, z) -> level.biome, 0L) {
             @Override public Holder<Biome> getBiome(BlockPos pos) { return level.biomeAt(pos.getX(), pos.getY(), pos.getZ()); }
@@ -684,6 +707,12 @@ public final class VanillaNaturalSpawnOracle {
                     level.seed = Long.parseLong(c.getOrDefault("wseed", "0"));
                     level.difficulty = Difficulty.byName(c.getOrDefault("difficulty", "normal"));
                     level.rules.getRule(GameRules.RULE_DOMOBSPAWNING).set(!c.getOrDefault("rules", "1").equals("0"), null);
+                    level.moon = Float.parseFloat(c.getOrDefault("slime", "0.0")) * 2.0F;
+                    level.sharedSpawn = new BlockPos(0, -1000, 0);
+                    if (c.containsKey("respawn")) {
+                        String[] p = c.get("respawn").split("/", 2)[0].split(",");
+                        level.sharedSpawn = new BlockPos(Integer.parseInt(p[0]), Integer.parseInt(p[1]), Integer.parseInt(p[2]));
+                    }
                     level.unloaded.clear();
                     if (c.containsKey("unloaded")) for (String u : c.get("unloaded").split(";")) {
                         String[] p = u.split(",");
@@ -728,7 +757,7 @@ public final class VanillaNaturalSpawnOracle {
                         String[] p = c.get("e" + i).split("/");
                         String[] v = p[1].split(",");
                         Entity e = BuiltInRegistries.ENTITY_TYPE.getValue(ResourceLocation.parse(p[0])).create(level, EntitySpawnReason.LOAD);
-                        if (e == null) continue; // monsters do not exist in peaceful
+                        if (e == null) continue; // a type whose feature is not enabled
                         e.setPos(Double.parseDouble(v[0]), Double.parseDouble(v[1]), Double.parseDouble(v[2]));
                         if (p.length > 2 && p[2].equals("p") && e instanceof Mob mob) mob.setPersistenceRequired();
                         level.entities.add(e);
@@ -744,6 +773,7 @@ public final class VanillaNaturalSpawnOracle {
                     Chunk chunk = (Chunk) alloc(Chunk.class);
                     chunk.level = level;
                     chunk.at = new ChunkPos(Integer.parseInt(cp[0]), Integer.parseInt(cp[1]));
+                    initSections(chunk, level);
                     if (mode.equals("spawner")) {
                         // SpawnerBlockEntity.serverTick, `ticks` times, at `spos`, loaded from `snbt` (base64 SNBT).
                         level.spawnerRandom = mainRandom;
@@ -798,6 +828,7 @@ public final class VanillaNaturalSpawnOracle {
                                     Chunk made = (Chunk) alloc(Chunk.class);
                                     made.level = level;
                                     made.at = new ChunkPos(kk);
+                                    initSections(made, level);
                                     return made;
                                 } catch (Exception ex) { throw new RuntimeException(ex); }
                             });
