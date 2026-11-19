@@ -245,20 +245,6 @@ impl Memories {
         self.last_woken.tick();
         self.last_worked_at_poi.tick();
     }
-    /// `Brain.pack`: the memories with a codec, which a rebuilt brain keeps.
-    fn pack(&self) -> Memories {
-        Memories {
-            home: self.home.clone(),
-            job_site: self.job_site.clone(),
-            potential_job_site: self.potential_job_site.clone(),
-            meeting_point: self.meeting_point.clone(),
-            golem_detected_recently: self.golem_detected_recently.clone(),
-            last_slept: self.last_slept.clone(),
-            last_woken: self.last_woken.clone(),
-            last_worked_at_poi: self.last_worked_at_poi.clone(),
-            ..Memories::default()
-        }
-    }
 }
 
 /// `Activity`.
@@ -533,10 +519,20 @@ fn refresh(m: &mut Mob, list: &mut [Entry], current: usize, cx: &mut Bx) {
             e.b.do_stop(m, cx);
         }
     }
-    let b = brain_mut(m);
-    let packed = b.mem.pack();
-    let seed = b.shuffle_seed;
-    let nb = make_brain(m, packed, seed, (cx.w.game_time, cx.w.day_time));
+    // `Villager.refreshBrain` replaces the behavior packages with
+    // `Brain.copyWithoutBehaviors()`. That copy retains every live memory,
+    // including sensor memories, and creates fresh sensors. Sensor startup
+    // phases use Sensor's static random source in vanilla; consuming the mob's
+    // random here changes later mob behavior and breaks parity. Keep the
+    // current phases as the deterministic equivalent for this brain copy.
+    let (memories, sensors, seed) = {
+        let b = brain_mut(m);
+        (b.mem.clone(), b.sensors, b.shuffle_seed)
+    };
+    let mut nb = Brain::new(m.is_baby(), seed, super::villager::is_farmer(m));
+    nb.mem = memories;
+    nb.sensors = sensors;
+    nb.update_from_schedule(cx.w.game_time, cx.w.day_time);
     super::villager::ext_mut(m).brain = Some(Box::new(nb));
 }
 
