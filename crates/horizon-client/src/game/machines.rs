@@ -189,16 +189,6 @@ impl Containers<'_> {
             });
         }
         let entity = self.world.block_entities.get(&pos)?;
-        // A beehive keeps bees, not items, a campfire cooks its own and
-        // suspicious sand or gravel hides its loot: none is a `Container`
-        // (HopperBlockEntity.getContainerAt), so a dropper drops in front of
-        // them and a hopper leaves them alone.
-        if matches!(
-            entity,
-            BlockEntity::Beehive(_) | BlockEntity::Campfire(_) | BlockEntity::Brushable(_)
-        ) {
-            return None;
-        }
         // A mod's block entity is a container when its block says so. The one
         // ticking now is out of the world (an empty id marks its place): what
         // went into its place would be lost when it comes back.
@@ -213,6 +203,15 @@ impl Containers<'_> {
                 container: Some(container),
             });
         }
+        // Block entities without slots (signs, banners, beacons, skulls,
+        // lecterns, and beehives, campfires and suspicious sand, which keep
+        // bees, their own cooking or loot) are not `Container`s
+        // (HopperBlockEntity.getContainerAt): a dropper drops in front of
+        // them and a hopper leaves them alone and sucks the items above.
+        let size = entity.slots().len();
+        if size == 0 {
+            return None;
+        }
         let kind = match (entity, name) {
             (BlockEntity::Furnace(_), _) => Kind::Furnace,
             (BlockEntity::Crafter(_), _) => Kind::Crafter,
@@ -223,7 +222,6 @@ impl Containers<'_> {
             (_, n) if is_shulker_box(n) => Kind::Shulker,
             _ => Kind::Generic,
         };
-        let size = entity.slots().len();
         if horizon_client::containers::is_chest_block(name) {
             let is_blocked = |p: Pos| {
                 let above = self.world.block(p.0, p.1 + 1, p.2);
