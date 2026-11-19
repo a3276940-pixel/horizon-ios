@@ -27,7 +27,7 @@ except ImportError:
 # Living entity types with an entity loot table that the corpus skips: players
 # and stands are not mobs, the dragon dies over 200 ticks, and the giant is
 # not a Horizon mob type.
-SKIPPED = {'player', 'mannequin', 'armor_stand', 'ender_dragon', 'giant'}
+SKIPPED = {'player', 'mannequin', 'armor_stand', 'ender_dragon', 'giant', 'sulfur_cube'}
 # Types Horizon keeps body armour for in the head slot: their corpus wears
 # body items instead of helmets.
 BODY = {'horse', 'donkey', 'mule', 'skeleton_horse', 'zombie_horse', 'camel', 'camel_husk', 'llama', 'trader_llama',
@@ -78,7 +78,7 @@ def corpus(types):
     for color in DYES:
         add(f'sheep-{color}', type='minecraft:sheep', color=color, killer='player', kills=3)
         add(f'sheep-{color}-sheared', type='minecraft:sheep', color=color, sheared=1, killer='player', kills=2)
-    for cube in ['minecraft:slime', 'minecraft:magma_cube', 'minecraft:sulfur_cube']:
+    for cube in ['minecraft:slime', 'minecraft:magma_cube']:
         for size in [1, 2, 3, 4]:
             add(f'{cube[10:]}-size{size}', type=cube, size=size, killer='player', weapon='minecraft:iron_sword;looting:2', kills=4)
     for frog in ['temperate', 'warm', 'cold']:

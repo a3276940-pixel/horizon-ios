@@ -36,13 +36,13 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityTypeTest;
-import net.minecraft.world.level.gamerules.GameRules;
-import net.minecraft.world.level.levelgen.WorldGenSettings;
-import net.minecraft.world.level.levelgen.WorldOptions;
+import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Original oracle: entity death drops. Each input line describes a victim, its
@@ -72,12 +72,11 @@ public final class VanillaEntityDeathLootOracle {
         RegistryAccess registries;
         GameRules rules;
         List<String> out;
-        int next = 1;
         @Override public MinecraftServer getServer() { return fake; }
         @Override public RegistryAccess registryAccess() { return registries; }
         @Override public net.minecraft.world.Difficulty getDifficulty() { return net.minecraft.world.Difficulty.NORMAL; }
         @Override public long getGameTime() { return 0L; }
-        @Override public int getNextEntityId() { return next++; }
+        @Override public long getDayTime() { return 0L; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags(); }
         @Override public GameRules getGameRules() { return rules; }
         @Override public boolean addFreshEntity(Entity entity) {
@@ -86,9 +85,8 @@ public final class VanillaEntityDeathLootOracle {
             else out.add("entity " + BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()));
             return true;
         }
+        @Override public void gameEvent(Holder<GameEvent> event, Vec3 position, GameEvent.Context context) { }
         @Override public <T extends Entity> List<T> getEntities(EntityTypeTest<Entity, T> type, AABB bb, Predicate<? super T> selector) { return new ArrayList<>(); }
-        net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() { return attributes; }
         @Override public int getSeaLevel() { return 63; }
         @Override public net.minecraft.world.entity.raid.Raid getRaidAt(BlockPos pos) { return null; }
         @Override public net.minecraft.world.level.BlockGetter getChunkForCollisions(int chunkX, int chunkZ) { return null; }
@@ -97,9 +95,8 @@ public final class VanillaEntityDeathLootOracle {
     }
 
     static final class OraclePlayer extends Player {
-        OraclePlayer(Level level) { super(level, new GameProfile(new UUID(1L, 2L), "oracle")); }
+        OraclePlayer(Level level) { super(level, BlockPos.ZERO, 0.0F, new GameProfile(new UUID(1L, 2L), "oracle")); }
         @Override public GameType gameMode() { return GameType.SURVIVAL; }
-        @Override public net.minecraft.world.item.component.ResolvableProfile getProfile() { return net.minecraft.world.item.component.ResolvableProfile.createResolved(this.getGameProfile()); }
     }
 
     static String stack(ItemStack stack) {
@@ -137,21 +134,12 @@ public final class VanillaEntityDeathLootOracle {
         repo.reload();
         repo.setSelected(List.of("vanilla"));
         var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
-        var layers = RegistryLayer.createRegistryAccess();
-        var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        var worldLayers = layers.replaceFrom(RegistryLayer.WORLD, world);
-        var loaded = ReloadableServerRegistries.reload(worldLayers, staticTags, resources, Runnable::run).join();
-        HolderLookup.Provider lookup = loaded.lookupWithUpdatedTags();
-        var components = BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup);
-        staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
-        RegistryAccess access = loaded.layers().compositeAccess();
+        ParityData.init();
+        HolderLookup.Provider lookup = ParityData.lookup;
+        RegistryAccess access = ParityData.access;
 
         // A server that only answers reloadableRegistries, getRandomSequence and debug subscribers.
         MinecraftServer server = (MinecraftServer) alloc(net.minecraft.server.dedicated.DedicatedServer.class);
-        put(server, MinecraftServer.class, "debugSubscribers", alloc(net.minecraft.util.debug.ServerDebugSubscribers.class));
         ReloadableServerResources managers = (ReloadableServerResources) alloc(ReloadableServerResources.class);
         put(managers, ReloadableServerResources.class, "fullRegistryHolder", new ReloadableServerRegistries.Holder(lookup));
         Class<?> holderRecord = Class.forName("net.minecraft.server.MinecraftServer$ReloadableResources");
@@ -159,6 +147,17 @@ public final class VanillaEntityDeathLootOracle {
         rr.setAccessible(true);
         put(server, MinecraftServer.class, "resources", rr.newInstance(null, managers));
         var recipes = new net.minecraft.world.item.crafting.RecipeManager(lookup);
+        // A running server's recipes come from the data pack (RecipeManager.prepare/apply); smelting
+        // weapons (fire aspect, burning victims) look the cooked item up in the smelting recipes.
+        var rmPrepare = net.minecraft.world.item.crafting.RecipeManager.class.getDeclaredMethod("prepare",
+            net.minecraft.server.packs.resources.ResourceManager.class, net.minecraft.util.profiling.ProfilerFiller.class);
+        rmPrepare.setAccessible(true);
+        var rmApply = net.minecraft.world.item.crafting.RecipeManager.class.getDeclaredMethod("apply",
+            net.minecraft.world.item.crafting.RecipeMap.class, net.minecraft.server.packs.resources.ResourceManager.class,
+            net.minecraft.util.profiling.ProfilerFiller.class);
+        rmApply.setAccessible(true);
+        var profiler = net.minecraft.util.profiling.InactiveProfiler.INSTANCE;
+        rmApply.invoke(recipes, rmPrepare.invoke(recipes, resources, profiler), resources, profiler);
         recipes.finalizeRecipeLoading(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
         put(managers, ReloadableServerResources.class, "recipes", recipes);
         put(server, MinecraftServer.class, "scoreboard", new net.minecraft.server.ServerScoreboard(server));
@@ -167,7 +166,6 @@ public final class VanillaEntityDeathLootOracle {
         level.fake = server;
         level.registries = access;
         put(level, ServerLevel.class, "server", server);
-        level.attributes = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().build();
         level.rules = new GameRules(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
         put(level, Level.class, "damageSources", new DamageSources(access));
         put(level, Level.class, "random", RandomSource.create(0L));
@@ -189,7 +187,7 @@ public final class VanillaEntityDeathLootOracle {
                         .append(" baby=").append(mob.isBaby()).append(" class=").append(e.getClass().getSimpleName())
                         .append(" animal=").append(e instanceof net.minecraft.world.entity.animal.Animal)
                         .append(" agwater=").append(e instanceof net.minecraft.world.entity.animal.AgeableWaterCreature)
-                        .append(" water=").append(e instanceof net.minecraft.world.entity.animal.fish.WaterAnimal)
+                        .append(" water=").append(e instanceof net.minecraft.world.entity.animal.WaterAnimal)
                         .append(" ageable=").append(e instanceof AgeableMob);
                     mob.setBaby(true);
                     sb.append(" canbaby=").append(mob.isBaby());
@@ -209,8 +207,7 @@ public final class VanillaEntityDeathLootOracle {
                 level.out = out;
                 try {
                     long worldSeed = Long.parseLong(c.getOrDefault("seed", "0"));
-                    put(server, MinecraftServer.class, "worldGenSettings", new WorldGenSettings(new WorldOptions(worldSeed, false, false), null));
-                    put(server, MinecraftServer.class, "randomSequences", new RandomSequences());
+                    put(level, ServerLevel.class, "randomSequences", new RandomSequences(worldSeed));
                     int kills = Integer.parseInt(c.getOrDefault("kills", "1"));
                     long rand = Long.parseLong(c.getOrDefault("rand", "0"));
                     for (int k = 0; k < kills; k++) {
@@ -257,7 +254,7 @@ public final class VanillaEntityDeathLootOracle {
         if (c.containsKey("size")) victim.getClass().getMethod("setSize", int.class, boolean.class).invoke(victim, Integer.parseInt(c.get("size")), true);
         if (c.containsKey("color") && victim instanceof net.minecraft.world.entity.animal.sheep.Sheep sheep) sheep.setColor(DyeColor.byName(c.get("color"), DyeColor.WHITE));
         if (c.getOrDefault("sheared", "0").equals("1") && victim instanceof net.minecraft.world.entity.animal.sheep.Sheep sheep) sheep.setSheared(true);
-        if (c.containsKey("carried")) ((net.minecraft.world.entity.monster.Enderman) victim).setCarriedBlock(BuiltInRegistries.BLOCK.getValue(Identifier.parse(c.get("carried"))).defaultBlockState());
+        if (c.containsKey("carried")) ((net.minecraft.world.entity.monster.EnderMan) victim).setCarriedBlock(BuiltInRegistries.BLOCK.getValue(ResourceLocation.parse(c.get("carried"))).defaultBlockState());
         if (c.getOrDefault("leader", "0").equals("1")) ((net.minecraft.world.entity.monster.PatrollingMonster) victim).setPatrolLeader(true);
         if (c.getOrDefault("captain", "0").equals("1"))
             victim.setItemSlot(EquipmentSlot.HEAD, net.minecraft.world.entity.raid.Raid.getOminousBannerInstance(access.lookupOrThrow(Registries.BANNER_PATTERN)));
@@ -270,7 +267,7 @@ public final class VanillaEntityDeathLootOracle {
         if (c.containsKey("vehicle")) {
             Entity vehicle = create(level, c.get("vehicle"));
             vehicle.setPos(0.5, 64.0, 0.5);
-            if (!victim.startRiding(vehicle, true, false)) throw new IllegalStateException("could not ride");
+            if (!victim.startRiding(vehicle, true)) throw new IllegalStateException("could not ride");
         }
         // Killer and damage source.
         Player player = null;
@@ -295,17 +292,18 @@ public final class VanillaEntityDeathLootOracle {
                 killer.getEntityData().set((net.minecraft.network.syncher.EntityDataAccessor<Boolean>) powered.get(null), true);
             }
         }
+        if (c.getOrDefault("weapon", "").contains(";fire_aspect:")) victim.setRemainingFireTicks(160);
         if (player != null && c.getOrDefault("pkill", killerId.equals("player") ? "1" : "0").equals("1")) victim.setLastHurtByPlayer(player, 100);
         DamageSources sources = level.damageSources();
         DamageSource source = switch (c.getOrDefault("source", "attack")) {
             case "attack" -> killer == null ? sources.generic() : killer instanceof Player p ? sources.playerAttack(p) : sources.mobAttack(killer);
             case "arrow" -> {
-                var arrow = new net.minecraft.world.entity.projectile.arrow.Arrow(EntityTypes.ARROW, level);
+                var arrow = new net.minecraft.world.entity.projectile.Arrow(EntityType.ARROW, level);
                 arrow.setPos(1.5, 64.0, 0.5);
                 yield sources.arrow(arrow, killer);
             }
             case "fireball" -> {
-                var fireball = new net.minecraft.world.entity.projectile.hurtingprojectile.LargeFireball(EntityTypes.FIREBALL, level);
+                var fireball = new net.minecraft.world.entity.projectile.LargeFireball(EntityType.FIREBALL, level);
                 fireball.setPos(1.5, 64.0, 0.5);
                 yield sources.fireball(fireball, killer);
             }
@@ -316,6 +314,6 @@ public final class VanillaEntityDeathLootOracle {
         };
         victim.getRandom().setSeed(rand);
         Entity sourceEntity = source.getEntity();
-        if (sourceEntity == null || sourceEntity.killedEntity(level, victim, source)) dropAll.invoke(victim, level, source);
+        if (sourceEntity == null || sourceEntity.killedEntity(level, victim)) dropAll.invoke(victim, level, source);
     }
 }
