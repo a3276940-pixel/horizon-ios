@@ -1021,8 +1021,9 @@ impl Mob {
     pub(super) fn block_on_legacy(&self, w: &MobWorld) -> [i32; 3] {
         self.supported_on_pos(w, self.supporting, 0.2)
     }
-    /// `Entity.getOnPos(offset)` with a supporting block: its column (its
-    /// own position for fences, walls and gates up to half a block down).
+    /// `Entity.getOnPos(offset)` with a supporting block: its column, or the
+    /// supporting block itself for a wall or a fence gate at any offset and
+    /// for a fence up to half a block down.
     fn supported_on_pos(
         &self,
         w: &MobWorld,
@@ -1036,21 +1037,18 @@ impl Mob {
             return p;
         }
         let name = &w.facts.get(w.world.block(p[0], p[1], p[2])).name;
-        let tall = [
-            "minecraft:fences",
-            "minecraft:walls",
-            "minecraft:fence_gates",
-        ]
-        .iter()
-        .any(|t| w.has_tag(t, name));
-        if offset <= 0.5 && tall {
-            p
-        } else {
+        // (!(offset <= 0.5) || !FENCES) && !WALLS && !(FenceGateBlock)
+        let below = !w.has_tag("minecraft:walls", name)
+            && !w.has_tag("minecraft:fence_gates", name)
+            && (offset > 0.5 || !w.has_tag("minecraft:fences", name));
+        if below {
             [
                 p[0],
                 (self.position.y - f64::from(offset)).floor() as i32,
                 p[2],
             ]
+        } else {
+            p
         }
     }
     /// Entity.getOnPos(offset) without a supporting block record.
@@ -1347,10 +1345,13 @@ impl Mob {
         );
     }
     fn block_friction(&self, w: &MobWorld) -> f32 {
-        // Entity.getBlockPosBelowThatAffectsMyMovement: 0.500001 below.
-        let x = self.position.x.floor() as i32;
-        let z = self.position.z.floor() as i32;
-        let y = (self.position.y - 0.500_001).floor() as i32;
+        // Entity.getBlockPosBelowThatAffectsMyMovement: `Entity.getOnPos(0.500001F)`,
+        // which is the supporting block's column, not the mob's own.
+        let [x, y, z] = self.supported_on_pos(
+            w,
+            self.supporting,
+            horizon_world::movement_support::MOVEMENT_SUPPORT_OFFSET,
+        );
         w.facts.get(w.world.block(x, y, z)).friction
     }
     /// `getAttributeValue(BOUNCINESS)`.
@@ -1643,7 +1644,7 @@ impl Mob {
             self.position.y.floor() as i32,
             self.position.z.floor() as i32,
         );
-        let below = self.on_pos(0.500_001);
+        let below = self.supported_on_pos(w, self.supporting, 0.500_001);
         let lower = w.world.block(below[0], below[1], below[2]);
         let current = properties
             .get(current)
@@ -2814,3 +2815,7 @@ mod angle_tests {
         assert_eq!(degrees_difference_abs(170.0, -170.0), 20.0);
     }
 }
+
+#[cfg(test)]
+#[path = "ice_friction_tests.rs"]
+mod ice_friction_tests;
