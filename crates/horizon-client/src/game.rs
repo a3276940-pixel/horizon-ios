@@ -6140,7 +6140,18 @@ impl Game<'_> {
             f.velocity.z = 0.0;
         }
         if on_ground {
-            self.falling_block_impact(f);
+            // Entity.checkFallDamage: after a fall, the block it lands on runs
+            // fallOn, whose causeFallDamage distance the falling block hurts
+            // by, then HIT_GROUND; the fall is forgotten.
+            if f.fall_distance > 0.0 {
+                let bounds = horizon_client::falling_block::bounds(f.position);
+                if let Some(distance) =
+                    self.non_living_fall_on(f.id, f.position, bounds, f.fall_distance)
+                {
+                    self.falling_block_impact(f, distance);
+                }
+                self.post_landing_event(f.position, false);
+            }
             f.fall_distance = 0.0;
         }
         // applyEffectsFromBlocks: WebBlock.entityInside makes it stuck
