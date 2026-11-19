@@ -83,6 +83,7 @@ impl Game<'_> {
             return;
         };
         convert_to_zombie_villager(&old, z);
+        self.retarget_riders(old.id, id, old.extra.mount.is_some());
         if !self.mobs[k].silent {
             let at = self.mobs[k].position;
             self.level_event_at(
@@ -124,6 +125,20 @@ impl Game<'_> {
         true
     }
 
+    /// `ConversionType.SINGLE`: the mobs riding `old` ride `new` now (the
+    /// first passenger moves over), and a converted mob that rides something
+    /// sits in its seat at once.
+    fn retarget_riders(&mut self, old: u32, new: u32, riding: bool) {
+        for rider in &mut self.mobs {
+            if rider.extra.mount == Some(old) {
+                rider.extra.mount = Some(new);
+            }
+        }
+        if riding || self.mobs.iter().any(|m| m.extra.mount == Some(new)) {
+            self.position_riders();
+        }
+    }
+
     /// `ZombieVillager.finishConversion`: the villager returns with its
     /// data, trades, experience and gossip, and the curing player earns the
     /// village's trust.
@@ -144,6 +159,7 @@ impl Game<'_> {
             return;
         };
         convert_to_villager(&old, v);
+        self.retarget_riders(old.id, vid, old.extra.mount.is_some());
         // `level.getPlayerByUUID(conversionStarter)`: the player who fed the
         // apple, if still in this level (the host or a server's guest).
         let starter = zombie_villager::cure(&old).and_then(|c| c.starter);
@@ -243,6 +259,13 @@ fn carry_over(from: &Mob, to: &mut Mob) {
     to.invulnerable_flag = from.invulnerable_flag;
     to.no_gravity = from.no_gravity;
     to.silent = from.silent;
+    // ConversionType.SINGLE: the new mob takes the old one's vehicle (a
+    // minecart, a boat or a mob) and its lead.
+    to.extra.mount = from.extra.mount;
+    to.extra.passenger = from.extra.passenger;
+    to.extra.leash = from.extra.leash.clone();
+    to.extra.leash_pending = from.extra.leash_pending.clone();
+    to.extra.leash_player = from.extra.leash_player;
     to.extra.set_main_hand(from.extra.main_hand.clone());
     if let Some(stack) = from.extra.main_hand_stack() {
         to.extra.set_main_hand_stack(Some(stack.clone()));
@@ -365,9 +388,14 @@ mod tests {
         villager.no_gravity = true;
         villager.invulnerable_flag = true;
         villager.extra.left_handed = true;
+        villager.extra.mount = Some(99);
+        villager.extra.passenger = true;
         let mut zombie = mob(2, Species::ZombieVillager, "minecraft:zombie_villager");
         assert!(!zombie.silent && !zombie.no_ai && !zombie.extra.left_handed);
+        assert_eq!(zombie.extra.mount, None);
         convert_to_zombie_villager(&villager, &mut zombie);
+        assert_eq!(zombie.extra.mount, Some(99), "it keeps riding");
+        assert!(zombie.extra.passenger);
         assert!(zombie.silent);
         assert!(zombie.no_ai);
         assert!(zombie.no_gravity);
@@ -375,6 +403,7 @@ mod tests {
         assert!(zombie.extra.left_handed);
         let mut cured = mob(3, Species::Villager, "minecraft:villager");
         convert_to_villager(&zombie, &mut cured);
+        assert_eq!(cured.extra.mount, Some(99));
         assert!(cured.silent);
         assert!(cured.no_ai);
         assert!(cured.no_gravity);
