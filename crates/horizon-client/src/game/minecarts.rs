@@ -130,6 +130,8 @@ pub(super) struct Minecart {
     pub damage: f32,
     /// `Entity.noGravity` (`NoGravity` in its save).
     pub no_gravity: bool,
+    /// The cactus hits its `applyEffectsFromBlocks` met this tick, taken once it is stored.
+    pub cactus_hits: u32,
     pub items: Vec<Option<ItemStack>>,
     /// Furnace minecarts: fuel ticks and `MinecartFurnace.push`. Its y part
     /// stays between ticks (it sets the push's length), only saving drops it.
@@ -407,6 +409,7 @@ impl Minecart {
             hurt_dir: 1,
             damage: 0.0,
             no_gravity: false,
+            cactus_hits: 0,
             items: vec![None; kind.slots()],
             fuel: 0,
             push: Vec3::ZERO,
@@ -1302,6 +1305,11 @@ impl Game<'_> {
         ) {
             c.fall_distance = 0.0;
         }
+        // CactusBlock.entityInside: every cactus the box (deflated by 1.0E-5)
+        // is in hurts the cart once the ticked cart is stored (`cart_cactus_tick`).
+        if self.remote.is_none() {
+            c.cactus_hits += super::nonliving_hurt::cactus_cells(self, c.bounds()).len() as u32;
+        }
     }
     /// Runs `push_from_cart` for the cart being ticked (`c` is a copy of the
     /// stored one): the stored cart is replaced by `c` for the push and `c`
@@ -1882,6 +1890,7 @@ impl Game<'_> {
                 hint = i + 1;
                 let p = self.carts[i].position;
                 if ticking(p.x.floor() as i32, p.z.floor() as i32) {
+                    self.cart_cactus_tick(id);
                     self.cart_lava_tick(id);
                 }
             }

@@ -227,7 +227,7 @@ impl Boat {
         Self::bounds_at(self.position)
     }
     /// The box of a boat whose position is `p`.
-    fn bounds_at(p: Vec3) -> Aabb {
+    pub(super) fn bounds_at(p: Vec3) -> Aabb {
         let w = WIDTH / 2.0;
         Aabb::new(
             Vec3::new(p.x - w, p.y, p.z - w),
@@ -898,6 +898,9 @@ impl Game<'_> {
         };
         let p = self.boats[i].position;
         if !ticking(p.x.floor() as i32, p.z.floor() as i32) || round.canceled(id) {
+            return;
+        }
+        if Some(id) != self.riding && self.remote.is_none() && self.boat_cactus_tick(i) {
             return;
         }
         if Some(id) != self.riding && self.boat_lava_tick(i) {
