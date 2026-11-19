@@ -263,8 +263,8 @@ fn carry_over(from: &Mob, to: &mut Mob) {
     // minecart, a boat or a mob) and its lead.
     to.extra.mount = from.extra.mount;
     to.extra.passenger = from.extra.passenger;
-    to.extra.leash = from.extra.leash.clone();
-    to.extra.leash_pending = from.extra.leash_pending.clone();
+    to.extra.leash = from.extra.leash;
+    to.extra.leash_pending = from.extra.leash_pending;
     to.extra.leash_player = from.extra.leash_player;
     to.extra.set_main_hand(from.extra.main_hand.clone());
     if let Some(stack) = from.extra.main_hand_stack() {
