@@ -172,6 +172,9 @@ impl Sink {
     }
 }
 #[cfg(test)]
+#[path = "melee_cooldown_tests.rs"]
+mod melee_cooldown_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 

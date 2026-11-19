@@ -1183,9 +1183,12 @@ pub fn register_piglin(m: &mut Mob) {
     g.add(3, BackUpIfTooClose);
     // `PiglinAi.initFightActivity`: the spear behaviours come before the melee one.
     g.add(3, super::spear_use::PiglinSpear::new());
+    // `MeleeAttack.create(20)`: its `ATTACK_COOLING_DOWN` memory lives 20 brain
+    // ticks and `Brain.forgetOutdatedMemories` erases it on the 21st, so hits
+    // come 21 ticks apart (the goal waits `interval` ticks).
     g.add(
         3,
-        super::spear_use::NoMeleeWithSpear(MeleeAttack::new(1.0, true)),
+        super::spear_use::NoMeleeWithSpear(MeleeAttack::new(1.0, true).interval(21)),
     );
     g.add(4, NotRiding(PiglinAvoidRepellent));
     g.add(4, GoToWantedItem);
@@ -1297,7 +1300,8 @@ impl Goal for HuntHoglin {
 pub fn register_brute(m: &mut Mob) {
     let g = &mut m.ai.goals;
     g.add(0, Float);
-    g.add(2, MeleeAttack::new(1.0, true));
+    // `PiglinBruteAi.initFightActivity`: `MeleeAttack.create(20)`, hits 21 ticks apart.
+    g.add(2, MeleeAttack::new(1.0, true).interval(21));
     // `PiglinBruteAi.createIdleMovementBehaviors`: `StrollToPoi(HOME, 0.6, 2,
     // 100)` ahead of the plain stroll, so a brute that drifts off walks back to
     // the spot `PiglinBruteAi.initMemories` remembered for it.
@@ -1376,8 +1380,11 @@ pub fn register_hoglin(m: &mut Mob) {
     g.add(0, Float);
     // `HoglinAi.initRetreatActivity`: `SetWalkTargetAwayFrom.entity(AVOID_TARGET, 1.3, 15, false)`.
     g.add(1, WalkAway::retreat(1.3, 15.0, false));
-    // HoglinAi: MeleeAttack.create(40) for adults, 15 for babies.
-    g.add(2, MeleeAttack::new(1.0, true).intervals(40, 15));
+    // HoglinAi: MeleeAttack.create(40) for adults, 15 for babies. The
+    // `ATTACK_COOLING_DOWN` memory lives 40 brain ticks and
+    // `Brain.forgetOutdatedMemories` erases it on the 41st, so hits come 41
+    // (16) ticks apart.
+    g.add(2, MeleeAttack::new(1.0, true).intervals(41, 16));
     g.add(3, NotRetreating(super::goals::Breed::new(1.0)));
     g.add(3, HoglinAvoidRepellent);
     // `HoglinAi.initIdleActivity`: an adult keeps away from the nearest adult
@@ -1399,8 +1406,9 @@ pub fn register_hoglin(m: &mut Mob) {
 pub fn register_zoglin(m: &mut Mob) {
     let g = &mut m.ai.goals;
     g.add(0, Float);
-    // Zoglin.initMemories: MeleeAttack.create(40) for adults, 15 for babies.
-    g.add(2, MeleeAttack::new(1.0, true).intervals(40, 15));
+    // `Zoglin.initFightActivity`: `create(40)` for adults, 15 for babies: hits
+    // come 41 (16) ticks apart, as for the hoglin.
+    g.add(2, MeleeAttack::new(1.0, true).intervals(41, 16));
     g.add(5, Stroll::avoiding_water(0.4));
     g.add(6, LookAtPlayer::new(8.0));
     m.ai.targets.add(1, HurtByTarget::new());
