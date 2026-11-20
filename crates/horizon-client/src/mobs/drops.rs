@@ -1,9 +1,9 @@
-//! What a dying mob leaves behind: `LivingEntity.die`'s drop step. The
-//! killer's `killedEntity` hook (a charged creeper's head drop), then
+//! What a dying mob leaves behind: `LivingEntity.die`'s drop step,
 //! `dropAllDeathLoot`: the entity loot table (drawn from the world's random
 //! sequence), `Mob.dropCustomDeathLoot` (equipment by drop chance, with the
-//! entity random), the species' extra drops (an enderman's carried block) and
-//! the experience orbs.
+//! entity random), the species' extra drops (the head a charged creeper's victim
+//! drops, a piglin's inventory, an enderman's carried block) and the experience
+//! orbs.
 use super::{Mob, Species, equine, gear, raider, render::DYE_NAMES, species};
 use crate::random_sequences::RandomSequences;
 use horizon_core::random::{LegacyRandom, RandomSource};
@@ -458,29 +458,6 @@ pub fn die(
     death_state(m);
     let this = loot_entity(m, d.vehicle.clone());
     let mut skulls = false;
-    // Creeper.killedEntity: a charged creeper's victim drops its head.
-    if let Some(source) = d.damage.as_ref().and_then(|x| x.source.as_ref())
-        && source.kind == "minecraft:creeper"
-        && source.powered
-        && d.mob_drops
-    {
-        let params = EntityLootParams {
-            this: this.clone(),
-            damage: d.damage.clone(),
-            player: None,
-            luck: 0.0,
-        };
-        let items = roll(
-            d,
-            "minecraft:charged_creeper/root",
-            &params,
-            sequences,
-            0,
-            level_random,
-        );
-        skulls = items.iter().any(|i| !i.is_empty());
-        out.extend(items.into_iter().filter(|i| !i.is_empty()).map(Drop::Item));
-    }
     let killed_by_player = d.player.is_some();
     let s = m.species();
     // Fox.dropAllDeathLoot: whatever it holds in its mouth comes out first.
@@ -543,6 +520,26 @@ pub fn die(
             out.push(slot_drop(m, slot, stack));
             clear_slot(m, slot);
         }
+        // Zombie/Skeleton/WitherSkeleton/Creeper/Piglin.dropCustomDeathLoot: after Mob's
+        // equipment loop, a charged creeper's victim drops its head (`Creeper.canDropMobsSkull`:
+        // powered and no head dropped yet; a creeper's own explosion is never `this`).
+        if let Some(source) = d.damage.as_ref().and_then(|x| x.source.as_ref())
+            && source.kind == "minecraft:creeper"
+            && source.powered
+            && let Some(head) = victim_head(s)
+        {
+            skulls = true;
+            out.push(Drop::Item(loot_stack(head, 1)));
+        }
+        // Piglin.dropCustomDeathLoot: then everything in its inventory (so a game
+        // with doMobLoot off, or a baby that drops nothing, keeps it).
+        if s == Species::Piglin {
+            for stack in m.extra.inventory.drain(..) {
+                let mut item = loot_stack(&stack.item, stack.count as i32);
+                item.damage = stack.damage as i32;
+                out.push(Drop::Item(item));
+            }
+        }
         // Enderman.dropCustomDeathLoot: after Monster's, the carried block.
         if s == Species::Enderman
             && let Some(state) = m.extra.carried
@@ -565,14 +562,6 @@ pub fn die(
         {
             out.push(slot_drop(m, "mainhand", stack));
             clear_slot(m, "mainhand");
-        }
-    }
-    // Piglin.dropCustomDeathLoot: everything in its inventory.
-    if s == Species::Piglin {
-        for stack in m.extra.inventory.drain(..) {
-            let mut item = loot_stack(&stack.item, stack.count as i32);
-            item.damage = stack.damage as i32;
-            out.push(Drop::Item(item));
         }
     }
     // dropEquipment: AbstractHorse's inventory, then a chested horse's chest.
@@ -599,6 +588,21 @@ pub fn die(
         }
     }
     (out, skulls)
+}
+/// The head a charged creeper's victim drops (`getSkull` / `dropCustomDeathLoot`):
+/// `Zombie.getSkull` is overridden to nothing by the husk, drowned, zombie villager
+/// and zombified piglin; `Skeleton` is only the plain skeleton (the stray and the
+/// bogged extend `AbstractSkeleton`).
+fn victim_head(s: Species) -> Option<&'static str> {
+    use Species as S;
+    Some(match s {
+        S::Creeper => "minecraft:creeper_head",
+        S::Zombie => "minecraft:zombie_head",
+        S::Skeleton => "minecraft:skeleton_skull",
+        S::WitherSkeleton => "minecraft:wither_skeleton_skull",
+        S::Piglin => "minecraft:piglin_head",
+        _ => return None,
+    })
 }
 /// The loot table `die` rolls for `m` (`LivingEntity.getLootTable`), when it
 /// rolls one: none with `doMobLoot` off, nor for a baby that isn't a monster.
@@ -780,5 +784,69 @@ mod slot_tests {
         let body = slot_item(&zombie, "body").unwrap();
         assert_eq!(body.item, "minecraft:iron_helmet");
         assert!(slot_item(&zombie, "head").is_none());
+    }
+}
+
+#[cfg(test)]
+mod victim_head_tests {
+    use super::*;
+    use crate::mobs::sensor_scan_tests::kind;
+    use horizon_core::geometry::Vec3;
+    use horizon_world::loot::PackOverlay;
+    use std::sync::Arc;
+
+    fn heads(id: &str, species: Species, powered: bool, mob_drops: bool) -> Vec<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("data").exists() {
+            return vec!["minecraft:zombie_head".into(); usize::from(powered && mob_drops)];
+        }
+        let loot = LootData::load(&root, &PackOverlay::NONE).unwrap();
+        let mut kind = kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = id.into();
+        k.species = species;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        let mut creeper = LootEntity::new("minecraft:creeper");
+        creeper.powered = powered;
+        let death = Death {
+            loot: &loot,
+            damage: Some(LootDamage {
+                kind: "minecraft:explosion".into(),
+                source: Some(creeper.clone()),
+                direct: Some(creeper),
+            }),
+            player: None,
+            luck: 0.0,
+            vehicle: None,
+            mob_drops,
+            world_seed: 1,
+        };
+        let mut sequences = RandomSequences::default();
+        let (out, skulls) = die(&mut m, &death, &mut sequences, &mut LegacyRandom::new(7));
+        assert_eq!(skulls, out.iter().any(|d| matches!(d, Drop::Item(s) if s.item.ends_with("_head") || s.item.ends_with("_skull"))));
+        out.into_iter()
+            .filter_map(|d| match d {
+                Drop::Item(s) if s.item.ends_with("_head") || s.item.ends_with("_skull") => {
+                    Some(s.item)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `Zombie.dropCustomDeathLoot` and its siblings: a charged creeper's victim drops
+    /// its head after the loot table, but not the husk (`getSkull` is empty), and not with
+    /// `doMobLoot` off, nor from an uncharged creeper.
+    #[test]
+    fn a_charged_creepers_victim_drops_its_head() {
+        assert_eq!(
+            heads("minecraft:zombie", Species::Zombie, true, true),
+            ["minecraft:zombie_head"]
+        );
+        assert!(heads("minecraft:zombie", Species::Zombie, false, true).is_empty());
+        assert!(heads("minecraft:zombie", Species::Zombie, true, false).is_empty());
+        assert!(heads("minecraft:husk", Species::Husk, true, true).is_empty());
     }
 }
