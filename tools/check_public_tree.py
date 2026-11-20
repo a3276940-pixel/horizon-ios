@@ -21,6 +21,10 @@ def prohibited(path):
     # Original Horizon mod sources may also be tracked.
     if parsed.suffix == ".java" and path.startswith(("mods/horizon/src/", "mods/horizon-lab/src/")):
         return not ("/dev/horizonlab/" in path)
+    # The Java mod host's own sources: the hand-written facade classes (vanilla names, Horizon's code), the
+    # Fabric game provider and the build tools. Its game jars are generated on the player's machine.
+    if parsed.suffix == ".java" and path.startswith("java-host/"):
+        return False
     return (
         bool(parsed.parts and parsed.parts[0] in PRIVATE_ROOTS)
         or parsed.suffix.lower() in PRIVATE_EXTENSIONS
