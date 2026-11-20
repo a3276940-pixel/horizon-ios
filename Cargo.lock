@@ -1618,6 +1618,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-java-host"
+version = "0.1.0"
+dependencies = [
+ "jni 0.21.1",
+ "libloading",
+]
+
+[[package]]
 name = "horizon-mcp"
 version = "0.1.0"
 dependencies = [

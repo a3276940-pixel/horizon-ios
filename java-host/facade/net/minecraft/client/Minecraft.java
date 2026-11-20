@@ -50,7 +50,7 @@ public class Minecraft extends ReentrantBlockableEventLoop<Runnable> {
         super("Client");
         instance = this;
         this.gameThread = Thread.currentThread();
-        this.gameDirectory = new File(".").getAbsoluteFile();
+        this.gameDirectory = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir().toFile();
         // what Fabric's EntrypointPatch inserts into the vanilla constructor: run the "main" + "client" entrypoints
         net.fabricmc.loader.impl.game.minecraft.Hooks.startClient(this.gameDirectory, this);
         this.options = new Options(this, this.gameDirectory);

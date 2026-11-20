@@ -1,0 +1,15 @@
+[package]
+name = "horizon-java-host"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Runs small Fabric client mods as their own Java code inside Horizon: an embedded JVM, Fabric Loader over a facade game, and the hooks, snapshot, draw list and outbox Horizon trades with it"
+
+[dependencies]
+# The invocation API is done here (libloading + JNI_CreateJavaVM), not jni's `invocation` feature.
+jni = "0.21.1"
+libloading = "0.8"
+
+[lints]
+workspace = true

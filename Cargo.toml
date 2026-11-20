@@ -7,6 +7,8 @@ members = [
     "crates/horizon-threads",
     "crates/horizon-hdr",
     "crates/horizon-virtual-desktop",
+    # The Java mod host: small Fabric client mods as their own Java code (opt-in, java-host/).
+    "crates/horizon-java-host",
     "crates/horizon-ios",
     "crates/amethyst-shell",
     "crates/horizon-world",
