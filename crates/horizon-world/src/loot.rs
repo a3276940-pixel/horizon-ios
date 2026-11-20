@@ -481,6 +481,16 @@ pub fn normalize_1215(v: &mut Value) {
                         }
                     }
                 }
+                // `TagEntry.CODEC` names the item tag in `"name"` (`TagKey.codec`, no `#`);
+                // the engine reads it as the holder set `"items"` (`"#tag"`).
+                Some("minecraft:tag") => {
+                    if !o.contains_key("items")
+                        && let Some(Value::String(name)) = o.get("name")
+                    {
+                        let items = format!("#{}", name.trim_start_matches('#'));
+                        o.insert("items".into(), Value::String(items));
+                    }
+                }
                 _ => {}
             }
             if !o.contains_key("type") {
@@ -531,7 +541,10 @@ fn entity_predicate_1215(p: &mut Value) {
     if let Some(Value::Object(mut specific)) = o.remove("type_specific") {
         let kind = specific
             .remove("type")
-            .and_then(|t| t.as_str().map(|t| t.trim_start_matches("minecraft:").to_owned()))
+            .and_then(|t| {
+                t.as_str()
+                    .map(|t| t.trim_start_matches("minecraft:").to_owned())
+            })
             .unwrap_or_default();
         // 1.21.5's slime predicate is 26.x's cube mob.
         let kind = if kind == "slime" { "cube_mob" } else { &kind };
@@ -1479,12 +1492,12 @@ impl<R: RandomSource> Context<'_, R> {
                         return false;
                     };
                     let p = &c["predicate"];
+                    // `DamageSourcePredicate.matches`: every `TagPredicate` tests the damage
+                    // type against a TAG (`TagKey.codec`: `"id": "minecraft:is_lightning"`, no
+                    // `#`; a leading `#` is tolerated for pack files that write one).
                     let tags_ok = p["tags"].as_array().into_iter().flatten().all(|t| {
-                        let id = t["id"].as_str().unwrap_or("");
-                        let has = match id.strip_prefix('#') {
-                            Some(tag) => data.in_tag("damage_type", tag, &damage.kind),
-                            None => id == damage.kind,
-                        };
+                        let id = t["id"].as_str().unwrap_or("").trim_start_matches('#');
+                        let has = data.in_tag("damage_type", id, &damage.kind);
                         has == t["expected"].as_bool().unwrap_or(false)
                     });
                     tags_ok
@@ -2552,9 +2565,73 @@ mod loot_1215_tests {
         normalize_1215(&mut table);
         normalize_1215(&mut table);
         let pool = &table["pools"][0];
-        assert_eq!(pool["conditions"][0]["type"], "minecraft:survives_explosion");
-        assert_eq!(pool["entries"][0]["modifier"][0]["type"], "minecraft:set_count");
+        assert_eq!(
+            pool["conditions"][0]["type"],
+            "minecraft:survives_explosion"
+        );
+        assert_eq!(
+            pool["entries"][0]["modifier"][0]["type"],
+            "minecraft:set_count"
+        );
         assert!(pool["entries"][0].get("functions").is_none());
+    }
+
+    /// `TagEntry.CODEC`'s `"name"` is the item tag (no `#`), read as the holder set `"items"`.
+    #[test]
+    fn a_tag_entry_names_its_tag() {
+        let mut table: Value = serde_json::from_str(
+            r#"{"pools":[{"entries":[{"type":"minecraft:tag","expand":true,
+            "name":"minecraft:creeper_drop_music_discs"}]}]}"#,
+        )
+        .unwrap();
+        normalize_1215(&mut table);
+        assert_eq!(
+            table["pools"][0]["entries"][0]["items"],
+            "#minecraft:creeper_drop_music_discs"
+        );
+    }
+
+    /// A turtle struck by lightning drops a bowl (`damage_source_properties` with the
+    /// `TagPredicate` `minecraft:is_lightning`), and a creeper killed by a skeleton a music
+    /// disc (an expanded item tag entry).
+    #[test]
+    fn prepared_1215_tag_conditions_and_entries_roll() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5");
+        if !root.join("items.json").exists() {
+            return;
+        }
+        let data = LootData::load(&root, &PackOverlay::NONE).unwrap();
+        let mut random = LegacyRandom::new(5);
+        let lightning = EntityLootParams {
+            this: LootEntity::new("minecraft:turtle"),
+            damage: Some(LootDamage {
+                kind: "minecraft:lightning_bolt".into(),
+                source: None,
+                direct: None,
+            }),
+            ..EntityLootParams::default()
+        };
+        let items = data.roll_entity("minecraft:entities/turtle", &mut random, &lightning);
+        assert!(
+            items.iter().any(|s| s.item == "minecraft:bowl"),
+            "{items:?}"
+        );
+        let mut skeleton = LootEntity::new("minecraft:skeleton");
+        skeleton.living = true;
+        let shot = EntityLootParams {
+            this: LootEntity::new("minecraft:creeper"),
+            damage: Some(LootDamage {
+                kind: "minecraft:arrow".into(),
+                source: Some(skeleton),
+                direct: None,
+            }),
+            ..EntityLootParams::default()
+        };
+        let items = data.roll_entity("minecraft:entities/creeper", &mut random, &shot);
+        assert!(
+            items.iter().any(|s| s.item.contains("music_disc")),
+            "{items:?}"
+        );
     }
 
     /// 1.21.5's own tables, loaded from the prepared resources: a chest fills
