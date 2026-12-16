@@ -135,7 +135,7 @@ public final class VanillaWorldOracle {
             states.add(BlockState.CODEC.encodeStart(NbtOps.INSTANCE, state).getOrThrow());
             if (state == state.getBlock().defaultBlockState()) {
                 Tag encoded = BlockState.CODEC.encodeStart(NbtOps.INSTANCE, state).getOrThrow();
-                defaults.putInt(((CompoundTag)encoded).getStringOr("id", ""), Block.BLOCK_STATE_REGISTRY.getId(state));
+                defaults.putInt(((CompoundTag)encoded).getStringOr("Name", ((CompoundTag)encoded).getStringOr("id", "")), Block.BLOCK_STATE_REGISTRY.getId(state));
             }
         }
         registry.put("states", states); registry.put("defaults", defaults);

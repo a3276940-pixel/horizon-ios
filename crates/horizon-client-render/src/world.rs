@@ -28,6 +28,20 @@ impl DirtySections {
                 .get(&(x, z))
                 .is_some_and(|m| m.contains(sy as usize))
     }
+    pub fn remove(&mut self, (x, sy, z): (i32, i32, i32)) -> bool {
+        if !(0..SectionMask::CAPACITY as i32).contains(&sy) {
+            return false;
+        }
+        let Some(mask) = self.columns.get_mut(&(x, z)) else {
+            return false;
+        };
+        let had = mask.contains(sy as usize);
+        mask.remove(sy as usize);
+        if mask.is_empty() {
+            self.columns.remove(&(x, z));
+        }
+        had
+    }
     /// The dirty section indexes of column (x, z), removed.
     pub fn take_column(&mut self, x: i32, z: i32) -> SectionMask {
         self.columns.remove(&(x, z)).unwrap_or_default()
@@ -68,6 +82,9 @@ pub struct World {
     pub air: BlockStateId,
     /// Sections whose geometry changed and need remeshing.
     pub dirty_sections: DirtySections,
+    /// Player-edited sections to rebuild before the next frame when chunk updates are prioritized.
+    pub immediate_sections: DirtySections,
+    player_edit_depth: u32,
     /// Chunks whose light must be recomputed.
     pub dirty_light: crate::fast_hash::FxHashSet<(i32, i32)>,
     /// Edits on lit chunks (position, old state, new state), relit
@@ -203,6 +220,8 @@ impl World {
             air,
             fast_lava: false,
             dirty_sections: Default::default(),
+            immediate_sections: Default::default(),
+            player_edit_depth: 0,
             dirty_light: Default::default(),
             light_edits: Vec::new(),
             loaded_entities: Vec::new(),
@@ -332,30 +351,59 @@ impl World {
             // border (the diagonal only where both borders meet).
             let sy = (y - min_y) >> 4;
             let local_y = y & 15;
-            let mark = |dirty: &mut DirtySections, bx: i32, bz: i32| {
-                dirty.insert((bx >> 4, sy, bz >> 4));
-                if local_y == 0 && sy > 0 {
-                    dirty.insert((bx >> 4, sy - 1, bz >> 4));
-                }
-                if local_y == 15 && sy + 1 < sections {
-                    dirty.insert((bx >> 4, sy + 1, bz >> 4));
-                }
-            };
+            let record_immediate = self.player_edit_depth > 0;
+            let mark =
+                |dirty: &mut DirtySections, immediate: &mut DirtySections, bx: i32, bz: i32| {
+                    let mut insert = |section| {
+                        dirty.insert(section);
+                        if record_immediate {
+                            immediate.insert(section);
+                        }
+                    };
+                    insert((bx >> 4, sy, bz >> 4));
+                    if local_y == 0 && sy > 0 {
+                        insert((bx >> 4, sy - 1, bz >> 4));
+                    }
+                    if local_y == 15 && sy + 1 < sections {
+                        insert((bx >> 4, sy + 1, bz >> 4));
+                    }
+                };
             let (bx, bz) = (x & 15, z & 15);
-            mark(&mut self.dirty_sections, x, z);
+            mark(&mut self.dirty_sections, &mut self.immediate_sections, x, z);
             if bx == 0 {
-                mark(&mut self.dirty_sections, x - 1, z);
+                mark(
+                    &mut self.dirty_sections,
+                    &mut self.immediate_sections,
+                    x - 1,
+                    z,
+                );
             } else if bx == 15 {
-                mark(&mut self.dirty_sections, x + 1, z);
+                mark(
+                    &mut self.dirty_sections,
+                    &mut self.immediate_sections,
+                    x + 1,
+                    z,
+                );
             }
             if bz == 0 {
-                mark(&mut self.dirty_sections, x, z - 1);
+                mark(
+                    &mut self.dirty_sections,
+                    &mut self.immediate_sections,
+                    x,
+                    z - 1,
+                );
             } else if bz == 15 {
-                mark(&mut self.dirty_sections, x, z + 1);
+                mark(
+                    &mut self.dirty_sections,
+                    &mut self.immediate_sections,
+                    x,
+                    z + 1,
+                );
             }
             if (bx == 0 || bx == 15) && (bz == 0 || bz == 15) {
                 mark(
                     &mut self.dirty_sections,
+                    &mut self.immediate_sections,
                     if bx == 0 { x - 1 } else { x + 1 },
                     if bz == 0 { z - 1 } else { z + 1 },
                 );
@@ -371,6 +419,12 @@ impl World {
             }
         }
         Ok(())
+    }
+    pub fn begin_player_edit(&mut self) {
+        self.player_edit_depth = self.player_edit_depth.saturating_add(1);
+    }
+    pub fn end_player_edit(&mut self) {
+        self.player_edit_depth = self.player_edit_depth.saturating_sub(1);
     }
     /// `getHeight(Heightmap.Types.WORLD_SURFACE, x, z)`: one above the highest
     /// block that isn't `air`, or the column's minimum Y (also where the chunk

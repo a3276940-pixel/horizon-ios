@@ -6039,6 +6039,8 @@ impl Game<'_> {
         self.native_net.to_server = 0;
         self.native_tick();
         self.tell_native_now();
+        // The Java mods' Minecraft.tick (java_host.rs); nothing unless the game folder has javamods/.
+        self.java_host_tick();
         // Far tiles the samplers asked for (`lod_net`).
         if let Some(r) = &self.remote {
             r.session.send_far_terrain();
@@ -7648,7 +7650,10 @@ impl Game<'_> {
         }
         // The server's block update follows (waterlogged blocks leave water).
         let air = self.world.air;
-        if self.world.set(pos[0], pos[1], pos[2], air).is_ok() {
+        self.world.begin_player_edit();
+        let changed = self.world.set(pos[0], pos[1], pos[2], air).is_ok();
+        self.world.end_player_edit();
+        if changed {
             self.world.block_entities.remove(&(pos[0], pos[1], pos[2]));
         }
         self.mining = None;
@@ -8380,6 +8385,7 @@ impl Game<'_> {
     /// (`BlockStatePredictionHandler.retainKnownServerState`): a use the
     /// server refused goes back.
     pub(super) fn predict_blocks(&mut self, changes: &DryChanges, seq: i32) {
+        self.world.begin_player_edit();
         for &(p, state) in changes {
             let pos = [p.x, p.y, p.z];
             let before = self.world.block(p.x, p.y, p.z);
@@ -8391,6 +8397,7 @@ impl Game<'_> {
             }
             self.set_block(pos, state.0 as i32);
         }
+        self.world.end_player_edit();
     }
 
     /// Run BlockItem.place on a disposable level: where it placed and the
@@ -9549,6 +9556,12 @@ impl Game<'_> {
             };
             clicks.push((slot, button, input));
         }
+        self.remote_menu_slot_clicks(container, &clicks);
+        true
+    }
+    /// The clicks of `remote_menu_ops` by the menu's own slot numbers (-999 outside the window), as a
+    /// Java mod's `MultiPlayerGameMode.handleInventoryMouseClick` names them (`java_host.rs`).
+    pub(super) fn remote_menu_slot_clicks(&mut self, container: i32, clicks: &[(i16, i32, Input)]) {
         // Unpredicted: nothing changed, the carried stack as it is.
         let mut sent: Vec<Predicted> = clicks
             .iter()
@@ -9557,7 +9570,7 @@ impl Game<'_> {
         let mut threw = false;
         // The engine's slot indices are the menu's own, as on the network.
         self.menu_session(|m, env, _| {
-            let Some((predicted, dropped)) = predict_clicks(m, env, &clicks) else {
+            let Some((predicted, dropped)) = predict_clicks(m, env, clicks) else {
                 // The server throws on it too: nothing is predicted.
                 return Some(false);
             };
@@ -9571,7 +9584,6 @@ impl Game<'_> {
         if threw {
             self.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
         }
-        true
     }
     /// A Shift double click on a server (`AbstractContainerScreen.mouseReleased`):
     /// a predicted QUICK_MOVE for every slot the engine moves, each sent.
@@ -10839,6 +10851,10 @@ impl Remote {
     /// `handleConfigurationStart` (`clearClientLevel`). Minecraft.tick sends
     /// CLIENT_TICK_END only then, so a client waiting for the server's Login
     /// (a busy server takes seconds to place a new player) sends nothing.
+    /// The local player's profile UUID and the open menu's state id, for the Java mod host.
+    pub(super) fn java_host_view(&self) -> (u128, i32) {
+        (self.profile, self.state_id)
+    }
     pub(super) fn has_level(&self) -> bool {
         client_has_level(self.logged_in, self.reconfiguring)
     }

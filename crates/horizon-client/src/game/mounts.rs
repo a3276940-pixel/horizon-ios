@@ -633,6 +633,7 @@ impl Game<'_> {
         };
         let rider = Rider {
             yaw: self.yaw,
+            main_arm_left: self.settings.main_hand_left,
             width: p.dimensions.width,
             poses: rider_poses(p),
         };
@@ -845,6 +846,7 @@ struct Mount {
 /// `getLocalBoundsForPose` for each of `Player.getDismountPoses`.
 struct Rider {
     yaw: f32,
+    main_arm_left: bool,
     width: f32,
     poses: Vec<(Pose, Dimensions)>,
 }
@@ -904,6 +906,9 @@ fn dismount_location(
     if mount.species == Species::Strider {
         return strider_dismount_location(mount, rider, world);
     }
+    if is_horse(mount.species) {
+        return horse_dismount_location(mount, rider, world);
+    }
     // Beside the mount, else on top of it.
     let yaw = mount.yaw.to_radians();
     let side = Vec3::new(f64::from(yaw.cos()), 0.0, f64::from(yaw.sin()));
@@ -928,6 +933,63 @@ fn dismount_location(
         })
         .unwrap_or(candidates[2]);
     (spot, None)
+}
+/// `AbstractHorse.getDismountLocationForPassenger`: try the rider's main-hand
+/// side first, then the other side, walking upward through the mount's height.
+/// The first valid floor and rider pose wins; failing both sides leaves the
+/// rider at the mount's position.
+fn horse_dismount_location(
+    mount: &Mount,
+    rider: &Rider,
+    world: &impl DismountWorld,
+) -> (Vec3, Option<Pose>) {
+    let turn = if rider.main_arm_left { -90.0 } else { 90.0 };
+    let reach = (f64::from(mount.width) + f64::from(rider.width) + f64::from(1e-5_f32)) / 2.0;
+    let limit = mount.bounds.max_position().y + 0.75;
+    for turn in [turn, -turn] {
+        let radians = f64::from((mount.yaw + turn) * 0.017_453_292);
+        let (dx, dz) = (-trig::sin(radians), trig::cos(radians));
+        let scale = f64::from(dx.abs().max(dz.abs()));
+        let x = mount.position.x + f64::from(dx) * reach / scale;
+        let z = mount.position.z + f64::from(dz) * reach / scale;
+        let mut y = mount.position.y.floor() as i32;
+        loop {
+            let p = [x.floor() as i32, y, z.floor() as i32];
+            let shape = world.floor_height(p);
+            if f64::from(y) + shape > limit {
+                break;
+            }
+            if !shape.is_infinite() && shape < 1.0 {
+                let at = Vec3::new(x, f64::from(y) + shape, z);
+                if let Some(&(pose, dimensions)) = rider
+                    .poses
+                    .iter()
+                    .find(|(_, dimensions)| world.can_dismount_to(dimensions.bounds(at)))
+                {
+                    return (at, Some(pose));
+                }
+            }
+            y += 1;
+            if f64::from(y) >= limit {
+                break;
+            }
+        }
+    }
+    (mount.position, None)
+}
+fn is_horse(species: Species) -> bool {
+    matches!(
+        species,
+        Species::Horse
+            | Species::Donkey
+            | Species::Mule
+            | Species::SkeletonHorse
+            | Species::ZombieHorse
+            | Species::Camel
+            | Species::CamelHusk
+            | Species::Llama
+            | Species::TraderLlama
+    )
 }
 /// `Entity.getCollisionHorizontalEscapeVector`: out of the vehicle's box
 /// along `yaw`, to the edge of the square it spans.
@@ -1338,6 +1400,7 @@ mod tests {
     fn rider(yaw: f32) -> Rider {
         Rider {
             yaw,
+            main_arm_left: false,
             width: 0.6,
             poses: DISMOUNT_POSES
                 .iter()

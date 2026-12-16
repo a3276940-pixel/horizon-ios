@@ -554,6 +554,8 @@ pub struct Streaming {
     /// The columns and the next row the band's decoration ranks were given
     /// for (`set_band`).
     band_ranked: Option<(i32, i32, i32)>,
+    immediate_faces: Option<(Arc<MeshTables>, FaceVisibility)>,
+    immediate_scratch: MeshScratch,
 }
 /// Snapshot only after a scan found no missing candidates. Public range fields
 /// and `World::chunks` can change without going through Streaming, so compare
@@ -1095,6 +1097,8 @@ impl Streaming {
             mesh: true,
             band: None,
             band_ranked: None,
+            immediate_faces: None,
+            immediate_scratch: MeshScratch::default(),
         }
     }
     /// Shares generation resources, but gives distant work its own worker state.
@@ -1484,6 +1488,96 @@ impl Streaming {
             }
         }
         Some(Box::new(region))
+    }
+    /// Mesh a small player edit on the game thread, matching vanilla's synchronous
+    /// rebuild path. Worker jobs for these sections are invalidated by a new sequence.
+    pub fn mesh_immediate(&mut self, world: &mut World) -> Vec<((i32, i32, i32), SectionMesh)> {
+        const LIMIT: usize = 8;
+        if !self.mesh
+            || world.immediate_sections.is_empty()
+            || world.immediate_sections.len() > LIMIT
+        {
+            world.immediate_sections.clear();
+            return Vec::new();
+        }
+        // Never mesh against stale light. Small edits are relit inline; larger
+        // lighting changes stay on the worker path and keep their dirty sections.
+        if !world.light_edits.is_empty() {
+            if world.light_edits.len() > INLINE_RELIGHT_MAX {
+                return Vec::new();
+            }
+            self.relight_edits(world);
+        }
+        let taken = std::mem::take(&mut world.immediate_sections);
+        let mut sections = Vec::new();
+        for ((x, z), mask) in taken.columns() {
+            let ready = (-1..=1).all(|dz| {
+                (-1..=1).all(|dx| {
+                    let n = (x + dx, z + dz);
+                    self.lit.contains(&n) && !self.lighting.contains_key(&n)
+                })
+            });
+            if !self.in_range(x, z, 0) || !ready {
+                continue;
+            }
+            let Some(region) = Self::region(world, x, z) else {
+                continue;
+            };
+            for sy in mask.iter().map(|s| s as i32) {
+                world.dirty_sections.remove((x, sy, z));
+                self.meshing.remove(&(x, sy, z));
+                let context = self.shared.context.read().unwrap().clone();
+                let visibility = match self.immediate_faces.take() {
+                    Some((tables, visibility)) if Arc::ptr_eq(&tables, &context.tables) => {
+                        visibility
+                    }
+                    _ => context.tables.visibility.clone(),
+                };
+                let settings = MeshSettings {
+                    nether: self.nether_shading,
+                    shader_pack_lighting: self.shader_pack_lighting,
+                    separate_ao: self.separate_ao,
+                    zoom: self.biome_zoom,
+                    blend_radius: self.biome_blend,
+                    smooth_lighting: self.smooth_lighting,
+                    cutout_leaves: self.cutout_leaves,
+                    translucent_layers: self.translucent_layers.clone(),
+                    leaf_culling: self.leaf_culling,
+                };
+                let mut mesher = Mesher {
+                    nether_shading: settings.nether,
+                    shader_pack_lighting: settings.shader_pack_lighting,
+                    separate_ao: settings.separate_ao,
+                    zoom: settings.zoom,
+                    blend_radius: settings.blend_radius,
+                    smooth_lighting: settings.smooth_lighting,
+                    cutout_leaves: settings.cutout_leaves,
+                    translucent_layers: &settings.translucent_layers,
+                    leaf_culling: settings.leaf_culling,
+                    assets: &context.assets,
+                    render: &context.render,
+                    tables: &context.tables,
+                    biomes: &context.biomes,
+                    visibility,
+                };
+                let recycled = self.shared.meshes.lock().unwrap().take();
+                let mut mesh = mesher.mesh_reusing(
+                    &borrow(&region),
+                    sy,
+                    recycled,
+                    &mut self.immediate_scratch,
+                );
+                mesh.sort_solid();
+                self.immediate_faces = Some((context.tables.clone(), mesher.visibility));
+                self.sequence += 1;
+                self.meshing.insert((x, sy, z), self.sequence);
+                self.compile_started.insert((x, sy, z), self.sequence);
+                self.meshed.insert((x, z));
+                self.meshed_total += 1;
+                sections.push(((x, sy, z), mesh));
+            }
+        }
+        sections
     }
     pub fn is_lit(&self, x: i32, z: i32) -> bool {
         self.lit.contains(&(x, z))

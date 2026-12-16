@@ -29,6 +29,8 @@ horizon-hdr = { path = "../horizon-hdr" }
 # The game folder picked on iOS, and haptics (nothing elsewhere).
 horizon-ios = { path = "../horizon-ios" }
 horizon-world = { path = "../horizon-world" }
+# The Java mod host: small Fabric client mods as their own Java code, only when the game folder has javamods/.
+horizon-java-host = { path = "../horizon-java-host" }
 horizon-protocol = { path = "../horizon-protocol" }
 # server.properties, eula.txt and the user lists, shared with horizon-server.
 horizon-server-files = { path = "../horizon-server-files" }

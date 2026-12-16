@@ -1355,6 +1355,7 @@ dependencies = [
  "horizon-hdr",
  "horizon-ios",
  "horizon-items",
+ "horizon-java-host",
  "horizon-mod-api-gen",
  "horizon-mods",
  "horizon-narrator",

@@ -153,6 +153,7 @@ mod item_areas;
 mod item_draw;
 mod item_particles;
 mod item_use;
+mod java_host;
 mod jigsaw_blocks;
 mod jigsaw_edit;
 mod jukebox;
@@ -247,7 +248,6 @@ mod native_reload_listeners;
 mod native_scene;
 mod native_server;
 mod native_shaders;
-mod server_mods;
 mod native_ticks;
 mod native_visuals;
 mod native_world_columns;
@@ -312,6 +312,7 @@ mod screens;
 mod sculk;
 mod sculk_fixture;
 mod server_links;
+mod server_mods;
 mod server_packs;
 mod server_travel;
 mod shader_packs;
@@ -16362,6 +16363,10 @@ impl Game<'_> {
         let mut hud = horizon_client::spans::time("hud", || self.hud(size));
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
+        // The Java mods' HUD on top (java_host.rs); nothing unless the game folder has javamods/.
+        if !self.ui.hide_gui {
+            self.java_host_frame(&mut hud);
+        }
         self.resolve_inline_profiles(&hud.inline_profiles);
         self.locator_camera =
             (!title).then_some((camera.to_array(), view_yaw, view_pitch, fov_degrees));
@@ -17660,6 +17665,10 @@ impl Game<'_> {
                 -100 - index,
                 *state == ElementState::Pressed,
             );
+        }
+        // The Java mods' hotkeys and inventory handlers may consume it (java_host.rs).
+        if self.java_host_input(&event) {
+            return;
         }
         self.handle_window_event(event_loop, id, event, input_trace::InputOrigin::User);
         if let Some((event, modifiers)) = key {
@@ -18974,6 +18983,7 @@ impl Game<'_> {
                     self.advance_flight();
                     self.tick_world_icon();
                     let ticked = Instant::now();
+                    self.flush_immediate_meshes();
                     let rendered = match self.render() {
                         // The callback can fire during this frame; rebuild on
                         // the next redraw rather than exiting on its error.
@@ -19158,6 +19168,35 @@ impl Game<'_> {
             self.error = Some(e);
             self.exit_on_error(event_loop);
         }
+    }
+
+    /// Upload the small set of locally predicted player-edit meshes before this frame draws.
+    fn flush_immediate_meshes(&mut self) {
+        if self.settings.prioritize_chunk_updates == 0
+            || self.title.is_some()
+            || self.renderer.is_none()
+            || self.world.immediate_sections.is_empty()
+        {
+            self.world.immediate_sections.clear();
+            return;
+        }
+        let uploads = self.streaming.mesh_immediate(&mut self.world);
+        if uploads.is_empty() {
+            return;
+        }
+        let fresh: horizon_client::fast_hash::FxHashSet<(i32, i32, i32)> =
+            uploads.iter().map(|(key, _)| *key).collect();
+        let spent: Vec<_> = self
+            .pending_uploads
+            .extract_if(.., |(key, _)| fresh.contains(key))
+            .collect();
+        self.streaming.free(spent);
+        if let Some(renderer) = self.renderer.as_mut() {
+            for (key, mesh) in &uploads {
+                renderer.upload(*key, mesh);
+            }
+        }
+        self.streaming.free(uploads);
     }
     /// The loop ended: close the pads' output, save the world, write the perf report.
     pub(super) fn shut_down(&mut self) {

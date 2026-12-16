@@ -47,7 +47,6 @@ import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.dimension.DimensionType;
-import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.PatrolSpawner;
 import net.minecraft.world.level.material.FluidState;
@@ -130,7 +129,6 @@ public final class VanillaRaidOracle {
         List<BlockPos> pois = new ArrayList<>();
         List<Entity> entities = new ArrayList<>();
         List<ServerPlayer> playerList = new ArrayList<>();
-        net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
         BiomeManager biomeManager;
         GameRules rules;
         RandomSource neutral = new Neutral();
@@ -142,8 +140,8 @@ public final class VanillaRaidOracle {
         @Override public RegistryAccess registryAccess() { return registries; }
         @Override public Difficulty getDifficulty() { return difficulty; }
         @Override public long getGameTime() { return 0L; }
+        @Override public long getDayTime() { return clock; }
         int next = 1;
-        @Override public int getNextEntityId() { return next++; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags(); }
         @Override public BlockState getBlockState(BlockPos pos) {
             for (int i = blocks.size() - 1; i >= 0; i--)
@@ -161,9 +159,9 @@ public final class VanillaRaidOracle {
         @Override public int getRawBrightness(BlockPos pos, int darkening) { int[] l = light(pos); return Math.max(l[1], l[0] - darkening); }
         @Override public int getSkyDarken() { return darken; }
         @Override public boolean isBrightOutside() { return !dimensionType.hasFixedTime() && darken < 4; }
-        @Override public boolean hasChunk(int x, int z) { return !unloaded.contains(ChunkPos.pack(x, z)); }
+        @Override public boolean hasChunk(int x, int z) { return !unloaded.contains(ChunkPos.asLong(x, z)); }
         @Override public boolean isPositionEntityTicking(BlockPos pos) {
-            long key = ChunkPos.pack(pos.getX() >> 4, pos.getZ() >> 4);
+            long key = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
             return !unloaded.contains(key) && !noTicking.contains(key);
         }
         @Override public int getHeight(Heightmap.Types type, int x, int z) {
@@ -182,7 +180,6 @@ public final class VanillaRaidOracle {
         @Override public ResourceKey<Level> dimension() { return dimensionKey; }
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biome; }
         @Override public BiomeManager getBiomeManager() { return biomeManager; }
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() { return attributes; }
         @Override public GameRules getGameRules() { return rules; }
         net.minecraft.world.level.border.WorldBorder border = new net.minecraft.world.level.border.WorldBorder();
         @Override public net.minecraft.world.level.border.WorldBorder getWorldBorder() { return border; }
@@ -246,8 +243,6 @@ public final class VanillaRaidOracle {
 
     static final class Adv extends PlayerAdvancements {
         Adv() { super(null, null, null, null, null); }
-        @Override public <T extends net.minecraft.advancements.CriterionTriggerInstance> Map<PlayerAdvancements.TriggerInstanceKey, T> getTriggerMapForType(
-            net.minecraft.advancements.triggers.CriterionTrigger<T> type) { return null; }
     }
 
     static final class Conn extends ServerGamePacketListenerImpl {
@@ -355,21 +350,9 @@ public final class VanillaRaidOracle {
         allocate = unsafe.getClass().getMethod("allocateInstance", Class.class);
         putObject = unsafe.getClass().getMethod("putObject", Object.class, long.class, Object.class);
         objectFieldOffset = unsafe.getClass().getMethod("objectFieldOffset", Field.class);
-        var repo = ServerPacksSource.createVanillaTrustedRepository();
-        repo.reload();
-        repo.setSelected(List.of("vanilla"));
-        var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
-        var layers = RegistryLayer.createRegistryAccess();
-        var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        var worldLayers = layers.replaceFrom(RegistryLayer.WORLD, world);
-        var loaded = net.minecraft.server.ReloadableServerRegistries.reload(worldLayers, staticTags, resources, Runnable::run).join();
-        HolderLookup.Provider lookup = loaded.lookupWithUpdatedTags();
-        var components = BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup);
-        staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
-        RegistryAccess access = loaded.layers().compositeAccess();
+        ParityData.init();
+        HolderLookup.Provider lookup = ParityData.lookup;
+        RegistryAccess access = ParityData.access;
         var biomes = access.lookupOrThrow(Registries.BIOME);
         var dimensions = access.lookupOrThrow(Registries.DIMENSION_TYPE);
         var blockLookup = access.lookupOrThrow(Registries.BLOCK);
@@ -386,7 +369,6 @@ public final class VanillaRaidOracle {
         removalReason = Entity.class.getDeclaredField("removalReason"); removalReason.setAccessible(true);
 
         var server = (net.minecraft.server.MinecraftServer) alloc(net.minecraft.server.dedicated.DedicatedServer.class);
-        put(server, net.minecraft.server.MinecraftServer.class, "debugSubscribers", alloc(net.minecraft.util.debug.ServerDebugSubscribers.class));
         Lvl level = (Lvl) alloc(Lvl.class);
         level.fake = server;
         put(level, ServerLevel.class, "server", server);
@@ -403,7 +385,6 @@ public final class VanillaRaidOracle {
         level.border = new net.minecraft.world.level.border.WorldBorder();
         level.biomeManager = new BiomeManager((x, y, z) -> level.biome, 0L) {
             @Override public Holder<Biome> getBiome(BlockPos pos) { return level.biome; }
-            @Override public Holder<Biome> getBiome(int x, int y, int z) { return level.biome; }
             @Override public Holder<Biome> getNoiseBiomeAtPosition(double x, double y, double z) { return level.biome; }
             @Override public Holder<Biome> getNoiseBiomeAtPosition(BlockPos pos) { return level.biome; }
             @Override public Holder<Biome> getNoiseBiomeAtQuart(int x, int y, int z) { return level.biome; }
@@ -469,23 +450,14 @@ public final class VanillaRaidOracle {
                     level.inhabited = Long.parseLong(c.getOrDefault("inhabited", "0"));
                     level.moon = Float.parseFloat(c.getOrDefault("moon", "0.0"));
                     level.rules = new GameRules(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
-                    level.rules.set(GameRules.SPAWN_PATROLS, !c.getOrDefault("patrols", "1").equals("0"), null);
-                    level.rules.set(GameRules.RAIDS, !c.getOrDefault("raids", "1").equals("0"), null);
-                    var clocks = (net.minecraft.world.clock.ClockManager) def -> new net.minecraft.world.clock.ClockInstance() {
-                        @Override public long totalTicks() { return level.clock; }
-                        @Override public float partialTick() { return 0.0F; }
-                        @Override public float rate() { return 1.0F; }
-                        @Override public boolean isPaused() { return false; }
-                    };
-                    var attrs = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().addStaticLayers(level);
-                    level.dimensionType.timelines().forEach(t -> attrs.addTimelineLayer(t, clocks));
-                    level.attributes = attrs.build();
+                    level.rules.getRule(GameRules.RULE_DO_PATROL_SPAWNING).set(!c.getOrDefault("patrols", "1").equals("0"), null);
+                    level.rules.getRule(GameRules.RULE_DISABLE_RAIDS).set(c.getOrDefault("raids", "1").equals("0"), null);
                     level.unloaded.clear();
                     for (String key : new String[] {"unloaded", "noticking"}) {
                         if (!c.containsKey(key)) continue;
                         for (String u : c.get(key).split(";")) {
                             String[] p = u.split(",");
-                            (key.equals("unloaded") ? level.unloaded : level.noTicking).add(ChunkPos.pack(Integer.parseInt(p[0]), Integer.parseInt(p[1])));
+                            (key.equals("unloaded") ? level.unloaded : level.noTicking).add(ChunkPos.asLong(Integer.parseInt(p[0]), Integer.parseInt(p[1])));
                         }
                     }
                     if (!c.containsKey("noticking")) level.noTicking.clear();
@@ -536,7 +508,7 @@ public final class VanillaRaidOracle {
                         for (int t = 0; t < ticks; t++) {
                             level.grouped = false;
                             level.finalizing = false;
-                            spawner.tick(level, enemies);
+                            spawner.tick(level, enemies, true);
                         }
                         log.add("next " + next.getInt(spawner) + " " + level.main.nextInt(1000));
                         w.println(c.get("name") + " " + String.join(" ; ", log));
@@ -612,7 +584,7 @@ public final class VanillaRaidOracle {
                                 case "pdead" -> player.alive = false;
                                 case "palive" -> player.alive = true;
                                 case "diff" -> level.difficulty = Difficulty.byName(a[1]);
-                                case "rules" -> level.rules.set(GameRules.RAIDS, a[1].equals("1"), null);
+                                case "rules" -> level.rules.getRule(GameRules.RULE_DISABLE_RAIDS).set(!a[1].equals("1"), null);
                                 case "unload" -> level.unloaded.add(chunk(a[1]));
                                 case "load" -> level.unloaded.remove(chunk(a[1]));
                                 case "notick" -> level.noTicking.add(chunk(a[1]));
@@ -701,7 +673,7 @@ public final class VanillaRaidOracle {
         System.exit(0);
     }
 
-    static long chunk(String s) { String[] p = s.split(","); return ChunkPos.pack(Integer.parseInt(p[0]), Integer.parseInt(p[1])); }
+    static long chunk(String s) { String[] p = s.split(","); return ChunkPos.asLong(Integer.parseInt(p[0]), Integer.parseInt(p[1])); }
     static int[] ints(String s) { return Arrays.stream(s.split(",")).mapToInt(Integer::parseInt).toArray(); }
 
     static void setPosition(Entity e, double x, double y, double z) throws Exception {

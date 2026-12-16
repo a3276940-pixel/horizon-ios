@@ -193,7 +193,8 @@ impl PatrolLevel for World<'_> {
         self.patrols
     }
     fn bright_outside(&self) -> bool {
-        self.dimension == Dimension::Overworld && self.darken < 4
+        // 1.21.5: `getDayTime() / 24000 >= 5`, then `isBrightOutside` (no fixed time, darkening below 4).
+        self.clock / 24000 >= 5 && self.dimension == Dimension::Overworld && self.darken < 4
     }
     fn patrol_players(&self) -> Vec<([i32; 3], bool)> {
         self.player
