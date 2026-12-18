@@ -197,7 +197,14 @@ impl Capability {
         let unknown = || format!("imports {name}, which Horizon does not offer");
         let rest = name.strip_prefix("horizon:mods/").ok_or_else(unknown)?;
         let (interface, version) = rest.split_once('@').ok_or_else(unknown)?;
-        if !version.starts_with("0.1.") {
+        // WIT package versions are semantic versions. A prefix check also
+        // accepted malformed values such as `0.1.not-a-version`, which can
+        // make an invalid component import pass this permission check before
+        // the component linker rejects it. Build metadata and prereleases are
+        // valid SemVer and remain compatible with the 0.1 API line.
+        let compatible_version = semver::Version::parse(version)
+            .is_ok_and(|version| version.major == 0 && version.minor == 1);
+        if !compatible_version {
             return Err(format!("needs API {version}; this Horizon runs {API}"));
         }
         if interface == "log" {
@@ -493,6 +500,15 @@ capabilities = ["game-read", "hud"]
         );
         assert!(m.check_imports(["wasi:filesystem/types@0.2.0"]).is_err());
         assert!(m.check_imports(["horizon:mods/game@0.2.0"]).is_err());
+        for malformed in ["0.1.", "0.1.x", "0.1.0@other"] {
+            let import = format!("horizon:mods/game@{malformed}");
+            assert!(
+                m.check_imports([import.as_str()]).is_err(),
+                "accepted malformed WIT package version {malformed}"
+            );
+        }
+        assert!(m.check_imports(["horizon:mods/game@0.1.0+build"]).is_ok());
+        assert!(m.check_imports(["horizon:mods/game@0.1.0-rc.1"]).is_ok());
         let storage = m.check_imports(["horizon:mods/storage@0.1.0"]);
         assert_eq!(
             storage,
