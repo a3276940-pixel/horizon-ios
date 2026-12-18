@@ -22,6 +22,21 @@ use horizon_protocol::{
     packets::play::{self, Clientbound as C},
 };
 use horizon_world::block_collision::BlockCollisionRegistry;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KickedEventContext {
+    Guest,
+    Server,
+}
+
+/// A same-poll `Left` removes the guest before its queued kick is dispatched.
+fn kicked_event_context(guest_still_present: bool) -> KickedEventContext {
+    if guest_still_present {
+        KickedEventContext::Guest
+    } else {
+        KickedEventContext::Server
+    }
+}
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -2297,12 +2312,15 @@ impl Game<'_> {
                     }
                     // The same poll can have removed the guest (their `Left`): the mods hear the
                     // kick anyway, without the guest's state swapped in.
-                    if host.hub.guest(conn).is_some() {
-                        self.as_guest(&mut host, conn, |game| {
-                            game.native_player_kicked(player, &name, &reason);
-                        });
-                    } else {
-                        self.native_player_kicked(player, &name, &reason);
+                    match kicked_event_context(host.hub.guest(conn).is_some()) {
+                        KickedEventContext::Guest => {
+                            self.as_guest(&mut host, conn, |game| {
+                                game.native_player_kicked(player, &name, &reason);
+                            });
+                        }
+                        KickedEventContext::Server => {
+                            self.native_player_kicked(player, &name, &reason);
+                        }
                     }
                 }
                 HostEvent::Input { conn, flags } => {
@@ -3493,9 +3511,29 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OFFHAND_SLOT, equipment_slot_name, living_flags, mob_freeze_meta};
+    use super::{
+        KickedEventContext, OFFHAND_SLOT, equipment_slot_name, kicked_event_context, living_flags,
+        mob_freeze_meta,
+    };
     use horizon_client::mobs::Mob;
     use horizon_protocol::entity_data::{Value, serializer};
+
+    #[test]
+    fn kick_is_dispatched_after_guest_is_removed_in_same_poll() {
+        // `Hub::poll` can return Left followed by the kick queued before the
+        // disconnect. Once Left is processed, dispatch the kick on the host
+        // game rather than dropping it for lack of guest state.
+        assert_eq!(
+            kicked_event_context(false),
+            KickedEventContext::Server,
+            "a same-poll leave must still dispatch the kick"
+        );
+        assert_eq!(
+            kicked_event_context(true),
+            KickedEventContext::Guest,
+            "a connected guest keeps guest-scoped state during dispatch"
+        );
+    }
 
     #[test]
     #[ignore = "requires prepared vanilla resources"]
