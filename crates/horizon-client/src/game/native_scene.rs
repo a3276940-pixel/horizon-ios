@@ -62,6 +62,16 @@ fn shaded(color: u32, shade: f32) -> u32 {
     (color & 0xFF00_0000) | ch(0) | ch(8) | ch(16)
 }
 
+/// Whether `entity.wgsl` shades and culls a block-entity quad based on its
+/// packed `normal.w` marker.
+fn entity_quad_shaded(w: i8) -> bool {
+    w.unsigned_abs() >= 64
+}
+
+fn entity_quad_culled(w: i8) -> bool {
+    (1..64).contains(&w) || (-126..0).contains(&w)
+}
+
 #[allow(dead_code)]
 impl Game<'_> {
     /// Draws `blocks`, a scene of block states at positions of its own (not
@@ -187,7 +197,7 @@ impl Game<'_> {
                     }
                     // `entity.wgsl`: |w| >= 0.5 is shaded by the normal; smaller
                     // keeps the colour baked in (quads, cubes, items, text).
-                    let unbaked = w.unsigned_abs() >= 64;
+                    let unbaked = entity_quad_shaded(w);
                     quads.push(SceneQuad {
                         corners,
                         uv: q.each_ref().map(|v| v.uv),
@@ -197,7 +207,7 @@ impl Game<'_> {
                             q[0].color
                         },
                         normal,
-                        cull: (1..64).contains(&w) || (-126..0).contains(&w),
+                        cull: entity_quad_culled(w),
                     });
                 }
             }
@@ -275,5 +285,28 @@ mod tests {
         assert!((face_shade(Vec3::Z) - 0.8).abs() < 1e-6);
         assert!((face_shade(Vec3::X) - 0.6).abs() < 1e-6);
         assert_eq!(shaded(0xFF80_4020, 0.5), 0xFF40_2010);
+    }
+
+    #[test]
+    fn entity_quad_markers_match_world_shader_modes() {
+        // Zero and small magnitudes mark baked-colour quads (including text
+        // and item geometry); larger magnitudes request directional shading.
+        for w in [0, 1, -1, 63, -63] {
+            assert!(!entity_quad_shaded(w), "w={w} keeps its baked colour");
+        }
+        for w in [64, -64, 127, -128] {
+            assert!(entity_quad_shaded(w), "w={w} uses directional shading");
+        }
+
+        // CULL_BACK and SHADED_CULL_W are the only modes culled by the world
+        // shader; unmarked quads and the non-culling shaded mode are two-sided.
+        for w in [1, 63, -1, -125] {
+            assert!(entity_quad_culled(w), "w={w} is culled when back-facing");
+        }
+        for w in [0, 64, -128] {
+            assert!(!entity_quad_culled(w), "w={w} is two-sided");
+        }
+        assert!(entity_quad_culled(-64), "negative shaded-cull marker remains culled");
+        assert!(entity_quad_culled(-126), "lower culling marker boundary is inclusive");
     }
 }
