@@ -1,5 +1,12 @@
 # Horizon documentation
 
+**Version scope:** this documentation tree is shared with Horizon's main branch, whose current
+Minecraft target may differ from this 1.21.5 port. Pages that name 26.3 describe main-branch
+behavior or historical port context; they are not 1.21.5 specifications unless explicitly
+validated for this branch. For the port's current evidence and acceptance criteria, see
+[Horizon on Minecraft 1.21.5](port-1.21.5.md#parity-status-and-acceptance) and its dated
+[differential results](../../horizon-1.21.5-data/parity-1215.md).
+
 To play, use [the launcher](../launcher/README.md); the project site is [playhorizon.dev](https://playhorizon.dev). These pages are for developers. What is being done now and next, the work board and how to help: [the hub](https://playhorizon.dev/hub) ([ROADMAP.md](../ROADMAP.md), [roadmap/README.md](../roadmap/README.md) for keeping it current).
 
 ## Build and run

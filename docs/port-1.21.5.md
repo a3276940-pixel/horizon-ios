@@ -1,12 +1,17 @@
 # Horizon on Minecraft 1.21.5
 
-This branch (`port/1.21.5`) moves Horizon from Minecraft 26.3 (protocol 777, data version 5023)
+This branch (`port/1.21.5-merged`) moves Horizon from Minecraft 26.3 (protocol 777, data version 5023)
 back to **1.21.5** (protocol 770, data version 4325): the client joins 1.21.5 servers (vanilla,
 Fabric, Paper), the integrated and dedicated servers speak 1.21.5 and save worlds 1.21.5 opens,
 and the iPad build runs it inside amethyst-shell. Going back is unusual (docs/version-ports.md
 goes forward), so this page records what differs and what has been done.
 
 ## How 1.21.5 differs from 26.3
+
+References below to 26.3 describe the source baseline for this reverse port, not the target
+behavior. Other docs that still describe 26.3 behavior or main-branch architecture are historical
+or main-branch references until checked against 1.21.5. The 1.21.5 evidence and acceptance rules
+are summarized in [Parity status and acceptance](#parity-status-and-acceptance).
 
 Measured with Horizon's own tools on the two jars (`tools/class_index.py`, the data generator
 reports):
@@ -236,6 +241,21 @@ Horizon's Rust follows 26.3, so each of those places must do what 1.21.5's code 
     differs: no `Java:` line and memory lines only on Linux (no JVM), `AS:` is `??` (26.x noise
     data), no `Blending: Old`, `pU`/`aB` always 0, no profiler pie, wgpu GPU names; the debug keys are still 26.x's rebindable `key.debug.*` (with F3+V and F3+X
     extras) and 1.21.5's chunk debug keys are not there.
+
+## Parity status and acceptance
+
+The recorded differential results are in the external working-data file
+[`horizon-1.21.5-data/parity-1215.md`](../../horizon-1.21.5-data/parity-1215.md), not a claim that
+the whole port is complete. It records individual harness outcomes against the remapped vanilla
+1.21.5 jars. PASS applies only to the named harness and corpus; DIFF means behavior differs;
+HARNESS and NOPORT mean there is no valid behavior verdict yet. Use its dated result and caveats,
+not an undated summary or a 26.3 parity page, when judging current coverage.
+
+Acceptance for a parity fix: identify the matching vanilla 1.21.5 behavior, run a focused
+regression or differential harness that reaches the changed path, and report exact case counts
+and any remaining differences. A harness setup failure is not a pass. Claims of complete parity
+require coverage evidence beyond a passing individual harness. Refresh the dated result record
+when results change; retain unresolved cases as explicit follow-up work.
 
 ## Tools
 

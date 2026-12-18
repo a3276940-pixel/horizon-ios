@@ -1,5 +1,11 @@
 # Port ledger
 
+**Version scope:** the ledger describes code present on the checked-out branch. A Java class or
+method match is a mapping lead, not proof of 1.21.5 parity. The ledger's generated vanilla
+inventory and any inherited 26.3 mappings must be verified against the 1.21.5 sources before
+being used as evidence. See [the 1.21.5 parity status and acceptance rules](port-1.21.5.md#parity-status-and-acceptance)
+and the dated results at `horizon-1.21.5-data/parity-1215.md`.
+
 `tools/port_ledger.py` lists every vanilla method beside the Horizon function that ports it, in both
 directions, and points at ports that exist but aren't wired like vanilla. It answers the questions every parity
 fix starts with, without searching:
