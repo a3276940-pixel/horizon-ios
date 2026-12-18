@@ -9290,9 +9290,12 @@ impl Game<'_> {
     /// A native mod's own folder: `horizon-mods/.horizon-mod-data/<id>/`,
     /// where the WebAssembly mod of the same id kept its storage, so a
     /// player's settings carry over. Not created here.
-    pub(super) fn native_data_dir(&self, mod_id: &str) -> PathBuf {
+    pub(super) fn native_data_dir(&self, mod_id: &str) -> Option<PathBuf> {
+        if !valid_native_data_mod_id(mod_id) {
+            return None;
+        }
         let mods = Self::game_dir().join(mod_list::DIR);
-        mods.join(".horizon-mod-data").join(mod_id)
+        Some(mods.join(".horizon-mod-data").join(mod_id))
     }
     /// The folder mod `mod_id`'s post-build step wrote into when the launcher built the game
     /// (`native-data/<id>/` in the build's version folder); None when the game's own path is
@@ -9302,12 +9305,20 @@ impl Game<'_> {
     }
     /// A mod's setting `key` (one file per key in `native_data_dir`).
     pub(super) fn native_setting(&self, mod_id: &str, key: &str) -> Option<String> {
-        let path = self.native_data_dir(mod_id).join(key);
+        if !valid_native_data_key(key) {
+            return None;
+        }
+        let path = self.native_data_dir(mod_id)?.join(key);
         fs::read_to_string(path).ok().map(|v| v.trim().to_owned())
     }
     /// Keeps a mod's setting `key`.
     pub(super) fn native_set_setting(&self, mod_id: &str, key: &str, value: &str) {
-        let dir = self.native_data_dir(mod_id);
+        if !valid_native_data_key(key) {
+            return;
+        }
+        let Some(dir) = self.native_data_dir(mod_id) else {
+            return;
+        };
         let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(key), value));
     }
     /// The game's `config/` folder beside `options.txt`, shared by every mod
@@ -10413,6 +10424,17 @@ pub struct NativeItemEntity {
     pub pickup_delay: u32,
 }
 
+fn valid_native_data_mod_id(mod_id: &str) -> bool {
+    (1..=64).contains(&mod_id.len())
+        && mod_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn valid_native_data_key(key: &str) -> bool {
+    !key.is_empty() && key != "." && key != ".." && !key.contains(['/', '\\', '\0'])
+}
+
 /// `AABB.intersects`: the boxes overlap, touching faces excluded.
 fn box_meets(b: &horizon_core::geometry::Aabb, min: [f64; 3], max: [f64; 3]) -> bool {
     let (lo, hi) = (b.min_position(), b.max_position());
@@ -10445,6 +10467,32 @@ fn mod_screen_opens(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_storage_rejects_traversal_and_accepts_normal_values() {
+        for id in ["", ".", "..", "../other", "a/b", "a\\b", "bad\0id", "Upper"] {
+            assert!(!super::valid_native_data_mod_id(id), "accepted id {id:?}");
+        }
+        for id in ["a", "my_mod2", &"a".repeat(64)] {
+            assert!(super::valid_native_data_mod_id(id), "rejected id {id:?}");
+        }
+
+        for key in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "a/b",
+            "a\\b",
+            "C:\\outside",
+            "bad\0key",
+        ] {
+            assert!(!super::valid_native_data_key(key), "accepted key {key:?}");
+        }
+        for key in ["settings", "my-settings.json", "folder_name.v2"] {
+            assert!(super::valid_native_data_key(key), "rejected key {key:?}");
+        }
+    }
+
     #[test]
     fn hand_pose_rejects_invalid_components() {
         let identity = super::hand_pose_matrix([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
