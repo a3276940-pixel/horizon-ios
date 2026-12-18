@@ -30,12 +30,35 @@ macro_rules! native_data {
 /// native build's version folder. Empty or missing for a mod without one. None when the
 /// game's own path is unknown: never a folder relative to wherever the game was started.
 pub fn built(mod_id: &str) -> Option<PathBuf> {
+    if !valid_mod_id(mod_id) {
+        return None;
+    }
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.join("native-data").join(mod_id))
 }
 
+fn valid_mod_id(mod_id: &str) -> bool {
+    (1..=64).contains(&mod_id.len())
+        && mod_id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn built_accepts_native_mod_ids_and_rejects_invalid_ids() {
+        for id in ["a", "mod_1", &format!("{}a", "x".repeat(63))] {
+            assert!(super::valid_mod_id(id), "expected valid id: {id:?}");
+            assert!(super::built(id).is_some(), "expected built path: {id:?}");
+        }
+
+        for id in ["", "UPPER", "has-hyphen", "../escape", "a/b", "a\\b", "é", &"x".repeat(65)] {
+            assert!(!super::valid_mod_id(id), "expected invalid id: {id:?}");
+            assert_eq!(super::built(id), None, "expected rejection: {id:?}");
+        }
+    }
+
     #[test]
     fn data_is_found_from_the_workspace_root_and_beside_the_game() {
         // From the workspace root, two folders above any of its crates.
