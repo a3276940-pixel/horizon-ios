@@ -362,6 +362,33 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    fn a_machine_silk_touch_tool_suppresses_ore_experience() {
+        let mut game = server_game();
+        let pos = [8, 64, 8];
+        let ore = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:diamond_ore")
+            .expect("diamond ore");
+        game.world.set(pos[0], pos[1], pos[2], ore).unwrap();
+        let mut tool = ItemStack::new("minecraft:diamond_pickaxe", 1);
+        tool.enchant("minecraft:silk_touch", 1);
+        let orbs_before = game.orbs.len();
+
+        let drops = game
+            .native_machine_destroy_block(pos, Some(&tool), true)
+            .expect("loaded server block");
+
+        assert!(
+            drops.iter().any(|stack| stack.item.as_ref() == "minecraft:diamond_ore"),
+            "silk touch preserves the ore block"
+        );
+        assert_eq!(game.orbs.len(), orbs_before, "silk touch suppresses ore XP");
+    }
+
+    #[test]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
     fn a_trader_a_fake_player_used_trades_with_the_next_one() {
         let mut game = server_game();
         let id = game
