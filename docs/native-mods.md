@@ -1,5 +1,16 @@
 # Native mods
 
+## 1.21.5 branch status
+
+This page describes the native mixin-bundle bridge present on this branch. The hook catalog and generated `Hooks`/`Host`
+API are built from this checkout's `native-hooks.json`; the current `NATIVE_HOOKS_API` is 409. The client API compile
+test in `crates/horizon-client/tests/mod_api_hooks.rs` checks that a mod can implement the exported hook surface, and
+the generator validates catalog entries during builds. These checks do not prove every hook's runtime timing or
+payload matches vanilla; verify gameplay behavior against the 1.21.5 source and a focused test before relying on it.
+
+The newer-upstream hooks and APIs discussed in [native-hooks-neoforge.md](native-hooks-neoforge.md) are proposals or
+comparison material. They are not evidence that those hooks exist or have been tested on this 1.21.5 branch.
+
 API 362 adds `native_compute_fov_modifier(player, base, modifier)` on the client each tick for the local player's FOV scale, after vanilla effects and before zoom and camera easing. `player` contains the calculation inputs and `base` is the original scale. Non-finite modifiers or values outside 0.01..=10 fall back to `base`. It does not affect a spectator camera on a mob. Bundles need "hooks": 362.
 
 The client hook `native_client_packet(packet)` hears each play packet the server sends, decoded (`ClientboundPlayPacket`, `horizon_protocol`'s `play::Clientbound`), just before the game handles it, custom payloads included and in the order they came. It only reads: the game handles the packet as it would without the mod. Packets the network thread handles itself (keep-alives, bundle delimiters, resource packs, cookies, server links, transfers, disconnects, the configuration switch, `minecraft:brand`, far terrain tiles) and the configuration phase are not heard. Bundles need "hooks": 408.

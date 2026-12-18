@@ -1,7 +1,13 @@
 # Native hook points, modelled on NeoForge 26.3 (proposal)
 
-Status: proposal, for the authors of hook PRs to comment on. Nothing here is built yet. Checked against `native-hooks.json` on main
-(386 hooks, `NATIVE_HOOKS_API` 359) on 3 November 2026.
+> **1.21.5 status:** This is historical design research based on newer upstream Horizon and NeoForge 26.3. The event
+> mappings, proposed hook names, call sites, and capabilities below are unverified for Minecraft 1.21.5. They do not
+> describe the current branch's implemented hook surface; check [native-mods.md](native-mods.md) and this branch's
+> `native-hooks.json` for that. Do not treat a proposal here as implemented or tested until it has been checked against
+> 1.21.5 source and a branch-specific test.
+
+Status: proposal, for the authors of hook PRs to comment on. Nothing here is built on the 1.21.5 branch. The comparison
+snapshot was `native-hooks.json` on upstream main (386 hooks, `NATIVE_HOOKS_API` 359) on 3 November 2026.
 
 Native mods hook empty functions in `crates/horizon-client/src/game/native_hooks.rs`, listed by name in
 `native-hooks.json` ([native-mods.md](native-mods.md)). So far each hook was designed on its own, and open PRs
