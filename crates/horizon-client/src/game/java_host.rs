@@ -25,7 +25,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use horizon_client_input::events::Event as WindowEvent;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::keyboard::PhysicalKey;
 
 enum State {

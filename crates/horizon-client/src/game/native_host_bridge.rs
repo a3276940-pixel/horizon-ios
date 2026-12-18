@@ -117,8 +117,12 @@ impl Game<'_> {
     /// (`as_guest` holds sneak for them); on a client the player's own key.
     /// API @API:host_bridge@.
     pub(super) fn native_sneaking(&self) -> bool {
-        self.keys.contains(&KeyCode::ShiftLeft)
+        native_sneaking_from_keys(&self.keys)
     }
+}
+
+fn native_sneaking_from_keys(keys: &horizon_client_input::held::HeldKeys) -> bool {
+    keys.contains(&KeyCode::ShiftLeft) || keys.contains(&KeyCode::ShiftRight)
 }
 
 #[cfg(test)]
@@ -126,6 +130,19 @@ mod tests {
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::{first_person::Hand, items::ItemStack};
     use horizon_world::player_inventory::EquipmentSlot;
+    use winit::keyboard::KeyCode;
+
+    #[test]
+    fn sneaking_reads_either_shift_key() {
+        for key in [KeyCode::ShiftLeft, KeyCode::ShiftRight] {
+            let mut keys = horizon_client_input::held::HeldKeys::default();
+            keys.insert(key);
+            assert!(super::native_sneaking_from_keys(&keys), "{key:?}");
+        }
+        let mut keys = horizon_client_input::held::HeldKeys::default();
+        keys.insert(KeyCode::KeyW);
+        assert!(!super::native_sneaking_from_keys(&keys));
+    }
 
     /// `LivingEntity.getItemBySlot` doesn't depend on the hand acting: in the
     /// off-hand pass of a use, the main hand is still the selected slot's.
