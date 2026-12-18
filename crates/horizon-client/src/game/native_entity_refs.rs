@@ -3,7 +3,7 @@
 //! into an `EntityRef`, and each `native_entity_*` helper reads the entity a
 //! handle names. On a server the entities are those of the level in place
 //! (the one a hook runs in) and the server's players, whatever their level.
-//! On a client (API @API:client_entity_refs@) they are the entities the
+//! On a client (API 412) they are the entities the
 //! server shows this window, read from what it synced: positions, rotations,
 //! types, UUIDs, custom names and equipment, never saved data or tags. With
 //! no world open, or for a handle of an earlier open (on a client, of an
@@ -58,7 +58,7 @@ impl Game<'_> {
     /// The entity `id` (the id events carry) as a handle for the `entity_*`
     /// methods: None with no world open, or for no such entity in the level
     /// in place or among the server's players. On a client (API
-    /// @API:client_entity_refs@), any entity the server shows this window,
+    /// 412), any entity the server shows this window,
     /// this window's own player included. API 373.
     pub(super) fn native_entity(&self, id: u32) -> Option<EntityRef> {
         let epoch = match &self.remote {
@@ -70,14 +70,22 @@ impl Game<'_> {
             || self.native_client_tracked(entity).is_some())
         .then_some(entity)
     }
-    /// The level `dimension` (`minecraft:the_nether`) as a handle: None on a
-    /// client, with no world open, or for a dimension the server hasn't
-    /// loaded. API 373.
+    /// The level `dimension` (`minecraft:the_nether`) as a handle: on a
+    /// client, only the currently visible level; on a server, the level in
+    /// place or a parked loaded level. None with no world open or for an
+    /// unavailable dimension. API 373.
     pub(super) fn native_level(&self, dimension: &str) -> Option<LevelRef> {
+        let epoch = if let Some(remote) = &self.remote {
+            if dimension != self.dim.id() {
+                return None;
+            }
+            remote.native_epoch()?
+        } else {
+            self.native_lifecycle.epoch()?
+        };
         if self.remote.is_some() {
-            return None;
+            return Some(LevelRef::new(epoch, self.dim.id()));
         }
-        let epoch = self.native_lifecycle.epoch()?;
         let dim = std::iter::once(self.dim)
             .chain(self.levels.parked_dims())
             .find(|d| d.id() == dimension)?;
@@ -265,6 +273,16 @@ mod client_tests {
             enforces_secure_chat: false,
         }))
         .unwrap();
+        // Client level handles name only the level the window currently shows.
+        let level = game
+            .native_level("minecraft:overworld")
+            .expect("the visible client level");
+        assert_eq!(game.native_level("minecraft:the_nether"), None);
+        assert_eq!(
+            game.native_level_brightness(level, "block", [0, 65, 0]),
+            None,
+            "the client has not received this chunk"
+        );
 
         // The window's own player, once the server's first teleport made it.
         game.handle_packet(C::PlayerPosition(play::PlayerPosition {
@@ -389,6 +407,8 @@ mod client_tests {
             keep: 0,
         }))
         .unwrap();
+        assert_eq!(game.native_level_brightness(level, "sky", [0, 65, 0]), None);
+        assert!(game.native_level("minecraft:the_nether").is_some());
         assert_eq!(game.native_entity_position(stand), None);
         assert_eq!(game.native_entity_kind(display), None);
     }

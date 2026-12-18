@@ -141,6 +141,27 @@ fn finite(v: [f64; 3]) -> bool {
     v.into_iter().all(f64::is_finite)
 }
 
+fn live_body_yaw(mob: Option<(bool, bool, f32)>) -> Option<f32> {
+    let (removed, alive, body_yaw) = mob?;
+    (!removed && alive).then_some(body_yaw)
+}
+
+#[cfg(test)]
+mod native_body_yaw_tests {
+    use super::live_body_yaw;
+
+    #[test]
+    fn body_yaw_is_distinct_and_stale_mobs_have_no_value() {
+        let head_yaw = 75.0;
+        let body_yaw = -20.0;
+        assert_eq!(live_body_yaw(Some((false, true, body_yaw))), Some(-20.0));
+        assert_ne!(live_body_yaw(Some((false, true, body_yaw))), Some(head_yaw));
+        assert_eq!(live_body_yaw(None), None);
+        assert_eq!(live_body_yaw(Some((true, true, body_yaw))), None);
+        assert_eq!(live_body_yaw(Some((false, false, body_yaw))), None);
+    }
+}
+
 /// `/summon`'s world bounds (`Level.isInSpawnableBounds`).
 fn spawnable(pos: [f64; 3]) -> bool {
     finite(pos)
@@ -217,6 +238,16 @@ impl Game<'_> {
         }
         let mob = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
         mob.alive().then(|| self.native_mob_of(mob))
+    }
+    /// The living mob `id`'s body yaw in the level in place, `dimension`;
+    /// none on a client's copy or for a missing, removed, or dead mob. This is
+    /// distinct from `yaw`, which is the mob's head yaw. API 431.
+    pub(super) fn native_mob_body_yaw(&self, dimension: &str, id: u32) -> Option<f32> {
+        if !self.native_mob_level(dimension) {
+            return None;
+        }
+        let mob = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
+        live_body_yaw(Some((mob.removed, mob.alive(), mob.body_yaw)))
     }
     /// The living mobs in the level in place, `dimension`; none on a client's
     /// copy. API 37.

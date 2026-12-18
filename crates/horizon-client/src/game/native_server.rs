@@ -199,6 +199,44 @@ fn finish(children: &mut Value) {
 // Native mods use these; nothing in Horizon does.
 #[allow(dead_code)]
 impl Game<'_> {
+    /// The last latency reported for a remote player in the client tab list
+    /// (`PlayerInfo.getLatency`) or tracked by this LAN host. The local player
+    /// and fake/untracked players have no connection ping and return `None`;
+    /// missing/stale UUIDs return `None`. A tracked player's initial latency
+    /// is `Some(0)` until its first keep-alive response. An acting player with
+    /// no tracked guest connection returns `Some(0)`. API 432.
+    pub(super) fn native_player_latency(&mut self, player: u128) -> Option<i32> {
+        let remote_players = if let Some(remote) = self.remote.as_ref() {
+            if remote.profile() == player {
+                return None;
+            }
+            self.remote_tab_players()
+                .map(|(players, _, _)| {
+                    players
+                        .into_iter()
+                        .map(|info| (info.uuid, info.latency))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let lan_players = self.lan.as_ref().map_or_else(Vec::new, |host| {
+            host.hub
+                .guests
+                .iter()
+                .filter(|guest| guest.placed)
+                .map(|guest| {
+                    (
+                        guest.uuid,
+                        guest.latency.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                })
+                .collect()
+        });
+        resolve_player_latency(player, remote_players, lan_players, self.lan_acting_uuid)
+    }
+
     /// The players on this server, in the order they joined. Empty on a
     /// client and in a world nobody else can join.
     pub(super) fn native_server_players(&self) -> Vec<NativeServerPlayer> {
@@ -494,6 +532,63 @@ impl Game<'_> {
     /// backups carry it. None when no world is open.
     pub(super) fn native_world_dir(&self) -> Option<PathBuf> {
         (!self.world_root.as_os_str().is_empty()).then(|| self.world_root.clone())
+    }
+}
+
+/// Resolve one tracked player ping. Kept independent of `Game` so missing,
+/// stale, local, and fake-player behavior can be tested without a connection.
+fn player_latency(
+    player: u128,
+    tracked: impl IntoIterator<Item = (u128, i32)>,
+) -> Option<i32> {
+    tracked
+        .into_iter()
+        .find_map(|(uuid, latency)| (uuid == player).then_some(latency))
+}
+
+fn resolve_player_latency(
+    player: u128,
+    remote: impl IntoIterator<Item = (u128, i32)>,
+    lan_guests: impl IntoIterator<Item = (u128, i32)>,
+    acting_player: Option<u128>,
+) -> Option<i32> {
+    player_latency(player, remote)
+        .or_else(|| player_latency(player, lan_guests))
+        .or_else(|| (acting_player == Some(player)).then_some(0))
+}
+
+#[cfg(test)]
+mod player_latency_tests {
+    use super::{player_latency, resolve_player_latency};
+
+    #[test]
+    fn returns_each_players_tracked_latency() {
+        let players = [(10, 42), (20, 137)];
+        assert_eq!(player_latency(10, players), Some(42));
+        assert_eq!(player_latency(20, players), Some(137));
+    }
+
+    #[test]
+    fn missing_stale_local_and_fake_players_have_no_latency() {
+        let tracked = [(10, 42), (20, 0), (30, -1)];
+        assert_eq!(player_latency(99, tracked), None); // missing or stale
+        assert_eq!(player_latency(1, tracked), None); // absent/local
+        assert_eq!(player_latency(20, tracked), Some(0)); // before first keep-alive
+        assert_eq!(player_latency(30, tracked), Some(-1)); // preserve tracked value
+        assert_eq!(player_latency(40, tracked), None); // fake/untracked player
+    }
+
+    #[test]
+    fn client_host_and_lan_guest_latency_keep_their_connection_values() {
+        let remote = [(10, 0), (11, 86)];
+        let guests = [(20, 0), (21, 143)];
+        assert_eq!(resolve_player_latency(10, remote, guests, None), Some(0));
+        assert_eq!(resolve_player_latency(11, remote, guests, None), Some(86));
+        assert_eq!(resolve_player_latency(20, remote, guests, None), Some(0));
+        assert_eq!(resolve_player_latency(21, remote, guests, None), Some(143));
+        assert_eq!(resolve_player_latency(30, remote, guests, Some(30)), Some(0));
+        assert_eq!(resolve_player_latency(21, remote, guests, Some(21)), Some(143));
+        assert_eq!(resolve_player_latency(99, remote, guests, None), None);
     }
 }
 

@@ -7,6 +7,14 @@ use super::Game;
 use horizon_client::mod_api::LevelRef;
 use horizon_client::world::World;
 
+fn light_layer(packed: u8, layer: &str) -> Option<u8> {
+    match layer {
+        "block" => Some(packed & 15),
+        "sky" => Some((packed >> 4) & 15),
+        _ => None,
+    }
+}
+
 impl Game<'_> {
     /// The world a handle names now, or None for a stale or foreign one.
     fn native_level_world(&self, level: LevelRef) -> Option<&World> {
@@ -22,6 +30,17 @@ impl Game<'_> {
             .into_iter()
             .find(|d| d.id() == level.dimension())?;
         self.levels.parked_world(dim)
+    }
+    /// Resolve a level for brightness reads. Client handles name only the
+    /// currently visible level; server handles retain the existing in-place
+    /// and parked-level lookup.
+    fn native_level_view_world(&self, level: LevelRef) -> Option<&World> {
+        if let Some(remote) = &self.remote {
+            return (remote.native_epoch() == Some(level.epoch())
+                && level.dimension() == self.dim.id())
+            .then_some(&self.world);
+        }
+        self.native_level_world(level)
     }
     /// The state at `pos`, if its chunk is loaded and `y` is inside the world.
     fn native_level_state(
@@ -85,6 +104,25 @@ impl Game<'_> {
         self.native_level_world(level)
             .map(|w| (w.shape.min_y, w.shape.height))
     }
+    /// The selected light layer at a loaded position in this level. On a
+    /// client, LevelRef names only the currently visible level; on a server it
+    /// may name the in-place or a parked loaded level. `layer` is `"block"`
+    /// or `"sky"`. Returns None for stale/foreign handles, unsupported layers,
+    /// out-of-height positions, or unloaded chunks. API 430.
+    pub(super) fn native_level_brightness(
+        &self,
+        level: LevelRef,
+        layer: &str,
+        pos: [i32; 3],
+    ) -> Option<u8> {
+        let world = self.native_level_view_world(level)?;
+        let [x, y, z] = pos;
+        if !(world.bottom_y()..world.top_y()).contains(&y) || !world.loaded(x, z) {
+            return None;
+        }
+        let packed = world.light(x, y, z);
+        light_layer(packed, layer)
+    }
     /// The ticks the server has run (`Level.getGameTime`), shared by every
     /// level as in vanilla. API 381.
     pub(super) fn native_level_game_time(&self, level: LevelRef) -> Option<i64> {
@@ -96,5 +134,17 @@ impl Game<'_> {
     pub(super) fn native_level_day_time(&self, level: LevelRef) -> Option<i64> {
         self.native_level_world(level)?;
         Some(self.world.day_time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::light_layer;
+
+    #[test]
+    fn decodes_block_and_sky_layers_and_rejects_other_names() {
+        assert_eq!(light_layer(0xA7, "block"), Some(7));
+        assert_eq!(light_layer(0xA7, "sky"), Some(10));
+        assert_eq!(light_layer(0xA7, "other"), None);
     }
 }
