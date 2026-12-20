@@ -1,8 +1,9 @@
 # The chat filter
 
 A dedicated server refuses hate slurs in what players write: chat, `/msg` (`/tell`, `/w`), `/me`, `/say`,
-`/teammsg` (`/tm`), signs, anvil names and book titles. It is on by default; `server.toml` turns it off or
-tunes it. LAN worlds and single player don't filter.
+`/teammsg` (`/tm`), signs, anvil names and book titles. It is off by default (vanilla 1.21.5 has no such
+filter); `server.toml` (`[chat_filter]`, `enabled = true`) turns it on or tunes it. LAN worlds and single
+player don't filter.
 
 ## What happens
 

@@ -8,7 +8,7 @@ Everything `horizon-server` offers a host or a tool: its commands, every `server
 `horizon-server help` prints:
 
 ```text
-horizon-server: host a Horizon (Minecraft Java Edition 26.3) server
+horizon-server: host a Horizon (Minecraft Java Edition 1.21.5) server
 
 Usage: horizon-server [--dir DIR] <command>
 
@@ -86,7 +86,7 @@ Horizon server settings (docs/server.md). The server writes them into server.pro
 | `bind` | `""` | `server-ip` | listen on every address, or only on this one (server-ip) |
 | `max_players` | `20` | `max-players` | how many players can be online at once |
 | `online_mode` | `true` | `online-mode` | check players' Minecraft accounts (false: anyone joins under any name) |
-| `whitelist` | `true` | `white-list` | only whitelisted players and operators can join |
+| `whitelist` | `false` | `white-list` | only whitelisted players and operators can join |
 | `enforce_whitelist` | `false` | `enforce-whitelist` | kick online players taken off the whitelist |
 | `view_distance` | `10` | `view-distance` | chunks sent around each player |
 | `simulation_distance` | `10` | `simulation-distance` | chunks around each player where mobs, crops and redstone tick |

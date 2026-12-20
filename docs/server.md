@@ -92,7 +92,7 @@ not tick cost, so it is in scope here (see section 9).
 | Nether and End | **Works**: the server holds a level per dimension, and each player is in its own (portals, `execute in … tp`, respawn). `test_server_dimension_players_parity.py` checks it against vanilla. How it works, its cost and what's left: [server-levels.md](server-levels.md). |
 | Refused logins | Logged as vanilla does: `Disconnecting <name> (/address): <reason>`, then `<name> (/address) lost connection: <reason>`, and the session errors (`Username '<name>' tried to join with an invalid session`, `Couldn't verify username because servers are unavailable`). |
 | Gameplay for remote players | Checked against vanilla's server with a vanilla-codec client (#484, `tools/test_dedicated_server_parity.py`): a right click with an item on a block uses it once, a dead player's commands run, players on a team without friendly fire don't hurt each other, and a player's projectiles are theirs (their ender pearl takes them). A player's arrow, snowball or egg hits other players like vanilla's, refused by the `pvp` game rule and by teams without friendly fire (`tools/lan_e2e.py` `arrows`; also checked on a dedicated server with two protocol clients, #5785). The recipe book, status effects and block sync while digging (#500) work. Left: a mob a guest kills counts in the host's statistics and advancements, not the guest's (`mob_died` runs as the host). |
-| Defaults that surprise owners | `white-list=true` is vanilla 26.3's default, so a fresh server refuses everyone until they are added. That matches vanilla, so the first-run flow (section 3) asks about the whitelist up front. |
+| Defaults that surprise owners | `white-list=false` is vanilla 1.21.5's default, so a fresh server lets anyone in unless the owner turns the whitelist on. The first-run flow (section 3) asks about the whitelist up front, defaulting to no as vanilla does. |
 | Management | Only stdin. There is no service, no backups, no status beyond `list`, no restart after a crash, and a server can't be managed while it runs in the background. |
 | Packaging | The server is the full game client. Resources come from `horizon-prepare`, which needs a JDK and the official launcher's client install, both awkward on a headless VPS. |
 | Tick times | The dedicated loop never recorded its tick times in the game clock (only the windowed loop did), so `/tick query` on a dedicated server reported 0 ms. Fixed in PR 2b, which the benchmark needs (section 9). |
@@ -337,7 +337,7 @@ the container exits and says why. `docker stop` sends SIGTERM, which saves and s
 2. **World.** It asks for the world name (`world`) and an optional seed. An existing world folder, or a
    vanilla server folder, is detected and kept: its `server.properties` is imported (section 4).
 3. **Port.** 25565 by default, checked free right away.
-4. **Players.** It asks whether to use a whitelist (yes by default, as vanilla) and who to add first, then
+4. **Players.** It asks whether to use a whitelist (no by default, as in vanilla 1.21.5) and who to add first, then
    offers to make the first player an operator.
 5. **Game files.** It finds or explains the prepared resources (see above).
 6. It writes `server.toml`, shows the panel address and the commands to start it in the background
@@ -362,7 +362,7 @@ port = 25565
 bind = ""                    # listen on every address, or only on this one (server-ip)
 max_players = 20
 online_mode = true           # check players' Minecraft accounts (false: anyone joins under any name)
-whitelist = true             # only whitelisted players and operators can join
+whitelist = false            # only whitelisted players and operators can join
 enforce_whitelist = false    # kick online players taken off the whitelist
 view_distance = 10
 simulation_distance = 10

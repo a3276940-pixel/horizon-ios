@@ -102,7 +102,7 @@ horizon-server init
 2. the world's name and an optional seed (an existing world or vanilla server folder is kept and its
    `server.properties` imported);
 3. the port, 25565 by default;
-4. whether to use a whitelist (yes by default, as in vanilla) and who to add;
+4. whether to use a whitelist (no by default, as in vanilla 1.21.5) and who to add;
 5. whether to make the first player an operator.
 
 It then tells you where it found the game and its files. Every question has a flag, so it also runs from a
@@ -151,7 +151,7 @@ port = 25565
 bind = ""                    # listen on every address, or only on this one (server-ip)
 max_players = 20
 online_mode = true           # check accounts with Mojang (see "Before you start")
-whitelist = true
+whitelist = false
 enforce_whitelist = false
 view_distance = 10
 simulation_distance = 10
@@ -646,7 +646,7 @@ effect from the environment variable `MIMALLOC_ALLOW_THP=0`. On macOS and Window
   `[engine] resources`.
 - **"registries.json not found next to the resources"**: the prepared folder is from an older release. Prepare
   again with a newer one.
-- **Nobody can join**: the whitelist is on by default (`horizon-server whitelist add NAME`), and the port must be
+- **Nobody can join**: the whitelist is on (`horizon-server whitelist off` turns it off), and the port must be
   open in your firewall. On a tailnet, use the server's tailnet address.
 - **It keeps restarting**: `horizon-server status` shows the last crash and `horizon-server logs -n 200` the log
   before it. Crash reports are in `crash-reports/`.

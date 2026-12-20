@@ -18,7 +18,7 @@ pub const DEFAULT_WORDS: &str = include_str!("../data/slurs.txt");
 /// The mutes, beside server.properties.
 pub const MUTES_FILE: &str = "chat-filter-mutes.json";
 
-/// `server.toml`'s `[chat_filter]`: on by default.
+/// `server.toml`'s `[chat_filter]`: off by default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {

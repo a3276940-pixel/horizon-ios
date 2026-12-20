@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, path::Path};
 pub const FILE: &str = "server.toml";
 pub const PROPERTIES: &str = "server.properties";
 
-/// What `init` writes: every typed setting, with vanilla 26.3's defaults and what it means.
+/// What `init` writes: every typed setting, with vanilla 1.21.5's defaults and what it means.
 pub const TEMPLATE: &str = r##"# Horizon server settings (docs/server.md). The server writes them into server.properties before
 # every start: edit this file, not that one.
 
@@ -24,7 +24,7 @@ port = 25565                 # the port players connect to
 bind = ""                    # listen on every address, or only on this one (server-ip)
 max_players = 20             # how many players can be online at once
 online_mode = true           # check players' Minecraft accounts (false: anyone joins under any name)
-whitelist = true             # only whitelisted players and operators can join
+whitelist = false            # only whitelisted players and operators can join
 enforce_whitelist = false    # kick online players taken off the whitelist
 view_distance = 10           # chunks sent around each player
 simulation_distance = 10     # chunks around each player where mobs, crops and redstone tick
@@ -78,7 +78,8 @@ webhook = ""                 # the channel's webhook URL (a secret: anyone with 
 events = ["chat", "join", "leave", "death"]   # what is posted; "kick" too if you like
 enabled = true               # false pauses it and keeps the webhook
 
-# Horizon's anticheat (docs/anticheat.md) is on: `combat` drops attacks no vanilla client sends and
+# Horizon's anticheat (docs/anticheat.md) is off by default: vanilla 1.21.5 has only its own checks.
+# Turn it on with `[anticheat]` `enabled = true`; `combat` then drops attacks no vanilla client sends and
 # `ground` the false ground claims of a no-fall or a walk on water; both kick, and ban at the second kick.
 # timer and prediction only write logs/anticheat.log until they're trusted. To change it:
 # [anticheat]
@@ -93,8 +94,9 @@ enabled = true               # false pauses it and keeps the webhook
 # decay = 0.02               # violation level lost each second
 # ban_after = 0              # the kick (counting this check's earlier ones) that bans instead; 0: never
 
-# The chat filter (docs/chat-filter.md) is on: a message, sign, anvil name or book title with a hate slur reaches
-# nobody, the sender is told, and logs/chat-filter.log keeps it for operators. To change it:
+# The chat filter (docs/chat-filter.md) is off by default: vanilla 1.21.5 has no such filter. Turn it on
+# with `[chat_filter]` `enabled = true`; a message, sign, anvil name or book title with a hate slur then
+# reaches nobody, the sender is told, and logs/chat-filter.log keeps it for operators. To change it:
 # [chat_filter]
 # enabled = true             # false: players' text goes out as they wrote it
 # mute_after = 2             # the hit (within window_minutes) that mutes for mute_minutes; 0: never
@@ -385,7 +387,7 @@ impl Default for Server {
             bind: String::new(),
             max_players: 20,
             online_mode: true,
-            whitelist: true,
+            whitelist: false,
             enforce_whitelist: false,
             view_distance: 10,
             simulation_distance: 10,
@@ -769,12 +771,13 @@ mod tests {
     }
 
     #[test]
-    fn the_chat_filter_is_on_unless_its_section_turns_it_off() {
-        assert!(Config::default().chat_filter.enabled);
+    fn the_chat_filter_is_off_unless_its_section_turns_it_on() {
+        assert!(!Config::default().chat_filter.enabled);
         assert!(!TEMPLATE.lines().any(|l| l.trim() == "[chat_filter]"));
         let text =
-            format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"slurs.txt\"\n");
+            format!("{TEMPLATE}\n[chat_filter]\nenabled = true\nmute_after = 3\nwords_file = \"slurs.txt\"\n");
         let c = Config::parse(&text).unwrap();
+        assert!(c.chat_filter.enabled);
         assert_eq!(c.chat_filter.mute_after, 3);
         assert_eq!(Config::parse(&render(&c)).unwrap(), c);
         // The game reads the same section from the same file.
@@ -789,8 +792,8 @@ mod tests {
     }
 
     #[test]
-    fn anticheat_is_on_unless_its_section_turns_it_off() {
-        assert!(Config::default().anticheat.enabled);
+    fn anticheat_is_off_unless_its_section_turns_it_on() {
+        assert!(!Config::default().anticheat.enabled);
         assert!(!TEMPLATE.lines().any(|l| l.trim() == "[anticheat]"));
         let text =
             format!("{TEMPLATE}\n[anticheat]\nenabled = true\n[anticheat.timer]\nkick = 20\n");
@@ -812,7 +815,7 @@ mod tests {
 
     #[test]
     fn defaults_are_vanilla() {
-        // Every typed default is what vanilla 26.3 writes for a missing key.
+        // Every typed default is what vanilla 1.21.5 writes for a missing key.
         let vanilla =
             ServerProperties::new(Properties::default(), &mut SystemEntropy::default()).unwrap();
         for (key, value) in Config::default().vanilla() {
@@ -920,9 +923,9 @@ mod tests {
         assert_eq!(p.get("motd"), Some("A Minecraft Server"));
         assert_eq!(p.get("rcon.port"), Some("25576"), "other keys are kept");
         assert_eq!(p.get("spawn-protection"), Some("0"));
-        // The game turns the whitelist off and changes spawn protection.
+        // The game turns the whitelist on and changes spawn protection.
         let mut p = p;
-        p.put("white-list", "false".into());
+        p.put("white-list", "true".into());
         p.put("spawn-protection", "4".into());
         std::fs::write(dir.join(PROPERTIES), p.store(None, "date", false)).unwrap();
         let mut changed = sync_back(&dir, &written).unwrap();
@@ -930,11 +933,12 @@ mod tests {
         assert_eq!(changed, ["spawn-protection", "white-list"]);
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(
-            text.contains("whitelist = false             # only whitelisted"),
+            text.lines().any(|l| l.starts_with("whitelist = true")
+                && l.contains("# only whitelisted players and operators can join")),
             "the comment stays: {text}"
         );
         let back = Config::parse(&text).unwrap();
-        assert!(!back.server.whitelist);
+        assert!(back.server.whitelist);
         assert_eq!(back.properties["spawn-protection"], toml::Value::Integer(4));
         std::fs::remove_dir_all(&dir).unwrap();
     }

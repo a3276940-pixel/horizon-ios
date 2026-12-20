@@ -31,7 +31,7 @@
           "port": 25565,
           "simulation_distance": 10,
           "view_distance": 10,
-          "whitelist": true
+          "whitelist": false
         },
         "transfer": {
           "enabled": false,
