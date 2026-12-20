@@ -169,7 +169,8 @@ pub(super) fn player_joined(id: u128, name: &str) {
 }
 
 /// `server.toml`'s `[anticheat]`, beside server.properties when horizon-server runs the game; the
-/// default (on) without the file or the section, off (with an error logged) when the section is wrong.
+/// default (off) without the file or the section, off (with an error logged) when the section is
+/// wrong. When the section turns it on the game logs "Anticheat on".
 fn load_anticheat() -> horizon_anticheat::Config {
     let Ok(text) = std::fs::read_to_string("server.toml") else {
         return Default::default();
@@ -197,8 +198,9 @@ fn load_anticheat() -> horizon_anticheat::Config {
     }
 }
 
-/// `server.toml`'s `[chat_filter]` (docs/chat-filter.md), like `[anticheat]`: on by default, off (with an
-/// error logged) when the section is wrong. The mutes are kept beside server.properties.
+/// `server.toml`'s `[chat_filter]` (docs/chat-filter.md), like `[anticheat]`: off by default, off (with
+/// an error logged) when the section is wrong. When the section turns it on the game logs "Chat filter
+/// on". The mutes are kept beside server.properties.
 fn load_chat_filter() -> Option<horizon_chat_filter::Guard> {
     let text = std::fs::read_to_string("server.toml").unwrap_or_default();
     let config = match horizon_chat_filter::Config::from_server_toml(&text) {

@@ -21,11 +21,11 @@ Checks:
          elytra and a firework, launches with riptide, rides a boat and hits a cow mid-sprint: it is never
          flagged. A bot, which
          moves by its own rules and sends no keys, is flagged and sent back.
-- combat: no server.toml (the anticheat's defaults: `combat` acts), survival: a bot attacking a player
+- combat: `[anticheat] enabled = true` (the defaults: `combat` acts), survival: a bot attacking a player
          twice a second and swinging each time, as vanilla's client does, is never flagged and its hits
          land; one that doesn't swing, and one that attacks two players in the same tick, are flagged,
          their attacks dropped, and kicked.
-- prediction-vanilla (only with --check): the same with the real vanilla 26.3 client (tools/vanilla_client.py, from the owner's
+- prediction-vanilla (only with --check): the same with the real vanilla 1.21.5 client (tools/vanilla_client.py, from the owner's
          own files; on macOS from the logged-in screen session, even a locked one), its keys pressed by
          VanillaMover (mods/horizon/src/test/java): it walks, sprint-jumps, strafes and sneaks, with Speed
          given and cleared, over packed ice, swims, walks into cows, jumps at a block set in front of it and
@@ -82,6 +82,7 @@ kick = 20
 enabled = false
 '''
 OFF = '[anticheat]\nenabled = false\n'
+COMBAT = '[anticheat]\nenabled = true\n'
 
 
 class Failed(Exception):
@@ -623,7 +624,7 @@ def check_prediction_vanilla(bins, scratch, out, seconds):
 
 def check_combat(bins, scratch, out, seconds):
     folder = scratch / 'combat'
-    server, port = start(bins, folder, None, out, 'combat', gamemode='survival', difficulty='peaceful')
+    server, port = start(bins, folder, COMBAT, out, 'combat', gamemode='survival', difficulty='peaceful')
     try:
         # Everyone spawns on one spot, within reach of the others, and a hit's damage stays.
         server.console('gamerule spawnRadius 0')
@@ -654,7 +655,7 @@ def check_combat(bins, scratch, out, seconds):
         server.stop()
     bans = json.loads((folder / 'banned-players.json').read_text())
     log = folder / 'logs/anticheat.log'
-    # The other checks only log by default, and the bots move by their own rules.
+    # The other checks stay out of it (timer and prediction only log by default, and the bots stand still).
     log = '\n'.join(l for l in (log.read_text() if log.exists() else '').splitlines() if 'failed combat' in l)
     fair = runs['Fair']['per_bot'][0]
     if fair['attacks'] < 10:

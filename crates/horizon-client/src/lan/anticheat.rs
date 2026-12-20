@@ -1,9 +1,9 @@
 //! The anticheat on a dedicated server's hub (docs/anticheat.md): the checks run where the hub handles
 //! what players send, and a flag is carried out here (send back, alert, kick, or a ban the game adds to
 //! `banned-players.json`: [`HostEvent::Ban`]). The rules and the
-//! violation levels are `horizon_anticheat`'s. A dedicated server has it on by default; the hub holds
-//! none of this when `server.toml` turns it off (or for a LAN world), and then does exactly what vanilla's
-//! server does.
+//! violation levels are `horizon_anticheat`'s. A dedicated server has it off by default and turns it
+//! on with `[anticheat]` `enabled = true` in `server.toml`; the hub holds none of this when it is off
+//! (or for a LAN world), and then does exactly what vanilla's server does.
 use super::hub::{HostEvent, Hub, TickCtx};
 use crate::collisions::SceneCollisions;
 use horizon_anticheat::{Check, Config, Strikes};

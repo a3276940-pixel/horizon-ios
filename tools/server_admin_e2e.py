@@ -352,6 +352,9 @@ level-type = "minecraft:flat"
 generate-structures = false
 spawn-protection = 0
 
+[chat_filter]
+enabled = true
+
 [engine]
 path = {json.dumps(str(bins / f'horizon-client{EXE}'))}
 resources = {json.dumps(str(lab.RESOURCES.resolve()))}

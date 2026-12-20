@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Server benchmark: the same bots on Horizon's server and on vanilla 26.3's (docs/server.md, section 9).
+"""Server benchmark: the same bots on Horizon's server and on vanilla 1.21.5's (docs/server.md, section 9).
 
 Every run starts a fresh server from the same server.properties (seed, view and simulation distance 10,
 offline, creative so the bots can fly), waits for `Done`, lets `horizon-bots` join one a second, warms up,
@@ -23,7 +23,7 @@ both servers keep up with, for equal work. After the runs, the work table compar
 count: chunks sent and new chunks generated a second, against the busiest server's. A run whose work is more
 than 10 % apart isn't a fair comparison of its tick times.
 
-The vanilla side runs the pinned server jar from tools/lab.py prepare (your own copy). It needs Java 25. The
+The vanilla side runs the pinned server jar from tools/lab.py prepare (your own copy). It needs Java 21. The
 Horizon side runs target/release/horizon-server with the engine beside it; build both first:
     cargo build --release -p horizon-client --bin horizon-client -p horizon-server -p horizon-bots
 
@@ -374,7 +374,7 @@ def server_command(kind, directory, args):
         toml.write_text(toml.read_text()
                         + '\n[anticheat]\nenabled = true\n[anticheat.prediction]\ntolerance = 1000.0\n')
     else:
-        # The anticheat is on by default: off, to measure the server without it.
+        # The anticheat is off by default: kept off, to measure the server without it.
         toml.write_text(toml.read_text() + '\n[anticheat]\nenabled = false\n')
     return [server, '--dir', directory, 'run']
 

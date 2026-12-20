@@ -84,7 +84,7 @@ macro_rules! checks {
             }
         )*
 
-        /// `server.toml`'s `[anticheat]`: on by default.
+        /// `server.toml`'s `[anticheat]`: off by default; vanilla 1.21.5 has only its own checks.
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         #[serde(default, deny_unknown_fields)]
         pub struct Config {

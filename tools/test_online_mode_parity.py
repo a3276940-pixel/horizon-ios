@@ -3,7 +3,7 @@
 
 A small mock of the Minecraft services (dev only: the discovery document and
 the session service's join and hasJoined endpoints) stands in for Mojang's.
-The pinned vanilla 26.3 dedicated server runs in online mode and finds the
+The pinned vanilla 1.21.5 dedicated server runs in online mode and finds the
 mock through authlib's own override, `-Dminecraft.api.discovery.host`;
 Horizon's client finds it through `HORIZON_API_DISCOVERY` and signs in with a
 session file holding a mock token, as the launcher hands it over.
