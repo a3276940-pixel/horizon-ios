@@ -27,7 +27,7 @@ formats, so going back to a vanilla server works too.
 | `server-ip` | `[server] bind` | `""` (every address) |
 | `max-players` | `[server] max_players` | `20` |
 | `online-mode` | `[server] online_mode` | `true` |
-| `white-list` | `[server] whitelist` | `true` |
+| `white-list` | `[server] whitelist` | `false` |
 | `enforce-whitelist` | `[server] enforce_whitelist` | `false` |
 | `view-distance` | `[server] view_distance` | `10` |
 | `simulation-distance` | `[server] simulation_distance` | `10` |

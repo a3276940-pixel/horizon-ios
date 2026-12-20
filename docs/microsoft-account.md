@@ -1,7 +1,7 @@
 # Microsoft account sign-in and online-mode play
 
 Horizon signs players in with their Microsoft account in the launcher and joins online-mode
-(authenticated) servers like vanilla 26.3 does. The launcher plays only with an account that owns
+(authenticated) servers like vanilla 1.21.5 does. The launcher plays only with an account that owns
 Minecraft: Java Edition ([the owner gate](#the-owner-gate)); offline names, LAN and offline-mode
 servers play behind it. This note is the design, the status of each part and what Ludovic has to
 register.
@@ -295,7 +295,7 @@ player renderer. Until a skin arrives the default skin for the UUID shows (as to
 
 ## Chat signing (part d)
 
-26.3's dedicated servers default to `enforce-secure-profile=true`. A client without a chat session
+1.21.5's dedicated servers default to `enforce-secure-profile=true`. A client without a chat session
 can join and play, but every chat message and signed command argument is refused with "Chat
 disabled due to missing profile public key. Please try reconnecting." (`SignedMessageChain.Decoder.unsigned`).
 To chat on such servers the game (`auth.rs`, `game/remote_chat.rs`, `horizon_protocol::secure_chat`):
@@ -316,7 +316,7 @@ To chat on such servers the game (`auth.rs`, `game/remote_chat.rs`, `horizon_pro
   (`LastSeenMessagesTracker`: the 20-message window, offsets, checksums, a `ServerboundChatAckPacket`
   past 64) and the 128-entry signature cache that unpacks other players' last-seen lists.
 
-`tools/secure_chat_client_e2e.py` checks it against vanilla 26.3's server with a mock of the services
+`tools/secure_chat_client_e2e.py` checks it against vanilla 1.21.5's server with a mock of the services
 that issues certificates: online mode with `enforce-secure-profile=true` (signed chat logged as secure,
 a `/msg` whisper delivered, a message flushed from Chat Delay still counted as seen, nothing refused) and
 offline mode (unsigned chat, as before). Both also click commands: `sendUnattendedCommand`'s confirmations
@@ -334,7 +334,7 @@ validators; the script above doesn't send another player's chat.
 ## Harnesses
 
 `tools/test_online_mode_parity.py` (dev only, needs no account): a local mock of the Minecraft
-services (discovery document, `join`, `hasJoined`/`verify`, no public keys) and a vanilla 26.3
+services (discovery document, `join`, `hasJoined`/`verify`, no public keys) and a vanilla 1.21.5
 dedicated server in online mode started with `-Dminecraft.api.discovery.host=<mock>` (authlib
 10.0.77's only override: it replaces the whole discovery URL; the old `minecraft.api.session.host`
 style properties are gone). Horizon's
