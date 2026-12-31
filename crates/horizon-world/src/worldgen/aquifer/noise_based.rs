@@ -120,9 +120,14 @@ pub struct NoiseBasedAquifer<P, F, B> {
     statuses: Vec<Option<FluidStatus>>,
     locations: Vec<i64>,
     surfaces: HashMap<i64, i32>,
-    neighborhood: Option<([i32; 3], [(usize, BlockPos); 12])>,
+    neighborhood: Option<([i32; 3], [(i64, BlockPos); 12])>,
     skip_above_y: i32,
     schedule: bool,
+    cached_col: [i32; 2],
+    cached_y_anchor: i32,
+    cached_h: [i32; 12],
+    cached_py: [i32; 12],
+    cached_locations: [i64; 12],
 }
 impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquifer<P, F, B> {
     /// The positional factory is the caller's aquifer factory, not the world's
@@ -184,6 +189,11 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             neighborhood: None,
             skip_above_y: 0,
             schedule: false,
+            cached_col: [i32::MIN, i32::MIN],
+            cached_y_anchor: i32::MIN,
+            cached_h: [0; 12],
+            cached_py: [0; 12],
+            cached_locations: [i64::MAX; 12],
         };
         let max_surface = result
             .max_surface_level(
@@ -198,6 +208,78 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         let skip_grid = max_surface.wrapping_add(12).div_euclid(12).wrapping_add(1);
         result.skip_above_y = skip_grid.wrapping_mul(12).wrapping_add(11).wrapping_sub(1);
         Ok(result)
+    }
+    /// 1.21.5 `new Aquifer.NoiseBasedAquifer(noiseChunk, chunkPos, router,
+    /// aquiferRandom, minY, height, picker)`: the grid covers the chunk and
+    /// one cell on each side, with no eager preliminary-surface precompute or
+    /// above-surface skip. The caller supplies the chunk's preliminary-surface
+    /// source as `AquiferField::SurfaceLevel`.
+    pub fn new_chunk(
+        samplers: AquiferSamplers,
+        picker: P,
+        random: F,
+        blocks: B,
+        chunk: ChunkPos,
+        min_y: i32,
+        height: i32,
+    ) -> Result<Self, AquiferError> {
+        let min_block_x = chunk.x.wrapping_shl(4);
+        let max_block_x = min_block_x.wrapping_add(15);
+        let min_block_z = chunk.z.wrapping_shl(4);
+        let max_block_z = min_block_z.wrapping_add(15);
+        let minimum = [
+            min_block_x.div_euclid(16).wrapping_sub(1),
+            min_y.div_euclid(12).wrapping_sub(1),
+            min_block_z.div_euclid(16).wrapping_sub(1),
+        ];
+        let maximum = [
+            max_block_x.div_euclid(16).wrapping_add(1),
+            min_y.wrapping_add(height).div_euclid(12).wrapping_add(1),
+            max_block_z.div_euclid(16).wrapping_add(1),
+        ];
+        let sizes: [i32; 3] =
+            std::array::from_fn(|i| maximum[i].wrapping_sub(minimum[i]).wrapping_add(1));
+        let count = sizes
+            .into_iter()
+            .try_fold(1usize, |n, s| {
+                if s > 0 {
+                    n.checked_mul(s as usize)
+                } else {
+                    None
+                }
+            })
+            .filter(|n| *n <= 16_777_216)
+            .ok_or(AquiferError::InvalidGrid)?;
+        let mut statuses = Vec::new();
+        statuses
+            .try_reserve_exact(count)
+            .map_err(|_| AquiferError::Allocation)?;
+        statuses.resize(count, None);
+        let mut locations = Vec::new();
+        locations
+            .try_reserve_exact(count)
+            .map_err(|_| AquiferError::Allocation)?;
+        locations.resize(count, i64::MAX);
+        Ok(Self {
+            samplers,
+            picker,
+            random,
+            blocks,
+            minimum,
+            size_x: sizes[0],
+            size_z: sizes[2],
+            statuses,
+            locations,
+            surfaces: HashMap::new(),
+            neighborhood: None,
+            skip_above_y: i32::MAX,
+            schedule: false,
+            cached_col: [i32::MIN, i32::MIN],
+            cached_y_anchor: i32::MIN,
+            cached_h: [0; 12],
+            cached_py: [0; 12],
+            cached_locations: [i64::MAX; 12],
+        })
     }
     /// Read-only diagnostic state; enumeration never populates a cache.
     pub fn cached_cells(&self) -> impl Iterator<Item = (i64, Option<FluidStatus>)> + '_ {
@@ -215,13 +297,29 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
     pub fn skip_sampling_above_y(&self) -> i32 {
         self.skip_above_y
     }
+    /// The fill decided a block without this aquifer. Both old decisions
+    /// (positive density and air above the skip height) cleared the pending
+    /// fluid update, so the caller reproduces that side effect.
+    pub fn note_skipped(&mut self) {
+        self.schedule = false;
+    }
+    /// The y above which a non-positive density is the global fluid's air. The
+    /// vanilla fluid rules depend only on y; a picker that varies with x/z keeps
+    /// the per-block call by answering `None`.
+    pub fn air_above_y(&self) -> Option<i32> {
+        let center = self.picker.compute([0, i32::MAX, 0]);
+        let east = self.picker.compute([i32::MAX, i32::MAX, i32::MAX]);
+        let west = self.picker.compute([i32::MIN, i32::MAX, i32::MIN]);
+        (center.level == east.level && center.level == west.level)
+            .then(|| self.skip_above_y.max(center.level))
+    }
     fn sample(
         &self,
         field: AquiferField,
         context: &mut SamplerContext,
         position: [i32; 3],
     ) -> Result<f64, AquiferError> {
-        Ok(self.samplers.get(field).sample_value(context, position)? as f64)
+        Ok(self.samplers.get(field).sample_value(context, position)?)
     }
     fn surface_level(
         &mut self,
@@ -235,9 +333,11 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         if let Some(level) = self.surfaces.get(&key) {
             return Ok(*level);
         }
-        let level = self
-            .sample(AquiferField::SurfaceLevel, context, [x, 0, z])?
-            .floor() as i32;
+        let level = horizon_core::noise::v1215::mth_floor(self.sample(
+            AquiferField::SurfaceLevel,
+            context,
+            [x, 0, z],
+        )?);
         self.surfaces.insert(key, level);
         Ok(level)
     }
@@ -273,7 +373,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         let mut index = 0;
         for z in 0..sizes[1] {
             for x in 0..sizes[0] {
-                let value = (buffer[index] as f64).floor() as i32;
+                let value = horizon_core::noise::v1215::mth_floor(buffer[index]);
                 index += 1;
                 self.surfaces.insert(
                     ChunkPos::new(
@@ -301,15 +401,24 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         }
         Ok(index as usize)
     }
+    /// 1.21.5 `getAquiferStatus(long location)`: the cache index is recomputed
+    /// from the unpacked 26-bit `BlockPos` coordinates, so a wrapped location
+    /// can address another cell or throw (outside the array) exactly as Java.
     fn status(
         &mut self,
         context: &mut SamplerContext,
-        index: usize,
+        location: i64,
     ) -> Result<FluidStatus, AquiferError> {
+        let pos = BlockPos::unpack(location);
+        let grid = [
+            pos.x.div_euclid(16),
+            pos.y.div_euclid(12),
+            pos.z.div_euclid(16),
+        ];
+        let index = self.grid_index(grid)?;
         if let Some(status) = self.statuses[index] {
             return Ok(status);
         }
-        let pos = BlockPos::unpack(self.locations[index]);
         let status = self.compute_fluid(context, [pos.x, pos.y, pos.z])?;
         self.statuses[index] = Some(status);
         Ok(status)
@@ -406,8 +515,8 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             let spread = self.samplers.get(AquiferField::Spread).sample_value(
                 context,
                 [x.div_euclid(16), y.div_euclid(40), z.div_euclid(16)],
-            )? * 10.;
-            let offset = ((spread as f64 / 3.).floor() as i32).wrapping_mul(3);
+            )? * 10.0;
+            let offset = horizon_core::noise::v1215::mth_floor(spread / 3.0).wrapping_mul(3);
             return Ok(minimum.min(
                 y.div_euclid(40)
                     .wrapping_mul(40)
@@ -509,55 +618,64 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
                                 .wrapping_add(random.next_int_bound(10).expect("positive bound"));
                             self.locations[index] = BlockPos::new(px, py, pz).pack();
                         }
-                        entries[next] = (index, BlockPos::unpack(self.locations[index]));
+                        let location = self.locations[index];
+                        entries[next] = (location, BlockPos::unpack(location));
                         next += 1;
                     }
                 }
             }
             self.neighborhood = Some((grid, entries));
         }
+        if x != self.cached_col[0] || z != self.cached_col[1] || grid[1] != self.cached_y_anchor {
+            self.cached_col = [x, z];
+            self.cached_y_anchor = grid[1];
+            let entries = &self
+                .neighborhood
+                .as_ref()
+                .expect("populated neighborhood")
+                .1;
+            for i in 0..12 {
+                let (location, point) = entries[i];
+                let ax = point.x.wrapping_sub(x);
+                let az = point.z.wrapping_sub(z);
+                self.cached_locations[i] = location;
+                self.cached_h[i] = ax.wrapping_mul(ax).wrapping_add(az.wrapping_mul(az));
+                self.cached_py[i] = point.y;
+            }
+        }
         let mut distances = [i32::MAX; 4];
-        let mut indices = [0usize; 4];
-        for &(index, point) in &self
-            .neighborhood
-            .as_ref()
-            .expect("populated neighborhood")
-            .1
-        {
-            let ax = point.x.wrapping_sub(x);
-            let ay = point.y.wrapping_sub(y);
-            let az = point.z.wrapping_sub(z);
-            let distance = ax
-                .wrapping_mul(ax)
-                .wrapping_add(ay.wrapping_mul(ay))
-                .wrapping_add(az.wrapping_mul(az));
+        let mut locations = [0i64; 4];
+        for i in 0..12 {
+            let ay = self.cached_py[i].wrapping_sub(y);
+            let distance = self.cached_h[i].wrapping_add(ay.wrapping_mul(ay));
+            let location = self.cached_locations[i];
             // Equal distances insert before existing entries, as in vanilla.
             if distance <= distances[0] {
                 distances = [distance, distances[0], distances[1], distances[2]];
-                indices = [index, indices[0], indices[1], indices[2]];
+                locations = [location, locations[0], locations[1], locations[2]];
             } else if distance <= distances[1] {
                 distances[3] = distances[2];
                 distances[2] = distances[1];
                 distances[1] = distance;
-                indices[3] = indices[2];
-                indices[2] = indices[1];
-                indices[1] = index;
+                locations[3] = locations[2];
+                locations[2] = locations[1];
+                locations[1] = location;
             } else if distance <= distances[2] {
                 distances[3] = distances[2];
                 distances[2] = distance;
-                indices[3] = indices[2];
-                indices[2] = index;
+                locations[3] = locations[2];
+                locations[2] = location;
             } else if distance <= distances[3] {
                 distances[3] = distance;
-                indices[3] = index;
+                locations[3] = location;
             }
         }
-        let a = self.status(context, indices[0])?;
+        let a = self.status(context, locations[0])?;
         let s01 = similarity(distances[0], distances[1]);
         let candidate = a.at(y, self.blocks.air());
         if s01 <= 0. {
             self.schedule = if s01 >= FLOWING_UPDATE_SIMILARITY {
-                a != self.status(context, indices[1])?
+                a != self.status(context, locations[1])?
             } else {
                 false
             };
@@ -574,12 +692,12 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             return Ok(Some(candidate));
         }
         let mut memo = f64::NAN;
-        let b = self.status(context, indices[1])?;
+        let b = self.status(context, locations[1])?;
         if density + s01 * self.pressure(context, [x, y, z], &mut memo, a, b)? > 0. {
             self.schedule = false;
             return Ok(None);
         }
-        let c = self.status(context, indices[2])?;
+        let c = self.status(context, locations[2])?;
         let s02 = similarity(distances[0], distances[2]);
         if s02 > 0.
             && density + s01 * s02 * self.pressure(context, [x, y, z], &mut memo, a, c)? > 0.
@@ -599,10 +717,162 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             || (s02 >= FLOWING_UPDATE_SIMILARITY && a != c)
             || (s02 >= FLOWING_UPDATE_SIMILARITY
                 && similarity(distances[0], distances[3]) >= FLOWING_UPDATE_SIMILARITY
-                && a != self.status(context, indices[3])?);
+                && a != self.status(context, locations[3])?);
         Ok(Some(candidate))
     }
 }
 fn similarity(a: i32, b: i32) -> f64 {
     1. - b.wrapping_sub(a) as f64 / 25.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_core::density::{ConstantSampler, DensitySampler};
+    use horizon_core::random::{LegacyPositionalRandom, LegacyRandom};
+    use std::sync::Arc;
+
+    struct FlowBlocks;
+    impl AquiferBlockStates for FlowBlocks {
+        fn air(&self) -> BlockStateId {
+            BlockStateId(0)
+        }
+        fn lava(&self) -> BlockStateId {
+            BlockStateId(2)
+        }
+        fn is_air(&self, s: BlockStateId) -> bool {
+            s == BlockStateId(0)
+        }
+        fn is_lava(&self, s: BlockStateId) -> bool {
+            s == BlockStateId(2)
+        }
+        fn is_water(&self, s: BlockStateId) -> bool {
+            s == BlockStateId(1)
+        }
+    }
+    #[derive(Debug, Clone, Copy)]
+    struct WaterPicker;
+    impl FluidPicker for WaterPicker {
+        fn compute(&self, _: [i32; 3]) -> FluidStatus {
+            FluidStatus {
+                level: 63,
+                state: BlockStateId(1),
+            }
+        }
+    }
+    fn chunk_aquifer(
+        cx: i32,
+        cz: i32,
+    ) -> NoiseBasedAquifer<WaterPicker, LegacyPositionalRandom, FlowBlocks> {
+        let fields: [Arc<dyn DensitySampler>; 6] =
+            std::array::from_fn(|_| Arc::new(ConstantSampler(0.0)) as Arc<dyn DensitySampler>);
+        let random = LegacyRandom::new(0)
+            .fork_positional()
+            .from_hash_of("minecraft:aquifer")
+            .fork_positional();
+        let aquifer = NoiseBasedAquifer::new_chunk(
+            AquiferSamplers::new(fields),
+            WaterPicker,
+            random,
+            FlowBlocks,
+            ChunkPos::new(cx, cz),
+            -64,
+            384,
+        )
+        .unwrap();
+        aquifer
+    }
+    fn result(
+        aquifer: &mut NoiseBasedAquifer<WaterPicker, LegacyPositionalRandom, FlowBlocks>,
+        context: &mut SamplerContext,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> &'static str {
+        match aquifer.compute_substance(context, [x, y, z], 0.0) {
+            Ok(Some(BlockStateId(1))) => "water",
+            Ok(Some(BlockStateId(2))) => "lava",
+            Ok(Some(BlockStateId(0))) => "air",
+            Ok(Some(_)) => "other",
+            Ok(None) => "default_solid",
+            Err(_) => "error",
+        }
+    }
+
+    /// 1.21.5 chunk-scoped grid, lazy preliminary surface and no eager
+    /// above-surface skip; extreme BlockPos coordinates hit the same
+    /// `getAquiferStatus(long)` 26-bit unpack/reindex failures or cache cells
+    /// as Java. The expected cache hashes and boundary outcomes come from a
+    /// Java probe of the real `Aquifer$NoiseBasedAquifer` with these constant
+    /// router fields, legacy seed 0, `minY=-64`, `height=384` and water level 63.
+    #[test]
+    fn new_chunk_grid_and_status_match_1_21_5_at_blockpos_boundaries() {
+        let expected_cache: [(i32, i32, i64, i64, i64); 7] = [
+            (0, 0, 315, 67, 11521489058387420825u64 as i64),
+            (2097151, 0, 315, 39, 2221283602688748519),
+            (134217725, 0, 315, 0, 9505144646977347094u64 as i64),
+            (-2097152, 0, 315, 61, 14005356951791517803u64 as i64),
+            (0, 2097151, 315, 36, 15377278011519725889u64 as i64),
+            (0, 134217725, 315, 0, 15300346272397433109u64 as i64),
+            (0, -2097152, 315, 58, 12455704931997903160u64 as i64),
+        ];
+        let offsets: [i32; 7] = [0, 1, 4, 5, 6, 10, 15];
+        let ys: [i32; 10] = [-64, -50, -1, 0, 10, 40, 63, 100, 200, 319];
+        let mut boundary_samples = Vec::new();
+        for (cx, cz, len, expected_non_null, expected_hash) in expected_cache {
+            let min_x = cx.wrapping_shl(4);
+            let min_z = cz.wrapping_shl(4);
+            let mut aquifer = chunk_aquifer(cx, cz);
+            assert_eq!(aquifer.skip_sampling_above_y(), i32::MAX);
+            assert_eq!(aquifer.cached_surfaces().count(), 0);
+            let mut context = SamplerContext::cached();
+            for ox in offsets {
+                for oz in offsets {
+                    for y in ys {
+                        let x = min_x.wrapping_add(ox);
+                        let z = min_z.wrapping_add(oz);
+                        let outcome = result(&mut aquifer, &mut context, x, y, z);
+                        if (ox, oz, y) == (0, 0, 0) {
+                            boundary_samples.push((cx, cz, outcome));
+                        }
+                    }
+                }
+            }
+            let mut non_null = 0usize;
+            let mut hash: i64 = 1469598103934665603i64;
+            let mut actual_len = 0usize;
+            for (i, (loc, status)) in aquifer.cached_cells().enumerate() {
+                actual_len += 1;
+                if status.is_some() {
+                    non_null += 1;
+                }
+                hash = (hash ^ loc).wrapping_mul(1099511628211);
+                if status.is_some() {
+                    hash = (hash ^ i as i64).wrapping_mul(1099511628211);
+                }
+            }
+            assert_eq!(actual_len as i64, len, "chunk {cx} {cz}");
+            assert_eq!(non_null as i64, expected_non_null, "chunk {cx} {cz}");
+            assert_eq!(hash, expected_hash, "chunk {cx} {cz}");
+        }
+        assert_eq!(
+            boundary_samples,
+            vec![
+                (0, 0, "water"),
+                (2097151, 0, "water"),
+                (134217725, 0, "error"),
+                (-2097152, 0, "error"),
+                (0, 2097151, "water"),
+                (0, 134217725, "error"),
+                (0, -2097152, "error"),
+            ]
+        );
+        // A specific query past the valid 26-bit center column errors instead
+        // of returning the original cell's cached status.
+        let mut aquifer = chunk_aquifer(2097151, 0);
+        let mut context = SamplerContext::cached();
+        assert_eq!(result(&mut aquifer, &mut context, 33554416, 0, 0), "water");
+        assert_eq!(result(&mut aquifer, &mut context, 33554421, 0, 0), "error");
+        assert!(!aquifer.should_schedule_fluid_update());
+    }
 }

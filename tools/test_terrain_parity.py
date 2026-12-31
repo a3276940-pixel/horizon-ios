@@ -15,26 +15,92 @@ except ImportError:
     import test_worldgen_parity as worldgen
 
 
+def block_state_id(facts,value):
+    """Resolve a 1.21.5 block-state object or a 26.3 block identifier to a state id."""
+    defaults=facts["defaults"]
+    if isinstance(value,dict):
+        name=value.get("Name") or value.get("id")
+        if not isinstance(name,str):raise ValueError(f"block state has no name: {value!r}")
+        properties=value.get("Properties")
+        if properties:
+            wanted={str(k):str(v) for k,v in properties.items()}
+            for index,state in enumerate(facts["states"]):
+                encoded=state[4]
+                if isinstance(encoded,str):
+                    try:encoded=json.loads(encoded)
+                    except ValueError:continue
+                if (isinstance(encoded,dict) and encoded.get("Name")==name
+                        and {str(k):str(v) for k,v in (encoded.get("Properties") or {}).items()}==wanted):
+                    return index
+        value=name
+    if not isinstance(value,str):raise TypeError(f"unsupported block state: {value!r}")
+    name=value.split("[",1)[0]
+    if ":" not in name:name="minecraft:"+name
+    if name not in defaults:raise KeyError(f"block {name} missing from exported defaults")
+    return defaults[name]
+
+
+def native_aquifers(setting):
+    """Native 1.21.5 aquifers_enabled settings as the prepared aquifers object.
+
+    Mirrors overrides.rs::adapt_native_setting, including the deep-dark exclusion
+    over router erosion/depth. Its surface_level is the 0.0 placeholder: the
+    consumers reconstruct the config from the router and only test aquifers
+    enabled/disabled.
+    """
+    router=setting["noise_router"]
+    return {"barrier":router["barrier"],
+            "exclusion":{"type":"minecraft:min",
+                         "left":{"type":"minecraft:sub","left":-0.22499999403953552,"right":router["erosion"]},
+                         "right":{"type":"minecraft:max",
+                                  "left":{"type":"minecraft:sub","left":router["depth"],"right":0.8999999761581421},
+                                  "right":0.0}},
+            "fluid_level_floodedness":router["fluid_level_floodedness"],
+            "fluid_level_spread":router["fluid_level_spread"],
+            "lava":router["lava"],"surface_level":0.0}
+
+
+def setting_aquifers(setting):
+    if "surface_rule" in setting and "material_rule" not in setting:
+        return native_aquifers(setting) if setting.get("aquifers_enabled") else None
+    return setting.get("aquifers")
+
+
 def corpus(facts,bundle):
     defaults=facts["defaults"]
     rng=random.Random(0x484f52495a4f4e46494c4c)
-    def fixture(minimum,height,cx,cz,seed,legacy,block,fluid,sea,router,aquifers,repeats=1):
-        return {"min":minimum,"height":height,"noise_min":minimum,"noise_height":height,"cx":cx,"cz":cz,"seed":seed,"legacy":legacy,
-                "block":block,"fluid":fluid,"sea":sea,"router":router,"aquifers":aquifers,"initial":[],"repeats":repeats}
+    def fixture(minimum,height,cx,cz,seed,legacy,block,fluid,sea,router,aquifers,repeats=1,
+                noise_size_horizontal=1,noise_size_vertical=2,ore_veins_enabled=False):
+        return {"min":minimum,"height":height,"noise_min":minimum,"noise_height":height,
+                "noise_size_horizontal":noise_size_horizontal,"noise_size_vertical":noise_size_vertical,
+                "cx":cx,"cz":cz,"seed":seed,"legacy":legacy,
+                "block":block,"fluid":fluid,"sea":sea,"router":router,"aquifers":aquifers,
+                "ore_veins_enabled":ore_veins_enabled,"initial":[],"repeats":repeats}
     for setting,text in bundle["settings"].items():
         s=json.loads(text)
         for legacy in [False,True]:
             for seed,cx,cz in [(0,0,0),(-1,-2,3),(0x123456789abcdef,1875000,-1875000)]:
-                f=fixture(s["noise"]["min_y"],s["noise"]["height"],cx,cz,seed,legacy,defaults[s["default_block"]],defaults[s["default_fluid"]],s["sea_level"],s["noise_router"],s.get("aquifers"),2 if seed==0 else 1)
+                f=fixture(s["noise"]["min_y"],s["noise"]["height"],cx,cz,seed,legacy,
+                          block_state_id(facts,s["default_block"]),block_state_id(facts,s["default_fluid"]),
+                          s["sea_level"],s["noise_router"],setting_aquifers(s),2 if seed==0 else 1,
+                          noise_size_horizontal=s["noise"].get("size_horizontal",1),
+                          noise_size_vertical=s["noise"].get("size_vertical",2),
+                          ore_veins_enabled=bool(s.get("ore_veins_enabled",False)))
                 for i in range(16):f["initial"].append([i,f["min"]+(i*17)%f["height"],15-i,defaults["minecraft:glass"]])
                 yield f
-    fields=["temperature","vegetation","continents","erosion","depth","ridges","chunk_surface_level","final_density"]
+    fields=["barrier","fluid_level_floodedness","fluid_level_spread","lava",
+            "temperature","vegetation","continents","erosion","depth","ridges",
+            "initial_density_without_jaggedness","final_density","vein_toggle","vein_ridged","vein_gap"]
     config={"barrier":0,"fluid_level_floodedness":1,"fluid_level_spread":0,"lava":0,"exclusion":0,"surface_level":64}
     wet_slab=next(i for i,state in enumerate(facts["states"]) if state[0]=="minecraft:oak_slab" and state[2])
     states=[defaults["minecraft:"+name] for name in ["air","cave_air","void_air","stone","water","lava","oak_leaves"]]+[wet_slab]
     for scenario in range(48):
         router=dict.fromkeys(fields,0)
-        router["final_density"]=[0,1,-1,{"type":"gradient","axis":"y","from_coordinate":-64,"to_coordinate":0,"from_value":1,"to_value":-1}][scenario%4]
+        router["initial_density_without_jaggedness"]={"type":"y_clamped_gradient","from_y":-64,"to_y":0,"from_value":1.0,"to_value":-1.0}
+        router["final_density"]=[0,1,-1,{"type":"y_clamped_gradient","from_y":-64,"to_y":0,"from_value":1,"to_value":-1}][scenario%4]
+        if scenario%3:
+            router["barrier"]=0;router["fluid_level_floodedness"]=1;router["fluid_level_spread"]=0;router["lava"]=0
+            router["erosion"]=-0.22499999403953552;router["depth"]=0.0
         f=fixture(-64,64,scenario%5-2,scenario//5-4,rng.randrange(-2**63,2**63),bool(scenario%2),states[(scenario//4)%len(states)],states[scenario%len(states)],[-54,-20,0,64][scenario%4],router,config if scenario%3 else None,2)
         # Fill only the middle of an extended chunk; prefilled areas must survive.
         if scenario%5==0:f.update(min=-80,height=96)
@@ -47,14 +113,23 @@ def corpus(facts,bundle):
         setting=json.loads(text)
         for legacy in [False,True]:
             y=max(setting["noise"]["min_y"]+16,min(setting["sea_level"],setting["noise"]["min_y"]+setting["noise"]["height"]-16))
-            f=fixture(setting["noise"]["min_y"],setting["noise"]["height"],0,0,123,legacy,defaults[setting["default_block"]],defaults[setting["default_fluid"]],setting["sea_level"],setting["noise_router"],setting.get("aquifers"),2)
+            f=fixture(setting["noise"]["min_y"],setting["noise"]["height"],0,0,123,legacy,
+                      block_state_id(facts,setting["default_block"]),block_state_id(facts,setting["default_fluid"]),
+                      setting["sea_level"],setting["noise_router"],setting_aquifers(setting),2,
+                      noise_size_horizontal=setting["noise"].get("size_horizontal",1),
+                      noise_size_vertical=setting["noise"].get("size_vertical",2),
+                      ore_veins_enabled=bool(setting.get("ore_veins_enabled",False)))
             f["initial"]=[[1,y,1,defaults["minecraft:glass"]]]
             f["structure"]={"pieces":[[[2,y-4,2,10,y+8,10],"BEARD_BOX",2],[[8,y-2,8,15,y+2,15],"BURY",0]],"junctions":[[3,y,4],[11,y+1,13]],"affected":[-32,y-32,-32,48,y+40,48]}
             yield f
     for kind in ["NONE","BURY","BEARD_THIN","BEARD_BOX","ENCAPSULATE"]:
         for enabled in [False,True]:
-            router=dict.fromkeys(fields,0);router["final_density"]={"type":"cache","input":{"type":"beardifier"}}
-            aq=dict(config);aq["barrier"]={"type":"beardifier"};aq["surface_level"]={"type":"add","left":-16,"right":{"type":"beardifier"}}
+            router=dict.fromkeys(fields,0)
+            router["barrier"]={"type":"minecraft:beardifier"}
+            router["final_density"]={"type":"minecraft:cache_once","argument":{"type":"minecraft:beardifier"}}
+            router["initial_density_without_jaggedness"]={"type":"minecraft:add","argument1":0.390625,"argument2":{"type":"minecraft:beardifier"}}
+            router["erosion"]=-0.22499999403953552;router["depth"]=0.0
+            aq=dict(config);aq["barrier"]={"type":"beardifier"};aq["surface_level"]={"type":"add","argument1":-16,"argument2":{"type":"beardifier"}}
             f=fixture(-64,96,-1,1,17,False,defaults["minecraft:stone"],defaults["minecraft:water"],-16,router,aq if enabled else None,2)
             f["initial"]=[[0,0,0,defaults["minecraft:glass"]]]
             f["structure"]={"pieces":[[[-14,-24,18,-3,-8,28],kind,3]],"junctions":[[-6,-18,23]],"affected":[-40,-48,-8,16,24,56]}
@@ -81,13 +156,13 @@ def main():
     def run(command,name):
         with (build/(name+".log")).open("w",encoding="utf-8") as log:base.run(list(map(str,command)),stdout=log,stderr=subprocess.STDOUT)
     dependency_path=os.pathsep.join(map(str,libraries))
-    run(["javac","--release",lock["minecraft"]["java_major"],"-proc:none","-cp",str(jars["server"])+os.pathsep+dependency_path,"-d",classes,oracle,exporter],"compile-java")
+    run(["javac","--release",lock["minecraft"]["java_major"],"-proc:none","-sourcepath",str(lab.ROOT/"mods/horizon/src/test/java"),"-cp",str(jars["server"])+os.pathsep+dependency_path,"-d",classes,oracle,exporter],"compile-java")
     def java(side,mode,path):
         run(["java","-Xmx1G","-cp",os.pathsep.join([str(classes),str(jars[side]),dependency_path]),"dev.horizonlab.parity."+("VanillaHeightmapOracle" if mode=="export" else "VanillaTerrainOracle"),mode,path],side+"-"+mode)
     for side in jars:java(side,"export",build/f"facts-{side}.json")
     facts=json.loads((build/"facts-server.json").read_text())
     if facts!=json.loads((build/"facts-client.json").read_text()):raise ValueError("client/server state facts differ")
-    if len(facts["states"])!=35723:raise ValueError("incomplete pinned state table")
+    if len(facts["states"])!=27914:raise ValueError("incomplete pinned state table")
     bundle={"tags":tags}
     for field,kind in [("noises","noise"),("densities","density_function"),("settings","noise_settings")]:
         resources=worldgen.registry_resources(jars["server"],kind)
@@ -99,9 +174,9 @@ def main():
     (build/"registries.json").write_text(json.dumps(bundle,separators=(",",":")),encoding="utf-8")
     fixture_paths=[inputs,build/"registries.json",build/"facts-client.json",build/"facts-server.json"]
     tested_fixtures=base.source_hashes(fixture_paths)
-    run(["cargo","build","--release","-p","horizon-world","--example","world_probe"],"compile-rust")
+    run(["cargo","build","--profile","fast","-p","horizon-world","--example","world_probe"],"compile-rust")
     metadata=json.loads(subprocess.check_output(["cargo","metadata","--no-deps","--format-version","1"],cwd=lab.ROOT,text=True))
-    binary=Path(metadata["target_directory"])/"release/examples"/("world_probe.exe" if os.name=="nt" else "world_probe")
+    binary=Path(metadata["target_directory"])/"fast/examples"/("world_probe.exe" if os.name=="nt" else "world_probe")
     run([binary,"terrain_fixture",build],"rust")
     references=[]
     for side,jar in jars.items():

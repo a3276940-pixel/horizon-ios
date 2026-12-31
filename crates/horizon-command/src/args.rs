@@ -2,7 +2,9 @@
 //! the vanilla error messages and completion suggestions.
 use super::{CmdResult, CommandError, Context, Reader, SuggestionsBuilder};
 
-pub use horizon_client_core::registries::{Registries, RegistryIds};
+pub use horizon_client_core::registries::{
+    CustomCompletionAction, Registries, RegistryIds, modify_custom_completions,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
@@ -108,7 +110,7 @@ pub enum ArgType {
     ScoreboardSlot,
     /// OperationArgument.
     Operation,
-    /// TeamColorArgument.
+    /// ColorArgument (`minecraft:color`): the 16 colours and `reset`.
     TeamColor,
     /// RangeArgument.Ints (`1`, `1..`, `..5`, `1..5`).
     IntRange,
@@ -194,7 +196,7 @@ pub fn slot_ranges() -> Vec<(String, usize)> {
     range(&mut v, "hotbar.", 9);
     range(&mut v, "inventory.", 27);
     range(&mut v, "enderchest.", 27);
-    range(&mut v, "mob.inventory.", 8);
+    range(&mut v, "villager.", 8);
     range(&mut v, "horse.", 15);
     for (name, n) in [
         ("weapon", 1),
@@ -215,6 +217,49 @@ pub fn slot_ranges() -> Vec<(String, usize)> {
     }
     range(&mut v, "player.crafting.", 4);
     v
+}
+/// SlotRanges.nameToIds (1.21.5): the slot ids a name (or `*` group) addresses.
+pub fn slot_ids(name: &str) -> Option<Vec<i32>> {
+    let range = |prefix: &str, base: i32, n: i32| -> Option<Vec<i32>> {
+        let rest = name.strip_prefix(prefix)?;
+        if rest == "*" {
+            return Some((base..base + n).collect());
+        }
+        // SlotRanges lists `prefix` + `i` as written by Integer.toString.
+        let i: i32 = rest.parse().ok()?;
+        (rest == i.to_string() && (0..n).contains(&i)).then(|| vec![base + i])
+    };
+    let single = |id: i32| Some(vec![id]);
+    match name {
+        "contents" => single(0),
+        "weapon" | "weapon.mainhand" => single(98),
+        "weapon.offhand" => single(99),
+        "weapon.*" => Some(vec![98, 99]),
+        "armor.head" => single(103),
+        "armor.chest" => single(102),
+        "armor.legs" => single(101),
+        "armor.feet" => single(100),
+        "armor.body" => single(105),
+        "armor.*" => Some(vec![103, 102, 101, 100, 105]),
+        "saddle" => single(106),
+        "horse.chest" | "player.cursor" => single(499),
+        _ => range("container.", 0, 54)
+            .or_else(|| range("hotbar.", 0, 9))
+            .or_else(|| range("inventory.", 9, 27))
+            .or_else(|| range("enderchest.", 200, 27))
+            .or_else(|| range("villager.", 300, 8))
+            .or_else(|| range("horse.", 500, 15))
+            .or_else(|| range("player.crafting.", 500, 4)),
+    }
+}
+/// The single-slot names whose id is `id`, `container.N` first.
+pub fn slot_names_for_id(id: i32) -> Vec<String> {
+    let mut names: Vec<String> = slot_names()
+        .into_iter()
+        .filter(|n| slot_ids(n).as_deref() == Some(&[id][..]))
+        .collect();
+    names.sort_by_key(|n| !n.starts_with("container."));
+    names
 }
 /// Single-slot names (SlotRanges.singleSlotNames).
 pub fn slot_names() -> Vec<String> {
@@ -412,6 +457,20 @@ impl GameMode {
             GameMode::Adventure => "adventure",
             GameMode::Spectator => "spectator",
         }
+    }
+    /// `GameType.getId`: the id packets and the game-mode id codec use.
+    pub fn id(self) -> i32 {
+        match self {
+            GameMode::Survival => 0,
+            GameMode::Creative => 1,
+            GameMode::Adventure => 2,
+            GameMode::Spectator => 3,
+        }
+    }
+    /// `GameType.isValidId`: any game mode's id matches; `GameType.byId`
+    /// (game_mode::mode_from_id) falls back to survival for every other id.
+    pub fn is_valid_id(id: i32) -> bool {
+        Self::ALL.into_iter().any(|mode| mode.id() == id)
     }
     pub fn from_name(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.name() == s)
@@ -732,6 +791,7 @@ fn parse_coord_double(reader: &mut Reader, center: bool) -> CmdResult<Coord> {
     }
     Ok(Coord { relative, value })
 }
+/// LocalCoordinates.parse / readDouble.
 fn parse_local(reader: &mut Reader) -> CmdResult<Coordinates> {
     let start = reader.cursor;
     let mut v = [0.0; 3];
@@ -747,7 +807,14 @@ fn parse_local(reader: &mut Reader) -> CmdResult<Coordinates> {
             }
             reader.skip();
         }
-        if !reader.can_read() || reader.peek() != '^' {
+        if !reader.can_read() {
+            return Err(CommandError::tr_at(
+                "argument.pos.missing.double",
+                &[],
+                reader,
+            ));
+        }
+        if reader.peek() != '^' {
             reader.cursor = start;
             return Err(CommandError::tr_at("argument.pos.mixed", &[], reader));
         }
@@ -798,7 +865,9 @@ fn java_split(s: &str) -> Vec<&str> {
     parts
 }
 /// SharedSuggestionProvider.suggestCoordinates / suggest2DCoordinates: the
-/// candidates `ty` parses completely.
+/// candidates `ty` parses completely. `relevant` arguments (block and column
+/// positions) offer the targeted block (`getRelevantCoordinates`), the others
+/// (`Vec3`, `Vec2`) the exact hit point (`getAbsoluteCoordinates`).
 fn suggest_coordinates(
     builder: &mut SuggestionsBuilder,
     reg: &Registries,
@@ -811,6 +880,8 @@ fn suggest_coordinates(
         ["^".into(), "^".into(), "^".into()]
     } else if let (true, Some(t)) = (relevant, reg.target_block) {
         [t[0].to_string(), t[1].to_string(), t[2].to_string()]
+    } else if let (false, Some(p)) = (relevant, &reg.target_point) {
+        p.clone()
     } else {
         ["~".into(), "~".into(), "~".into()]
     };
@@ -944,11 +1015,9 @@ fn particle_fields(id: &str) -> &'static [&'static str] {
         "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {
             &["block_state"]
         }
-        "geyser" | "geyser_plume" => &["water_blocks"],
-        "geyser_base" | "geyser_poof" => &["water_blocks", "burst_impulse_base"],
         "dust" => &["color", "scale"],
         "dust_color_transition" => &["from_color", "to_color", "scale"],
-        "entity_effect" | "tinted_leaves" | "flash" => &["color"],
+        "entity_effect" | "tinted_leaves" => &["color"],
         "sculk_charge" => &["roll"],
         "item" => &["item"],
         "vibration" => &["destination", "arrival_in_ticks"],
@@ -957,10 +1026,34 @@ fn particle_fields(id: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
+fn block_known(reg: &Registries, id: &str) -> bool {
+    let known = reg.ids("minecraft:block");
+    if !known.is_empty() {
+        return known.iter().any(|k| k.as_str() == id);
+    }
+    if !reg.blocks.is_empty() {
+        return reg.blocks.contains_key(id);
+    }
+    true
+}
+fn block_id_error(reg: &Registries, raw: &str) -> Result<(), String> {
+    let id = super::codec::parse_location(raw)?;
+    if !block_known(reg, &id) {
+        return Err(format!(
+            "Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: {id}"
+        ));
+    }
+    Ok(())
+}
 /// The particle type's codec over the options (MapCodec field errors, newest first).
-fn particle_options(id: &str, t: &horizon_world::nbt::Tag) -> Result<(), String> {
-    use super::codec::{get, no_key, not_map, snbt};
-    let horizon_world::nbt::Tag::Compound(map) = t else {
+fn particle_options(
+    id: &str,
+    t: &horizon_world::nbt::Tag,
+    reg: &Registries,
+) -> Result<(), String> {
+    use super::codec::{get, missing_key, no_key, not_map};
+    use horizon_world::nbt::Tag;
+    let Tag::Compound(map) = t else {
         return Err(not_map(t));
     };
     let missing: Vec<String> = particle_fields(id)
@@ -974,17 +1067,33 @@ fn particle_options(id: &str, t: &horizon_world::nbt::Tag) -> Result<(), String>
     }
     if particle_fields(id) == ["block_state"]
         && let Some(state) = get(map, "block_state")
-        && !matches!(state, horizon_world::nbt::Tag::String(_))
     {
-        // withAlternative(BlockState.CODEC, the block id codec).
-        let first = match state {
-            horizon_world::nbt::Tag::Compound(_) => {
-                super::codec::either("Not a string".into(), no_key("id", state))
+        // BlockParticleOption: BlockState.CODEC.withAlternative(Block::byNameCodec).
+        match state {
+            Tag::String(s) => {
+                let raw = s.to_string_lossy();
+                if let Err(e) = block_id_error(reg, &raw) {
+                    return Err(super::codec::either(not_map(state), e));
+                }
+                return Ok(());
             }
-            _ => not_map(state),
-        };
-        let _ = snbt;
-        return Err(super::codec::either(first, "Not a string".into()));
+            Tag::Compound(state_map) => {
+                let first = match get(state_map, "Name") {
+                    None => missing_key("Name", state),
+                    Some(Tag::String(name)) => {
+                        let raw = name.to_string_lossy();
+                        if let Err(e) = block_id_error(reg, &raw) {
+                            return Err(super::codec::either(e, "Not a string".into()));
+                        }
+                        // Properties uses lenientOptionalFieldOf: failures are ignored.
+                        return Ok(());
+                    }
+                    Some(_) => "Not a string".into(),
+                };
+                return Err(super::codec::either(first, "Not a string".into()));
+            }
+            _ => return Err(super::codec::either(not_map(state), "Not a string".into())),
+        }
     }
     Ok(())
 }
@@ -1368,8 +1477,7 @@ impl ArgType {
                         reader,
                     ));
                 };
-                // Math.round(float): floor(x + 0.5).
-                let ticks = (v * m as f32 + 0.5).floor() as i32;
+                let ticks = horizon_core::jmath::round_f32(v * m as f32);
                 if ticks < *min {
                     return Err(CommandError::tr_at(
                         "argument.time.tick_count_too_low",
@@ -1509,8 +1617,11 @@ impl ArgType {
                 Arg::Str(op.to_owned())
             }
             ArgType::TeamColor => {
+                // ColorArgument (1.21.5): a colour or `reset`.
                 let name = reader.read_unquoted_string();
-                if horizon_client_core::scoreboard::team_color_rgb(name).is_none() {
+                if name != "reset"
+                    && horizon_client_core::scoreboard::team_color_rgb(name).is_none()
+                {
                     return Err(CommandError::tr_at(
                         "argument.color.invalid",
                         &[&name],
@@ -1570,7 +1681,7 @@ impl ArgType {
                 } else {
                     horizon_world::nbt::Tag::Compound(Default::default())
                 };
-                if let Err(m) = particle_options(&id, &options) {
+                if let Err(m) = particle_options(&id, &options, reg) {
                     return Err(CommandError::tr("particle.invalidOptions", &[&m]));
                 }
                 Arg::Str(reader.string[start..reader.cursor].to_owned())
@@ -1662,10 +1773,15 @@ impl ArgType {
         let _ = context;
         match self {
             ArgType::Bool => builder.suggest_matching(["true", "false"]),
-            ArgType::Entity { .. } => {
-                let players = reg.players.clone();
+            ArgType::Entity { players, .. } => {
+                // EntityArgument.listSuggestions: the online player names,
+                // then (unless players only) getSelectedEntities.
+                let mut names = reg.players.clone();
+                if !players {
+                    names.extend(reg.selected_entities.iter().cloned());
+                }
                 super::selector::suggest(builder, reg, &|b| {
-                    b.suggest_matching(players.iter().map(String::as_str))
+                    b.suggest_matching(names.iter().map(String::as_str))
                 });
             }
             ArgType::BlockPos => suggest_coordinates(builder, reg, self, true),
@@ -1678,12 +1794,11 @@ impl ArgType {
             ArgType::BlockPredicate => super::block::suggest(builder, reg, true),
             ArgType::Resource(kind) => suggest_resources(builder, reg.ids(kind.registry()), ""),
             ArgType::Res(registry) | ArgType::ResKey(registry) => {
-                // RecipeCommand filters its keys to learnable recipes.
-                if *registry == "minecraft:recipe" && !reg.learnable_recipes.is_empty() {
-                    suggest_resources(builder, &reg.learnable_recipes, "")
-                } else {
-                    suggest_resources(builder, reg.ids(registry), "")
-                }
+                // RecipeCommand uses ResourceKeyArgument.key(Registries.RECIPE).
+                // The parity oracle's Src lacks the RECIPE registry, so its
+                // suggestions are just the literal `*`; a real 1.21.5 server
+                // suggests every recipe id as well.
+                suggest_resources(builder, reg.ids(registry), "")
             }
             ArgType::ResOrTag(registry) | ArgType::ResOrTagKey(registry) => {
                 suggest_resources(builder, reg.tags(registry), "#");
@@ -1815,9 +1930,8 @@ impl ArgType {
                 suggest_resources(builder, reg.ids("minecraft:slot_source"), "");
             }
             ArgType::ResourceOrId(registry) => suggest_resources(builder, reg.ids(registry), ""),
-            ArgType::TeamColor => {
-                builder.suggest_matching(horizon_client_core::scoreboard::team_colors())
-            }
+            ArgType::TeamColor => builder
+                .suggest_matching(horizon_client_core::scoreboard::team_colors().chain(["reset"])),
             ArgType::Anchor => builder.suggest_matching(["eyes", "feet"]),
             ArgType::Component | ArgType::Style | ArgType::NbtTag => super::snbt::suggest(builder),
             ArgType::Swizzle | ArgType::Message | ArgType::Nbt => {}

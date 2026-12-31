@@ -11,6 +11,7 @@ the block under test.
 import argparse
 import json
 import os
+from pathlib import Path
 import random
 import subprocess
 try:
@@ -30,6 +31,14 @@ NEIGHBOUR_PALETTE = [
 DIRS = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
 
 
+def state_properties(entry):
+    """A prepared state row's properties: 1.21.5 codec `Properties` or 26.3 `properties`."""
+    state = entry[4]
+    if not isinstance(state, dict):
+        return {}
+    return state.get('properties', state.get('Properties', {}))
+
+
 class Facts:
     def __init__(self, resources):
         facts = json.loads((resources / 'facts.json').read_text())
@@ -40,6 +49,9 @@ class Facts:
             self.by_block.setdefault(state[0], []).append(index)
         self.palette = [name for name in ('minecraft:' + n for n in NEIGHBOUR_PALETTE) if name in self.by_block]
         self.names = list(self.by_block)
+
+    def properties(self, index):
+        return state_properties(self.states[index])
 
     def describe(self, index):
         return self.states[index][3].replace('Block{', '').replace('}', '', 1)
@@ -101,7 +113,7 @@ def argument_parser(description):
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--only', help='substring of the block name under test')
     parser.add_argument('--show', type=int, default=1, help='examples printed per block')
-    parser.add_argument('--events', action='store_true', help='compare side-effect logs too (default: states, ticks, rng and events)')
+    parser.add_argument('--events', action='store_true', help='deprecated; side-effect logs are always compared')
     parser.add_argument('--ignore', default='', help='comma separated line prefixes to ignore when comparing (e.g. S,G)')
     return parser
 
@@ -118,8 +130,12 @@ def run(command, **kwargs):
     return done
 
 
+# The oracle's failure when a sapling's TreeGrower.growTree looks up Registries.FEATURE.
+TREE_LOOKUP_ERROR = 'error IllegalStateException net.minecraft.core.RegistryAccess.lambda$lookupOrThrow$0('
+
+
 def execute(name, cases, args, facts, origin_of=None):
-    """Run `cases` on both sides; print a report and return the number of differing cases."""
+    """Run both sides; return failing cases, counting mismatches and oracle errors."""
     lock, jars, libraries = base.verify_artifacts()
     resources = lab.LOCAL / 'horizon-client' / lock['minecraft']['version']
     work = lab.LOCAL / name
@@ -131,18 +147,36 @@ def execute(name, cases, args, facts, origin_of=None):
     java_root = lab.ROOT / 'mods/horizon/src/test/java'
     run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none', '-sourcepath', str(java_root), '-nowarn',
                     '-cp', dependencies, '-d', str(classes), str(java_root / 'dev/horizonlab/parity/VanillaBlockUpdateOracle.java')])
-    run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaBlockUpdateOracle',
-                    str(resources), str(work / 'cases.jsonl'), str(work / 'native.txt')])
-    run(['cargo', 'run', '-q', '--release', '-p', 'horizon-world', '--example', 'world_probe', '--',
-                    'block_update_fixture', str(resources), str(work / 'cases.jsonl'), str(work / 'rust.txt')], cwd=lab.ROOT, env={**os.environ, 'CARGO_BUILD_JOBS': '3'})
+    run(['cargo', 'build', '-q', '--release', '-p', 'horizon-world', '--example', 'world_probe'], cwd=lab.ROOT,
+        env={**os.environ, 'CARGO_BUILD_JOBS': '3'})
+    metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
+                                                  cwd=lab.ROOT, text=True))
+    binary = Path(metadata['target_directory']) / 'release/examples' / ('world_probe.exe' if os.name == 'nt' else 'world_probe')
+    try:
+        base.run_logged_parallel(work, [
+            ('native', ['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + dependencies,
+                        'dev.horizonlab.parity.VanillaBlockUpdateOracle', str(resources), str(work / 'cases.jsonl'),
+                        str(work / 'native.txt')]),
+            ('rust', [binary, 'block_update_fixture', str(resources), str(work / 'cases.jsonl'), str(work / 'rust.txt')]),
+        ])
+    except subprocess.CalledProcessError as error:
+        print((work / (error.job_name + '.log')).read_text(errors='replace')[-3000:])
+        raise SystemExit(f'{error.cmd[0]} failed')
     ignore = tuple(prefix + ' ' for prefix in args.ignore.split(',') if prefix)
     native = split_cases((work / 'native.txt').read_text(), ignore)
     rust = split_cases((work / 'rust.txt').read_text(), ignore)
     assert len(native) == len(rust) == len(cases), (len(native), len(rust), len(cases))
     groups = {}
     errors = {}
+    trees = 0
     for case, a, b in zip(cases, native, rust):
         if a and a[0].startswith('error'):
+            # TreeGrower.growTree looks its feature up in the level's registries; the oracle's level has no
+            # feature registry, and the probe no feature table (it reports X grow_tree). Neither side can grow
+            # the tree, so the pair is not compared. Any other oracle error still fails.
+            if a[0].startswith(TREE_LOOKUP_ERROR) and 'X grow_tree' in b:
+                trees += 1
+                continue
             errors.setdefault(a[0], []).append(case)
             continue
         if a != b:
@@ -157,9 +191,12 @@ def execute(name, cases, args, facts, origin_of=None):
             print('   native ' + ' | '.join(a))
             print('   rust   ' + ' | '.join(b))
     skipped = sum(len(v) for v in errors.values())
-    print(f'{len(cases) - total - skipped}/{len(cases) - skipped} cases match ({skipped} oracle errors)')
+    if trees:
+        print(f'{trees} saplings reached TreeGrower.growTree, which neither side runs here: not compared')
+    compared = len(cases) - trees
+    print(f'{compared - total - skipped}/{compared - skipped} cases match ({skipped} oracle errors)')
     (work / 'differences.json').write_text(json.dumps({k: [[c, a, b] for c, a, b in v[:5]] for k, v in groups.items()}))
-    return total
+    return total + skipped
 
 
 def split_cases(text, ignore):

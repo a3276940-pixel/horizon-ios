@@ -1,10 +1,13 @@
 //! Hosting a world on the local network. The network side lives here: the
-//! listener, the per-connection handshake/login/configuration threads and the
-//! writer threads (`conn`), plus the data the configuration phase sends
-//! (`data`). The play state is driven by the game thread (`hub`), which only
-//! ever exchanges decoded packets with these threads through channels, so a
-//! world that is not open to the network pays nothing.
+//! listener, the per-connection handshake/login/configuration threads
+//! (`conn`), the network threads every player in the play state is served on
+//! (`io_pool`), plus the data the configuration phase sends (`data`). The play
+//! state is driven by the game thread (`hub`), which only ever exchanges
+//! decoded packets with these threads, so a world that is not open to the
+//! network pays nothing.
 mod advancements;
+pub mod anticheat;
+pub mod arrivals;
 pub mod attributes;
 pub mod border;
 pub mod chunks;
@@ -16,12 +19,19 @@ pub mod containers;
 pub mod data;
 pub mod discovery;
 pub mod entity;
+pub mod far;
+pub mod forwarding;
 pub mod guest;
+pub mod handoff;
 pub mod hub;
+mod io_pool;
 pub mod menu;
 pub mod playerdata;
-mod recipes;
+pub mod plugin_channels;
+pub mod prediction;
+pub mod recipes;
 pub mod scoreboard;
+mod sound_order;
 pub mod tracking;
 pub mod waypoints;
 
@@ -32,26 +42,176 @@ use horizon_protocol::{
     text::translatable,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, VecDeque},
     io,
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// IntegratedServer.MAX_PLAYERS.
 pub const MAX_PLAYERS: usize = 8;
 
+/// Play packets received from clients since the last [`take_packet_counts`]
+/// (the Carpet `packets` HUD logger's incoming total).
+static PACKETS_IN: AtomicU64 = AtomicU64::new(0);
+/// Server-to-client packets counted since the last [`take_packet_counts`]
+/// (the Carpet `packets` HUD logger's outgoing total): every `PlayerSender`
+/// send and disconnect, play keep-alives (`PlayConn::tick`) and disconnect
+/// kicks (`Verdict::Kick` bodies built in `conn.rs`), configuration
+/// keep-alives (`wait_alive`), and login/configuration disconnect packets
+/// sent directly on the connection.
+static PACKETS_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one play packet received from a client.
+pub fn count_packet_in() {
+    PACKETS_IN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one counted server-to-client packet (see `PACKETS_OUT`).
+pub fn count_packet_out() {
+    PACKETS_OUT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Takes the packet counts since the last call, resetting both to zero.
+pub fn take_packet_counts() -> (u64, u64) {
+    (
+        PACKETS_IN.swap(0, Ordering::Relaxed),
+        PACKETS_OUT.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Resets both packet counts (world load/close).
+pub fn reset_packet_counts() {
+    PACKETS_IN.store(0, Ordering::Relaxed);
+    PACKETS_OUT.store(0, Ordering::Relaxed);
+}
+
+/// One `createPath` result recorded in `mobs/nav.rs` for the Carpet
+/// `pathfinding` chat logger's particle visualizer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathfindingEvent {
+    pub elapsed_ms: f64,
+    pub successful: bool,
+    pub entity_pos: [f64; 3],
+    pub target_pos: [f64; 3],
+}
+
+/// Cap on queued pathfinding events: a full queue drops its oldest.
+const MAX_PATHFINDING_EVENTS: usize = 256;
+static PATHFINDING_EVENTS: Mutex<Vec<PathfindingEvent>> = Mutex::new(Vec::new());
+/// Whether any online player is subscribed to `pathfinding`; off, `mobs/nav.rs`
+/// pays only one relaxed atomic load per pathfinding request.
+static PATHFINDING_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// Switches the pathfinding event queue on or off (whether the `pathfinding`
+/// chat logger has an online subscriber).
+pub fn set_pathfinding_hook(active: bool) {
+    PATHFINDING_HOOK.store(active, Ordering::Relaxed);
+}
+
+/// Records one `createPath` timing for the `pathfinding` logger. Dropped when
+/// no subscriber is online.
+pub fn push_pathfinding_event(
+    elapsed_ms: f64,
+    successful: bool,
+    entity_pos: [f64; 3],
+    target_pos: [f64; 3],
+) {
+    if !PATHFINDING_HOOK.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut events = PATHFINDING_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if events.len() >= MAX_PATHFINDING_EVENTS {
+        events.remove(0);
+    }
+    events.push(PathfindingEvent {
+        elapsed_ms,
+        successful,
+        entity_pos,
+        target_pos,
+    });
+}
+
+/// Drains the queued pathfinding results, oldest first.
+pub fn take_pathfinding_events() -> Vec<PathfindingEvent> {
+    std::mem::take(&mut *PATHFINDING_EVENTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// One vanilla `minecraft:debug/*` payload queued for relay to Servux debug-service
+/// subscribers (`servux::debug`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugRelayEvent {
+    pub dimension: String,
+    pub channel: &'static str,
+    pub data: Vec<u8>,
+}
+
+/// Cap on queued debug relay events per dimension: a full queue drops its oldest.
+const MAX_DEBUG_RELAY_EVENTS: usize = 4096;
+/// Whether any debug-service subscriber is registered; off, the relay hooks pay only one
+/// relaxed atomic load.
+static DEBUG_RELAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DEBUG_RELAY_EVENTS: std::sync::LazyLock<Mutex<HashMap<String, VecDeque<DebugRelayEvent>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Switches the debug relay queue on or off (whether the Servux debug service has a
+/// registered subscriber with `debug_data` enabled). Turning it off drops pending events
+/// so a later subscriber never receives payloads queued for an earlier one.
+pub fn set_debug_relay_active(active: bool) {
+    let was_active = DEBUG_RELAY_ACTIVE.swap(active, Ordering::Relaxed);
+    if was_active && !active {
+        DEBUG_RELAY_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// Whether debug relay events are being recorded (one relaxed atomic load).
+pub fn debug_relay_active() -> bool {
+    DEBUG_RELAY_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Queues one encoded `minecraft:debug/*` payload for `dimension`. Dropped while no debug
+/// subscriber is active; a full queue keeps the newest events.
+pub fn push_debug_relay_event(dimension: &str, channel: &'static str, data: Vec<u8>) {
+    if !debug_relay_active() {
+        return;
+    }
+    let mut queues = DEBUG_RELAY_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let queue = queues.entry(dimension.to_owned()).or_default();
+    if queue.len() >= MAX_DEBUG_RELAY_EVENTS {
+        queue.pop_front();
+    }
+    queue.push_back(DebugRelayEvent {
+        dimension: dimension.to_owned(),
+        channel,
+        data,
+    });
+}
+
+/// Drains the queued debug relay events of one dimension, oldest first, leaving other
+/// dimensions' queues untouched.
+pub fn take_debug_relay_events(dimension: &str) -> Vec<DebugRelayEvent> {
+    let mut queues = DEBUG_RELAY_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    queues
+        .get_mut(dimension)
+        .map(|queue| queue.drain(..).collect::<Vec<_>>())
+        .unwrap_or_default()
+}
+
 /// Messages from the connection threads to the game thread.
 pub enum NetEvent {
     /// A client finished configuration and enters the play state.
     Joined(Box<Joined>),
-    Packet(u32, Box<play::Serverbound>),
+    /// A packet and the bytes of its body on the wire.
+    Packet(u32, Box<play::Serverbound>, usize),
     /// The connection ended (reason for the log).
     Left(u32, String),
     /// PlayerList.disconnectAllPlayersWithProfile: a new login of this
@@ -70,8 +230,11 @@ pub struct Joined {
     /// Smoothed keep-alive round trip in milliseconds.
     pub latency: Arc<AtomicI32>,
     pub address: SocketAddr,
+    /// The login used up an expectation of a proxy's (`player-expect`) when it
+    /// started (`arrivals`).
+    pub expected: bool,
 }
-/// Queued for a connection's writer thread.
+/// What a [`PlayerSender`] made for a test's channel gives it.
 pub enum Out {
     /// A packet body: VarInt id and payload.
     Packet(Vec<u8>),
@@ -79,7 +242,6 @@ pub enum Out {
     Packets(Vec<Vec<u8>>),
     /// Send a play disconnect with this component, then close.
     Disconnect(horizon_world::nbt::Tag),
-    Close,
 }
 
 /// PlayerList.canPlayerLogin for a dedicated server: the disconnect reason
@@ -97,6 +259,29 @@ pub struct OnlineMode {
     pub prevent_proxy: bool,
 }
 
+impl OnlineMode {
+    /// MinecraftServer.initializeKeyPair.
+    pub fn generate(prevent_proxy: bool) -> Result<Self, String> {
+        let key = horizon_protocol::rsa::RsaPrivateKey::generate(1024)
+            .map_err(|e| format!("Failed to generate key pair: {e}"))?;
+        Ok(Self {
+            public_der: key.public_der(),
+            key,
+            prevent_proxy,
+        })
+    }
+    /// IntegratedServer.initServer (`setUsesAuthentication(true)`): a LAN or
+    /// friends world authenticates its guests when the host is signed in;
+    /// an offline name hosts in offline mode.
+    pub fn lan() -> Option<Arc<Self>> {
+        crate::auth::current()?;
+        Self::generate(false)
+            .map_err(|e| log::warn!("LAN stays in offline mode: {e}"))
+            .ok()
+            .map(Arc::new)
+    }
+}
+
 /// The dedicated server's log for the login phase: (thread, level, line)
 /// written as vanilla's Log4j would, and the language that turns a
 /// disconnect reason into its text (Component.getString).
@@ -107,6 +292,12 @@ pub struct NetLog {
     /// log-ips: addresses in the log, or "<ip address withheld>".
     pub log_ips: bool,
 }
+
+/// The server.properties key that lets only the Horizon client join (off unless "true").
+pub const HORIZON_CLIENTS_ONLY: &str = "horizon-clients-only";
+/// What another client is told.
+pub const HORIZON_CLIENTS_ONLY_REASON: &str =
+    "This server is for the Horizon client: playhorizon.dev";
 
 /// How the server side of the network behaves: an integrated server's LAN
 /// uses the defaults, a dedicated server takes them from server.properties.
@@ -120,6 +311,9 @@ pub struct NetConfig {
     pub max_players: usize,
     /// network-compression-threshold; negative disables compression.
     pub compression_threshold: i32,
+    /// rate-limit: packets a second a player may average before being kicked
+    /// (RateKickingConnection); 0 is off.
+    pub rate_limit: i32,
     /// enable-status: answer status pings.
     pub enable_status: bool,
     pub hide_online_players: bool,
@@ -136,8 +330,15 @@ pub struct NetConfig {
     /// Ops bypass a full server (ServerOpList.canBypassPlayerLimit).
     pub bypasses_limit: Option<Arc<dyn Fn(u128) -> bool + Send + Sync>>,
     pub gate: Option<LoginGate>,
-    /// Online mode: players are authenticated (none on a LAN world).
+    /// Online mode: players are authenticated (a LAN world's when its host is signed in).
     pub online: Option<Arc<OnlineMode>>,
+    /// Behind a Velocity proxy: the secret its forwarded player information is signed with. Only an offline
+    /// server (the proxy authenticates) uses it; without it a login is the plain offline one.
+    pub forwarding_secret: Option<Vec<u8>>,
+    /// `[transfer]` on: the players a proxy said would arrive
+    /// (`arrivals::Transfers`), shared with the hub. A login uses its
+    /// expectation up as it starts, once the bans and the whitelist let it in.
+    pub arrivals: Option<Arc<std::sync::Mutex<arrivals::Expectations>>>,
     pub log: Option<NetLog>,
     /// server.properties `resource-pack`: offered to every player during
     /// configuration (a dedicated server's; MinecraftServer.getServerResourcePack).
@@ -146,6 +347,20 @@ pub struct NetConfig {
     /// sent in configuration when non-empty
     /// (ServerConfigurationPacketListenerImpl.startConfiguration).
     pub server_links: Vec<horizon_protocol::packets::configuration::ServerLink>,
+    /// An integrated server's owner profile: the properties the window's own
+    /// (memory) connection logs in with.
+    pub owner_profile: Option<Arc<OwnerProfile>>,
+    /// `horizon-clients-only` (Horizon's own server.properties key, off): a
+    /// client whose `minecraft:brand` isn't Horizon's is turned away during
+    /// configuration. A brand can be spoofed: a gate, not security.
+    pub horizon_clients_only: bool,
+    /// `horizon-lod-distance` (Horizon's own server.properties key, 64): how
+    /// far, in chunks, the server samples far terrain for Horizon clients
+    /// (`lod_net`); 0 serves none.
+    pub lod_distance: u32,
+    /// The shapes of the world's levels: their dimension types go to
+    /// clients when the world's data packs changed them.
+    pub levels: crate::chunk::LevelShapes,
 }
 impl NetConfig {
     /// MinecraftServer.enforceSecureProfile.
@@ -160,6 +375,7 @@ impl NetConfig {
             motd,
             max_players,
             compression_threshold: 256,
+            rate_limit: 0,
             enable_status: true,
             hide_online_players: false,
             favicon: None,
@@ -170,9 +386,59 @@ impl NetConfig {
             bypasses_limit: None,
             gate: None,
             online: None,
+            forwarding_secret: None,
+            arrivals: None,
             log: None,
             resource_pack: None,
             server_links: Vec::new(),
+            horizon_clients_only: false,
+            lod_distance: crate::lod_net::DEFAULT_DISTANCE,
+            levels: crate::chunk::LevelShapes::VANILLA,
+            owner_profile: None,
+        }
+    }
+}
+
+/// `IntegratedServer.getSingleplayerProfile` (`Minecraft.getGameProfile`):
+/// the signed-in account's profile properties, its signed `textures` among
+/// them, which the player list gives the owner so that LAN guests see the
+/// owner's skin. Fetched in the background from the world's start; nothing
+/// waits for it: until it answers (or when it fails) the owner is listed
+/// without properties, as before.
+pub struct OwnerProfile {
+    properties: std::sync::OnceLock<Vec<horizon_protocol::packets::login::Property>>,
+    fetch: Mutex<Receiver<Vec<horizon_protocol::packets::login::Property>>>,
+}
+
+impl OwnerProfile {
+    pub fn new(
+        fetch: impl FnOnce() -> Vec<horizon_protocol::packets::login::Property> + Send + 'static,
+    ) -> Self {
+        let (send, receive) = channel();
+        let _ = std::thread::Builder::new()
+            .name("Profile fetcher".into())
+            .spawn(move || {
+                let _ = send.send(fetch());
+            });
+        Self {
+            properties: std::sync::OnceLock::new(),
+            fetch: Mutex::new(receive),
+        }
+    }
+    /// The owner's properties once fetched; empty while the fetch is out
+    /// or when it failed. Never blocks.
+    pub fn properties(&self) -> &[horizon_protocol::packets::login::Property] {
+        if let Some(properties) = self.properties.get() {
+            return properties;
+        }
+        let received = self.fetch.lock().ok().and_then(|r| match r.try_recv() {
+            Ok(properties) => Some(properties),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Vec::new()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        });
+        match received {
+            Some(properties) => self.properties.get_or_init(|| properties),
+            None => &[],
         }
     }
 }
@@ -219,20 +485,43 @@ impl SecureChat {
 
 /// State shared with the connection threads.
 pub struct Shared {
-    pub sync: Arc<data::SyncData>,
+    /// What the next login is sent; `PlayerList.reloadResources` swaps it.
+    sync: Mutex<Arc<data::SyncData>>,
     pub events: Sender<NetEvent>,
     pub config: NetConfig,
     motd: Mutex<String>,
     max_players: AtomicUsize,
+    hide_online_players: AtomicBool,
+    enable_status: AtomicBool,
+    /// `DedicatedServer.setAcceptsTransfers`: whether a login by transfer from another server
+    /// is accepted (`accepts-transfers`), live.
+    accepts_transfers: AtomicBool,
     /// PlayerList.players in join order: profile id and name.
     online: Mutex<Vec<(u128, String)>>,
-    /// Profiles held by the host (the LAN host's own name).
-    reserved: Mutex<HashSet<u128>>,
     next: AtomicU32,
     stop: AtomicBool,
     random: Mutex<u64>,
+    /// Connections accepted from the network whose thread still runs.
+    connections: AtomicUsize,
+    /// Those connections by address.
+    by_address: Mutex<HashMap<IpAddr, usize>>,
+    /// Those not playing yet (handshake, status, login, configuration), oldest first.
+    waiting: Mutex<Vec<Waiting>>,
+    next_connection: AtomicU64,
+    /// Those whose play ended, waiting for their writer to finish.
+    closing: AtomicUsize,
+    /// Connections turned away since the last report of them, and when that was.
+    turned_away: Mutex<(usize, Option<Instant>)>,
 }
 impl Shared {
+    /// The registries and tags a new connection is sent.
+    pub fn sync(&self) -> Arc<data::SyncData> {
+        self.sync.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// `/reload`: the data new connections are sent from now on.
+    pub fn set_sync(&self, sync: Arc<data::SyncData>) {
+        *self.sync.lock().unwrap_or_else(|e| e.into_inner()) = sync;
+    }
     pub fn next_id(&self) -> u32 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
@@ -250,13 +539,10 @@ impl Shared {
         {
             return Some(reason);
         }
-        if self.reserved.lock().unwrap().contains(&uuid) {
-            return Some(translatable("multiplayer.disconnect.duplicate_login", &[]));
-        }
         {
             let online = self.online.lock().unwrap();
             let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
-            let taken = online.len() + self.reserved.lock().unwrap().len();
+            let taken = online.len();
             if taken >= self.max_players() && !bypass {
                 return Some(translatable("multiplayer.disconnect.server_full", &[]));
             }
@@ -280,14 +566,43 @@ impl Shared {
     pub fn motd(&self) -> String {
         self.motd.lock().unwrap().clone()
     }
+    pub fn set_motd(&self, motd: String) {
+        *self.motd.lock().unwrap() = motd;
+    }
     pub fn max_players(&self) -> usize {
         self.max_players.load(Ordering::Relaxed)
+    }
+    /// `PlayerList.setMaxPlayers`: change the limit used by new logins and status responses.
+    pub fn set_max_players(&self, max_players: usize) {
+        self.max_players.store(max_players, Ordering::Relaxed);
+    }
+    /// `DedicatedServer.setHidesOnlinePlayers`: change whether status responses include player names.
+    pub fn hide_online_players(&self) -> bool {
+        self.hide_online_players.load(Ordering::Relaxed)
+    }
+    pub fn set_hide_online_players(&self, hide: bool) {
+        self.hide_online_players.store(hide, Ordering::Relaxed);
+    }
+    /// `DedicatedServer.setRepliesToStatus`: change whether status pings are answered.
+    pub fn enable_status(&self) -> bool {
+        self.enable_status.load(Ordering::Relaxed)
+    }
+    pub fn set_enable_status(&self, enable: bool) {
+        self.enable_status.store(enable, Ordering::Relaxed);
+    }
+    pub fn accepts_transfers(&self) -> bool {
+        self.accepts_transfers.load(Ordering::Relaxed)
+    }
+    /// `DedicatedServer.setAcceptsTransfers`: the handshake of a transfer is accepted or turned
+    /// away from now on.
+    pub fn set_accepts_transfers(&self, accept: bool) {
+        self.accepts_transfers.store(accept, Ordering::Relaxed);
     }
     pub fn release(&self, uuid: u128) {
         self.online.lock().unwrap().retain(|(u, _)| *u != uuid);
     }
     pub fn online(&self) -> usize {
-        self.online.lock().unwrap().len() + self.reserved.lock().unwrap().len()
+        self.online.lock().unwrap().len()
     }
     fn next_random(&self, bound: usize) -> usize {
         let mut r = self.random.lock().unwrap();
@@ -311,7 +626,7 @@ impl Shared {
             ),
             ("online".to_owned(), Json::Number(count.to_string())),
         ];
-        if !self.config.hide_online_players && !online.is_empty() {
+        if !self.hide_online_players() && !online.is_empty() {
             let size = online.len().min(12);
             let offset = self.next_random(online.len() - size + 1);
             let mut sample: Vec<(u128, String)> = online[offset..offset + size].to_vec();
@@ -413,15 +728,25 @@ impl Lan {
     pub fn start_with(sync: Arc<data::SyncData>, config: NetConfig) -> io::Result<Self> {
         let (tx, events) = channel();
         let (listen, port, announce) = (config.listen, config.port, config.announce);
+        let hide_online_players = config.hide_online_players;
+        let enable_status = config.enable_status;
         let shared = Arc::new(Shared {
-            sync,
+            sync: Mutex::new(sync),
             events: tx,
             motd: Mutex::new(config.motd.clone()),
             max_players: AtomicUsize::new(config.max_players),
+            hide_online_players: AtomicBool::new(hide_online_players),
+            enable_status: AtomicBool::new(enable_status),
+            accepts_transfers: AtomicBool::new(config.accepts_transfers),
             online: Mutex::new(Vec::new()),
-            reserved: Mutex::new(HashSet::new()),
             next: AtomicU32::new(1),
             stop: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
+            by_address: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(Vec::new()),
+            next_connection: AtomicU64::new(0),
+            closing: AtomicUsize::new(0),
+            turned_away: Mutex::new((0, None)),
             random: Mutex::new(crate::server::java_properties::now_millis() as u64 | 1),
             config,
         });
@@ -437,6 +762,44 @@ impl Lan {
             lan.listen(port, announce)?;
         }
         Ok(lan)
+    }
+    /// A detached network state for one level worker's hub replica
+    /// (`game/level_threads.rs`): no listener, no pinger, no connections, and
+    /// an event channel nobody polls. Packets the replica sends still go out
+    /// through the moved guests' own [`PlayerSender`]s.
+    pub fn detached(sync: Arc<data::SyncData>) -> Self {
+        let (tx, events) = channel();
+        let mut config = NetConfig::lan(0, String::new(), 0);
+        config.listen = false;
+        config.announce = false;
+        let shared = Arc::new(Shared {
+            sync: Mutex::new(sync),
+            events: tx,
+            motd: Mutex::new(String::new()),
+            max_players: AtomicUsize::new(0),
+            hide_online_players: AtomicBool::new(false),
+            enable_status: AtomicBool::new(false),
+            accepts_transfers: AtomicBool::new(false),
+            online: Mutex::new(Vec::new()),
+            next: AtomicU32::new(1),
+            stop: AtomicBool::new(false),
+            random: Mutex::new(1),
+            connections: AtomicUsize::new(0),
+            by_address: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(Vec::new()),
+            next_connection: AtomicU64::new(0),
+            closing: AtomicUsize::new(0),
+            turned_away: Mutex::new((0, None)),
+            config,
+        });
+        Self {
+            shared,
+            events,
+            port: 0,
+            listener: None,
+            listener_stop: Arc::new(AtomicBool::new(false)),
+            _pinger: None,
+        }
     }
     /// Start accepting connections on `port` (0 picks a free one), and
     /// announce the world on the local network when `announce`
@@ -517,10 +880,6 @@ impl Lan {
     pub fn poll(&self) -> Vec<NetEvent> {
         self.events.try_iter().collect()
     }
-    /// Reserve a uuid for the host so a guest cannot take the name.
-    pub fn reserve(&self, uuid: u128) {
-        self.shared.reserved.lock().unwrap().insert(uuid);
-    }
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.stop_listening();
@@ -532,14 +891,208 @@ impl Drop for Lan {
     }
 }
 
+/// Connections from the network accepted beyond the server's player limit.
+const SPARE_CONNECTIONS: usize = 64;
+
+/// Connections from one address at once (a household or a school behind one address plays well
+/// under it): past it a new one is closed, so that one machine can't take the places
+/// [`SPARE_CONNECTIONS`] leaves for everyone's logins and server-list pings. Not for a local or
+/// private address: a proxy, a tunnel or a container's port forward hands every player over from
+/// one of those.
+const PER_ADDRESS: usize = 10;
+
+/// Whether connections from `ip` may be many: it is this machine or the local network's.
+fn shared_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| shared_address(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// How often the log says how many connections were turned away, and who held the places.
+const TURNED_AWAY_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a connection may wait before a full server closes it for a new one.
+const MAKE_ROOM_AFTER: Duration = Duration::from_secs(2);
+
+/// A network connection not playing yet.
+struct Waiting {
+    id: u64,
+    since: Instant,
+    stream: TcpStream,
+}
+
+thread_local! {
+    /// The [`Waiting`] connection this thread serves.
+    static WAITING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// An accepted connection, uncounted once its thread ends (or couldn't start).
+struct Counted(Arc<Shared>, IpAddr, u64);
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| w.id != self.2);
+        let mut by = self.0.by_address.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = by.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                by.remove(&self.1);
+            }
+        }
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Shared {
+    /// Counts a connection from `ip`, or None when `ip` holds its own most, or the server its
+    /// most and no connection that waits could be closed to make room ([`Shared::make_room`]).
+    fn count(self: &Arc<Self>, ip: IpAddr) -> Option<Counted> {
+        let most = self.max_players().saturating_add(SPARE_CONNECTIONS);
+        let here = |by: &HashMap<IpAddr, usize>| by.get(&ip).copied().unwrap_or(0);
+        let by = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
+        if here(&by) >= PER_ADDRESS && !shared_address(ip) {
+            return None;
+        }
+        // make_room logs, which reads by_address: never call it holding that lock.
+        drop(by);
+        if self.connections.load(Ordering::Acquire) >= most && !self.make_room() {
+            return None;
+        }
+        let mut by = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
+        let n = here(&by) + 1;
+        by.insert(ip, n);
+        self.connections.fetch_add(1, Ordering::AcqRel);
+        let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
+        Some(Counted(self.clone(), ip, id))
+    }
+
+    /// Notes `stream`, counted as `counted`, as waiting until it plays.
+    fn wait(&self, counted: &Counted, stream: &TcpStream) {
+        if let Ok(stream) = stream.try_clone() {
+            let w = Waiting {
+                id: counted.2,
+                since: Instant::now(),
+                stream,
+            };
+            self.waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(w);
+        }
+    }
+
+    /// The connection this thread serves plays now: a full server no longer closes it.
+    pub(crate) fn entered_play(&self) {
+        if let Some(id) = WAITING.take() {
+            self.waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|w| w.id != id);
+        }
+    }
+
+    /// The server is full: closes the connection that has waited longest, if for more than
+    /// [`MAKE_ROOM_AFTER`] (a login or a server-list ping takes a fraction of that), so that a
+    /// crowd of sockets that never finish can't keep players out. Its thread ends at once. A
+    /// player in the game is never closed.
+    fn make_room(&self) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(oldest) = waiting
+            .first()
+            .filter(|w| w.since.elapsed() > MAKE_ROOM_AFTER)
+        else {
+            return false;
+        };
+        let _ = oldest.stream.shutdown(std::net::Shutdown::Both);
+        waiting.remove(0);
+        drop(waiting);
+        self.turned_away();
+        true
+    }
+
+    /// A connection was turned away: once a minute the log says how many, how many places were
+    /// taken and by which addresses most.
+    fn turned_away(&self) {
+        let mut away = self.turned_away.lock().unwrap_or_else(|e| e.into_inner());
+        away.0 += 1;
+        let now = Instant::now();
+        if away.1.is_some_and(|last| now < last + TURNED_AWAY_EVERY) {
+            return;
+        }
+        let count = std::mem::take(&mut away.0);
+        away.1 = Some(now);
+        drop(away);
+        let Some(log) = &self.config.log else {
+            return;
+        };
+        let most = self.max_players().saturating_add(SPARE_CONNECTIONS);
+        let before_play = self.waiting.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let closing = self.closing.load(Ordering::Acquire);
+        let mut held: Vec<(IpAddr, usize)> = self
+            .by_address
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&ip, &n)| (ip, n))
+            .collect();
+        held.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let addresses = held.len();
+        let top = held
+            .iter()
+            .take(5)
+            .map(|(ip, n)| {
+                if log.log_ips {
+                    format!("{ip} ({n})")
+                } else {
+                    format!("<ip address withheld> ({n})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        (log.write)(
+            "Server Connection Thread",
+            "WARN",
+            &format!(
+                "Turned away {count} connection(s), or closed one that waited to make room: {} of \
+                 {most} places taken ({before_play} before play, {closing} closing), by \
+                 {addresses} address(es), most by {top} (at most {PER_ADDRESS} an address)",
+                self.connections.load(Ordering::Acquire)
+            ),
+        );
+    }
+}
+
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: &AtomicBool) {
     while !shared.stop.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, addr)) => {
-                let shared = shared.clone();
+                // A thread a connection, where vanilla's Netty has a few for all: past the players
+                // the server takes and [`SPARE_CONNECTIONS`] more (logins, server-list pings), a
+                // new one is closed at once, so that a flood of sockets can't use up the threads a
+                // container allows and crash the server.
+                let Some(counted) = shared.count(addr.ip()) else {
+                    drop(stream);
+                    shared.turned_away();
+                    continue;
+                };
+                shared.wait(&counted, &stream);
                 let _ = std::thread::Builder::new()
                     .name("horizon-lan-conn".into())
-                    .spawn(move || handle(stream, addr, shared));
+                    .spawn(move || {
+                        WAITING.set(Some(counted.2));
+                        handle(stream, addr, counted);
+                    });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));
@@ -548,9 +1101,10 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: &AtomicBool) {
         }
     }
 }
-fn handle(stream: TcpStream, addr: SocketAddr, shared: Arc<Shared>) {
+fn handle(stream: TcpStream, addr: SocketAddr, counted: Counted) {
     let _ = stream.set_nonblocking(false);
-    if let Err(e) = conn::serve(stream, addr, shared)
+    let shared = counted.0.clone();
+    if let Err(e) = conn::serve(stream, addr, shared, counted)
         && std::env::var_os("HORIZON_NET_DEBUG").is_some()
     {
         log::warn!("[lan] {addr}: {e}");
@@ -562,4 +1116,278 @@ pub fn available_port() -> u16 {
     TcpListener::bind(("0.0.0.0", 0))
         .and_then(|l| l.local_addr())
         .map_or(25565, |a| a.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conn::MEMORY_ADDRESS;
+    use super::*;
+    use std::{io::Read, time::Instant};
+
+    /// Sockets that never say a word each hold a connection thread until their read times out: past
+    /// the player limit and [`SPARE_CONNECTIONS`], a new one is closed at once instead of taking one
+    /// more thread, and the room comes back as they go.
+    #[test]
+    fn a_flood_of_silent_sockets_is_turned_away() {
+        let config = NetConfig {
+            announce: false,
+            ..NetConfig::lan(0, "Flood".into(), 1)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let address = (std::net::Ipv4Addr::LOCALHOST, lan.port);
+        let most = 1 + SPARE_CONNECTIONS;
+        let held: Vec<TcpStream> = (0..most)
+            .map(|_| TcpStream::connect(address).unwrap())
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lan.shared.connections.load(Ordering::Acquire) < most {
+            assert!(
+                Instant::now() < deadline,
+                "the held sockets were not all accepted"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut late = TcpStream::connect(address).unwrap();
+        late.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut byte = [0u8; 1];
+        assert!(
+            match late.read(&mut byte) {
+                Ok(n) => n == 0,
+                Err(e) => !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ),
+            },
+            "the socket past the limit should be closed"
+        );
+        assert_eq!(lan.shared.connections.load(Ordering::Acquire), most);
+        drop(held);
+        while lan.shared.connections.load(Ordering::Acquire) > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the closed sockets' threads did not end"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn hide_online_players_updates_status_response() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::lan(0, "Status".into(), 8)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        assert!(lan.shared.try_admit(MEMORY_ADDRESS, 1, "Player").is_none());
+        assert!(lan.shared.status_json().contains("\"sample\""));
+        lan.shared.set_hide_online_players(true);
+        let hidden = lan.shared.status_json();
+        assert!(!hidden.contains("\"sample\""));
+        assert!(!hidden.contains("Player"));
+    }
+
+    /// One public address takes at most [`PER_ADDRESS`] places, its own coming back as they end;
+    /// another address, or a local one (a proxy hands everyone over from it), still gets one.
+    #[test]
+    fn one_address_takes_at_most_its_share() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::lan(0, "Share".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut one: Vec<Counted> = (0..PER_ADDRESS)
+            .map(|_| lan.shared.count(ip("203.0.113.7")).unwrap())
+            .collect();
+        assert!(lan.shared.count(ip("203.0.113.7")).is_none());
+        assert!(lan.shared.count(ip("198.51.100.2")).is_some());
+        let local: Vec<Counted> = (0..PER_ADDRESS + 5)
+            .map(|_| lan.shared.count(ip("127.0.0.1")).unwrap())
+            .collect();
+        assert!(lan.shared.count(ip("172.17.0.1")).is_some());
+        one.pop();
+        assert!(lan.shared.count(ip("203.0.113.7")).is_some());
+        drop((one, local));
+        assert!(lan.shared.by_address.lock().unwrap().is_empty());
+        assert_eq!(lan.shared.connections.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_full_server_closes_the_connection_that_waited_longest() {
+        use std::io::Read;
+        // With a log writer, as on a dedicated server: making room logs, and must not deadlock.
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let into = lines.clone();
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            log: Some(NetLog {
+                write: Arc::new(move |_, _, line| into.lock().unwrap().push(line.to_owned())),
+                lang: Arc::new(Default::default()),
+                log_ips: true,
+            }),
+            ..NetConfig::lan(0, "Room".into(), 1)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = &lan.shared;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let most = shared.max_players() + SPARE_CONNECTIONS;
+        let mut held: Vec<Counted> = (0..most).map(|_| shared.count(ip).unwrap()).collect();
+        // A player who reached the game, and a socket that never finished its login.
+        let playing = shared.count(ip);
+        assert!(playing.is_none(), "full");
+        shared.wait(&held[1], &server_side);
+        assert!(shared.count(ip).is_none(), "a fresh wait isn't closed");
+        shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
+        let newcomer = shared.count(ip).expect("room made");
+        let mut byte = [0u8; 1];
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            client.read(&mut byte).unwrap(),
+            0,
+            "the waiting socket was closed"
+        );
+        assert!(shared.waiting.lock().unwrap().is_empty());
+        assert!(shared.count(ip).is_none(), "nothing else to close");
+        let logged = lines.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1, "one report a minute: {logged:?}");
+        assert!(logged[0].contains("127.0.0.1"), "{logged:?}");
+        // Its thread ends and uncounts it; a connection that plays is never closed.
+        held.remove(1);
+        shared.wait(&newcomer, &server_side);
+        WAITING.set(Some(newcomer.2));
+        shared.entered_play();
+        assert!(shared.waiting.lock().unwrap().is_empty());
+        drop((held, newcomer));
+        assert_eq!(shared.connections.load(Ordering::Acquire), 0);
+    }
+
+    /// The pathfinding event queue keeps the newest 256 events, drops the oldest past
+    /// that, and drops everything while the hook is off.
+    #[test]
+    fn pathfinding_event_queue_is_capped_and_gated() {
+        let _ = take_pathfinding_events();
+        set_pathfinding_hook(true);
+        for i in 0..(MAX_PATHFINDING_EVENTS + 5) {
+            push_pathfinding_event(i as f64, i % 2 == 0, [i as f64, 0.0, 0.0], [0.0; 3]);
+        }
+        let events = take_pathfinding_events();
+        assert_eq!(events.len(), MAX_PATHFINDING_EVENTS);
+        assert_eq!(events.first().unwrap().elapsed_ms, 5.0);
+        assert!(!events.first().unwrap().successful);
+        assert_eq!(
+            events.last().unwrap().elapsed_ms,
+            (MAX_PATHFINDING_EVENTS + 4) as f64
+        );
+        assert!(events.last().unwrap().successful);
+        assert!(take_pathfinding_events().is_empty());
+        set_pathfinding_hook(false);
+        push_pathfinding_event(1.0, true, [0.0; 3], [1.0; 3]);
+        assert!(take_pathfinding_events().is_empty());
+    }
+
+    static DEBUG_RELAY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_debug_relay() {
+        set_debug_relay_active(false);
+        DEBUG_RELAY_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    #[test]
+    fn debug_relay_queue_drops_events_while_inactive_and_accepts_them_when_active() {
+        let _guard = DEBUG_RELAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_debug_relay();
+        push_debug_relay_event("minecraft:overworld", "minecraft:debug/raids", vec![0x00]);
+        assert!(take_debug_relay_events("minecraft:overworld").is_empty());
+
+        set_debug_relay_active(true);
+        push_debug_relay_event(
+            "minecraft:overworld",
+            "minecraft:debug/raids",
+            vec![0x01, 0x02],
+        );
+        let events = take_debug_relay_events("minecraft:overworld");
+        assert_eq!(
+            events,
+            vec![DebugRelayEvent {
+                dimension: "minecraft:overworld".to_owned(),
+                channel: "minecraft:debug/raids",
+                data: vec![0x01, 0x02],
+            }]
+        );
+        assert!(take_debug_relay_events("minecraft:overworld").is_empty());
+        reset_debug_relay();
+    }
+
+    #[test]
+    fn debug_relay_queue_keeps_dimensions_separate() {
+        let _guard = DEBUG_RELAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_debug_relay();
+        set_debug_relay_active(true);
+        push_debug_relay_event(
+            "minecraft:overworld",
+            "minecraft:debug/game_event",
+            vec![0x01],
+        );
+        push_debug_relay_event(
+            "minecraft:the_nether",
+            "minecraft:debug/game_event",
+            vec![0x02],
+        );
+        push_debug_relay_event(
+            "minecraft:overworld",
+            "minecraft:debug/game_event",
+            vec![0x03],
+        );
+        let overworld = take_debug_relay_events("minecraft:overworld");
+        assert_eq!(overworld.len(), 2);
+        assert_eq!(overworld[0].data, vec![0x01]);
+        assert_eq!(overworld[0].dimension, "minecraft:overworld");
+        assert_eq!(overworld[1].data, vec![0x03]);
+        assert!(take_debug_relay_events("minecraft:overworld").is_empty());
+        let nether = take_debug_relay_events("minecraft:the_nether");
+        assert_eq!(nether.len(), 1);
+        assert_eq!(nether[0].data, vec![0x02]);
+        assert_eq!(nether[0].dimension, "minecraft:the_nether");
+        assert!(take_debug_relay_events("minecraft:the_end").is_empty());
+        reset_debug_relay();
+    }
+
+    #[test]
+    fn debug_relay_queue_cap_keeps_the_newest_events() {
+        let _guard = DEBUG_RELAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_debug_relay();
+        set_debug_relay_active(true);
+        for i in 0..(MAX_DEBUG_RELAY_EVENTS + 3) {
+            push_debug_relay_event(
+                "minecraft:overworld",
+                "minecraft:debug/neighbors_update",
+                i.to_be_bytes().to_vec(),
+            );
+        }
+        let events = take_debug_relay_events("minecraft:overworld");
+        assert_eq!(events.len(), MAX_DEBUG_RELAY_EVENTS);
+        assert_eq!(events[0].data, 3usize.to_be_bytes());
+        assert_eq!(
+            events.last().unwrap().data,
+            (MAX_DEBUG_RELAY_EVENTS + 2).to_be_bytes()
+        );
+        reset_debug_relay();
+    }
 }

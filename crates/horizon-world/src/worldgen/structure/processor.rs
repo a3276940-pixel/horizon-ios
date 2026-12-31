@@ -730,6 +730,15 @@ fn float(value: &Value, key: &'static str) -> Result<f32, DecodeError> {
         .map(|v| v as f32)
         .ok_or(DecodeError::Field(key))
 }
+/// A required float field vanilla reads through `Codec.floatRange`: a value
+/// outside the range, or a NaN, is refused at decode rather than clamped.
+fn float_range(value: &Value, key: &'static str, min: f32, max: f32) -> Result<f32, DecodeError> {
+    let v = float(value, key)?;
+    if !(min..=max).contains(&v) {
+        return Err(DecodeError::Field(key));
+    }
+    Ok(v)
+}
 impl Processor {
     fn decode(
         value: &Value,
@@ -760,7 +769,7 @@ impl Processor {
                     Some(v) => Some(holder_set(v, bindings)?),
                     None => None,
                 },
-                integrity: float(value, "integrity")?,
+                integrity: float_range(value, "integrity", 0., 1.)?,
             },
             "minecraft:gravity" => Self::Gravity {
                 heightmap: match value.get("heightmap").and_then(Value::as_str) {
@@ -777,10 +786,18 @@ impl Processor {
             "minecraft:block_age" => Self::BlockAge(float(value, "mossiness")?),
             "minecraft:lava_submerged_block" => Self::LavaSubmerged,
             "minecraft:blackstone_replace" => Self::BlackstoneReplace,
-            "minecraft:capped" => Self::Capped {
-                delegate: Box::new(Self::decode(&value["delegate"], resources, bindings)?),
-                limit: IntProvider::from_json(&value["limit"].to_string())?,
-            },
+            "minecraft:capped" => {
+                // CappedProcessor's limit is IntProviders.POSITIVE_CODEC: a
+                // provider that can draw 0 or less is refused at decode.
+                let limit = IntProvider::from_json(&value["limit"].to_string())?;
+                if limit.bounds()[0] < 1 {
+                    return Err(DecodeError::Field("capped limit"));
+                }
+                Self::Capped {
+                    delegate: Box::new(Self::decode(&value["delegate"], resources, bindings)?),
+                    limit,
+                }
+            }
             "minecraft:rule" => Self::Rule(
                 value["rules"]
                     .as_array()
@@ -1292,11 +1309,15 @@ fn block_age(
     let registry = resources.registry;
     let state = registry.state(info.state)?.clone();
     let default = |n: &str| registry.default_state(n).unwrap();
-    let with_props = |n: &str| {
+    // BlockAgeProcessor.maybeReplaceStairs: starts from the default mossy
+    // stairs and copies only FACING and HALF (shape and waterlogged reset).
+    let stairs_with = |n: &str| {
         let mut target = registry.state(default(n)).unwrap().clone();
-        for (k, v) in &state.properties {
-            if target.properties.contains_key(k) {
-                target.properties.insert(k.clone(), v.clone());
+        for key in ["facing", "half"] {
+            if let Some(value) = state.properties.get(key)
+                && let Some(slot) = target.properties.get_mut(key)
+            {
+                *slot = value.clone();
             }
         }
         registry.id(&target).unwrap_or(default(n))
@@ -1350,14 +1371,14 @@ fn block_age(
                 default("minecraft:stone_brick_slab"),
             ];
             let mossy = [
-                with_props("minecraft:mossy_stone_brick_stairs"),
+                stairs_with("minecraft:mossy_stone_brick_stairs"),
                 default("minecraft:mossy_stone_brick_slab"),
             ];
             Some(pick(r, &non, &mossy))
         } else if is_tag("minecraft:slabs") {
-            (r.float() < mossiness).then(|| with_props("minecraft:mossy_stone_brick_slab"))
+            (r.float() < mossiness).then(|| default("minecraft:mossy_stone_brick_slab"))
         } else if is_tag("minecraft:walls") {
-            (r.float() < mossiness).then(|| with_props("minecraft:mossy_stone_brick_wall"))
+            (r.float() < mossiness).then(|| default("minecraft:mossy_stone_brick_wall"))
         } else if name == "minecraft:obsidian" {
             (r.float() < 0.15).then(|| default("minecraft:crying_obsidian"))
         } else {
@@ -1468,8 +1489,8 @@ fn process_infos<W: PlacementContext>(
     Ok(processed)
 }
 
-/// StructureTemplate.placeInWorld without entities or neighbor shape updates.
-/// Returns false for empty templates.
+/// StructureTemplate.placeInWorld. Returns false for a template with no
+/// palette, with no blocks and no entities to place, or with a side below 1.
 #[allow(clippy::too_many_arguments)]
 pub fn place_in_world<W: FeatureWorld + PlacementContext>(
     world: &mut W,
@@ -1494,7 +1515,10 @@ pub fn place_in_world<W: FeatureWorld + PlacementContext>(
         .next_int_bound(template.palettes().len() as i32)
         .unwrap_or(0) as usize,
     };
-    if template.palettes()[palette].blocks().is_empty() || template.size.iter().any(|s| *s < 1) {
+    let has_entities = !settings.ignore_entities && !template.entities.is_empty();
+    if (template.palettes()[palette].blocks().is_empty() && !has_entities)
+        || template.size.iter().any(|s| *s < 1)
+    {
         return Ok(false);
     }
     let infos = process_infos(
@@ -2162,6 +2186,331 @@ mod tests {
         assert_eq!(
             with_properties_of(&registry, "a:missing", BlockStateId(0)),
             None
+        );
+    }
+
+    fn block_age_resources() -> StructureResources {
+        let entries: Vec<(&str, Value, bool)> = vec![
+            (
+                "minecraft:stone_slab",
+                json!({"type": "bottom", "waterlogged": "false"}),
+                true,
+            ),
+            (
+                "minecraft:stone_brick_slab",
+                json!({"type": "bottom", "waterlogged": "false"}),
+                true,
+            ),
+            (
+                "minecraft:stone_brick_slab",
+                json!({"type": "double", "waterlogged": "false"}),
+                false,
+            ),
+            (
+                "minecraft:mossy_stone_brick_slab",
+                json!({"type": "bottom", "waterlogged": "false"}),
+                true,
+            ),
+            // A mossy double slab exists in vanilla: copying `type` would find it.
+            (
+                "minecraft:mossy_stone_brick_slab",
+                json!({"type": "double", "waterlogged": "false"}),
+                false,
+            ),
+            (
+                "minecraft:stone_brick_wall",
+                json!({"up": "false", "north": "none", "east": "none", "south": "none",
+                    "west": "none", "waterlogged": "false"}),
+                true,
+            ),
+            (
+                "minecraft:stone_brick_wall",
+                json!({"up": "true", "north": "tall", "east": "low", "south": "none",
+                    "west": "low", "waterlogged": "true"}),
+                false,
+            ),
+            (
+                "minecraft:mossy_stone_brick_wall",
+                json!({"up": "false", "north": "none", "east": "none", "south": "none",
+                    "west": "none", "waterlogged": "false"}),
+                true,
+            ),
+            // Likewise a mossy wall with the same connections: copying them would find it.
+            (
+                "minecraft:mossy_stone_brick_wall",
+                json!({"up": "true", "north": "tall", "east": "low", "south": "none",
+                    "west": "low", "waterlogged": "true"}),
+                false,
+            ),
+            (
+                "minecraft:stone_brick_stairs",
+                json!({"facing": "north", "half": "bottom", "shape": "straight",
+                    "waterlogged": "false"}),
+                true,
+            ),
+            (
+                "minecraft:stone_brick_stairs",
+                json!({"facing": "west", "half": "top", "shape": "outer_left",
+                    "waterlogged": "true"}),
+                false,
+            ),
+            (
+                "minecraft:mossy_stone_brick_stairs",
+                json!({"facing": "north", "half": "bottom", "shape": "straight",
+                    "waterlogged": "false"}),
+                true,
+            ),
+            // Only facing and half survive: the mossy stairs with the source shape
+            // and waterlogged=true exists too, to catch copying them.
+            (
+                "minecraft:mossy_stone_brick_stairs",
+                json!({"facing": "west", "half": "top", "shape": "straight",
+                    "waterlogged": "false"}),
+                false,
+            ),
+            (
+                "minecraft:mossy_stone_brick_stairs",
+                json!({"facing": "west", "half": "top", "shape": "outer_left",
+                    "waterlogged": "true"}),
+                false,
+            ),
+        ];
+        let mut states = Vec::new();
+        let mut defaults = serde_json::Map::new();
+        for (index, (name, properties, is_default)) in entries.into_iter().enumerate() {
+            if is_default {
+                defaults.insert(name.to_owned(), json!(index));
+            }
+            states.push(json!([
+                name,
+                false,
+                false,
+                "",
+                {"id": name, "properties": properties}
+            ]));
+        }
+        let facts = json!({"defaults": defaults, "states": states}).to_string();
+        let registry =
+            crate::registry::BlockRegistry::from_facts_json(facts.as_bytes()).unwrap();
+        let registry: &'static crate::registry::BlockRegistry = Box::leak(Box::new(registry));
+        let count = registry.len();
+        let transforms = super::super::StateTransforms::from_json(
+            &json!({
+                "rotate": vec![vec![0u32; 3]; count],
+                "mirror": vec![vec![0u32; 2]; count],
+                "full_block": vec![false; count],
+            })
+            .to_string(),
+            count,
+        )
+        .unwrap();
+        let block_tags: std::collections::BTreeMap<String, Vec<String>> = [
+            ("minecraft:stairs", "minecraft:stone_brick_stairs"),
+            ("minecraft:slabs", "minecraft:stone_brick_slab"),
+            ("minecraft:walls", "minecraft:stone_brick_wall"),
+        ]
+        .into_iter()
+        .map(|(tag, name)| (tag.to_owned(), vec![name.to_owned()]))
+        .collect();
+        StructureResources::new(
+            registry,
+            transforms,
+            std::path::Path::new(""),
+            Default::default(),
+            &block_tags,
+        )
+    }
+
+    fn state_of(
+        resources: &StructureResources,
+        name: &str,
+        properties: &[(&str, &str)],
+    ) -> BlockStateId {
+        let descriptor = crate::chunk::BlockState {
+            name: name.to_owned(),
+            properties: properties
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        };
+        resources
+            .registry
+            .resolve(&descriptor)
+            .unwrap_or_else(|e| panic!("missing state {name} {properties:?}: {e}"))
+    }
+
+    fn run_block_age(
+        resources: &StructureResources,
+        mossiness: f32,
+        state: BlockStateId,
+        floats: Vec<f32>,
+        ints: Vec<i32>,
+    ) -> BlockStateId {
+        let mut random = Draws(floats, ints);
+        let mut settings = PlaceSettings::new(Rotation::None);
+        settings.random = Some(&mut random as &mut dyn ProcessorRandom);
+        let info = BlockInfo {
+            pos: [0; 3],
+            state,
+            nbt: None,
+        };
+        block_age(mossiness, info, &mut settings, resources)
+            .unwrap()
+            .state
+    }
+
+    #[test]
+    fn block_age_slab_wall_and_stairs_reset_like_vanilla() {
+        let resources = block_age_resources();
+        // A double, non-waterlogged slab becomes the plain default mossy slab.
+        let slab = state_of(
+            &resources,
+            "minecraft:stone_brick_slab",
+            &[("type", "double"), ("waterlogged", "false")],
+        );
+        let out = run_block_age(&resources, 0.5, slab, vec![0.0], vec![]);
+        assert_eq!(
+            out,
+            state_of(&resources, "minecraft:mossy_stone_brick_slab", &[])
+        );
+        let state = resources.registry.state(out).unwrap();
+        assert_eq!(
+            state.properties.get("type").map(String::as_str),
+            Some("bottom")
+        );
+        assert_eq!(
+            state.properties.get("waterlogged").map(String::as_str),
+            Some("false")
+        );
+
+        // Walls become the default mossy wall without their connections or waterlogging.
+        let wall = state_of(
+            &resources,
+            "minecraft:stone_brick_wall",
+            &[
+                ("up", "true"),
+                ("north", "tall"),
+                ("east", "low"),
+                ("west", "low"),
+                ("waterlogged", "true"),
+            ],
+        );
+        let out = run_block_age(&resources, 0.5, wall, vec![0.0], vec![]);
+        assert_eq!(
+            out,
+            state_of(&resources, "minecraft:mossy_stone_brick_wall", &[])
+        );
+        let state = resources.registry.state(out).unwrap();
+        for (key, value) in [
+            ("up", "false"),
+            ("north", "none"),
+            ("east", "none"),
+            ("south", "none"),
+            ("west", "none"),
+            ("waterlogged", "false"),
+        ] {
+            assert_eq!(
+                state.properties.get(key).map(String::as_str),
+                Some(value),
+                "{key}"
+            );
+        }
+
+        // Stairs keep only facing and half: shape resets to straight and
+        // waterlogged to false.
+        let stairs = state_of(
+            &resources,
+            "minecraft:stone_brick_stairs",
+            &[
+                ("facing", "west"),
+                ("half", "top"),
+                ("shape", "outer_left"),
+                ("waterlogged", "true"),
+            ],
+        );
+        let out = run_block_age(&resources, 0.5, stairs, vec![0.0, 0.0], vec![0]);
+        assert_eq!(
+            out,
+            state_of(
+                &resources,
+                "minecraft:mossy_stone_brick_stairs",
+                &[("facing", "west"), ("half", "top")]
+            )
+        );
+        let state = resources.registry.state(out).unwrap();
+        for (key, value) in [
+            ("facing", "west"),
+            ("half", "top"),
+            ("shape", "straight"),
+            ("waterlogged", "false"),
+        ] {
+            assert_eq!(
+                state.properties.get(key).map(String::as_str),
+                Some(value),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_age_random_draws_and_mossiness_are_unchanged() {
+        let resources = block_age_resources();
+        let slab = state_of(
+            &resources,
+            "minecraft:stone_brick_slab",
+            &[("type", "double"), ("waterlogged", "false")],
+        );
+        // Slab: one float; below mossiness replaces, at the boundary not.
+        assert_eq!(
+            run_block_age(&resources, 0.5, slab, vec![0.4999], vec![]),
+            state_of(&resources, "minecraft:mossy_stone_brick_slab", &[])
+        );
+        assert_eq!(run_block_age(&resources, 0.5, slab, vec![0.5], vec![]), slab);
+
+        let wall = state_of(
+            &resources,
+            "minecraft:stone_brick_wall",
+            &[
+                ("up", "true"),
+                ("north", "tall"),
+                ("east", "low"),
+                ("west", "low"),
+                ("waterlogged", "true"),
+            ],
+        );
+        // Wall: one float too.
+        assert_eq!(
+            run_block_age(&resources, 0.5, wall, vec![0.0], vec![]),
+            state_of(&resources, "minecraft:mossy_stone_brick_wall", &[])
+        );
+        assert_eq!(run_block_age(&resources, 0.5, wall, vec![0.5], vec![]), wall);
+
+        let stairs = state_of(
+            &resources,
+            "minecraft:stone_brick_stairs",
+            &[
+                ("facing", "west"),
+                ("half", "top"),
+                ("shape", "outer_left"),
+                ("waterlogged", "true"),
+            ],
+        );
+        // Stairs: the survival float first; >= 0.5 keeps the stairs with no
+        // further draws.
+        assert_eq!(
+            run_block_age(&resources, 0.5, stairs, vec![0.5], vec![]),
+            stairs
+        );
+        // Then one mossiness float and one index into the two entries: 0 is
+        // the mossy stairs and 1 the mossy slab, while a non-mossy roll picks
+        // the stone brick slab at index 1.
+        assert_eq!(
+            run_block_age(&resources, 0.5, stairs, vec![0.0, 0.5], vec![1]),
+            state_of(&resources, "minecraft:stone_brick_slab", &[])
+        );
+        assert_eq!(
+            run_block_age(&resources, 0.5, stairs, vec![0.0, 0.0], vec![1]),
+            state_of(&resources, "minecraft:mossy_stone_brick_slab", &[])
         );
     }
 }

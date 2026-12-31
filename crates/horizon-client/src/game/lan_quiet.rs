@@ -26,6 +26,16 @@ pub(super) struct QuietBatch {
     dropped: usize,
 }
 
+impl QuietBatch {
+    /// `/player shadow` replaces a guest's connection: its waiting quiet
+    /// batches keep running for the new one.
+    pub(super) fn retarget_conn(&mut self, from: u32, to: u32) {
+        if self.conn == from {
+            self.conn = to;
+        }
+    }
+}
+
 impl Game<'_> {
     /// A `horizon:quiet_commands` payload from `conn`: queued (or logged as
     /// refused when it breaks the payload's caps).
@@ -112,11 +122,22 @@ impl Game<'_> {
         if !integrated && (!host.settings.guest_commands || !allowed) {
             return false;
         }
-        let Some(permission) = host.hub.guest(conn).map(|g| g.permission) else {
+        let Some((permission, uuid, name)) = host
+            .hub
+            .guest(conn)
+            .map(|g| (g.permission, g.uuid, g.name.clone()))
+        else {
             return false;
         };
         let command = line.trim_start_matches('/');
         if !self.signable_arguments(permission, command).is_empty() {
+            return false;
+        }
+        // The mods hear it as they hear a typed command; the batch is quiet,
+        // so their replies go nowhere.
+        let mut canceled = false;
+        self.native_player_command(uuid, &name, command, &mut canceled, &mut Vec::new());
+        if canceled {
             return false;
         }
         self.run_guest_command(GuestCommand {
@@ -161,5 +182,21 @@ mod tests {
         );
         let b = QuietBatch { dropped: 5, ..b };
         assert!(summary("Alex", &b).ends_with(", 5 dropped (more than 4096 waiting)"));
+    }
+
+    #[test]
+    fn a_batch_follows_the_connection_a_shadow_replaces() {
+        let mut b = QuietBatch {
+            conn: 7,
+            mod_id: "orbital".into(),
+            lines: VecDeque::new(),
+            ran: 0,
+            failed: 0,
+            dropped: 0,
+        };
+        b.retarget_conn(8, 9);
+        assert_eq!(b.conn, 7);
+        b.retarget_conn(7, 9);
+        assert_eq!(b.conn, 9);
     }
 }

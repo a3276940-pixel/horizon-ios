@@ -9,10 +9,11 @@ import net.minecraft.client.gui.components.toasts.ToastManager;
 import net.minecraft.client.gui.screens.LevelLoadingScreen;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.MusicManager;
+import net.minecraft.client.sounds.MusicInfo;
 import net.minecraft.client.sounds.SoundEngine;
 import net.minecraft.client.sounds.SoundManager;
 import net.minecraft.core.Holder;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.sounds.Music;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
@@ -36,13 +37,8 @@ public final class VanillaMusicOracle {
         }
 
         @Override
-        public Music getSituationalMusic() {
-            return music;
-        }
-
-        @Override
-        public float getMusicVolume() {
-            return volume;
+        public MusicInfo getSituationalMusic() {
+            return new MusicInfo(music, volume);
         }
     }
 
@@ -50,24 +46,14 @@ public final class VanillaMusicOracle {
         final List<String> calls = new ArrayList<>();
 
         Toasts() {
-            super(null, null);
-        }
-
-        @Override
-        public void showNowPlayingToast() {
-            calls.add("show");
-        }
-
-        @Override
-        public void hideNowPlayingToast() {
-            calls.add("hide");
+            super(null);
         }
     }
 
     static Music music(String spec) {
         if (spec.equals("-")) return null;
         String[] p = spec.split(",");
-        return new Music(Holder.direct(SoundEvent.createVariableRangeEvent(Identifier.parse(p[0]))), Integer.parseInt(p[1]),
+        return new Music(Holder.direct(SoundEvent.createVariableRangeEvent(ResourceLocation.parse(p[0]))), Integer.parseInt(p[1]),
             Integer.parseInt(p[2]), p[3].equals("1"));
     }
 
@@ -83,12 +69,11 @@ public final class VanillaMusicOracle {
         Gui gui = VanillaSoundRig.make(Gui.class);
         Toasts toasts = VanillaSoundRig.make(Toasts.class);
         VanillaSoundRig.set(toasts, Toasts.class, "calls", new ArrayList<String>());
-        VanillaSoundRig.set(gui, Gui.class, "toastManager", toasts);
+        VanillaSoundRig.set(mc, Minecraft.class, "toastManager", toasts);
         VanillaSoundRig.set(mc, Minecraft.class, "gui", gui);
         VanillaSoundRig.set(mc, Minecraft.class, "soundManager", rig.manager);
         var loading = VanillaSoundRig.make(LevelLoadingScreen.class);
         MusicManager manager = null;
-        var gains = VanillaSoundRig.field(SoundEngine.class, "gainBySource");
         try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[2])))) {
             for (String line : Files.readAllLines(Path.of(args[1]))) {
                 out.println(line);
@@ -99,7 +84,6 @@ public final class VanillaMusicOracle {
                         manager = VanillaSoundRig.make(MusicManager.class);
                         VanillaSoundRig.set(manager, MusicManager.class, "minecraft", mc);
                         VanillaSoundRig.set(manager, MusicManager.class, "random", RandomSource.create(Long.parseLong(a[1])));
-                        VanillaSoundRig.set(manager, MusicManager.class, "gameMusicFrequency", MusicManager.MusicFrequency.valueOf(a[2]));
                         VanillaSoundRig.set(manager, MusicManager.class, "currentGain", 1.0F);
                         VanillaSoundRig.set(manager, MusicManager.class, "nextSongDelay", 100);
                         rig.manager.stop();
@@ -109,7 +93,7 @@ public final class VanillaMusicOracle {
                         mc.volume = f(a[2]);
                     }
                     case "tick" -> {
-                        VanillaSoundRig.set(gui, Gui.class, "screen", a[1].equals("1") ? loading : null);
+                        VanillaSoundRig.set(mc, Minecraft.class, "screen", a[1].equals("1") ? loading : null);
                         manager.tick();
                         rig.manager.tick(a[2].equals("1"));
                     }
@@ -119,21 +103,22 @@ public final class VanillaMusicOracle {
                     }
                     case "stop" -> manager.stopPlaying();
                     case "stopmusic" -> manager.stopPlaying(music(a[1]));
-                    case "freq" -> manager.setMinutesBetweenSongs(MusicManager.MusicFrequency.valueOf(a[1]));
-                    case "toast" -> manager.showNowPlayingToastIfNeeded();
+                    // 1.21.5 MusicManager has no music frequency or now-playing toast.
+                    case "freq" -> { }
+                    case "toast" -> { }
                     case "volume" -> {
                         rig.volume(SoundSource.values()[Integer.parseInt(a[1])], f(a[2]));
-                        rig.manager.refreshCategoryVolume(SoundSource.values()[Integer.parseInt(a[1])]);
+                        rig.manager.updateSourceVolume(SoundSource.values()[Integer.parseInt(a[1])], rig.options.getSoundSourceVolume(SoundSource.values()[Integer.parseInt(a[1])]));
                     }
                     case "stopall" -> rig.manager.stop();
                     default -> throw new IllegalArgumentException(line);
                 }
                 var current = (SoundInstance) VanillaSoundRig.get(manager, MusicManager.class, "currentMusic");
-                out.printf("  current=%s delay=%d gain=%08x toastShown=%s musicGain=%08x%n", current == null ? "-" : current.getIdentifier(),
+                out.printf("  current=%s delay=%d gain=%08x toastShown=%s musicGain=%08x%n", current == null ? "-" : current.getLocation(),
                     (int) VanillaSoundRig.get(manager, MusicManager.class, "nextSongDelay"),
                     Float.floatToRawIntBits((float) VanillaSoundRig.get(manager, MusicManager.class, "currentGain")),
-                    VanillaSoundRig.get(manager, MusicManager.class, "toastShown"),
-                    Float.floatToRawIntBits(((it.unimi.dsi.fastutil.objects.Object2FloatMap<SoundSource>) gains.get(rig.engine)).getFloat(SoundSource.MUSIC)));
+                    false,
+                    Float.floatToRawIntBits(rig.options.getSoundSourceVolume(SoundSource.MUSIC)));
                 for (String call : toasts.calls) out.println("  toast " + call);
                 toasts.calls.clear();
                 if (current != null) out.println(rig.describe("music", current));

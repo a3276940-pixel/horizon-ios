@@ -1,7 +1,7 @@
 //! Seeded terracotta bands and the material system's surface-noise queries.
 use crate::registry::{BlockRegistry, BlockStateId};
 use horizon_core::{
-    noise::Noise,
+    density::NoiseSource,
     random::{PositionalRandom, RandomSource},
 };
 use std::sync::Arc;
@@ -83,33 +83,29 @@ impl ClayBands {
     }
     /// Preserve Java's signed remainder. Extreme or unsupported negative heights
     /// can produce an invalid index, which returns None instead of an exception.
-    pub fn at_noise(&self, y: i32, noise: f32) -> Option<BlockStateId> {
-        let offset = round_float(noise * 4.);
+    pub fn at_noise(&self, y: i32, noise: f64) -> Option<BlockStateId> {
+        // 1.21.5 SurfaceSystem.getBand: (int)Math.round(noise * 4.0).
+        let offset = horizon_core::jmath::round(noise * 4.0) as i32;
         let index = y.wrapping_add(offset).wrapping_add(192) % 192;
         self.0.get(index as usize).copied()
     }
-}
-fn round_float(value: f32) -> i32 {
-    // f64 retains every relevant half-integer boundary of a float that fits an
-    // int. Rust's cast supplies Java's NaN-to-zero and saturating endpoints.
-    (f64::from(value) + 0.5).floor() as i32
 }
 #[derive(Debug)]
 pub struct MaterialSurface<P> {
     bands: ClayBands,
     random: P,
-    clay_offset: Arc<dyn Noise>,
-    surface: Arc<dyn Noise>,
-    secondary: Arc<dyn Noise>,
+    clay_offset: Arc<dyn NoiseSource>,
+    surface: Arc<dyn NoiseSource>,
+    secondary: Arc<dyn NoiseSource>,
 }
 impl<P: PositionalRandom> MaterialSurface<P> {
     /// `random` is the world's root positional factory, not a surface child.
     pub fn new(
         random: P,
         blocks: ClayBandBlocks,
-        clay_offset: Arc<dyn Noise>,
-        surface: Arc<dyn Noise>,
-        secondary: Arc<dyn Noise>,
+        clay_offset: Arc<dyn NoiseSource>,
+        surface: Arc<dyn NoiseSource>,
+        secondary: Arc<dyn NoiseSource>,
     ) -> Self {
         let bands = ClayBands::generate(&mut random.from_hash_of("minecraft:clay_bands"), blocks);
         Self {
@@ -124,12 +120,15 @@ impl<P: PositionalRandom> MaterialSurface<P> {
         &self.bands
     }
     pub fn band(&self, [x, y, z]: [i32; 3]) -> Option<BlockStateId> {
-        self.bands
-            .at_noise(y, self.clay_offset.get3(f64::from(x), 0., f64::from(z)))
+        self.bands.at_noise(
+            y,
+            self.clay_offset.get_value(f64::from(x), 0.0, f64::from(z)),
+        )
     }
     pub fn surface_depth(&self, x: i32, z: i32) -> i32 {
-        let noise = f64::from(self.surface.get3(f64::from(x), 0., f64::from(z)));
-        ((noise * 2.75 + 3.)
+        let noise = self.surface.get_value(f64::from(x), 0.0, f64::from(z));
+        (noise * 2.75
+            + 3.0
             + self
                 .random
                 .at(horizon_core::position::BlockPos::new(x, 0, z))
@@ -137,6 +136,6 @@ impl<P: PositionalRandom> MaterialSurface<P> {
                 * 0.25) as i32
     }
     pub fn surface_secondary(&self, x: i32, z: i32) -> f64 {
-        f64::from(self.secondary.get3(f64::from(x), 0., f64::from(z)))
+        self.secondary.get_value(f64::from(x), 0.0, f64::from(z))
     }
 }

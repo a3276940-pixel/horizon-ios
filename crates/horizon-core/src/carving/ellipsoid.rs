@@ -7,6 +7,10 @@ pub trait CarverOutput {
     fn min_y(&self) -> i32;
     fn max_y(&self) -> i32;
     fn carve(&mut self, x: i32, y: i32, z: i32) -> Result<(), Self::Error>;
+    /// Called once per visited local column, before its descending-Y loop.
+    /// Vanilla allocates its `foundSurface` flag per (ellipsoid, column);
+    /// outputs that replay carveBlock calls later group cells by this boundary.
+    fn begin_column(&mut self, _x: i32, _z: i32) {}
 }
 impl CarverOutput for CarvingMask {
     type Error = CarvingMaskError;
@@ -18,6 +22,9 @@ impl CarverOutput for CarvingMask {
     }
     fn carve(&mut self, x: i32, y: i32, z: i32) -> Result<(), Self::Error> {
         CarvingMask::carve(self, x, y, z)
+    }
+    fn begin_column(&mut self, x: i32, z: i32) {
+        CarvingMask::begin_ordered_column(self, x, z);
     }
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -106,6 +113,7 @@ pub fn carve_ellipsoid_with_budget<O: CarverOutput>(
             if nx * nx + nz * nz >= 1. {
                 continue;
             }
+            output.begin_column(lx, lz);
             let mut by = max_y;
             while by > min_y {
                 if *remaining == 0 {

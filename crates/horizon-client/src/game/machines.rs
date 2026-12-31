@@ -2,21 +2,28 @@
 //! transfer cooldowns), `DispenserBlock` / `DropperBlock.dispenseFrom` with
 //! the vanilla dispense behaviours Horizon has entities for, and container
 //! comparator signals (`AbstractContainerMenu.getRedstoneSignalFromContainer`).
-use super::Game;
+use super::{Game, storage::is_shulker_box};
 
 mod crafter;
+pub(in crate::game) mod native_energy;
+pub(in crate::game) mod native_fluids;
+pub(in crate::game) mod native_items;
 use horizon_client::{
     Result,
-    containers::{BlockEntity, HOPPER_SLOTS},
+    containers::{BlockEntity, HOPPER_SLOTS, ModContainer},
     items::{ItemStack, Items},
     world::World,
 };
 use horizon_core::{geometry::Direction, position::BlockPos, random::RandomSource};
-use horizon_world::{level::Behaviours, registry::BlockStateId};
+use horizon_world::{
+    level::{Behaviours, LevelAccess},
+    registry::BlockStateId,
+};
+use std::sync::Arc;
 
 type Pos = (i32, i32, i32);
 
-/// `HopperBlockEntity` transient state (`TransferCooldown`, `tickedGameTime`).
+/// `HopperBlockEntity` state (`TransferCooldown`, `tickedGameTime`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HopperState {
     cooldown: i32,
@@ -25,9 +32,25 @@ pub(super) struct HopperState {
 impl Default for HopperState {
     fn default() -> Self {
         Self {
-            cooldown: -1,
+            cooldown: 0,
             ticked: 0,
         }
+    }
+}
+impl HopperState {
+    pub(super) fn loaded(cooldown: i32) -> Self {
+        Self {
+            cooldown,
+            ticked: 0,
+        }
+    }
+    /// `HopperBlockEntity.setCooldown`.
+    pub(super) fn set_cooldown(&mut self, cooldown: i32) {
+        self.cooldown = cooldown;
+        self.ticked = 0;
+    }
+    pub(super) fn cooldown(&self) -> i32 {
+        self.cooldown
     }
 }
 
@@ -43,6 +66,15 @@ enum Kind {
     Brewing,
     /// `ChiseledBookShelfBlockEntity`: books only, one to a slot.
     Bookshelf,
+    /// `JukeboxBlockEntity`'s single slot: a playable disc only.
+    Jukebox,
+    /// `DecoratedPotBlockEntity` (`ContainerSingleItem`): one slot, its item
+    /// kept in the chunk's saved tag rather than a `BlockEntity` variant.
+    DecoratedPot,
+    /// A mod block's block entity (`ModContainer`).
+    Mod,
+    /// `ShulkerBoxBlockEntity`: a shulker box doesn't go through a face into one.
+    Shulker,
     /// `ComposterBlock.getContainer` at this level (a `WorldlyContainerHolder`
     /// without a block entity): input below 7, empty at 7, bone meal at 8.
     Composter(i32),
@@ -53,6 +85,8 @@ enum Kind {
 struct View {
     parts: Vec<(Pos, usize)>,
     kind: Kind,
+    /// A mod block's container rules (`Kind::Mod`).
+    container: Option<Arc<ModContainer>>,
 }
 impl View {
     fn len(&self) -> usize {
@@ -79,7 +113,19 @@ impl View {
             (Kind::Composter(8), Some(Direction::Down)) => vec![0],
             (Kind::Composter(level), Some(Direction::Up)) if level < 7 => vec![0],
             (Kind::Composter(_), _) => vec![],
+            (Kind::Mod, Some(face)) => self
+                .container
+                .as_ref()
+                .map_or_else(Vec::new, |c| c.faces[face as usize].clone()),
             _ => (0..self.len()).collect(),
+        }
+    }
+    /// The slots `HopperBlockEntity.addItem` tries through `face`.
+    fn slots_to_add(&self, face: Option<Direction>) -> Vec<usize> {
+        if matches!(self.kind, Kind::Furnace | Kind::Brewing | Kind::Mod) && face.is_some() {
+            self.slots_for_face(face)
+        } else {
+            (0..self.len()).collect()
         }
     }
 }
@@ -95,6 +141,11 @@ pub(super) fn dir_from_name(name: &str) -> Option<Direction> {
         _ => return None,
     })
 }
+/// The dye colour of a wool block's name (`minecraft:white_wool` -> white's channel).
+fn wool_counter_color(name: &str) -> Option<usize> {
+    let color = name.strip_prefix("minecraft:")?.strip_suffix("_wool")?;
+    horizon_server_mods::counters::color_index(color)
+}
 fn step(d: Direction) -> [i32; 3] {
     match d {
         Direction::Down => [0, -1, 0],
@@ -109,16 +160,6 @@ fn offset(p: Pos, d: Direction) -> Pos {
     let s = step(d);
     (p.0 + s[0], p.1 + s[1], p.2 + s[2])
 }
-fn clockwise(d: Direction) -> Direction {
-    match d {
-        Direction::North => Direction::East,
-        Direction::East => Direction::South,
-        Direction::South => Direction::West,
-        Direction::West => Direction::North,
-        other => other,
-    }
-}
-
 /// State-level container queries shared by the game and comparator signals.
 struct Containers<'a> {
     world: &'a World,
@@ -141,11 +182,11 @@ impl Containers<'_> {
     fn name(&self, state: BlockStateId) -> &str {
         self.registry.state(state).map_or("", |s| s.name.as_str())
     }
+    /// `ItemStack.getMaxStackSize`: its component, else the item's.
     fn max_stack(&self, stack: &ItemStack) -> u32 {
-        self.items
-            .get(&stack.item)
-            .map_or(64, |i| i.max_stack)
-            .max(1)
+        let base = stack.max_stack_size(self.items).max(1);
+        // Carpet `stackableShulkerBoxes` (ItemStack mixin).
+        horizon_client::shulker_stack::effective_max(stack, base)
     }
     /// `HopperBlockEntity.getBlockContainer` (double chests combined, right half
     /// first). `blocked_chests`: `ChestBlock.getContainer(.., false)` returns
@@ -158,13 +199,40 @@ impl Containers<'_> {
             return Some(View {
                 parts: vec![(pos, usize::from(level != 7))],
                 kind: Kind::Composter(level),
+                container: None,
+            });
+        }
+        if name == "minecraft:decorated_pot" {
+            // DecoratedPotBlockEntity is a ContainerSingleItem: one slot,
+            // whose item lives in the chunk's saved block entity tag.
+            return Some(View {
+                parts: vec![(pos, 1)],
+                kind: Kind::DecoratedPot,
+                container: None,
             });
         }
         let entity = self.world.block_entities.get(&pos)?;
-        // A beehive keeps bees, not items, and a campfire cooks its own: neither
-        // is a `Container` (HopperBlockEntity.getContainerAt), so a dropper drops
-        // in front of them and a hopper leaves them alone.
-        if matches!(entity, BlockEntity::Beehive(_) | BlockEntity::Campfire(_)) {
+        // A mod's block entity is a container when its block says so. The one
+        // ticking now is out of the world (an empty id marks its place): what
+        // went into its place would be lost when it comes back.
+        if let BlockEntity::Mod(m) = entity {
+            if m.id.is_empty() {
+                return None;
+            }
+            let container = Arc::clone(self.world.block_entities.mod_container(state.0)?);
+            return Some(View {
+                parts: vec![(pos, container.slots)],
+                kind: Kind::Mod,
+                container: Some(container),
+            });
+        }
+        // Block entities without slots (signs, banners, beacons, skulls,
+        // lecterns, and beehives, campfires and suspicious sand, which keep
+        // bees, their own cooking or loot) are not `Container`s
+        // (HopperBlockEntity.getContainerAt): a dropper drops in front of
+        // them and a hopper leaves them alone and sucks the items above.
+        let size = entity.slots().len();
+        if size == 0 {
             return None;
         }
         let kind = match (entity, name) {
@@ -172,11 +240,12 @@ impl Containers<'_> {
             (BlockEntity::Crafter(_), _) => Kind::Crafter,
             (BlockEntity::Brewing(_), _) => Kind::Brewing,
             (BlockEntity::ChiseledBookshelf(_), _) => Kind::Bookshelf,
+            (BlockEntity::Jukebox(_), _) => Kind::Jukebox,
             (_, "minecraft:hopper") => Kind::Hopper,
+            (_, n) if is_shulker_box(n) => Kind::Shulker,
             _ => Kind::Generic,
         };
-        let size = entity.slots().len();
-        if matches!(name, "minecraft:chest" | "minecraft:trapped_chest") {
+        if horizon_client::containers::is_chest_block(name) {
             let is_blocked = |p: Pos| {
                 let above = self.world.block(p.0, p.1 + 1, p.2);
                 self.behaviours.facts(above).flags
@@ -186,22 +255,19 @@ impl Containers<'_> {
             if blocked_chests && is_blocked(pos) {
                 return None;
             }
-            let kind_prop = self.prop(state, "type").unwrap_or("single");
-            if kind_prop != "single"
-                && let Some(facing) = self.prop(state, "facing").and_then(dir_from_name)
+            let half = |s: BlockStateId| {
+                Some(horizon_client::containers::ChestHalf {
+                    block: self.name(s),
+                    kind: self.prop(s, "type")?,
+                    facing: self.prop(s, "facing")?,
+                })
+            };
+            if let Some(own) = half(state)
+                && let Some((dx, dz)) = own.connected_step()
             {
-                // ChestBlock.getConnectedDirection
-                let connected = if kind_prop == "left" {
-                    clockwise(facing)
-                } else {
-                    clockwise(clockwise(clockwise(facing)))
-                };
-                let other = offset(pos, connected);
+                let other = (pos.0 + dx, pos.1, pos.2 + dz);
                 let other_state = self.world.block(other.0, other.1, other.2);
-                let paired = self.name(other_state) == name
-                    && self
-                        .prop(other_state, "type")
-                        .is_some_and(|t| t != "single" && t != kind_prop)
+                let paired = half(other_state).is_some_and(|o| own.pairs_with(&o))
                     && self
                         .world
                         .block_entities
@@ -211,24 +277,37 @@ impl Containers<'_> {
                     if blocked_chests && is_blocked(other) {
                         return None;
                     }
-                    let parts = if kind_prop == "right" {
+                    let parts = if own.kind == "right" {
                         vec![(pos, size), (other, 27)]
                     } else {
                         vec![(other, 27), (pos, size)]
                     };
-                    return Some(View { parts, kind });
+                    return Some(View {
+                        parts,
+                        kind,
+                        container: None,
+                    });
                 }
             }
         }
         Some(View {
             parts: vec![(pos, size)],
             kind,
+            container: None,
         })
     }
-    fn get(&self, view: &View, slot: usize) -> Option<&ItemStack> {
+    fn get(&self, view: &View, slot: usize) -> Option<ItemStack> {
         if let Kind::Composter(level) = view.kind {
             // OutputContainer holds one bone meal; InputContainer composts at once.
-            return (level == 8 && slot == 0).then_some(&self.bone_meal);
+            return if level == 8 && slot == 0 {
+                Some(self.bone_meal.clone())
+            } else {
+                None
+            };
+        }
+        if view.kind == Kind::DecoratedPot {
+            let (pos, _) = view.locate(slot)?;
+            return super::decorated_pot::saved_item(self.world, [pos.0, pos.1, pos.2]);
         }
         let (pos, i) = view.locate(slot)?;
         self.world
@@ -237,12 +316,22 @@ impl Containers<'_> {
             .slots()
             .get(i)?
             .as_ref()
+            // A mod can leave an empty stack in its own slots.
+            .filter(|s| s.count > 0)
+            .cloned()
     }
     fn is_empty(&self, view: &View) -> bool {
         (0..view.len()).all(|i| self.get(view, i).is_none())
     }
     /// `Container.canPlaceItem` (+ `canPlaceItemThroughFace` for furnaces).
     fn can_place(&self, view: &View, slot: usize, stack: &ItemStack) -> bool {
+        if let Some(c) = &view.container {
+            return c.inputs.contains(&slot);
+        }
+        // ShulkerBoxBlockEntity.canPlaceItemThroughFace
+        if view.kind == Kind::Shulker {
+            return !is_shulker_box(&stack.item);
+        }
         if view.kind == Kind::Crafter {
             return match self.world.block_entities.get(&view.parts[0].0) {
                 Some(BlockEntity::Crafter(c)) => {
@@ -252,6 +341,15 @@ impl Containers<'_> {
                 }
                 _ => false,
             };
+        }
+        if view.kind == Kind::Jukebox {
+            // JukeboxBlockEntity.canPlaceItem: a playable disc, into the one
+            // slot, which has to be empty first (its maximum stack is 1).
+            return self
+                .items
+                .get(&stack.item)
+                .is_some_and(|i| i.jukebox_song.is_some())
+                && self.get(view, slot).is_none();
         }
         if view.kind == Kind::Bookshelf {
             // ListBackedContainer.canPlaceItem: `acceptsItemType` (the books)
@@ -309,6 +407,9 @@ impl Containers<'_> {
         if view.kind == Kind::Brewing {
             return slot != 3 || &*stack.item == "minecraft:glass_bottle";
         }
+        if let Some(c) = &view.container {
+            return c.outputs.contains(&slot);
+        }
         view.kind != Kind::Furnace
             || face != Direction::Down
             || slot != 1
@@ -317,8 +418,11 @@ impl Containers<'_> {
     /// `HopperBlockEntity.isFullContainer`.
     fn is_full(&self, view: &View, face: Direction) -> bool {
         view.slots_for_face(Some(face)).into_iter().all(|i| {
-            self.get(view, i)
-                .is_some_and(|s| s.count >= self.max_stack(s))
+            self.get(view, i).is_some_and(|s| {
+                // ShulkerFix `isFull` and Servux `stackable_shulkers_fix`: a shulker box
+                // slot that cannot stack counts as full.
+                horizon_client::shulker_stack::hopper_slot_full(&s) || s.count >= self.max_stack(&s)
+            })
         })
     }
     /// `AbstractContainerMenu.getRedstoneSignalFromContainer`.
@@ -330,15 +434,24 @@ impl Containers<'_> {
                 _ => 0,
             };
         }
+        let stacks: Vec<Option<ItemStack>> = (0..view.len()).map(|i| self.get(view, i)).collect();
+        // ShulkerFix's comparator rules, while stackableShulkerBoxes is on.
+        if let Some(signal) = horizon_client::shulker_stack::comparator_signal(
+            stacks.iter().map(Option::as_ref),
+            |s| self.max_stack(s),
+            99,
+            false,
+        ) {
+            return signal;
+        }
         let mut total = 0.0f32;
-        for i in 0..view.len() {
-            if let Some(s) = self.get(view, i) {
-                total += s.count as f32 / self.max_stack(s).min(64) as f32;
-            }
+        for s in stacks.iter().flatten() {
+            total += s.count as f32 / self.max_stack(s) as f32;
         }
         total /= view.len().max(1) as f32;
-        // Mth.lerpDiscrete(total, 0, 15)
-        (total * 14.0).floor() as i32 + i32::from(total > 0.0)
+        // Mth.lerpDiscrete(total, 0, 15). A mod can write a stack over its own
+        // limit, so the ratio itself is clamped, as vanilla's invariant does.
+        (total.min(1.0) * 14.0).floor() as i32 + i32::from(total > 0.0)
     }
 }
 
@@ -435,15 +548,17 @@ pub(super) fn shelf_signal(
             _ => 0,
         });
     }
-    let tag = super::spill::saved_entity(world, [pos.x, pos.y, pos.z]);
     // Only read from the back: a bit for each of the three slots in use.
     let facing = info.properties.get("facing").and_then(|f| dir_from_name(f));
     if facing.map(Direction::opposite) != Some(direction) {
         return Some(0);
     }
-    let items = horizon_client::save::decode_items(tag.as_ref().and_then(|t| t.get("Items")), 3);
+    let Some(BlockEntity::Shelf(shelf)) = world.block_entities.get(&(pos.x, pos.y, pos.z)) else {
+        return Some(0);
+    };
     Some(
-        items
+        shelf
+            .items
             .iter()
             .enumerate()
             .map(|(slot, item)| i32::from(item.is_some()) << slot)
@@ -456,19 +571,29 @@ impl Game<'_> {
         Containers {
             world: &self.world,
             behaviours: self.res.behaviours(),
-            items: self.res.items(),
+            items: self.items(),
             registry: self.pack.assets.registry,
-            brewing: Some(&self.res.stations().brewing),
+            brewing: Some(&self.stations().brewing),
             bone_meal: bone_meal(),
         }
     }
+    pub(super) fn block_can_place(&self, pos: [i32; 3], slot: usize, stack: &ItemStack) -> bool {
+        let containers = self.containers();
+        let Some(view) = containers.view((pos[0], pos[1], pos[2]), false) else {
+            return false;
+        };
+        view.kind == Kind::Shulker || containers.can_place(&view, slot, stack)
+    }
     fn slot_mut_at(&mut self, view: &View, slot: usize) -> Option<&mut Option<ItemStack>> {
         let (pos, i) = view.locate(slot)?;
-        self.world
-            .block_entities
-            .get_mut(&pos)?
-            .slots_mut()
-            .get_mut(i)
+        let entity = self.world.block_entities.get_mut(&pos)?;
+        // A mod's slots grow to its container's count when first used.
+        if let BlockEntity::Mod(m) = entity
+            && m.items.len() <= i
+        {
+            m.items.resize(view.len(), None);
+        }
+        entity.slots_mut().get_mut(i)
     }
     /// `BlockEntity.setChanged` for every block entity of a container.
     fn view_changed(&mut self, view: &View) {
@@ -486,6 +611,12 @@ impl Game<'_> {
             return;
         }
         self.chiseled_bookshelf_synced(pos);
+        if matches!(
+            self.world.block_entities.get(&pos),
+            Some(BlockEntity::Shelf(_))
+        ) {
+            self.mark_block_entity_updated(pos);
+        }
         // A double chest's other half changes with it.
         let halves: Vec<Pos> = std::iter::once(pos)
             .chain(self.chest_other_half(pos))
@@ -497,31 +628,95 @@ impl Game<'_> {
             });
         }
     }
+    /// `IItemHandler.isItemValid` for a mod's container: the mods' say
+    /// (`native_container_accepts`) on `stack` in `slot`, once its
+    /// `ModContainer` lets the slot be filled. Any other container: true.
+    fn mod_container_accepts(
+        &self,
+        view: &View,
+        slot: usize,
+        stack: &ItemStack,
+        face: Option<Direction>,
+    ) -> bool {
+        if view.kind != Kind::Mod {
+            return true;
+        }
+        let Some((pos, i)) = view.locate(slot) else {
+            return false;
+        };
+        let Some(BlockEntity::Mod(entity)) = self.world.block_entities.get(&pos) else {
+            return false;
+        };
+        let mut cancel = false;
+        self.native_container_accepts([pos.0, pos.1, pos.2], entity, i, stack, face, &mut cancel);
+        !cancel
+    }
     /// `HopperBlockEntity.tryMoveInItem`.
     fn try_move_in_item(
         &mut self,
         from_hopper: Option<Pos>,
         view: &View,
+        stack: ItemStack,
+        slot: usize,
+        face: Option<Direction>,
+    ) -> Option<ItemStack> {
+        let (rest, moved) = self.move_in_item(from_hopper, view, stack, slot, face);
+        if moved {
+            self.view_changed(view);
+            // JukeboxBlockEntity.setTheItem through a hopper's or a dropper's
+            // transfer: the disc it lands on starts playing.
+            if view.kind == Kind::Jukebox {
+                let (x, y, z) = view.parts[0].0;
+                self.jukebox_inserted([x, y, z]);
+            }
+        }
+        rest
+    }
+    /// `tryMoveInItem` before its `setChanged`: the remainder, and whether
+    /// anything moved. `face` is the side it goes in by, for a mod's say.
+    fn move_in_item(
+        &mut self,
+        from_hopper: Option<Pos>,
+        view: &View,
         mut stack: ItemStack,
         slot: usize,
-    ) -> Option<ItemStack> {
+        face: Option<Direction>,
+    ) -> (Option<ItemStack>, bool) {
+        if view.kind == Kind::DecoratedPot {
+            return self.move_in_pot(view, stack, slot, face);
+        }
         let c = self.containers();
-        if !c.can_place(view, slot, &stack) {
-            return Some(stack);
+        if !c.can_place(view, slot, &stack) || !self.mod_container_accepts(view, slot, &stack, face)
+        {
+            return (Some(stack), false);
         }
         let was_empty = c.is_empty(view);
         let max = c.max_stack(&stack);
         let mut success = false;
-        let target = self.slot_mut_at(view, slot)?;
+        let Some(target) = self.slot_mut_at(view, slot) else {
+            return (Some(stack), false);
+        };
+        // An empty stack a mod left in its slot: the slot is free (`isEmpty`).
+        if target.as_ref().is_some_and(|s| s.count == 0) {
+            *target = None;
+        }
         match target {
             None => {
-                *target = Some(stack.clone());
+                // HopperBlockEntity.setItem limits the accepted stack, then
+                // tryMoveInItem consumes the input even when it exceeded that limit.
+                *target = Some(ItemStack {
+                    count: stack.count.min(max),
+                    ..stack.clone()
+                });
                 stack.count = 0;
                 success = true;
             }
             Some(current)
                 // HopperBlockEntity.canMergeItems
-                if current.count <= max && current.same_item_same_components(&stack) =>
+                if current.count <= max
+                    && current.same_item_same_components(&stack)
+                    // ShulkerFix `canMergeItems`: no stacking onto or of shulker boxes.
+                    && !horizon_client::shulker_stack::hopper_merge_blocked(current, &stack) =>
             {
                 let space = max.saturating_sub(current.count);
                 let count = stack.count.min(space);
@@ -531,19 +726,74 @@ impl Game<'_> {
             }
             Some(_) => {}
         }
-        if success {
-            if was_empty && view.kind == Kind::Hopper {
-                let dest = view.parts[0].0;
-                let from_ticked = from_hopper.and_then(|p| self.hoppers.get(&p).map(|h| h.ticked));
-                let state = self.hoppers.entry(dest).or_default();
-                if state.cooldown <= 8 {
-                    let skip = i32::from(from_ticked.is_some_and(|t| state.ticked >= t));
-                    state.cooldown = 8 - skip;
-                }
+        if success && was_empty && view.kind == Kind::Hopper {
+            let dest = view.parts[0].0;
+            let from_ticked = from_hopper.and_then(|p| self.hoppers.get(&p).map(|h| h.ticked));
+            let state = self.hoppers.entry(dest).or_default();
+            if state.cooldown <= 8 {
+                let skip = i32::from(from_ticked.is_some_and(|t| state.ticked >= t));
+                state.cooldown = 8 - skip;
             }
-            self.view_changed(view);
         }
-        (stack.count > 0).then_some(stack)
+        ((stack.count > 0).then_some(stack), success)
+    }
+    /// `tryMoveInItem` into a decorated pot's one slot (`ContainerSingleItem`):
+    /// an empty pot takes the stack up to its max size, a matching item
+    /// merges into it, and a different item is refused.
+    fn move_in_pot(
+        &mut self,
+        view: &View,
+        mut stack: ItemStack,
+        slot: usize,
+        face: Option<Direction>,
+    ) -> (Option<ItemStack>, bool) {
+        let Some((at, _)) = view.locate(slot) else {
+            return (Some(stack), false);
+        };
+        if slot != 0 || !self.mod_container_accepts(view, slot, &stack, face) {
+            return (Some(stack), false);
+        }
+        let pos = [at.0, at.1, at.2];
+        // tryMoveInItem reads container.getItem(0), which unpacks the pot's loot.
+        let _ = self.the_item(pos);
+        let (replacement, success) = {
+            let c = self.containers();
+            if !c.can_place(view, slot, &stack) {
+                return (Some(stack), false);
+            }
+            let max = c.max_stack(&stack);
+            match c.get(view, slot) {
+                None => {
+                    // HopperBlockEntity.setItem limits the accepted stack, then
+                    // tryMoveInItem consumes the input even when it exceeded that limit.
+                    let placed = ItemStack {
+                        count: stack.count.min(max),
+                        ..stack.clone()
+                    };
+                    stack.count = 0;
+                    (Some(placed), true)
+                }
+                Some(current)
+                    // HopperBlockEntity.canMergeItems
+                    if current.count <= max
+                        && current.same_item_same_components(&stack)
+                        // ShulkerFix `canMergeItems`: no stacking onto or of shulker boxes.
+                        && !horizon_client::shulker_stack::hopper_merge_blocked(&current, &stack) =>
+                {
+                    let space = max.saturating_sub(current.count);
+                    let count = stack.count.min(space);
+                    stack.count -= count;
+                    let mut merged = current;
+                    merged.count += count;
+                    ((count > 0).then_some(merged), count > 0)
+                }
+                Some(_) => (None, false),
+            }
+        };
+        if let Some(item) = replacement {
+            self.set_the_item(pos, Some(item));
+        }
+        ((stack.count > 0).then_some(stack), success)
     }
     /// `HopperBlockEntity.addItem(from, container, stack, direction)`; the remainder.
     fn add_item(
@@ -557,34 +807,93 @@ impl Game<'_> {
             let (x, y, z) = view.parts[0].0;
             return self.composter_container_insert([x, y, z], stack, face == Some(Direction::Up));
         }
-        let slots = if matches!(view.kind, Kind::Furnace | Kind::Brewing) && face.is_some() {
-            view.slots_for_face(face)
-        } else {
-            (0..view.len()).collect()
-        };
         let mut rest = Some(stack);
-        for slot in slots {
+        for slot in view.slots_to_add(face) {
             let Some(stack) = rest.take() else { break };
-            rest = self.try_move_in_item(from_hopper, view, stack, slot);
+            rest = self.try_move_in_item(from_hopper, view, stack, slot, face);
         }
         rest
     }
-    /// Remove one item from a slot (`removeItem(slot, 1)`).
-    fn take_one(&mut self, view: &View, slot: usize) -> Option<ItemStack> {
+    /// `HopperBlockEntity.extract(Container, ItemEntity)` with ShulkerFix's `limitCollectCount`:
+    /// what is left of the item entity's stack (None: it is used up) and what `extract`
+    /// returns. A shulker box stack that cannot stack in a hopper is taken one at a time
+    /// under `hopperCollectSingleShulkers` (a hopper) or `minecartCollectSingleShulkers`
+    /// (`minecart`), `Util.collectOneItem`.
+    fn extract_item_entity(
+        &mut self,
+        view: &View,
+        stack: ItemStack,
+        minecart: bool,
+    ) -> (Option<ItemStack>, bool) {
+        let s = horizon_client::shulker_stack::settings();
+        let single = if minecart {
+            s.minecart_collect_single_shulkers
+        } else {
+            s.hopper_collect_single_shulkers
+        };
+        if single && horizon_client::shulker_stack::stacking_blocked(&stack) {
+            let one = ItemStack {
+                count: 1,
+                ..stack.clone()
+            };
+            return if self.add_item(None, view, one, None).is_none() {
+                let left = stack.count - 1;
+                (
+                    (left > 0).then_some(ItemStack {
+                        count: left,
+                        ..stack
+                    }),
+                    true,
+                )
+            } else {
+                (Some(stack), false)
+            };
+        }
+        let rest = self.add_item(None, view, stack, None);
+        let returned = rest.is_none();
+        (rest, returned)
+    }
+    /// Remove `count` items from a slot (`removeItem(slot, count)`); a pot
+    /// splits its saved item through `DecoratedPotBlockEntity.splitTheItem`.
+    fn take_from_slot(&mut self, view: &View, slot: usize, count: u32) -> Option<ItemStack> {
+        if view.kind == Kind::DecoratedPot {
+            let (pos, _) = view.locate(slot)?;
+            return self.split_the_item([pos.0, pos.1, pos.2], count);
+        }
         let target = self.slot_mut_at(view, slot)?;
-        let current = target.as_mut()?;
-        let one = ItemStack {
-            count: 1,
+        let current = target.as_mut().filter(|s| s.count > 0)?;
+        let taken = count.min(current.count);
+        let out = ItemStack {
+            count: taken,
             ..current.clone()
         };
-        current.count -= 1;
+        current.count -= taken;
         if current.count == 0 {
             *target = None;
         }
-        Some(one)
+        Some(out)
+    }
+    /// Remove one item from a slot (`removeItem(slot, 1)`).
+    fn take_one(&mut self, view: &View, slot: usize) -> Option<ItemStack> {
+        self.take_from_slot(view, slot, 1)
     }
     /// Undo `take_one` after a failed move.
     fn put_back(&mut self, view: &View, slot: usize, one: ItemStack) {
+        if view.kind == Kind::DecoratedPot {
+            let Some((at, _)) = view.locate(slot) else {
+                return;
+            };
+            let pos = [at.0, at.1, at.2];
+            let stack = match self.the_item(pos) {
+                Some(mut current) => {
+                    current.count += one.count;
+                    current
+                }
+                None => one,
+            };
+            self.set_the_item(pos, Some(stack));
+            return;
+        }
         if let Some(target) = self.slot_mut_at(view, slot) {
             match target {
                 Some(current) => current.count += one.count,
@@ -623,6 +932,16 @@ impl Game<'_> {
         }
         self.hopper_try_move_items(pos);
     }
+    pub(super) fn hopper_cooldown(&self, pos: Pos) -> i32 {
+        self.hoppers.get(&pos).map_or(0, HopperState::cooldown)
+    }
+    /// `HopperBlockEntity.loadAdditional`'s `TransferCooldown`.
+    pub(super) fn set_hopper_cooldown(&mut self, pos: Pos, cooldown: i32) {
+        self.hoppers.entry(pos).or_default().set_cooldown(cooldown);
+    }
+    pub(super) fn load_hopper_cooldown(&mut self, pos: Pos, cooldown: i32) {
+        self.hoppers.insert(pos, HopperState::loaded(cooldown));
+    }
     /// Drops the cooldowns of hoppers whose block entity is gone.
     pub(super) fn forget_gone_hoppers(&mut self) {
         let entities = &self.world.block_entities;
@@ -641,13 +960,17 @@ impl Game<'_> {
         if self.hoppers.get(&pos).is_some_and(|h| h.cooldown > 0) || !enabled {
             return;
         }
+        self.native_prepare_hopper_transfer([pos.0, pos.1, pos.2]);
         let mut changed = false;
         if !c.is_empty(&view) {
             changed = self.hopper_eject(pos, &view);
         }
         let c = self.containers();
-        let full =
-            (0..view.len()).all(|i| c.get(&view, i).is_some_and(|s| s.count == c.max_stack(s)));
+        let full = (0..view.len()).all(|i| {
+            c.get(&view, i).is_some_and(|s| {
+                horizon_client::shulker_stack::hopper_slot_full(&s) || s.count >= c.max_stack(&s)
+            })
+        });
         if !full {
             changed |= self.hopper_suck(pos, &view);
         }
@@ -656,17 +979,163 @@ impl Game<'_> {
             self.container_changed(pos);
         }
     }
+    /// `HopperBlockEntity.entityInside` for the item entities that moved this
+    /// tick: an item whose box meets the hopper's bowl (`Hopper.INSIDE`) and
+    /// its suck area runs `tryMoveItems` with that item as the pickup, in the
+    /// entity phase, before the hopper's own tick counts its cooldown down.
+    pub(super) fn hoppers_catch_items(&mut self) {
+        let mut i = 0;
+        while i < self.dropped.len() {
+            let item = &self.dropped[i];
+            // `ItemEntity.tick` moves 1 of 4 ticks while resting;
+            // `checkInsideBlocks` only follows a move.
+            let moved = item.position != item.previous
+                || item.ticks.wrapping_add(item.id).is_multiple_of(4);
+            if !moved || item.stack.count == 0 {
+                i += 1;
+                continue;
+            }
+            let b = item.bounds();
+            let (lo, hi) = (b.min_position(), b.max_position());
+            let mut found = None;
+            'blocks: for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
+                for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
+                    for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+                        let state = self.world.block(x, y, z);
+                        if self.res.facts().get(state).name.as_ref() != "minecraft:hopper" {
+                            continue;
+                        }
+                        // Hopper.INSIDE: the bowl, 2..14 wide and from 11/16 up.
+                        let (fx, fy, fz) = (f64::from(x), f64::from(y), f64::from(z));
+                        if lo.x < fx + 0.875
+                            && hi.x > fx + 0.125
+                            && lo.y < fy + 1.0
+                            && hi.y > fy + 11.0 / 16.0
+                            && lo.z < fz + 0.875
+                            && hi.z > fz + 0.125
+                        {
+                            found = Some((x, y, z));
+                            break 'blocks;
+                        }
+                    }
+                }
+            }
+            let Some(pos) = found else {
+                i += 1;
+                continue;
+            };
+            if self.hopper_take_item(pos, i) {
+                continue; // the item left the list; `i` is the next one
+            }
+            i += 1;
+        }
+    }
+    /// `tryMoveItems(…, () -> addItem(hopper, itemEntity))`; true when the
+    /// item entity was taken whole.
+    fn hopper_take_item(&mut self, pos: Pos, i: usize) -> bool {
+        let state = self.world.block(pos.0, pos.1, pos.2);
+        let c = self.containers();
+        let Some(view) = c.view(pos, false) else {
+            return false;
+        };
+        if c.prop(state, "enabled") == Some("false")
+            || self.hoppers.get(&pos).is_some_and(|h| h.cooldown > 0)
+        {
+            return false;
+        }
+        let mut changed = false;
+        if !c.is_empty(&view) {
+            changed = self.hopper_eject(pos, &view);
+        }
+        let c = self.containers();
+        let full = (0..view.len()).all(|n| {
+            c.get(&view, n).is_some_and(|s| {
+                horizon_client::shulker_stack::hopper_slot_full(&s) || s.count >= c.max_stack(&s)
+            })
+        });
+        let mut taken = false;
+        if !full {
+            let stack = self.dropped[i].stack.clone();
+            let allowed = self.with_level(|_, level, _| {
+                level.allow_hopper_pickup_item(
+                    BlockPos::new(pos.0, pos.1, pos.2),
+                    &stack.item,
+                    stack.count,
+                )
+            });
+            match allowed.then(|| self.extract_item_entity(&view, stack, false)) {
+                None => {}
+                Some((None, _)) => {
+                    self.remove_dropped_reason(
+                        i,
+                        horizon_server_mods::tis_lifetime::RemovalReason::Hopper,
+                    );
+                    taken = true;
+                    changed = true;
+                }
+                Some((Some(rest), returned)) => {
+                    self.dropped[i].stack = rest;
+                    changed |= returned;
+                }
+            }
+        }
+        if changed {
+            self.hoppers.entry(pos).or_default().cooldown = 8;
+            self.container_changed(pos);
+        }
+        taken
+    }
     /// `HopperBlockEntity.ejectItems`: into the block container in front, else
     /// a container entity there (`getContainerAt`).
     fn hopper_eject(&mut self, pos: Pos, hopper: &View) -> bool {
         let state = self.world.block(pos.0, pos.1, pos.2);
-        let c = self.containers();
-        let Some(facing) = c.prop(state, "facing").and_then(dir_from_name) else {
+        let Some(facing) = self
+            .containers()
+            .prop(state, "facing")
+            .and_then(dir_from_name)
+        else {
             return false;
         };
         let front = offset(pos, facing);
         let face = facing.opposite();
-        if let Some(target) = c.view(front, false) {
+        // Carpet `hopperCounters`: a hopper pointing into wool counts and destroys its items.
+        if horizon_server_mods::active::get().hopper_counters {
+            let front_state = self.world.block(front.0, front.1, front.2);
+            let front_name = self.res.facts().get(front_state).name.clone();
+            if let Some(color) = wool_counter_color(&front_name) {
+                let stacks: Vec<(usize, ItemStack)> = {
+                    let c = self.containers();
+                    (0..hopper.len())
+                        .filter_map(|slot| c.get(hopper, slot).map(|stack| (slot, stack)))
+                        .collect()
+                };
+                if !stacks.is_empty() {
+                    let items: Vec<(String, i64)> = stacks
+                        .iter()
+                        .map(|(_, stack)| (stack.item.to_string(), i64::from(stack.count)))
+                        .collect();
+                    for (slot, stack) in &stacks {
+                        let _ = self.take_from_slot(hopper, *slot, stack.count);
+                    }
+                    self.view_changed(hopper);
+                    self.container_changed(pos);
+                    super::server_mods::counters_add_items(
+                        color,
+                        &items,
+                        self.world.game_time,
+                        super::server_mods::counters_now_millis(),
+                    );
+                    return true;
+                }
+            }
+        }
+        let target = self.containers().view(front, false);
+        if let Some(target) = target {
+            self.native_hopper_inventory_search(
+                [pos.0, pos.1, pos.2],
+                Some([front.0, front.1, front.2]),
+                None,
+            );
             return self.eject_into(pos, hopper, &target, face);
         }
         let Some(id) = self.entity_container_at([
@@ -676,8 +1145,51 @@ impl Game<'_> {
         ]) else {
             return false;
         };
+        self.native_hopper_inventory_search([pos.0, pos.1, pos.2], None, Some(id));
         self.with_entity_container(id, |g, target| g.eject_into(pos, hopper, target, face))
             .unwrap_or(false)
+    }
+    /// Where a container is in the world for the mods: its block, or the block a chest
+    /// boat or minecart is in (its view sits under a placeholder key).
+    fn container_world_pos(&self, view: &View) -> [i32; 3] {
+        let (x, y, z) = view.parts[0].0;
+        if x == i32::MAX - 15 && y == super::minecarts::CART_KEY_Y {
+            let id = z as u32;
+            let at = self
+                .carts
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.position)
+                .or_else(|| self.boats.iter().find(|b| b.id == id).map(|b| b.position));
+            if let Some(p) = at {
+                return [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
+            }
+        }
+        [x, y, z]
+    }
+    /// `InventoryMoveItemEvent` for the item in `slot` of `holder` going from `source` to
+    /// `destination`: whether a mod canceled the move. Nothing is looked up with no mod loaded.
+    fn hopper_move_canceled(
+        &self,
+        holder: &View,
+        slot: usize,
+        source: &View,
+        destination: &View,
+    ) -> bool {
+        if horizon_client::mod_api::mods().is_empty() {
+            return false;
+        }
+        let Some(stack) = self.containers().get(holder, slot) else {
+            return false;
+        };
+        let mut cancel = false;
+        self.native_inventory_move_item(
+            self.container_world_pos(source),
+            self.container_world_pos(destination),
+            &stack.item,
+            &mut cancel,
+        );
+        cancel
     }
     /// The rest of `HopperBlockEntity.ejectItems`: one item into `target`.
     fn eject_into(&mut self, pos: Pos, hopper: &View, target: &View, face: Direction) -> bool {
@@ -685,6 +1197,9 @@ impl Game<'_> {
             return false;
         }
         for slot in 0..hopper.len() {
+            if self.hopper_move_canceled(hopper, slot, hopper, target) {
+                continue;
+            }
             let Some(one) = self.take_one(hopper, slot) else {
                 continue;
             };
@@ -737,7 +1252,7 @@ impl Game<'_> {
         {
             return false;
         }
-        self.suck_item_entities(hopper, min, max)
+        self.suck_item_entities(Some(pos), hopper, min, max)
     }
     /// The container half of `HopperBlockEntity.suckInItems`: one item from the
     /// container at `above`, through its bottom face; with no block container
@@ -747,9 +1262,27 @@ impl Game<'_> {
         let c = self.containers();
         let Some(source) = c.view(above, false) else {
             let id = self.entity_container_at(at)?;
+            self.native_hopper_inventory_search(
+                [
+                    hopper.parts[0].0.0,
+                    hopper.parts[0].0.1,
+                    hopper.parts[0].0.2,
+                ],
+                None,
+                Some(id),
+            );
             return self
                 .with_entity_container(id, |g, source| g.suck_from_slots(None, source, hopper));
         };
+        self.native_hopper_inventory_search(
+            [
+                hopper.parts[0].0.0,
+                hopper.parts[0].0.1,
+                hopper.parts[0].0.2,
+            ],
+            Some([above.0, above.1, above.2]),
+            None,
+        );
         if let Kind::Composter(level) = source.kind {
             if level != 8 {
                 return Some(false);
@@ -760,6 +1293,18 @@ impl Game<'_> {
             // room, the setItem putting the bone meal back into the detached
             // container (whose bone meal is lost with it).
             let bone_meal = c.bone_meal.clone();
+            if !horizon_client::mod_api::mods().is_empty() {
+                let mut cancel = false;
+                self.native_inventory_move_item(
+                    [above.0, above.1, above.2],
+                    self.container_world_pos(hopper),
+                    &bone_meal.item,
+                    &mut cancel,
+                );
+                if cancel {
+                    return Some(false);
+                }
+            }
             let at = BlockPos::new(above.0, above.1, above.2);
             self.with_level(|b, level, ticks| b.composter_empty(level, ticks, at));
             let moved = self.add_item(None, hopper, bone_meal, None).is_none();
@@ -768,6 +1313,11 @@ impl Game<'_> {
             return Some(moved);
         }
         let source_hopper = (source.kind == Kind::Hopper).then_some(above);
+        if source.kind == Kind::DecoratedPot {
+            // tryTakeInItemFromSlot reads getItem(0), whose getTheItem unpacks
+            // the pot's loot table before the split below.
+            let _ = self.the_item([above.0, above.1, above.2]);
+        }
         Some(self.suck_from_slots(source_hopper, &source, hopper))
     }
     /// `HopperBlockEntity.tryTakeInItemFromSlot` over the `DOWN` face of `source`.
@@ -782,7 +1332,10 @@ impl Game<'_> {
             let Some(stack) = c.get(source, slot) else {
                 continue;
             };
-            if !c.can_take(source, slot, stack, Direction::Down) {
+            if !c.can_take(source, slot, &stack, Direction::Down) {
+                continue;
+            }
+            if self.hopper_move_canceled(source, slot, source, hopper) {
                 continue;
             }
             let Some(one) = self.take_one(source, slot) else {
@@ -791,6 +1344,12 @@ impl Game<'_> {
             match self.add_item(source_hopper, hopper, one, None) {
                 None => {
                     self.view_changed(source);
+                    // JukeboxBlockEntity.removeItem -> setTheItem(EMPTY): a
+                    // disc a hopper takes out stops the song.
+                    if source.kind == Kind::Jukebox {
+                        let (x, y, z) = source.parts[0].0;
+                        self.jukebox_taken([x, y, z]);
+                    }
                     return true;
                 }
                 Some(rest) => self.put_back(source, slot, rest),
@@ -848,9 +1407,12 @@ impl Game<'_> {
         f: impl FnOnce(&mut Self, &View) -> R,
     ) -> Option<R> {
         let mut items = if let Some(c) = self.carts.iter_mut().find(|c| c.id == id) {
+            c.loot = None;
             std::mem::take(&mut c.items)
         } else {
-            std::mem::take(&mut self.boats.iter_mut().find(|b| b.id == id)?.items)
+            let b = self.boats.iter_mut().find(|b| b.id == id)?;
+            b.loot = None;
+            std::mem::take(&mut b.items)
         };
         let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, id as i32);
         let (view, open) = self.lend_items(key, &mut items);
@@ -880,6 +1442,7 @@ impl Game<'_> {
         let view = View {
             parts: vec![(key, size)],
             kind: Kind::Generic,
+            container: None,
         };
         (view, open)
     }
@@ -898,7 +1461,13 @@ impl Game<'_> {
     }
     /// The item half of `HopperBlockEntity.suckInItems` (`getItemsAtAndAbove`):
     /// adds the item entities that meet the box, until one is taken whole.
-    fn suck_item_entities(&mut self, hopper: &View, min: [f64; 3], max: [f64; 3]) -> bool {
+    fn suck_item_entities(
+        &mut self,
+        hopper_pos: Option<Pos>,
+        hopper: &View,
+        min: [f64; 3],
+        max: [f64; 3],
+    ) -> bool {
         let mut i = 0;
         while i < self.dropped.len() {
             let b = self.dropped[i].bounds();
@@ -911,12 +1480,33 @@ impl Game<'_> {
                 && hi.z > min[2];
             if inside {
                 let stack = self.dropped[i].stack.clone();
-                match self.add_item(None, hopper, stack, None) {
-                    None => {
-                        self.dropped.remove(i);
+                let allowed = hopper_pos.is_none_or(|pos| {
+                    self.with_level(|_, level, _| {
+                        level.allow_hopper_pickup_item(
+                            BlockPos::new(pos.0, pos.1, pos.2),
+                            &stack.item,
+                            stack.count,
+                        )
+                    })
+                });
+                if !allowed {
+                    i += 1;
+                    continue;
+                }
+                match self.extract_item_entity(hopper, stack, hopper_pos.is_none()) {
+                    (None, _) => {
+                        self.remove_dropped_reason(
+                            i,
+                            horizon_server_mods::tis_lifetime::RemovalReason::Hopper,
+                        );
                         return true;
                     }
-                    Some(rest) => self.dropped[i].stack = rest,
+                    (Some(rest), returned) => {
+                        self.dropped[i].stack = rest;
+                        if returned {
+                            return true;
+                        }
+                    }
                 }
             }
             i += 1;
@@ -930,6 +1520,9 @@ impl Game<'_> {
         // The cart's slots are edited as a container under the placeholder key
         // its menu uses; when that menu is open the placeholder is the live copy.
         let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, cart.id as i32);
+        // The hopper accesses its own slots as a container: a loaded loot
+        // table is unpacked (as `with_entity_container` does for a source).
+        cart.loot = None;
         let (view, open) = self.lend_items(key, &mut cart.items);
         let p = cart.position;
         // getLevelY is the cart's y + 0.5, so the container is the block at
@@ -944,6 +1537,7 @@ impl Game<'_> {
         let took = match self.suck_from_container(above, at, &view) {
             Some(took) => took,
             None => self.suck_item_entities(
+                None,
                 &view,
                 [p.x - 0.5, p.y + 11.0 / 16.0, p.z - 0.5],
                 [p.x + 0.5, p.y + 2.0, p.z + 0.5],
@@ -954,6 +1548,7 @@ impl Game<'_> {
             let b = cart.bounds();
             let (lo, hi) = (b.min_position(), b.max_position());
             self.suck_item_entities(
+                None,
                 &view,
                 [lo.x - 0.25, lo.y, lo.z - 0.25],
                 [hi.x + 0.25, hi.y, hi.z + 0.25],
@@ -1008,7 +1603,7 @@ impl Game<'_> {
         else {
             return Ok(());
         };
-        let Some(stack) = self.containers().get(&view, slot).cloned() else {
+        let Some(stack) = self.containers().get(&view, slot) else {
             return Ok(());
         };
         let target = offset(key, facing);
@@ -1059,6 +1654,10 @@ enum Screen {
 impl Game<'_> {
     fn machine_screen(&self) -> Option<Screen> {
         let key = self.container?;
+        // A mod's screen over a hopper or dispenser menu lays out its own slots.
+        if self.native_screen_inventory_y().is_some() {
+            return None;
+        }
         // A server's menu shows by its type, whatever block (or minecart) holds it.
         if let Some(menu) = self.remote_menu_type() {
             return match menu {
@@ -1081,6 +1680,9 @@ impl Game<'_> {
     }
     /// `imageHeight` of the open screen (HopperScreen is 133 tall).
     pub(super) fn screen_height(&self) -> f32 {
+        if let Some(height) = self.native_screen_height() {
+            return height;
+        }
         if self
             .station
             .as_ref()
@@ -1171,6 +1773,7 @@ impl Game<'_> {
             horizon_client::text::Text::literal(self.container_title(self.translate(key, fallback)))
                 .resolve_legacy()
         });
+        super::screen_info::name_container(|| title.plain());
         let title_x = if screen == Screen::Hopper {
             8.0
         } else {
@@ -1192,6 +1795,9 @@ mod item_column_tests {
     fn item(id: u32, x: f64, y: f64, z: f64) -> ItemEntity {
         let at = Vec3::new(x, y, z);
         ItemEntity {
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            no_gravity: false,
             health: 5,
             fire_ticks: 0,
             id,
@@ -1202,10 +1808,15 @@ mod item_column_tests {
             previous: at,
             velocity: Vec3::ZERO,
             on_ground: true,
+            vertical_collision: false,
+            horizontal_collision: false,
             age: 0,
             pickup_delay: 0,
             bob_offset: 0.0,
             ticks: 0,
+            needs_sync: false,
+            stuck: Vec3::ZERO,
+            was_touching_water: false,
         }
     }
     /// `hopper_suck`'s test: some item box meets the hopper's SUCK_AABB.
@@ -1300,5 +1911,184 @@ mod item_column_tests {
             skipped += usize::from(!reach);
         }
         assert!(skipped > 1000, "skipped only {skipped}");
+    }
+}
+
+#[cfg(test)]
+mod mod_container_tests {
+    use super::{Kind, ModContainer, View};
+    use horizon_core::geometry::Direction;
+    use std::sync::Arc;
+
+    /// A mod's container reaches the slots its block names for each face;
+    /// without a face, every slot.
+    #[test]
+    fn mod_container_slots_by_face() {
+        let mut faces: [Vec<usize>; 6] = Default::default();
+        faces[Direction::Up as usize] = vec![0];
+        faces[Direction::Down as usize] = vec![2];
+        faces[Direction::North as usize] = vec![1];
+        let view = View {
+            parts: vec![((0, 0, 0), 3)],
+            kind: Kind::Mod,
+            container: Some(Arc::new(ModContainer {
+                slots: 3,
+                faces,
+                inputs: vec![0, 1],
+                outputs: vec![2],
+                menu: None,
+            })),
+        };
+        assert_eq!(view.slots_for_face(Some(Direction::Up)), [0]);
+        assert_eq!(view.slots_for_face(Some(Direction::Down)), [2]);
+        assert_eq!(view.slots_for_face(Some(Direction::North)), [1]);
+        assert!(view.slots_for_face(Some(Direction::East)).is_empty());
+        assert_eq!(view.slots_for_face(None), [0, 1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod stack_size_tests {
+    use super::*;
+    use crate::game::native_machines::tests::server_game;
+    use horizon_world::nbt::Tag;
+
+    /// Stone with its own `max_stack_size`, or with the component removed
+    /// (`!minecraft:max_stack_size`, vanilla's `getOrDefault` default of one).
+    fn stone(size: Option<i32>, count: u32) -> ItemStack {
+        let mut stack = ItemStack::new("minecraft:stone", count);
+        let data = stack.data_mut();
+        match size {
+            Some(n) => data.set_other("minecraft:max_stack_size", Some(Tag::Int(n))),
+            None => data.set_other(
+                "!minecraft:max_stack_size",
+                Some(Tag::Compound(Default::default())),
+            ),
+        };
+        stack.tidy();
+        stack
+    }
+
+    /// `HopperBlockEntity.tryMoveInItem` fills a slot up to the incoming
+    /// stack's `ItemStack.getMaxStackSize() - current.getCount()`: its own
+    /// `max_stack_size`, not the item's default.
+    #[test]
+    fn a_hopper_stops_at_the_stacks_own_max_stack_size() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut game = server_game();
+        let chest = (2, 4, 3);
+        let state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:chest")
+            .unwrap();
+        game.world.set(chest.0, chest.1, chest.2, state).unwrap();
+        let mut transfer = |slots: Vec<Option<ItemStack>>, stack: ItemStack| {
+            game.world
+                .block_entities
+                .insert(chest, BlockEntity::Chest(slots));
+            let view = game
+                .containers()
+                .view(chest, false)
+                .expect("the chest's view");
+            let rest = game.add_item(None, &view, stack, Some(Direction::Down));
+            let count = game.containers().get(&view, 0).map(|s| s.count);
+            (rest.map(|s| s.count), count)
+        };
+        // One slot, so what does not fit comes back as the remainder:
+        // the slot holds two and takes four, so two of the five go in.
+        assert_eq!(
+            transfer(vec![Some(stone(Some(4), 2))], stone(Some(4), 5)),
+            (Some(3), Some(4))
+        );
+        // A removed component holds one, so nothing merges into it.
+        assert_eq!(
+            transfer(vec![Some(stone(None, 1))], stone(None, 2)),
+            (Some(2), Some(1))
+        );
+    }
+}
+
+#[cfg(test)]
+mod decorated_pot_tests {
+    use super::*;
+    use crate::game::native_machines::tests::server_game;
+    use horizon_world::nbt::Tag;
+
+    fn hopper_item(game: &Game<'_>, pos: Pos) -> Option<ItemStack> {
+        match game.world.block_entities.get(&pos) {
+            Some(BlockEntity::Chest(items)) => items.first().and_then(Option::as_ref).cloned(),
+            _ => None,
+        }
+    }
+    fn pot_item(game: &Game<'_>, pos: [i32; 3]) -> Option<ItemStack> {
+        crate::game::spill::saved_entity(&game.world, pos).and_then(|tag| {
+            tag.get("item")
+                .and_then(horizon_client::save::item_from_nbt)
+        })
+    }
+
+    /// `DecoratedPotBlockEntity.splitTheItem` through a hopper: each pull
+    /// takes one item off the pot's stack and leaves the rest in `item`; the
+    /// last pull clears `item` from the saved tag.
+    #[test]
+    fn a_hopper_pulls_one_item_at_a_time_from_a_decorated_pot() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut game = server_game();
+        let pot = [2, 4, 3];
+        let hopper = (2, 3, 3);
+        let pot_state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:decorated_pot")
+            .expect("decorated pot");
+        game.world.set(pot[0], pot[1], pot[2], pot_state).unwrap();
+        let hopper_state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:hopper")
+            .expect("hopper");
+        game.world
+            .set(hopper.0, hopper.1, hopper.2, hopper_state)
+            .unwrap();
+        game.world
+            .block_entities
+            .insert(hopper, BlockEntity::Chest(vec![None; HOPPER_SLOTS]));
+        let stone = horizon_client::save::item_to_nbt(&ItemStack::new("minecraft:stone", 2));
+        crate::game::spill::put_saved_entity(
+            &mut game.world,
+            pot,
+            Tag::compound([
+                ("id", Tag::String("minecraft:decorated_pot".into())),
+                ("x", Tag::Int(pot[0])),
+                ("y", Tag::Int(pot[1])),
+                ("z", Tag::Int(pot[2])),
+                ("item", stone),
+            ]),
+        );
+
+        game.hopper_try_move_items(hopper);
+        let pulled = hopper_item(&game, hopper).expect("the hopper took one item");
+        assert_eq!((&*pulled.item, pulled.count), ("minecraft:stone", 1));
+        let left = pot_item(&game, pot).expect("the pot keeps the rest");
+        assert_eq!((&*left.item, left.count), ("minecraft:stone", 1));
+
+        game.set_hopper_cooldown(hopper, 0);
+        game.hopper_try_move_items(hopper);
+        let pulled = hopper_item(&game, hopper).expect("the hopper took the last item");
+        assert_eq!((&*pulled.item, pulled.count), ("minecraft:stone", 2));
+        assert!(pot_item(&game, pot).is_none());
+        let tag = crate::game::spill::saved_entity(&game.world, pot).expect("the pot's tag");
+        assert!(
+            tag.get("item").is_none(),
+            "the emptied pot clears `item` from its saved tag"
+        );
     }
 }

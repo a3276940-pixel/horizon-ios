@@ -23,6 +23,7 @@ use horizon_core::{
     geometry::{Aabb, Vec3},
     random::{LegacyRandom, RandomSource},
 };
+use horizon_world::loot::PackOverlay;
 use std::{collections::HashMap, fmt::Write as _, fs, path::Path, sync::Arc};
 
 struct Level<'a> {
@@ -32,7 +33,6 @@ struct Level<'a> {
     structure: Option<(String, [i32; 6])>,
     phase: usize,
     monsters: bool,
-    peaceful: bool,
     time: i64,
     halloween: bool,
     roof: Option<i32>,
@@ -100,9 +100,7 @@ impl FinalizeLevel for Level<'_> {
         self.halloween
     }
     fn create(&mut self, kind: &str, _reason: Reason) -> Option<Mob> {
-        if self.peaceful && !finalize::allowed_in_peaceful(kind) {
-            return None;
-        }
+        // 1.21.5's EntityType.create makes monsters in peaceful too (they despawn when ticked).
         let t = Arc::new(self.types.types.get(kind)?.clone());
         let index = self.created;
         self.created += 1;
@@ -142,8 +140,8 @@ const GENES: [&str; 7] = [
     "aggressive",
 ];
 const MEMORIES: [&str; 7] = [
-    "long_jump_cooldown",
-    "ram_cooldown",
+    "long_jump_cooling_down",
+    "ram_cooldown_ticks",
     "attack_target_cooldown",
     "hunted_recently",
     "dig_cooldown",
@@ -162,24 +160,14 @@ fn variant(m: &Mob, regs: &SpawnRegistries, v: &mut Vec<String>) {
     };
     let var = format!("minecraft:{}", finalize::variant_name(s, m.extra.variant));
     match s {
-        S::Pig => {
-            v.push(var);
-            v.push(named(&regs.pig_sound, m.extra.sound_variant));
-        }
-        S::Cow => {
-            v.push(var);
-            v.push(named(&regs.cow_sound, m.extra.sound_variant));
-        }
+        S::Pig => v.push(var),
+        S::Cow => v.push(var),
         S::Mooshroom => v.push(if m.extra.variant == 0 { "red" } else { "brown" }.into()),
         S::Chicken => {
             v.push(var);
-            v.push(named(&regs.chicken_sound, m.extra.sound_variant));
             v.push(format!("jockey={}", m.extra.jockey));
         }
-        S::Cat => {
-            v.push(var);
-            v.push(named(&regs.cat_sound, m.extra.sound_variant));
-        }
+        S::Cat => v.push(var),
         S::Wolf => {
             v.push(var);
             v.push(named(&regs.wolf_sound, m.extra.sound_variant));
@@ -399,16 +387,17 @@ pub fn main() -> horizon_client::Result<()> {
     let assets = Assets::load(root)?;
     let facts = BlockFacts::load(root, assets.registry)?;
     let mob_data = MobData::load(root, &facts);
-    let items = Items::tags_only(root)?;
+    let items = Items::tags_only(root, &PackOverlay::NONE)?;
     let enchantments = Enchantments::load(root);
     let types = MobTypes::load(root)?;
     let registries = SpawnRegistries::load(root);
-    let camel = &types.types["minecraft:camel_husk"];
+    // 1.21.5 has no camel husk: its dimensions are only read by the 26.x camel husk, not in this corpus.
+    let camel = types.types.get("minecraft:camel_husk");
     let data = SpawnData {
         registries: &registries,
         enchantments: &enchantments,
         items: &items,
-        camel_husk_size: (camel.width as f32, camel.height as f32),
+        camel_husk_size: camel.map_or((0.0, 0.0), |c| (c.width as f32, c.height as f32)),
     };
     let mut out = format!("halloween {halloween}\n");
     for line in input.lines().filter(|l| !l.trim().is_empty()) {
@@ -468,7 +457,6 @@ pub fn main() -> horizon_client::Result<()> {
             }),
             phase,
             monsters: get("monsters", "1") != "0",
-            peaceful: base == 0,
             time,
             halloween,
             roof: c
@@ -498,6 +486,10 @@ pub fn main() -> horizon_client::Result<()> {
             let Some(mut mob) = level.create(&kind, reason) else {
                 break;
             };
+            // The oracle seeds the level random before EntityType.create, so
+            // the constructor's level-random draws (a bee's goals) happen
+            // before finalizeSpawn.
+            finalize::constructor_level_draws(&kind, &mut random);
             mob.position = pos;
             mob.previous = pos;
             let mut cx = Ctx {
@@ -506,6 +498,7 @@ pub fn main() -> horizon_client::Result<()> {
                 difficulty,
                 data: &data,
                 created: Vec::new(),
+                jockey_rider: None,
             };
             group = finalize::finalize(&mut cx, &mut mob, reason, group);
             let created = std::mem::take(&mut cx.created);

@@ -24,9 +24,9 @@ fn bounds(v: &Value) -> Option<StructureBounds> {
         )
     }
 }
-fn bits(value: f32) -> u32 {
+fn bits(value: f64) -> u64 {
     if value.is_nan() {
-        0x7fc00000
+        0x7ff8_0000_0000_0000
     } else {
         value.to_bits()
     }
@@ -84,7 +84,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::array::from_fn(|i| n(&a[i + 3])),
                 std::array::from_fn(|i| n(&a[i + 6])),
             )?;
-            let mut buffer = vec![-123.5; volume.size() + n(&a[9]) as usize];
+            let mut buffer = vec![-123.5_f64; volume.size() + n(&a[9]) as usize];
             sampler.sample_volume(&mut context, &mut buffer, volume)?;
             writeln!(out, "volume {}", buffer.len())?;
             for value in buffer {

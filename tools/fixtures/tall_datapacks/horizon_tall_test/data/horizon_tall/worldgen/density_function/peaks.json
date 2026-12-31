@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:add",
+  "argument1": {
+    "type": "minecraft:noise",
+    "noise": "horizon_tall:peaks",
+    "xz_scale": 1.0,
+    "y_scale": 0.0
+  },
+  "argument2": {
+    "type": "minecraft:y_clamped_gradient",
+    "from_value": 1.0,
+    "from_y": 0,
+    "to_value": -1.0,
+    "to_y": 1900
+  }
+}

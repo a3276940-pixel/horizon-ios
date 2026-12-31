@@ -21,7 +21,7 @@ use horizon_world::registry::{BlockRegistry, BlockStateId};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -187,7 +187,7 @@ pub fn main() -> Result<()> {
                 .flatten()
                 .map(|s| (int(&s[0]) as u32 & 0xFF_FFFF, int(&s[1]) as i32))
                 .collect();
-            let texture = "entity/beacon/beacon_beam";
+            let texture = "entity/beacon_beam";
             let rect = sprites.get(texture).copied().ok_or("no beam sprite")?;
             let mut verts = Vec::new();
             horizon_client::block_entity_render::beacon_beam(
@@ -363,6 +363,9 @@ pub fn main() -> Result<()> {
             max_y,
             world: &world,
             sprites: &sprites,
+            emissive: &Default::default(),
+            translucent_sprites: &HashSet::new(),
+            atlas_revision: 1,
             nether: false,
             lid: &|_| open,
             sign: &|_| sign.as_ref(),
@@ -370,6 +373,7 @@ pub fn main() -> Result<()> {
             skull: &|_| None,
             glyph: &|c| atlas.glyph_cell(c),
             glyphs: atlas.font.epoch(),
+            dynamic_visible: None,
         };
         let mut verts = Vec::new();
         renderer.render_block(&scene, pos, state, Mat4::IDENTITY, packed, &mut verts);
@@ -387,7 +391,7 @@ pub fn main() -> Result<()> {
                                   "light": q[0].light, "custom": true});
                 }
                 if q[0].layer == 6 {
-                    let texture = "entity/end_portal/end_gateway_beam";
+                    let texture = "entity/end_gateway_beam";
                     let u0 = sprites.get(texture).map_or(0.0, |r| r.u0);
                     let v: Vec<Value> = q
                         .iter()

@@ -14,7 +14,8 @@ import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.*;
-import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.feature.*;
+import net.minecraft.world.level.levelgen.feature.configurations.NoneFeatureConfiguration;
 import net.minecraft.world.level.levelgen.placement.*;
 
 /** Native biome-filter queries and per-invocation placed-feature context. */
@@ -35,20 +36,23 @@ public final class VanillaBiomePlacementOracle {
                 int[] queries={0},calls={0};int queryFail=f.get("query_fail").getAsInt(),featureFail=f.get("feature_fail").getAsInt();
                 var bounds=new JsonObject();bounds.add("context",JsonParser.parseString("[-64,384,63]"));
                 var generator=((PlacementContext)contextMethod.invoke(null,bounds)).generator();
-                var biomes=List.of(Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},ResourceKey.create(Registries.BIOME,Identifier.parse("horizon:a"))),Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},ResourceKey.create(Registries.BIOME,Identifier.parse("horizon:b"))));
-                var leaf=new Feature(){
-                    public MapCodec<? extends Feature> codec(){return MapCodec.unit(this);}
-                    public boolean place(WorldGenLevel world,ChunkGenerator gen,RandomSource rng,BlockPos p){
+                var biomes=List.of(Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},ResourceKey.create(Registries.BIOME,ResourceLocation.parse("horizon:a"))),Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},ResourceKey.create(Registries.BIOME,ResourceLocation.parse("horizon:b"))));
+                var leaf=new Feature<NoneFeatureConfiguration>(NoneFeatureConfiguration.CODEC){
+                    @Override public boolean place(FeaturePlaceContext<NoneFeatureConfiguration> context){
+                        WorldGenLevel world=context.level();ChunkGenerator gen=context.chunkGenerator();RandomSource rng=context.random();BlockPos p=context.origin();
                         out.println("feature "+p.getX()+" "+p.getY()+" "+p.getZ());
                         if(f.get("draw").getAsBoolean())out.println("draw "+rng.nextLong());
                         if(calls[0]++==featureFail)throw new Stop();
-                        if(f.get("nested").getAsBoolean())return new FeaturePlacer(world,gen).place(new PlacedFeature(Holder.direct(this),List.of(BiomeFilter.biome())),rng,p);
+                        if(f.get("nested").getAsBoolean()){ConfiguredFeature<NoneFeatureConfiguration,Feature<NoneFeatureConfiguration>> nested=new ConfiguredFeature<>(this,NoneFeatureConfiguration.INSTANCE);return new PlacedFeature(Holder.direct(nested),List.of(BiomeFilter.biome())).place(world,gen,rng,p);}
                         return f.get("return_mode").getAsInt()==0||(f.get("return_mode").getAsInt()==2&&Math.floorMod(p.getX()+p.getY()+p.getZ(),2)==0);
                     }
                 };
-                var root=new PlacedFeature(Holder.direct(leaf),modifiers);
+                var leafConfigured=new ConfiguredFeature<NoneFeatureConfiguration,Feature<NoneFeatureConfiguration>>(leaf,NoneFeatureConfiguration.INSTANCE);
+                var root=new PlacedFeature(Holder.direct(leafConfigured),modifiers);
                 var copy=new PlacedFeature(root.feature(),root.placement());
-                var other=new PlacedFeature(Holder.direct(new Feature(){public MapCodec<? extends Feature> codec(){return MapCodec.unit(this);}public boolean place(WorldGenLevel w,ChunkGenerator g,RandomSource r,BlockPos p){return true;}}),modifiers);
+                var otherFeature=new Feature<NoneFeatureConfiguration>(NoneFeatureConfiguration.CODEC){public boolean place(FeaturePlaceContext<NoneFeatureConfiguration> context){return true;}};
+                var otherConfigured=new ConfiguredFeature<NoneFeatureConfiguration,Feature<NoneFeatureConfiguration>>(otherFeature,NoneFeatureConfiguration.INSTANCE);
+                var other=new PlacedFeature(Holder.direct(otherConfigured),modifiers);
                 var settings=new ArrayList<BiomeGenerationSettings>();
                 for(var value:f.getAsJsonArray("membership")) {
                     int mode=value.getAsInt();var values=mode==0?List.<Holder<PlacedFeature>>of():List.of(Holder.direct(mode==1?root:mode==2?copy:other));
@@ -58,18 +62,18 @@ public final class VanillaBiomePlacementOracle {
                     int index=biome==biomes.get(0)?0:1;out.println("settings "+index);if(queries[0]++==queryFail)throw new Stop();return settings.get(index);
                 });
                 var world=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class<?>[]{WorldGenLevel.class},(proxy,method,values)->switch(method.getName()) {
-                    case "getMinY"->-64;case "getHeight"->384;case "getSeaLevel"->63;
+                    case "getMinY"->-64;case "getHeight"->384;case "getSeaLevel"->63;case "ensureCanWrite"->true;
                     case "getBiome"->{var p=(BlockPos)values[0];out.println("biome "+p.getX()+" "+p.getY()+" "+p.getZ());if(queries[0]++==queryFail)throw new Stop();int index=Math.floorMod(p.getX()*31+p.getY()*7+p.getZ()*17,2);out.println("selected "+index);yield biomes.get(index);}
                     default->throw new AssertionError(method);
                 });
                 var p=f.getAsJsonArray("origin");var origin=new BlockPos(p.get(0).getAsInt(),p.get(1).getAsInt(),p.get(2).getAsInt());
                 boolean top=f.get("top").getAsBoolean(),direct=f.get("direct").getAsBoolean();
-                var context=new PlacementContext(world,generator,top?Optional.of(root):Optional.empty());var placer=new FeaturePlacer(world,generator);
+                var context=new PlacementContext(world,generator,top?Optional.of(root):Optional.empty());
                 for(int repeat=0;repeat<3;repeat++) {
                     queries[0]=0;calls[0]=0;
                     try {
-                        if(direct){final RandomSource rng=random;modifiers.get(0).modify(context,random,origin,q->leaf.place(world,generator,rng,q));out.println("place true");}
-                        else out.println("place "+(top?placer.placeWithBiomeCheck(root,random,origin):placer.place(root,random,origin)));
+                        if(direct){final RandomSource rng=random;modifiers.get(0).getPositions(context,random,origin).forEach(q->leaf.place(new FeaturePlaceContext<>(Optional.empty(),world,generator,rng,q,NoneFeatureConfiguration.INSTANCE)));out.println("place true");}
+                        else out.println("place "+(top?root.placeWithBiomeCheck(world,generator,random,origin):root.place(world,generator,random,origin)));
                     } catch(Stop|IllegalStateException|IndexOutOfBoundsException error){out.println("place error");}
                     out.println("next "+random.nextLong());
                 }

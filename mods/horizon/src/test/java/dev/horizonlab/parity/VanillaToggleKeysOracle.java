@@ -10,13 +10,15 @@ import java.util.*;
 import net.minecraft.client.*;
 
 /**
- * Drives the real Options key mappings (keyShift, keySprint, keyAttack and
- * keyUse are ToggleKeyMappings reading toggleCrouch/toggleSprint/toggleAttack/
- * toggleUse) through the real static KeyMapping.set/click, releaseAll,
- * restoreToggleStatesOnScreenClosed and resetToggleKeys, dispatched as
- * KeyboardHandler.keyPress, MouseHandler.onButton, Gui.setScreen and
- * LocalPlayer.respawn call them, and prints each mapping's down state and
- * pending clicks after every event.
+ * Drives the real 1.21.5 Options key mappings (keyShift and keySprint are
+ * ToggleKeyMappings reading toggleCrouch/toggleSprint; keyAttack and keyUse are
+ * plain KeyMappings) through the real static KeyMapping.set/click, releaseAll
+ * and resetToggleKeys, dispatched as KeyboardHandler.keyPress,
+ * MouseHandler.onButton, Minecraft.setScreen (open releases all; close leaves
+ * mappings alone in 1.21.5) and LocalPlayer.respawn call them, and prints each
+ * mapping's down state and pending clicks after every event. 1.21.5 has no
+ * toggleAttack/toggleUse options and no restoreToggleStatesOnScreenClosed;
+ * option ops 2/3 and the close op are no-ops here.
  */
 public final class VanillaToggleKeysOracle {
     static Field field(Class<?> type, String name) throws Exception {
@@ -35,7 +37,7 @@ public final class VanillaToggleKeysOracle {
         field(Minecraft.class, "instance").set(null, shell);
         Options options = new Options(shell, Files.createTempDirectory("opts").toFile());
         KeyMapping[] mappings = {options.keyShift, options.keySprint, options.keyAttack, options.keyUse};
-        List<OptionInstance<Boolean>> toggles = List.of(options.toggleCrouch(), options.toggleSprint(), options.toggleAttack(), options.toggleUse());
+        List<OptionInstance<Boolean>> toggles = List.of(options.toggleCrouch(), options.toggleSprint());
         Field keyField = field(KeyMapping.class, "key");
         Field clicks = field(KeyMapping.class, "clickCount");
         try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[1]), StandardCharsets.UTF_8));
@@ -45,12 +47,11 @@ public final class VanillaToggleKeysOracle {
                 var c = JsonParser.parseString(line).getAsJsonObject();
                 out.println("== " + n++);
                 // A fresh session: everything up, no pending clicks or remembered releases.
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < toggles.size(); i++) {
                     toggles.get(i).set(false);
                 }
                 KeyMapping.resetToggleKeys();
                 KeyMapping.releaseAll();
-                KeyMapping.restoreToggleStatesOnScreenClosed();
                 for (var m : mappings) {
                     while (m.consumeClick()) {
                     }
@@ -59,7 +60,11 @@ public final class VanillaToggleKeysOracle {
                     var op = e.getAsJsonArray();
                     String name = op.get(0).getAsString();
                     switch (name) {
-                        case "option" -> toggles.get(op.get(1).getAsInt()).set(op.get(2).getAsBoolean());
+                        case "option" -> {
+                            int index = op.get(1).getAsInt();
+                            // 1.21.5 Options only has toggleCrouch/toggleSprint.
+                            if (index < toggles.size()) toggles.get(index).set(op.get(2).getAsBoolean());
+                        }
                         case "key" -> {
                             // KeyboardHandler.keyPress: action 0 releases; a press (1) or an SDL
                             // repeat (-1) sets and clicks only with no screen open.
@@ -85,7 +90,7 @@ public final class VanillaToggleKeysOracle {
                             }
                         }
                         case "open" -> KeyMapping.releaseAll();
-                        case "close" -> KeyMapping.restoreToggleStatesOnScreenClosed();
+                        case "close" -> { /* 1.21.5 has no restoreToggleStatesOnScreenClosed */ }
                         case "respawn" -> KeyMapping.resetToggleKeys();
                         default -> throw new IllegalArgumentException(name);
                     }

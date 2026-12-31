@@ -1,6 +1,7 @@
 //! The widget tree of the open screen for agents (`ui`, `click ID`, `set ID
 //! VALUE`; docs/agent-control.md): what the last frame drew, with ids, and
 //! clicks that go through the same window events as the mouse.
+use super::event_loop::EventLoopCtl;
 use super::{Game, Screen, agent::Handled};
 use horizon_client::{
     Result,
@@ -8,7 +9,6 @@ use horizon_client::{
     creative::Creative,
     widgets::{self, Kind, Node},
 };
-use horizon_ios::host::Host;
 use serde_json::{Value, json};
 use std::{
     sync::mpsc::Sender,
@@ -59,6 +59,7 @@ impl Game<'_> {
         let mut nodes = widgets::tree(&widgets::last_labelled(), &widgets::last_targets(), size);
         if matches!(self.screen, Screen::Inventory | Screen::Creative)
             && self.title.is_none()
+            && self.book.is_none()
             && let Ok((ox, oy)) = self.gui_origin()
         {
             nodes.extend(self.slots().into_iter().map(|i| {
@@ -95,8 +96,8 @@ impl Game<'_> {
                     } else if slot >= Creative::DISPLAY {
                         // An item tab's display slot shows the tab's list.
                         let first = self.creative_screen.first_row(&self.pack.names);
-                        let items = self.creative_screen.items(&self.pack.names);
-                        items.get(first * 9 + slot - Creative::DISPLAY).cloned()
+                        self.creative_screen
+                            .shown(&self.pack.names, first * 9 + slot - Creative::DISPLAY)
                     } else {
                         self.slot_mut(slot).clone()
                     };
@@ -126,7 +127,7 @@ impl Game<'_> {
         words: &[&str],
         line: &str,
         reply: &Sender<String>,
-        event_loop: &dyn Host,
+        event_loop: &dyn EventLoopCtl,
     ) -> Result<Handled> {
         if !matches!(words[0], "ui" | "click" | "set") {
             return Ok(Handled::No);

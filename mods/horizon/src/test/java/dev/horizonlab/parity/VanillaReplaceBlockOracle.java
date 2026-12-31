@@ -33,7 +33,16 @@ public final class VanillaReplaceBlockOracle {
             for(var line:Files.readAllLines(dir.resolve("inputs.txt"))) {
                 var f=JsonParser.parseString(line).getAsJsonObject();long seed=f.get("seed").getAsLong();
                 RandomSource random=f.get("legacy").getAsBoolean()?new LegacyRandomSource(seed):new XoroshiroRandomSource(seed);
-                var decoded=Feature.DIRECT_CODEC.parse(JsonOps.INSTANCE,JsonParser.parseString(f.get("definition").getAsString())).result();
+                var definition=JsonParser.parseString(f.get("definition").getAsString()).getAsJsonObject();
+                if(!definition.has("config")){
+                    var config=new JsonObject();
+                    for(var entry:definition.entrySet())if(!entry.getKey().equals("type"))config.add(entry.getKey(),entry.getValue());
+                    var wrapped=new JsonObject();
+                    wrapped.add("type",definition.get("type"));
+                    wrapped.add("config",config);
+                    definition=wrapped;
+                }
+                var decoded=net.minecraft.world.level.levelgen.feature.ConfiguredFeature.DIRECT_CODEC.parse(JsonOps.INSTANCE,definition).result();
                 if(decoded.isEmpty())out.println("decode error");else {
                     out.println("decode ok");int[] calls={0};int fail=f.get("fail").getAsInt(),reject=f.get("reject").getAsInt();
                     var states=new TreeMap<BlockPos,BlockState>(Comparator.<BlockPos>comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getZ));

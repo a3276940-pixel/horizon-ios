@@ -16,7 +16,6 @@ import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.player.*;
 import net.minecraft.world.flag.*;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
@@ -33,15 +32,17 @@ public final class VanillaInteractionInputOracle {
     static <T> T make(Class<T> type) throws Exception { return type.cast(allocate.invoke(unsafe, type)); }
     public static class MC extends Minecraft {
         public MC() { super(null); }
-        @Override public boolean hasControlDown() { return false; }
     }
     public static class UI extends Gui {
-        public UI() { super(null, null, null); }
-        @Override public void handleKeybinds() {}
+        public UI() { super(null); }
     }
     public static class Mouse extends MouseHandler {
         public Mouse() { super(null); }
         @Override public boolean isMouseGrabbed() { return true; }
+    }
+    public static class Particles extends net.minecraft.client.particle.ParticleEngine {
+        public Particles() { super(null, null); }
+        @Override public void crack(BlockPos pos, Direction face) {}
     }
     public static class Level extends ClientLevel {
         public Level() { super(null, null, null, null, 0, 0, null, false, 0L, 0); }
@@ -55,7 +56,7 @@ public final class VanillaInteractionInputOracle {
     public static class Human extends LocalPlayer {
         boolean using;
         ItemStack held = ItemStack.EMPTY;
-        public Human() { super(null, null, null, null, null, null, false, null, null); }
+        public Human() { super(null, null, null, null, null, false, false); }
         @Override public boolean isUsingItem() { return using; }
         @Override public boolean isSpectator() { return false; }
         @Override public boolean isCreative() { return false; }
@@ -63,17 +64,13 @@ public final class VanillaInteractionInputOracle {
         @Override public ItemStack getItemInHand(InteractionHand hand) {
             return hand == InteractionHand.MAIN_HAND ? held : ItemStack.EMPTY;
         }
-        @Override public void itemUsed(InteractionHand hand) {}
-        @Override public boolean cannotAttackWithItem(ItemStack item, int slot) { return false; }
-        @Override public boolean isWithinEntityInteractionRange(Entity e, double buffer) { return true; }
-        @Override public boolean swing(InteractionHand hand, SwingAnimation animation, boolean send) { return false; }
+        @Override public void swing(InteractionHand hand) {}
     }
     public static class Mode extends MultiPlayerGameMode {
         boolean destroying, digOnAttack, beginUsing, passing;
         Human player;
         public Mode() { super(null, null); }
         @Override public boolean isDestroying() { return destroying; }
-        @Override public boolean isSpectator() { return false; }
         @Override public boolean startDestroyBlock(BlockPos pos, Direction face) {
             events.add("attack"); destroying = digOnAttack; return true;
         }
@@ -88,9 +85,13 @@ public final class VanillaInteractionInputOracle {
             if (passing) { events.add("block"); return InteractionResult.PASS; }
             return use();
         }
-        @Override public InteractionResult interact(Player p, Entity e, EntityHitResult hit, InteractionHand h) {
+        @Override public InteractionResult interact(Player p, Entity e, InteractionHand h) {
             if (passing) { events.add("entity"); return InteractionResult.PASS; }
             return use();
+        }
+        @Override public InteractionResult interactAt(Player p, Entity e, EntityHitResult hit, InteractionHand h) {
+            // 1.21.5 startUseItem tries interactAt first, then interact on a non-consuming result.
+            return InteractionResult.PASS;
         }
         @Override public InteractionResult useItem(Player p, InteractionHand h) {
             events.add("item"); player.using = beginUsing; return InteractionResult.SUCCESS_SERVER;
@@ -124,10 +125,11 @@ public final class VanillaInteractionInputOracle {
                 boolean passing = row.has("passing") && flag(row, "passing");
                 player.held = passing ? new ItemStack(Blocks.STONE.asItem()) : ItemStack.EMPTY;
                 var level = make(Level.class);
-                field(ClientLevel.class, "worldBorder").set(level, new WorldBorder());
+                field(net.minecraft.world.level.Level.class, "worldBorder").set(level, new WorldBorder());
                 field(Player.class, "abilities").set(player, new Abilities());
                 field(LocalPlayer.class, "connection").set(player, make(Connection.class));
                 var mode = make(Mode.class); mode.player = player;
+                field(MultiPlayerGameMode.class, "localPlayerMode").set(mode, net.minecraft.world.level.GameType.SURVIVAL);
                 mode.destroying = flag(row, "destroying"); mode.digOnAttack = flag(row, "dig_on_attack");
                 mode.beginUsing = flag(row, "begin_using");
                 mode.passing = passing;
@@ -137,6 +139,14 @@ public final class VanillaInteractionInputOracle {
                 field(Minecraft.class, "player").set(mc, player);
                 field(Minecraft.class, "level").set(mc, level);
                 field(Minecraft.class, "gameMode").set(mc, mode);
+                field(Minecraft.class, "instance").set(null, mc);
+                var window = make(com.mojang.blaze3d.platform.Window.class);
+                field(Minecraft.class, "window").set(mc, window);
+                field(Minecraft.class, "particleEngine").set(mc, make(Particles.class));
+                var renderer = make(net.minecraft.client.renderer.GameRenderer.class);
+                field(net.minecraft.client.renderer.GameRenderer.class, "itemInHandRenderer").set(renderer,
+                    make(net.minecraft.client.renderer.ItemInHandRenderer.class));
+                field(Minecraft.class, "gameRenderer").set(mc, renderer);
                 var entity = make(net.minecraft.world.entity.item.ItemEntity.class);
                 field(Entity.class, "blockPosition").set(entity, BlockPos.ZERO);
                 field(Minecraft.class, "hitResult").set(mc, flag(row, "entity")
@@ -151,6 +161,18 @@ public final class VanillaInteractionInputOracle {
                 field(KeyMapping.class, "isDown").setBoolean(options.keyAttack, flag(row, "attack_down"));
                 field(KeyMapping.class, "isDown").setBoolean(options.keyUse, flag(row, "use_down"));
                 field(Minecraft.class, "rightClickDelay").setInt(mc, row.get("delay").getAsInt());
+                if (row.has("screen") && flag(row, "screen")) {
+                    // A keybind opened a screen: Gui.setScreen runs
+                    // KeyMapping.releaseAll() before the same handleKeybinds call
+                    // reaches its release branch.
+                    var release = KeyMapping.class.getDeclaredMethod("release");
+                    release.setAccessible(true);
+                    for (var holder : Options.class.getDeclaredFields()) {
+                        if (Modifier.isStatic(holder.getModifiers()) || holder.getType() != KeyMapping.class) continue;
+                        holder.setAccessible(true);
+                        release.invoke(holder.get(options));
+                    }
+                }
                 events.clear(); handle.invoke(mc);
                 out.println("== " + i++);
                 for (String event : events) out.println(event);

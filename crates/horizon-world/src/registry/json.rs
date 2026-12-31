@@ -44,7 +44,11 @@ impl<'a> BlockStateJsonCodec<'a> {
         let name = if !full && value.is_string() {
             value.as_str()
         } else {
-            value.get("id").and_then(Value::as_str)
+            // 1.21.5: `Name` and `Properties`; 26.x: `id` and `properties`.
+            value
+                .get("Name")
+                .or_else(|| value.get("id"))
+                .and_then(Value::as_str)
         }
         .ok_or_else(|| invalid("missing block identifier"))?;
         let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));
@@ -61,7 +65,11 @@ impl<'a> BlockStateJsonCodec<'a> {
             .default_state(&name)
             .ok_or_else(|| invalid("unknown block identifier"))?;
         let mut state = self.registry.state(default).unwrap().clone();
-        if let Some(properties) = value.get("properties").and_then(Value::as_object) {
+        if let Some(properties) = value
+            .get("Properties")
+            .or_else(|| value.get("properties"))
+            .and_then(Value::as_object)
+        {
             for (key, raw) in properties {
                 if !state.properties.contains_key(key) {
                     continue;
@@ -87,6 +95,24 @@ impl<'a> BlockStateJsonCodec<'a> {
             .id(&state)
             .ok_or_else(|| invalid("block state is absent from registry"))
     }
+    /// 1.21.5 `BlockState.CODEC`: `{"Name": ..., "Properties": {...}}` with
+    /// `Name` mandatory; compact strings and 26.x `id`/`properties` are rejected.
+    pub fn decode_1215(&self, json: &str) -> io::Result<BlockStateId> {
+        let value: Value = serde_json::from_str(json).map_err(|e| invalid(e.to_string()))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| invalid("missing block identifier"))?;
+        let name = object
+            .get("Name")
+            .filter(|v| v.is_string())
+            .ok_or_else(|| invalid("missing block identifier"))?;
+        let mut strict = serde_json::Map::new();
+        strict.insert("Name".into(), name.clone());
+        if let Some(properties) = object.get("Properties") {
+            strict.insert("Properties".into(), properties.clone());
+        }
+        self.decode(&Value::Object(strict).to_string(), true)
+    }
     pub fn encode(&self, id: BlockStateId, full: bool) -> io::Result<String> {
         let state = self
             .registry
@@ -97,7 +123,7 @@ impl<'a> BlockStateJsonCodec<'a> {
         } else if self.counts[&state.name] == 1 {
             serde_json::json!({"id":state.name})
         } else {
-            serde_json::json!({"id":state.name,"properties":state.properties})
+            serde_json::json!({"Name":state.name,"Properties":state.properties})
         };
         serde_json::to_string(&value).map_err(|e| invalid(e.to_string()))
     }

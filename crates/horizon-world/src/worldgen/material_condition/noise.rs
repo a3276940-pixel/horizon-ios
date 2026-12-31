@@ -5,7 +5,8 @@ use crate::{
     worldgen::{DecodeError, decode_noise},
 };
 use horizon_core::{
-    noise::{Noise, NormalNoise},
+    density::NoiseSource,
+    noise::v1215::{NoiseParameters, NormalNoise},
     position::BlockPos,
     random::PositionalRandom,
 };
@@ -19,8 +20,8 @@ use std::{
 pub struct MaterialNoiseSources<P: PositionalRandom, S: MaterialSurfaceQueries> {
     root: P,
     surface: S,
-    definitions: BTreeMap<String, NormalNoise>,
-    samplers: BTreeMap<String, Arc<dyn Noise>>,
+    definitions: BTreeMap<String, NoiseParameters>,
+    samplers: BTreeMap<String, Arc<dyn NoiseSource>>,
 }
 impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialNoiseSources<P, S> {
     pub fn from_json(
@@ -58,10 +59,10 @@ impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialSurfaceQueries
     ) -> Result<usize, DecodeError> {
         self.surface.bind_density(sampler, eager)
     }
-    fn density(&mut self, index: usize, position: BlockPos) -> Result<f32, MaterialRuleError> {
+    fn density(&mut self, index: usize, position: BlockPos) -> Result<f64, MaterialRuleError> {
         self.surface.density(index, position)
     }
-    fn preliminary_surface(&mut self, position: BlockPos) -> Result<f32, MaterialRuleError> {
+    fn preliminary_surface(&mut self, position: BlockPos) -> Result<f64, MaterialRuleError> {
         self.surface.preliminary_surface(position)
     }
     fn possible_biomes(&self) -> Option<BTreeSet<String>> {
@@ -69,6 +70,12 @@ impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialSurfaceQueries
     }
     fn biome(&mut self, position: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
         self.surface.biome(position)
+    }
+    fn biome_id(&mut self, position: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
+        self.surface.biome_id(position)
+    }
+    fn biome_index(&self, name: &str) -> Option<Option<u32>> {
+        self.surface.biome_index(name)
     }
     fn melts_frozen_ocean(
         &mut self,
@@ -95,7 +102,7 @@ impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialSurfaceQueries
     fn band(&mut self, position: BlockPos) -> Result<BlockStateId, MaterialRuleError> {
         self.surface.band(position)
     }
-    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn Noise>, DecodeError> {
+    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn NoiseSource>, DecodeError> {
         let name = identifier(name)?;
         if let Some(noise) = self.samplers.get(&name) {
             return Ok(noise.clone());
@@ -104,8 +111,10 @@ impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialSurfaceQueries
             .definitions
             .get(&name)
             .ok_or(DecodeError::Field("unknown material noise"))?;
-        let noise: Arc<dyn Noise> =
-            Arc::new(definition.create(&mut self.root.from_hash_of(&name))?);
+        let noise: Arc<dyn NoiseSource> = Arc::new(NormalNoise::create(
+            &mut self.root.from_hash_of(&name),
+            definition.clone(),
+        ));
         self.samplers.insert(name, noise.clone());
         Ok(noise)
     }

@@ -146,6 +146,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "BigDripleaf" => BigDripleaf,
                 "BigDripleafStem" => BigDripleafStem,
                 "Farmland" => Farmland,
+                "FarmlandBelow" => FarmlandBelow,
                 "Cocoa" => Cocoa,
                 "Crop" => Crop,
                 "GrowingPlant" => GrowingPlant,

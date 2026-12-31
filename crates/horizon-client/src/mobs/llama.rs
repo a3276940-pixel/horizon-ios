@@ -2,6 +2,7 @@
 //! strength, chests and carpets, taming by riding (maximum temper 30), the
 //! spit ranged attack, hunting wolves (and, for traders, zombies and
 //! illagers) and `LlamaModel`.
+use super::finalize::{Attr, set_base};
 use super::{
     Mob, MobEvent, MobWorld, Seen, Species, Who, equine,
     goals::{
@@ -11,7 +12,10 @@ use super::{
     witch::RangedAttack,
 };
 use crate::projectiles::{Projectile, ProjectileKind};
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Vec3, trig},
+    random::RandomSource,
+};
 
 pub const VARIANTS: [&str; 4] = ["creamy", "white", "brown", "gray"];
 /// `Llama.getMaxTemper`.
@@ -95,15 +99,15 @@ pub fn register(m: &mut Mob) {
 /// `TraderLlama.DEFAULT_DESPAWN_DELAY`.
 pub const DEFAULT_DESPAWN_DELAY: i32 = 47999;
 /// `Llama.finalizeSpawn` and `AbstractChestedHorse.randomizeAttributes`:
-/// health 15 to 30, a coat and the strength.
+/// strength, coat, then health 15 to 30 (the order vanilla draws them).
 pub fn finalize(m: &mut Mob) {
     let r = &mut m.random;
-    let health =
-        15.0 + r.next_int_bound(8).unwrap_or(0) as f32 + r.next_int_bound(9).unwrap_or(0) as f32;
     let max = if r.next_float() < 0.04 { 5 } else { 3 };
     let strength = 1 + r.next_int_bound(max).unwrap_or(0);
     let variant = r.next_int_bound(4).unwrap_or(0);
-    m.attrs.max_health = health;
+    let health =
+        15.0 + r.next_int_bound(8).unwrap_or(0) as f32 + r.next_int_bound(9).unwrap_or(0) as f32;
+    set_base(m, Attr::MaxHealth, f64::from(health));
     m.health = health;
     m.extra.variant2 = strength as u8;
     m.extra.variant = variant as u8;
@@ -170,10 +174,10 @@ pub fn breed_offspring(m: &mut Mob, partner: &Seen) -> Offspring {
 }
 /// The game makes the baby drawn by `breed_offspring`.
 pub fn apply_offspring(child: &mut Mob, o: &Offspring) {
-    child.attrs.max_health = o.max_health;
+    set_base(child, Attr::MaxHealth, f64::from(o.max_health));
     child.health = o.max_health;
     child.extra.vector[0] = o.jump;
-    child.attrs.speed = o.speed;
+    set_base(child, Attr::MovementSpeed, o.speed);
     child.extra.variant2 = o.strength;
     child.extra.variant = o.variant;
     if is_trader(child) {
@@ -205,19 +209,24 @@ impl Goal for LlamaHurtBy {
         self.0.stop(m, cx)
     }
 }
+/// `LlamaSpit(Level, Llama)`'s position: `(double) (getBbWidth() + 1.0F) * 0.5` times `Mth.sin` /
+/// `Mth.cos` of the float `yBodyRot * 0.017453292F` out from the llama, and `getEyeY() - 0.1F`.
+fn spit_origin(position: Vec3, eye_y: f64, width: f32, body_yaw: f32) -> Vec3 {
+    let body = f64::from(body_yaw * trig::DEG_TO_RAD);
+    let reach = f64::from(width + 1.0) * 0.5;
+    Vec3::new(
+        position.x - reach * f64::from(trig::sin(body)),
+        eye_y - f64::from(0.1_f32),
+        position.z + reach * f64::from(trig::cos(body)),
+    )
+}
 /// `Llama.performRangedAttack` / `spit`: a llama spit toward the target's
 /// lower third, 1.5 fast, with 10 degrees of spread.
 fn spit(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     let Some(t) = cx.w.target_info(who) else {
         return;
     };
-    let body = m.body_yaw.to_radians();
-    let reach = (f64::from(m.width()) + 1.0) * 0.5;
-    let start = Vec3::new(
-        m.position.x - reach * f64::from(body.sin()),
-        m.eye_y() - f64::from(0.1_f32),
-        m.position.z + reach * f64::from(body.cos()),
-    );
+    let start = spit_origin(m.position, m.eye_y(), m.width(), m.body_yaw);
     let top = t.bounds.max_position();
     let low = t.bounds.min_position();
     let xd = t.position.x - m.position.x;
@@ -244,7 +253,7 @@ fn spit(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
 /// `AbstractHorse.aiStep` for llamas, which never graze: the slow healing.
 pub fn ai_step(m: &mut Mob, w: &MobWorld) {
     if m.alive() && m.random.next_int_bound(900).unwrap_or(1) == 0 && m.death_time == 0 {
-        m.health = (m.health + 1.0).min(m.attrs.max_health);
+        m.heal(1.0);
     }
     if is_trader(m) {
         super::caravan::trader_llama_tick(m, w);
@@ -277,9 +286,9 @@ pub fn texture(m: &Mob) -> String {
     format!("entity/llama/llama_{coat}{baby}")
 }
 /// The carpet colour on the llama, if it wears one.
-fn carpet(m: &Mob) -> Option<&str> {
+pub(super) fn carpet(m: &Mob) -> Option<&str> {
     m.extra
-        .head
+        .body
         .as_deref()
         .and_then(|i| i.strip_prefix("minecraft:"))
         .and_then(|i| i.strip_suffix("_carpet"))
@@ -310,6 +319,21 @@ pub fn decor(m: &Mob) -> Option<(String, String)> {
 mod tests {
     use super::*;
     use horizon_core::random::LegacyRandom;
+
+    /// `LlamaSpit(Level, Llama)` under HotSpot: float `Mth.sin`/`cos` of `yBodyRot`, and the width
+    /// summed in float before it widens.
+    #[test]
+    fn the_spit_starts_a_float_reach_out_from_the_llama() {
+        let at = spit_origin(Vec3::new(3.5, 64.0, -8.25), 65.0, 0.9, -71.5);
+        assert_eq!(
+            (at.x.to_bits(), at.y.to_bits(), at.z.to_bits()),
+            (
+                0x40119a86233dc8d0,
+                (65.0 - f64::from(0.1_f32)).to_bits(),
+                0xc01fcb6615275e62
+            )
+        );
+    }
 
     #[test]
     fn strength_stays_in_range_and_rarely_reaches_five() {

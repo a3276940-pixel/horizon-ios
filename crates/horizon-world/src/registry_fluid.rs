@@ -1,4 +1,4 @@
-//! Registered fluid contents, flow tags and native block support composition.
+//! Registered fluid contents, block-motion facts and native block support composition.
 use crate::{
     block_support::{BlockSupportRegistry, SupportQueryError, SupportType},
     compression::invalid,
@@ -13,7 +13,7 @@ use std::{collections::BTreeSet, fmt, io};
 pub struct FluidBlock {
     id: BlockStateId,
     fluid: FluidState,
-    blocks_flow: bool,
+    blocks_motion: bool,
     ice: bool,
 }
 pub struct FluidRegistry<'r> {
@@ -21,14 +21,16 @@ pub struct FluidRegistry<'r> {
     states: Vec<FluidBlock>,
 }
 impl<'r> FluidRegistry<'r> {
-    /// Rebuild on BLOCKS_FLUID_FLOW tag reload. Ice names come from actual class
-    /// membership; name suffixes do not distinguish ice from packed/blue ice.
+    /// `blocks_motion` names the blocks whose `BlockState.blocksMotion()` is
+    /// true (legacy solidity except cobweb and bamboo sapling). Ice names come
+    /// from actual class membership; name suffixes do not distinguish ice from
+    /// packed/blue ice.
     pub fn new(
         registry: &'r BlockRegistry,
-        blocks_flow: &BTreeSet<String>,
+        blocks_motion: &BTreeSet<String>,
         ice: &BTreeSet<String>,
     ) -> io::Result<Self> {
-        for names in [blocks_flow, ice] {
+        for names in [blocks_motion, ice] {
             if names.iter().any(|n| registry.default_state(n).is_none()) {
                 return Err(invalid("unknown fluid block member"));
             }
@@ -40,7 +42,7 @@ impl<'r> FluidRegistry<'r> {
                 Ok(FluidBlock {
                     id,
                     fluid: FluidState::from_block(s)?,
-                    blocks_flow: blocks_flow.contains(&s.name),
+                    blocks_motion: blocks_motion.contains(&s.name),
                     ice: ice.contains(&s.name),
                 })
             })
@@ -59,8 +61,8 @@ impl<'r> FluidRegistry<'r> {
     pub fn fluid(&self, id: BlockStateId) -> io::Result<FluidState> {
         Ok(self.state(id)?.fluid)
     }
-    pub fn blocks_flow(&self, id: BlockStateId) -> io::Result<bool> {
-        Ok(self.state(id)?.blocks_flow)
+    pub fn blocks_motion(&self, id: BlockStateId) -> io::Result<bool> {
+        Ok(self.state(id)?.blocks_motion)
     }
 }
 /// Both queries return state IDs from the same registry. Separate entry points
@@ -120,8 +122,8 @@ impl<W: FluidBlockWorld> FluidFlowWorld for RegistryFluidWorld<'_, '_, W> {
         let id = self.world.block_state(p).map_err(FluidQueryError::World)?;
         self.registry.state(id).map_err(FluidQueryError::Data)
     }
-    fn blocks_fluid_flow(&self, s: FluidBlock) -> bool {
-        s.blocks_flow
+    fn blocks_motion(&self, s: FluidBlock) -> bool {
+        s.blocks_motion
     }
     fn is_ice_class(&self, s: FluidBlock) -> bool {
         s.ice

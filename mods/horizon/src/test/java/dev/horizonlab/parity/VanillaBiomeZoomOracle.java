@@ -19,7 +19,7 @@ public final class VanillaBiomeZoomOracle {
                         var manager=new BiomeManager((x,y,z)->{out.print(" "+x+" "+y+" "+z);return null;},Long.parseLong(v[1]));
                         var pos=new BlockPos(Integer.parseInt(v[2]),Integer.parseInt(v[3]),Integer.parseInt(v[4]));
                         manager.getBiome(pos);manager.getNoiseBiomeAtPosition(pos);
-                        manager.withDifferentSource((x,y,z)->{out.print(" "+x+" "+y+" "+z);return null;}).getBiome(pos.getX(),pos.getY(),pos.getZ());
+                        manager.withDifferentSource((x,y,z)->{out.print(" "+x+" "+y+" "+z);return null;}).getBiome(pos);
                         out.println();
                     }
                     case "p" -> {

@@ -1,7 +1,7 @@
-//! `options.txt` exactly as `Options.load`/`Options.save` handle it in 26.3:
+//! `options.txt` exactly as `Options.load`/`Options.save` handle it in 1.21.5:
 //! the processing order, per-option codecs and validation (`OptionInstance`),
-//! plain fields, key mappings, sound volumes and model parts. Typed access for
-//! the game lives in `settings`.
+//! the `fancyGraphics` fallback, plain fields, key mappings, sound volumes and
+//! model parts. Typed access for the game lives in `settings`.
 use crate::{
     java_text::{self, Json},
     key_names,
@@ -85,14 +85,13 @@ const MODEL_PARTS: [&str; 7] = [
     "right_pants_leg",
     "hat",
 ];
-const GRAPHICS_BACKEND: &[&str] = &["default", "opengl", "vulkan"];
-const GRAPHICS_PRESET: &[&str] = &["fast", "fancy", "fabulous", "custom"];
+/// Horizon's render distance cap (1.21.5 vanilla's `IntRange` stops at 32,
+/// codec 2..=33): the server protocol's view distance tops out at 127 anyway,
+/// and `tools/test_options_parity.py`'s probe normalizes values above 32 to 12.
+pub const MAX_RENDER_DISTANCE: i32 = 128;
 const INACTIVITY: &[&str] = &["minimized", "afk"];
 const CLOUDS: &[&str] = &["false", "fast", "true"];
 const MAIN_HAND: &[&str] = &["left", "right"];
-const PRESENCE: &[&str] = &["none", "limited", "all"];
-const MUSIC_TOAST: &[&str] = &["never", "pause", "pause_and_toast"];
-const MUSIC_FREQUENCY: &[&str] = &["DEFAULT", "FREQUENT", "CONSTANT"];
 
 fn def(key: &str, kind: Kind, default: V) -> Def {
     Def {
@@ -119,12 +118,6 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
     let mut t = vec![
         b("ao", true),
         i("biomeBlendRadius", 0, 7, 2),
-        def(
-            "chunkSectionFadeInTime",
-            O(Scaled(0, 40, 20.0, 0.0, 2.0)),
-            V::Double(0.75),
-        ),
-        b("cutoutLeaves", true),
         b("enableVsync", true),
         def(
             "entityDistanceScaling",
@@ -139,32 +132,22 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         def("darknessEffectScale", O(UnitSquareImplicit), V::Double(1.0)),
         u("glintSpeed", 0.5),
         u("glintStrength", 0.75),
-        n("preferredGraphicsBackend", GRAPHICS_BACKEND, 0),
-        n("graphicsPreset", GRAPHICS_PRESET, 1),
         id("prioritizeChunkUpdates", 3, 0),
         b("fullscreen", false),
-        b("exclusiveFullscreen", false),
-        b("macFullscreenMenuVisibility", false),
         u("gamma", 0.5),
+        id("graphicsMode", 3, 1),
         def("guiScale", O(LazyInt(0)), V::Int(0)),
-        def("debugGuiScale", O(LazyInt(-1)), V::Int(0)),
-        i("maxAnisotropyBit", 1, 3, 2),
-        id("textureFiltering", 3, 0),
         def("maxFps", O(FrameLimit), V::Int(120)),
-        b("improvedTransparency", false),
         n("inactivityFpsLimit", INACTIVITY, 1),
         i("mipmapLevels", 0, 4, 4),
         id("narrator", 4, 0),
         id("particles", 3, 0),
         b("reducedDebugInfo", false),
         def("renderClouds", O(Clouds), V::Int(2)),
-        i("cloudRange", 2, 128, 128),
-        i("renderDistance", 2, 64, 12),
+        i("renderDistance", 2, MAX_RENDER_DISTANCE, 12),
         i("simulationDistance", 5, 32, 12),
         u("screenEffectScale", 1.0),
         def("soundDevice", O(AnyStr), V::Str(String::new())),
-        b("vignette", true),
-        i("weatherRadius", 3, 10, 10),
         b("autoJump", false),
         b("rotateWithMinecart", false),
         b("operatorItemsTab", false),
@@ -173,17 +156,14 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         b("chatLinks", true),
         b("chatLinksPrompt", true),
         b("discrete_mouse_scroll", false),
-        b("invertXMouse", false),
         b("invertYMouse", false),
         b("realmsNotifications", true),
         b("showSubtitles", false),
         b("directionalAudio", false),
+        b("touchscreen", false),
         b("bobView", true),
         b("toggleCrouch", false),
         b("toggleSprint", false),
-        b("toggleAttack", false),
-        b("toggleUse", false),
-        i("sprintWindow", 0, 10, 7),
         b("darkMojangStudiosBackground", false),
         b("hideLightningFlashes", false),
         b("hideSplashTexts", false),
@@ -225,27 +205,20 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         id("attackIndicator", 3, 1),
         def("tutorialStep", Tutorial, V::Int(0)),
         def("mouseWheelSensitivity", O(WheelSensitivity), V::Double(1.0)),
-        b("allowCursorChanges", true),
-        b("quitShortcuts", true),
-        b("ctrlClickEmulatesRightClick", false),
+        b("rawMouseInput", true),
         def("glDebugVerbosity", PI, V::Int(1)),
         pb("skipMultiplayerWarning", false),
         b("hideMatchedNames", true),
         pb("joinedFirstServer", false),
-        pb("syncChunkWrites", false),
+        pb("syncChunkWrites", cfg!(windows)),
         b("showAutosaveIndicator", true),
         b("allowServerListing", true),
-        b("inGameNotification", false),
-        n("sharePresence", PRESENCE, 2),
         b("onlyShowSecureChat", false),
-        b("saveChatDrafts", false),
         u("panoramaScrollSpeed", 1.0),
         b("telemetryOptInExtra", false),
         pb("onboardAccessibility", true),
         i("menuBackgroundBlurriness", 0, 10, 5),
         pb("startedCleanly", true),
-        n("musicToast", MUSIC_TOAST, 0),
-        n("musicFrequency", MUSIC_FREQUENCY, 0),
     ];
     for (name, key, _) in crate::keybinds::MAPPINGS {
         t.push(def(
@@ -444,35 +417,56 @@ impl Spec {
     }
 }
 
-/// `InputConstants.getKey(name)`: the canonical name of a key, or the
-/// unbound key when `name` is invalid.
+/// `InputConstants.getKey(name)`: the canonical name of a key. A name that is
+/// not a known key name and cannot be parsed as `<prefix>.<int>` throws in
+/// Java, aborting the rest of `Options.load`.
 pub fn canonical_key(name: &str) -> Result<String, java_text::SyntaxError> {
-    for (_, n) in key_names::KEYBOARD.iter().chain(key_names::MOUSE) {
+    for (_, n) in key_names::KEYBOARD
+        .iter()
+        .chain(key_names::SCANCODE)
+        .chain(key_names::MOUSE)
+    {
         if *n == name {
             return Ok(name.to_owned());
         }
     }
-    for (prefix, table) in [
-        ("key.keyboard", key_names::KEYBOARD),
-        ("key.mouse", key_names::MOUSE),
+    // `Type.values()` order: KEYSYM, SCANCODE, MOUSE.
+    for (prefix, table, is_mouse) in [
+        ("key.keyboard", key_names::KEYBOARD, false),
+        ("scancode", key_names::SCANCODE, false),
+        ("key.mouse", key_names::MOUSE, true),
     ] {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            // substring(prefix.length() + 1): the separator is skipped blindly.
-            let mut chars = rest.chars();
-            if chars.next().is_none() {
-                // StringIndexOutOfBoundsException is not an IllegalArgumentException.
-                return Err(java_text::SyntaxError);
-            }
-            let Some(value) = crate::options_fixes::java_parse_int(chars.as_str()) else {
-                return Ok("key.keyboard.unknown".into());
-            };
-            return Ok(table
-                .iter()
-                .find(|(v, _)| *v == value)
-                .map_or_else(|| format!("{prefix}.{value}"), |(_, n)| (*n).to_owned()));
+        if !name.starts_with(prefix) {
+            continue;
         }
+        // substring(prefix.length() + 1): UTF-16 code units, separator skipped
+        // blindly.
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if prefix.len() + 1 > units.len() {
+            // StringIndexOutOfBoundsException is not an IllegalArgumentException.
+            return Err(java_text::SyntaxError);
+        }
+        let tail = String::from_utf16_lossy(&units[prefix.len() + 1..]);
+        let Some(parsed) = crate::options_fixes::java_parse_int(&tail) else {
+            // NumberFormatException from Integer.parseInt.
+            return Err(java_text::SyntaxError);
+        };
+        let value = if is_mouse {
+            parsed.wrapping_sub(1)
+        } else {
+            parsed
+        };
+        let found = table
+            .iter()
+            .find(|(v, _)| *v == value)
+            .map(|(_, n)| (*n).to_owned());
+        return Ok(match found {
+            Some(n) => n,
+            None if is_mouse => format!("{prefix}.{}", value.wrapping_add(1)),
+            None => format!("{prefix}.{parsed}"),
+        });
     }
-    Ok("key.keyboard.unknown".into())
+    Err(java_text::SyntaxError)
 }
 
 fn read_list(text: &str) -> Result<Vec<String>, java_text::SyntaxError> {
@@ -570,6 +564,15 @@ impl OptionsFile {
             self.values[i] = V::Int(p as i32);
         }
     }
+    /// `Options.modelCustomisation`: the PlayerModelPart bits the player shows
+    /// (cape first, as `modelPart_*` is in `MODEL_PARTS`).
+    pub fn model_customisation(&self) -> u8 {
+        MODEL_PARTS
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| self.bool(&format!("modelPart_{part}")))
+            .fold(0, |bits, (bit, _)| bits | 1 << bit)
+    }
     /// Key mapping value by mapping name.
     pub fn key_binding(&self, name: &str) -> String {
         self.string(&format!("key_{name}"))
@@ -590,6 +593,15 @@ impl OptionsFile {
             .unwrap_or(0);
         // A fixer failure abandons the whole file, leaving the defaults.
         if crate::options_fixes::update(&mut raw, version).is_ok() {
+            // Options.load: the old `fancyGraphics` boolean fills in
+            // `graphicsMode` when the file has no `graphicsMode` key, before
+            // processOptions runs (so a later syntax error keeps the value).
+            if !raw.contains_key("graphicsMode")
+                && let Some(fancy) = raw.get("fancyGraphics")
+            {
+                let mode = if fancy == "true" { 1 } else { 0 };
+                file.set("graphicsMode", V::Int(mode));
+            }
             file.apply(&raw);
         }
         file
@@ -872,5 +884,106 @@ mod control_tests {
                 .unwrap_err()
                 .contains("unknown option")
         );
+    }
+
+    #[test]
+    fn graphics_mode_is_an_id_enum_with_fancy_default() {
+        let mut f = OptionsFile::default();
+        let g = f.describe("graphicsMode").unwrap();
+        assert_eq!(g["value"], 1);
+        assert_eq!(g["type"], "int");
+        assert_eq!(
+            (g["min"].as_i64(), g["max"].as_i64()),
+            (Some(0), Some(2))
+        );
+        f.set_text("graphicsMode", "0").unwrap();
+        assert_eq!(f.get("graphicsMode"), Some(&V::Int(0)));
+        f.set_text("graphicsMode", "2").unwrap();
+        assert_eq!(f.get("graphicsMode"), Some(&V::Int(2)));
+        assert!(f.set_text("graphicsMode", "3").is_err());
+        assert_eq!(f.get("graphicsMode"), Some(&V::Int(2)));
+    }
+
+    #[test]
+    fn fancy_graphics_fills_in_graphics_mode_before_options() {
+        let mode = |text: &str| OptionsFile::parse(text).int("graphicsMode");
+        assert_eq!(mode("fancyGraphics:true\n"), 1);
+        assert_eq!(mode("fancyGraphics:false\n"), 0);
+        assert_eq!(mode("fancyGraphics:TRUE\n"), 0);
+        assert_eq!(mode("fancyGraphics:true\ngraphicsMode:0\n"), 0);
+        assert_eq!(mode("fancyGraphics:false\ngraphicsMode:2\n"), 2);
+        assert_eq!(mode("fancyGraphics:false\ngraphicsMode:abc\n"), 1);
+        // Trailing content after a lenient value is never read, so the option
+        // parses from its first value and fullscreenResolution still loads.
+        let f = OptionsFile::parse("fancyGraphics:false\nfov:1 2\nfullscreenResolution:x\n");
+        assert_eq!(f.int("graphicsMode"), 0);
+        assert_eq!(f.get("fov"), Some(&V::Int(110)));
+        assert_eq!(f.fullscreen_resolution, Some("x".into()));
+        // Set before processOptions: a malformed earlier option aborts the
+        // load but keeps the value, and fullscreenResolution is dropped.
+        let f = OptionsFile::parse(
+            "fancyGraphics:false\nfov:\"unterminated\nfullscreenResolution:x\n",
+        );
+        assert_eq!(f.int("graphicsMode"), 0);
+        assert_eq!(f.fullscreen_resolution, None);
+        // A datafixer failure abandons the file before the fallback.
+        let f = OptionsFile::parse("version:0\nkey_key.forward:abc\nfancyGraphics:false\n");
+        assert_eq!(f.int("graphicsMode"), 1);
+        // Never saved back: only graphicsMode is written.
+        let saved = OptionsFile::parse("fancyGraphics:false\n").serialize();
+        assert!(!saved.contains("fancyGraphics"));
+        assert!(saved.contains("graphicsMode:0\n"));
+    }
+
+    #[test]
+    fn canonical_key_matches_input_constants_get_key() {
+        for (name, expected) in [
+            ("key.keyboard.w", "key.keyboard.w"),
+            ("key.keyboard.unknown", "key.keyboard.unknown"),
+            ("key.keyboard.f25", "key.keyboard.f25"),
+            ("key.keyboard.world.1", "key.keyboard.world.1"),
+            ("key.keyboard.-1", "key.keyboard.unknown"),
+            ("key.keyboard.290", "key.keyboard.f1"),
+            ("key.keyboard.320", "key.keyboard.keypad.0"),
+            ("key.keyboard.61", "key.keyboard.equal"),
+            ("key.keyboard.200", "key.keyboard.200"),
+            ("key.keyboard.007", "key.keyboard.7"),
+            ("key.keyboard.+4", "key.keyboard.4"),
+            ("key.keyboardX5", "key.keyboard.5"),
+            ("key.mouse.left", "key.mouse.left"),
+            ("key.mouse.1", "key.mouse.left"),
+            ("key.mouse.2", "key.mouse.right"),
+            ("key.mouse.3", "key.mouse.middle"),
+            ("key.mouse.8", "key.mouse.8"),
+            ("key.mouse.0", "key.mouse.0"),
+            ("key.mouse.9", "key.mouse.9"),
+            ("scancode.17", "scancode.17"),
+            ("scancodeX17", "scancode.17"),
+        ] {
+            assert_eq!(
+                canonical_key(name).ok().as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+        for name in [
+            "",
+            "w",
+            "key.w",
+            "KEY.KEYBOARD.W",
+            "key.keyboard",
+            "key.keyboard.",
+            "key.keyboard.abc",
+            "key.keyboard.2147483648",
+            "key.keyboard.4294967296",
+            "key.mouse",
+            "key.mouse.",
+            "key.mousefoo",
+            "scancode",
+            "scancode.",
+            "scancode.abc",
+        ] {
+            assert!(canonical_key(name).is_err(), "{name}");
+        }
     }
 }

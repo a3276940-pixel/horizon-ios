@@ -4,6 +4,7 @@
 //! them are kept.
 use crate::{
     Result,
+    adapter::ids,
     buf::{Codec, Reader, Writer},
     item::{Slot, Stack, Template},
 };
@@ -36,6 +37,8 @@ pub enum Value {
     Particles(Vec<Particle>),
     /// A `ResolvableProfile` (a mannequin's DATA_PROFILE).
     Profile(Profile),
+    /// COMPOUND_TAG (1.21.5): a player's shoulder entity.
+    Compound(Tag),
 }
 /// `ResolvableProfile.STREAM_CODEC`: the GameProfile a mannequin or player
 /// head resolves — either a full profile (id, name and properties on the
@@ -128,7 +131,7 @@ fn write_profile(p: &Profile, w: &mut Writer) {
     }
 }
 /// One `ParticleTypes.STREAM_CODEC` value: the `minecraft:particle_type` id,
-/// then the data its type carries (26.3 registry order).
+/// then the data its type carries (1.21.5's registry order and codecs).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Particle {
     pub id: i32,
@@ -161,7 +164,14 @@ pub enum ParticleData {
     GeyserBase(i32, f32),
     /// Vibration: where it travels to, then its arrival time in ticks.
     Vibration { source: PositionSource, ticks: i32 },
+    /// Horizon extension: a native mod's own particle type, by its namespaced
+    /// name (`mymod:spark`). Vanilla has no id for it; see `MOD_PARTICLE_ID`.
+    Mod(String),
 }
+/// Horizon extension for a native mod's particle type. Vanilla's
+/// `minecraft:particle_type` ids are registry ids and never negative, so this
+/// one cannot collide with a vanilla type.
+pub const MOD_PARTICLE_ID: i32 = -1;
 /// `PositionSource.STREAM_CODEC`: a `minecraft:position_source_type` id
 /// (block 0, entity 1), then that type's data.
 #[derive(Clone, Debug, PartialEq)]
@@ -170,34 +180,58 @@ pub enum PositionSource {
     Entity { id: i32, y_offset: f32 },
 }
 impl Particle {
+    /// Whether 1.21.5's particle type `id` carries `data`.
+    fn carries(id: i32, data: &ParticleData) -> bool {
+        matches!(
+            (id, data),
+            (1 | 2 | 28 | 108 | 112, ParticleData::State(_))
+                | (20 | 35, ParticleData::Color(_))
+                | (13, ParticleData::ColorScale(..))
+                | (14, ParticleData::ColorScale2(..))
+                | (37, ParticleData::Scalar(_))
+                | (102, ParticleData::Delay(_))
+                | (48, ParticleData::Trail(..))
+                | (46, ParticleData::Item(_))
+                | (47, ParticleData::Vibration { .. })
+                | (MOD_PARTICLE_ID, ParticleData::Mod(_))
+        )
+    }
     pub fn read(r: &mut Reader) -> Result<Particle> {
         let id = r.varint()?;
-        // `minecraft:particle_type` registry order as of 26.3.
+        let id = if id == MOD_PARTICLE_ID {
+            id
+        } else {
+            ids::particle(id)
+        };
+        // A native mod's type: the namespaced name follows the sentinel id.
+        if id == MOD_PARTICLE_ID {
+            return Ok(Particle {
+                id,
+                data: Some(ParticleData::Mod(r.string(32767)?)),
+            });
+        }
+        // `minecraft:particle_type` registry order as of 1.21.5 (ParticleTypes).
         let data = match id {
-            1 | 2 | 36 | 121 | 125 => Some(ParticleData::State(r.varint()?)),
-            28 | 46 | 52 => Some(ParticleData::Color(r.i32()?)),
-            21 => {
+            1 | 2 | 28 | 108 | 112 => Some(ParticleData::State(ids::block_state(r.varint()?))),
+            20 | 35 => Some(ParticleData::Color(r.i32()?)),
+            13 => {
                 let color = r.i32()?;
                 Some(ParticleData::ColorScale(color, r.f32()?))
             }
-            22 => {
+            14 => {
                 let from = r.i32()?;
                 let to = r.i32()?;
                 Some(ParticleData::ColorScale2(from, to, r.f32()?))
             }
-            23 | 56 => {
-                let color = r.i32()?;
-                Some(ParticleData::ColorPower(color, r.f32()?))
-            }
-            15 | 48 => Some(ParticleData::Scalar(r.f32()?)),
-            115 => Some(ParticleData::Delay(r.varint()?)),
-            59 => {
+            37 => Some(ParticleData::Scalar(r.f32()?)),
+            102 => Some(ParticleData::Delay(r.varint()?)),
+            48 => {
                 let at = [r.f64()?, r.f64()?, r.f64()?];
                 let color = r.i32()?;
                 Some(ParticleData::Trail(at, color, r.varint()?))
             }
-            57 => Some(ParticleData::Item(Template::read(r)?)),
-            58 => {
+            46 => Some(ParticleData::Item(Template::read(r)?)),
+            47 => {
                 let source = match r.varint()? {
                     0 => PositionSource::Block(crate::buf::Pos::read(r)?),
                     1 => {
@@ -214,11 +248,6 @@ impl Particle {
                     ticks: r.varint()?,
                 })
             }
-            7 | 10 => Some(ParticleData::Geyser(r.i32()?)),
-            8 | 9 => {
-                let water = r.i32()?;
-                Some(ParticleData::GeyserBase(water, r.f32()?))
-            }
             // Every other registered particle carries no data.
             _ => None,
         };
@@ -227,6 +256,11 @@ impl Particle {
     pub fn write(&self, w: &mut Writer) {
         w.varint(self.id);
         let Some(data) = &self.data else { return };
+        // 26.x data 1.21.5's type of that id doesn't carry (a spell's colour and
+        // power, a geyser's water) is not sent.
+        if !Self::carries(self.id, data) {
+            return;
+        }
         match data {
             ParticleData::State(s) | ParticleData::Delay(s) => w.varint(*s),
             ParticleData::Color(c) | ParticleData::Geyser(c) => w.i32(*c),
@@ -248,6 +282,7 @@ impl Particle {
                 w.varint(*d);
             }
             ParticleData::Item(s) => Template::write(s, w),
+            ParticleData::Mod(name) => w.string(name),
             ParticleData::Vibration { source, ticks } => {
                 match source {
                     PositionSource::Block(pos) => {
@@ -265,7 +300,8 @@ impl Particle {
         }
     }
 }
-/// Serializer ids in EntityDataSerializers registration order.
+/// Serializer ids in EntityDataSerializers registration order (1.21.5). The serializers 26.x
+/// added have negative ids: nothing on the wire uses them.
 pub mod serializer {
     pub const BYTE: i32 = 0;
     pub const INT: i32 = 1;
@@ -283,34 +319,36 @@ pub mod serializer {
     pub const OPTIONAL_LIVING_ENTITY_REFERENCE: i32 = 13;
     pub const BLOCK_STATE: i32 = 14;
     pub const OPTIONAL_BLOCK_STATE: i32 = 15;
-    pub const PARTICLE: i32 = 16;
-    pub const PARTICLES: i32 = 17;
-    pub const VILLAGER_DATA: i32 = 18;
-    pub const OPTIONAL_UNSIGNED_INT: i32 = 19;
-    pub const POSE: i32 = 20;
-    pub const CAT_VARIANT: i32 = 21;
-    pub const CAT_SOUND_VARIANT: i32 = 22;
+    /// A player's shoulder entities.
+    pub const COMPOUND_TAG: i32 = 16;
+    pub const PARTICLE: i32 = 17;
+    pub const PARTICLES: i32 = 18;
+    pub const VILLAGER_DATA: i32 = 19;
+    pub const OPTIONAL_UNSIGNED_INT: i32 = 20;
+    pub const POSE: i32 = 21;
+    pub const CAT_VARIANT: i32 = 22;
     pub const COW_VARIANT: i32 = 23;
-    pub const COW_SOUND_VARIANT: i32 = 24;
-    pub const WOLF_VARIANT: i32 = 25;
-    pub const WOLF_SOUND_VARIANT: i32 = 26;
-    pub const FROG_VARIANT: i32 = 27;
-    pub const PIG_VARIANT: i32 = 28;
-    pub const PIG_SOUND_VARIANT: i32 = 29;
-    pub const CHICKEN_VARIANT: i32 = 30;
-    pub const CHICKEN_SOUND_VARIANT: i32 = 31;
-    pub const ZOMBIE_NAUTILUS_VARIANT: i32 = 32;
-    pub const OPTIONAL_GLOBAL_POS: i32 = 33;
-    pub const PAINTING_VARIANT: i32 = 34;
-    pub const SNIFFER_STATE: i32 = 35;
-    pub const ARMADILLO_STATE: i32 = 36;
-    pub const COPPER_GOLEM_STATE: i32 = 37;
-    pub const WEATHERING_COPPER_STATE: i32 = 38;
-    pub const VECTOR3: i32 = 39;
-    pub const QUATERNION: i32 = 40;
-    pub const RESOLVABLE_PROFILE: i32 = 41;
-    pub const HUMANOID_ARM: i32 = 42;
-    pub const DYE_COLOR: i32 = 43;
+    pub const WOLF_VARIANT: i32 = 24;
+    pub const WOLF_SOUND_VARIANT: i32 = 25;
+    pub const FROG_VARIANT: i32 = 26;
+    pub const PIG_VARIANT: i32 = 27;
+    pub const CHICKEN_VARIANT: i32 = 28;
+    pub const OPTIONAL_GLOBAL_POS: i32 = 29;
+    pub const PAINTING_VARIANT: i32 = 30;
+    pub const SNIFFER_STATE: i32 = 31;
+    pub const ARMADILLO_STATE: i32 = 32;
+    pub const VECTOR3: i32 = 33;
+    pub const QUATERNION: i32 = 34;
+    pub const CAT_SOUND_VARIANT: i32 = -1;
+    pub const COW_SOUND_VARIANT: i32 = -2;
+    pub const PIG_SOUND_VARIANT: i32 = -3;
+    pub const CHICKEN_SOUND_VARIANT: i32 = -4;
+    pub const ZOMBIE_NAUTILUS_VARIANT: i32 = -5;
+    pub const COPPER_GOLEM_STATE: i32 = -6;
+    pub const WEATHERING_COPPER_STATE: i32 = -7;
+    pub const RESOLVABLE_PROFILE: i32 = -8;
+    pub const HUMANOID_ARM: i32 = -9;
+    pub const DYE_COLOR: i32 = -10;
 }
 fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
     use serializer::*;
@@ -340,15 +378,14 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         // VarInt-encoded: direction, block states, optional ints, pose, the
         // holder-registry variants (cat to zombie nautilus, painting) and the
         // enum states (sniffer to weathering copper), arm, dye.
+        // Block states as an older server numbers them (the optional one sends air, 0, for none).
+        BLOCK_STATE | OPTIONAL_BLOCK_STATE => Value::Id(ids::block_state(r.varint()?)),
         DIRECTION
-        | BLOCK_STATE
-        | OPTIONAL_BLOCK_STATE
         | OPTIONAL_UNSIGNED_INT
         | POSE
-        | CAT_VARIANT..=ZOMBIE_NAUTILUS_VARIANT
-        | PAINTING_VARIANT..=WEATHERING_COPPER_STATE
-        | HUMANOID_ARM
-        | DYE_COLOR => Value::Id(r.varint()?),
+        | CAT_VARIANT..=CHICKEN_VARIANT
+        | PAINTING_VARIANT..=ARMADILLO_STATE => Value::Id(r.varint()?),
+        COMPOUND_TAG => Value::Compound(r.nbt()?),
         PARTICLE => Value::Particle(Particle::read(r)?),
         RESOLVABLE_PROFILE => Value::Profile(read_profile(r)?),
         PARTICLES => {
@@ -370,7 +407,7 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
         Value::Long(l) => w.varlong(*l),
         Value::Float(f) => w.f32(*f),
         Value::String(s) => w.string(s),
-        Value::Text(t) => w.nbt(t),
+        Value::Text(t) | Value::Compound(t) => w.nbt(t),
         Value::OptText(t) => {
             w.bool(t.is_some());
             if let Some(t) = t {
@@ -413,7 +450,7 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
             if index == 0xFF {
                 return Ok(out);
             }
-            let kind = r.varint()?;
+            let kind = ids::entity_data_serializer(r.varint()?);
             match read_value(kind, r)? {
                 Some(v) => out.push((index, kind, v)),
                 None => {
@@ -482,22 +519,63 @@ mod tests {
         );
     }
 
-    /// Every particle data shape (26.3 codecs) round-trips, and a PARTICLES
+    /// 26.x particle data 1.21.5's type of that id doesn't carry is left out.
+    #[test]
+    fn data_1_21_5_has_not_is_not_sent() {
+        let spell = Particle {
+            id: 15,
+            data: Some(ParticleData::ColorPower(-1, 2.0)),
+        };
+        let mut w = Writer::new();
+        spell.write(&mut w);
+        assert_eq!(w.data, [15]);
+    }
+
+    /// `EntityDataSerializers.VECTOR3` and `QUATERNION`
+    /// (`FriendlyByteBuf.writeVector3f`, `writeQuaternion`): three or four
+    /// big-endian floats.
+    #[test]
+    fn vectors_and_quaternions_are_big_endian_floats() {
+        use std::f32::consts::FRAC_1_SQRT_2;
+        let entries = vec![
+            (
+                11u8,
+                serializer::VECTOR3,
+                Value::Floats(vec![1.0, -2.0, 0.25]),
+            ),
+            (
+                13,
+                serializer::QUATERNION,
+                Value::Floats(vec![0.0, 0.0, FRAC_1_SQRT_2, FRAC_1_SQRT_2]),
+            ),
+        ];
+        let mut w = Writer::new();
+        EntityData::write(&entries, &mut w);
+        assert_eq!(
+            EntityData::read(&mut Reader::new(&w.data)).unwrap(),
+            entries
+        );
+    }
+
+    /// Every particle data shape (1.21.5 codecs) round-trips, and a PARTICLES
     /// list is a VarInt count then each particle, so the entry after it
     /// still decodes.
     #[test]
     fn particles_round_trip() {
+        // 1.21.5's ids: block, dust_pillar, block_crumble, entity_effect,
+        // tinted_leaves, dust, dust_color_transition, sculk_charge, item,
+        // vibration, trail, shriek.
         let all = [
             (1, Some(ParticleData::State(2))),
-            (7, Some(ParticleData::Geyser(5))),
-            (8, Some(ParticleData::GeyserBase(3, 0.5))),
-            (15, Some(ParticleData::Scalar(1.0))),
-            (21, Some(ParticleData::ColorScale(0xff0000, 1.5))),
-            (22, Some(ParticleData::ColorScale2(1, 2, 0.75))),
-            (23, Some(ParticleData::ColorPower(-1, 2.0))),
-            (28, Some(ParticleData::Color(0x7f00ff00))),
+            (108, Some(ParticleData::State(3))),
+            (112, Some(ParticleData::State(4))),
+            (20, Some(ParticleData::Color(0x7f00ff00))),
+            (35, Some(ParticleData::Color(5))),
+            (13, Some(ParticleData::ColorScale(0xff0000, 1.5))),
+            (14, Some(ParticleData::ColorScale2(1, 2, 0.75))),
+            (37, Some(ParticleData::Scalar(1.0))),
             (
-                57,
+                46,
                 Some(ParticleData::Item(Stack {
                     item: 42,
                     count: 3,
@@ -506,15 +584,20 @@ mod tests {
                     wire: Default::default(),
                 })),
             ),
+            // A native mod's type: the sentinel id, then the namespaced name.
             (
-                58,
+                MOD_PARTICLE_ID,
+                Some(ParticleData::Mod("mymod:spark".to_owned())),
+            ),
+            (
+                47,
                 Some(ParticleData::Vibration {
                     source: PositionSource::Block([-12, 64, 300]),
                     ticks: 20,
                 }),
             ),
             (
-                58,
+                47,
                 Some(ParticleData::Vibration {
                     source: PositionSource::Entity {
                         id: 99,
@@ -523,8 +606,12 @@ mod tests {
                     ticks: 8,
                 }),
             ),
-            (59, Some(ParticleData::Trail([1.5, -2.0, 3.25], 9, 40))),
-            (115, Some(ParticleData::Delay(6))),
+            (48, Some(ParticleData::Trail([1.5, -2.0, 3.25], 9, 40))),
+            (102, Some(ParticleData::Delay(6))),
+            // effect, instant_effect and dragon_breath carry nothing in 1.21.5.
+            (15, None),
+            (45, None),
+            (7, None),
             (0, None),
         ]
         .map(|(id, data)| Particle { id, data });

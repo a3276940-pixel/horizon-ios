@@ -77,6 +77,18 @@ pub fn pose_id(m: &Mob) -> u8 {
         Pose::Digging => 14,
     }
 }
+/// `Warden.getAddEntityPacket`: the add-entity packet's extra data is 1 while
+/// the warden is emerging, 0 otherwise.
+pub fn add_entity_data(m: &Mob) -> i32 {
+    i32::from(pose(m) == Pose::Emerging)
+}
+/// `Warden.recreateFromPacket`: an add-entity packet with data 1 puts the
+/// client's warden in `Pose.EMERGING` (starting the emerge animation).
+pub fn recreate_from_packet(m: &mut Mob, data: i32) {
+    if data == 1 && m.species() == Species::Warden {
+        set_pose(m, Pose::Emerging);
+    }
+}
 /// `Entity.onSyncedDataUpdated(DATA_POSE)` on a client.
 pub(super) fn set_pose_id(m: &mut Mob, id: u8) {
     set_pose(
@@ -160,11 +172,23 @@ impl AngerLevel {
 pub struct AngerManagement {
     suspects: Vec<Who>,
     anger: HashMap<Who, i32>,
+    /// `angerByUuid`: suspects loaded by UUID (`anger` compound) whose
+    /// entities are not resolved yet.
+    unresolved: Vec<([i32; 4], i32)>,
     highest: i32,
 }
 impl AngerManagement {
-    /// One second: every suspect calms by one; the invalid are forgotten.
+    /// `AngerManagement`: the unresolved UUIDs count too.
     pub fn tick(&mut self, valid: impl Fn(Who) -> bool) {
+        let mut i = 0;
+        while i < self.unresolved.len() {
+            if self.unresolved[i].1 <= 1 {
+                self.unresolved.remove(i);
+            } else {
+                self.unresolved[i].1 -= 1;
+                i += 1;
+            }
+        }
         let mut dropped = Vec::new();
         for (who, anger) in self.anger.iter_mut() {
             if *anger > 1 && valid(*who) {
@@ -178,6 +202,63 @@ impl AngerManagement {
             self.suspects.retain(|s| *s != who);
         }
         self.sort_and_update_highest();
+    }
+    /// `AngerManagement.createUuidAngerPairs`: the resolved suspects' UUIDs
+    /// and anger, followed by the unresolved UUID pairs.
+    pub fn create_uuid_anger_pairs(
+        &self,
+        mut uuid_of: impl FnMut(Who) -> Option<[i32; 4]>,
+    ) -> Vec<([i32; 4], i32)> {
+        let mut out = Vec::new();
+        for who in &self.suspects {
+            if let (Some(&anger), Some(uuid)) = (self.anger.get(who), uuid_of(*who)) {
+                out.push((uuid, anger));
+            }
+        }
+        out.extend(self.unresolved.iter().copied());
+        out
+    }
+    /// `AngerManagement`'s codec load: every saved UUID starts unresolved
+    /// (`angerByUuid`), waiting for `convertFromUuids`.
+    pub fn from_uuid_pairs(pairs: impl IntoIterator<Item = ([i32; 4], i32)>) -> Self {
+        let mut out = Self::default();
+        for (uuid, anger) in pairs {
+            if let Some(existing) = out.unresolved.iter_mut().find(|(u, _)| *u == uuid) {
+                existing.1 = anger;
+            } else {
+                out.unresolved.push((uuid, anger));
+            }
+        }
+        out
+    }
+    /// `AngerManagement.convertFromUuids`: move every UUID the level can name
+    /// to a resolved suspect and return whether any was converted.
+    pub fn convert_from_uuids(&mut self, mut resolve: impl FnMut([i32; 4]) -> Option<Who>) -> bool {
+        let mut converted = false;
+        let mut i = 0;
+        while i < self.unresolved.len() {
+            let (uuid, anger) = self.unresolved[i];
+            if let Some(who) = resolve(uuid) {
+                self.unresolved.remove(i);
+                let knew = self.anger.contains_key(&who);
+                let entry = self.anger.entry(who).or_insert(0);
+                *entry = (*entry + anger).min(MAX_ANGER);
+                if !knew && !self.suspects.contains(&who) {
+                    self.suspects.push(who);
+                }
+                converted = true;
+            } else {
+                i += 1;
+            }
+        }
+        if converted {
+            self.sort_and_update_highest();
+        }
+        converted
+    }
+    /// The UUIDs waiting to be resolved (for tick/save/tests).
+    pub fn unresolved(&self) -> &[([i32; 4], i32)] {
+        &self.unresolved
     }
     fn sort_and_update_highest(&mut self) {
         // AngerManagement.Sorter: the angry first, then players, then the
@@ -395,7 +476,7 @@ pub fn anger_level(m: &Mob) -> AngerLevel {
 
 /// `Warden.isInvulnerableTo`: while digging or emerging.
 pub fn accepts_damage(m: &Mob, source: &Damage) -> bool {
-    !(digging_or_emerging(m) && source.kind != DamageKind::Generic)
+    !(digging_or_emerging(m) && !source.kind.bypasses_invulnerability())
 }
 /// `Warden.hurtServer`'s reaction, handled at the warden's next tick.
 pub fn hurt(m: &mut Mob, source: &Damage) {
@@ -404,7 +485,7 @@ pub fn hurt(m: &mut Mob, source: &Damage) {
     }
     let direct = !matches!(
         source.kind,
-        DamageKind::Arrow | DamageKind::Thrown | DamageKind::Fireball
+        DamageKind::Arrow | DamageKind::Thrown | DamageKind::Fireball | DamageKind::WitherSkull
     );
     if let Some(st) = m.extra.warden.as_mut() {
         st.hurt_by.push((source.attacker, direct));
@@ -454,7 +535,13 @@ pub fn do_push(m: &mut Mob, w: &MobWorld, who: Who, events: &mut Vec<MobEvent>) 
 }
 /// `Warden.doHurtTarget`: the attack keyframes (entity event 4), the impact
 /// sound, a sonic boom cooldown, then `Mob.doHurtTarget`.
-pub(super) fn do_hurt_target(m: &mut Mob, target: Who, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub(super) fn do_hurt_target(
+    m: &mut Mob,
+    target: Who,
+    w: &MobWorld,
+    lr: &mut LegacyRandom,
+    events: &mut Vec<MobEvent>,
+) {
     m.anim.states[ROAR].stop();
     m.anim.states[ATTACK].start(m.age as f32);
     events.push(MobEvent::EntityEvent {
@@ -465,7 +552,7 @@ pub(super) fn do_hurt_target(m: &mut Mob, target: Who, w: &MobWorld, events: &mu
     let pitch = voice_pitch(m);
     sound(m, "entity.warden.attack_impact", 10.0, pitch, events);
     warden_brain::mem(m).sonic_boom_cooldown.set_ttl((), 40);
-    let mut cx = warden_brain::cx(w, events);
+    let mut cx = warden_brain::cx(w, lr, events);
     super::ai::do_hurt_target(m, target, &mut cx);
 }
 
@@ -641,9 +728,11 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
 /// `Warden.tick` before `super.tick()`: the vibration ticker, and
 /// persistence keeping the dig cooldown.
 pub fn pre_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if m.extra.warden.is_none() {
+    let eye = if m.extra.warden.is_some() {
+        [m.position.x, m.position.y + m.kind.eye_height, m.position.z]
+    } else {
         return;
-    }
+    };
     let tick = m
         .extra
         .warden
@@ -654,12 +743,28 @@ pub fn pre_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         })
         .unwrap_or_default();
     if let Some((info, travel)) = tick.started {
-        let eye = [m.position.x, m.position.y + m.kind.eye_height, m.position.z];
         events.push(MobEvent::Vibration {
             from: info.pos,
             to: eye,
             ticks: travel,
         });
+    }
+    if let Some(reload) = tick.reload {
+        // `VibrationSystem.Ticker.tryReloadVibrationParticle`: a saved trip
+        // sends its particle again each tick until a player is in range.
+        let from = reload.start(eye);
+        if w.nearest_player
+            .is_some_and(|p| sculk::reaches_player([[p.x, p.y, p.z]], from))
+        {
+            events.push(MobEvent::Vibration {
+                from,
+                to: eye,
+                ticks: reload.ticks,
+            });
+            if let Some(st) = m.extra.warden.as_mut() {
+                st.vibration.set_reload_vibration_particle(false);
+            }
+        }
     }
     if let Some(info) = tick.received {
         receive_vibration(m, w, info, events);
@@ -779,12 +884,13 @@ fn heartbeat(m: &mut Mob) -> bool {
     beat
 }
 /// `Warden.tick` on a client that is not the server: the heart and tendril
-/// animations and the keyframes that ended. Its sounds and particles come
-/// from the server.
-pub fn client_tick(m: &mut Mob) {
+/// animations and the keyframes that ended. Its sounds come from the server,
+/// but `Warden.clientDiggingParticles` is the client's own work, so the digging
+/// events are handed back to the caller.
+pub fn client_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
     m.anim.vo = m.anim.v;
     heartbeat(m);
-    animate(m, &mut Vec::new());
+    animate(m, events);
 }
 fn animate(m: &mut Mob, events: &mut Vec<MobEvent>) {
     // The animation values count down after the sync of the last tick.
@@ -1065,5 +1171,133 @@ mod tests {
         ] {
             assert_eq!(Pose::from_code(p.code()), p);
         }
+    }
+    #[test]
+    fn warden_anger_saves_suspects_by_uuid_and_resolves_them() {
+        use horizon_world::nbt::Tag;
+        let mut a = AngerManagement::default();
+        a.increase(Who::Player, 70);
+        a.increase(Who::Mob(5), 40);
+        let tag = crate::entity_nbt::warden_anger_to_nbt(&a, |who| match who {
+            Who::Player => Some([1, 2, 3, 4]),
+            Who::Mob(5) => Some([5, 6, 7, 8]),
+            _ => None,
+        });
+        let mut loaded = crate::entity_nbt::warden_anger_from_nbt(Some(&tag));
+        assert_eq!(loaded.unresolved().len(), 2);
+        assert_eq!(loaded.anger_of(Who::Player), 0);
+        assert!(loaded.convert_from_uuids(|uuid| match uuid {
+            [1, 2, 3, 4] => Some(Who::Player),
+            [5, 6, 7, 8] => Some(Who::Mob(5)),
+            _ => None,
+        }));
+        assert!(loaded.unresolved().is_empty());
+        assert_eq!(loaded.anger_of(Who::Player), 70);
+        assert_eq!(loaded.anger_of(Who::Mob(5)), 40);
+        // An unresolved UUID survives a save too.
+        let tag = crate::entity_nbt::warden_anger_to_nbt(
+            &AngerManagement::from_uuid_pairs([([9, 9, 9, 9], 55)]),
+            |_| None,
+        );
+        assert_eq!(
+            crate::entity_nbt::warden_anger_from_nbt(Some(&tag)).unresolved(),
+            &[([9, 9, 9, 9], 55)]
+        );
+        // A malformed suspects list fails the codec to an empty anger map.
+        let bad = Tag::compound([(
+            "suspects",
+            Tag::List(vec![Tag::compound([
+                ("uuid", Tag::IntArray(vec![1, 2, 3, 4])),
+                ("anger", Tag::Int(-1)),
+            ])]),
+        )]);
+        assert!(
+            crate::entity_nbt::warden_anger_from_nbt(Some(&bad))
+                .unresolved()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn warden_anger_unresolved_uuids_decay_each_second() {
+        let mut a = AngerManagement::from_uuid_pairs([([1, 2, 3, 4], 2)]);
+        a.tick(|_| true);
+        assert_eq!(a.unresolved(), &[([1, 2, 3, 4], 1)]);
+        a.tick(|_| true);
+        assert!(a.unresolved().is_empty());
+    }
+
+    #[test]
+    fn a_wardens_emerging_pose_is_the_spawn_packet_data() {
+        use crate::mobs::sensor_scan_tests::kind;
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+        let mut kind = kind();
+        Arc::make_mut(&mut kind).species = Species::Warden;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        assert_eq!(add_entity_data(&m), 0);
+        set_pose(&mut m, Pose::Emerging);
+        assert_eq!(add_entity_data(&m), 1);
+        set_pose(&mut m, Pose::Standing);
+        recreate_from_packet(&mut m, 1);
+        assert_eq!(pose(&m), Pose::Emerging);
+        recreate_from_packet(&mut m, 0);
+        assert_eq!(pose(&m), Pose::Emerging);
+    }
+}
+
+#[cfg(test)]
+mod digging_tests {
+    use super::*;
+    use crate::mobs::MobTypes;
+    use std::sync::Arc;
+
+    fn mob(kind: &str) -> Option<Mob> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("entity-types.json").exists() {
+            return None;
+        }
+        let data = MobTypes::load(&root).ok()?;
+        let kind = Arc::new(data.types.get(kind)?.clone());
+        Some(Mob::new(
+            1,
+            kind,
+            horizon_core::geometry::Vec3::new(0.0, 4.0, 0.0),
+            0.0,
+        ))
+    }
+
+    /// `Warden.clientDiggingParticles` (#8614): while the emerging or digging
+    /// animation is under 4500 ms the client wants 30 block particles a tick,
+    /// so `client_tick` has to hand the event to the caller instead of
+    /// dropping it.
+    #[test]
+    fn an_emerging_warden_hands_its_digging_particles_back() {
+        let Some(mut m) = mob("minecraft:warden") else {
+            return;
+        };
+        let mut out = Vec::new();
+        client_tick(&mut m, &mut out);
+        assert!(out.is_empty(), "a standing warden digs nothing: {out:?}");
+
+        set_pose(&mut m, Pose::Emerging);
+        client_tick(&mut m, &mut out);
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, MobEvent::DigParticles { .. })),
+            "an emerging warden digs: {out:?}"
+        );
+
+        // Past 4500 ms the animation has played out.
+        m.age += 20 * 5;
+        out.clear();
+        client_tick(&mut m, &mut out);
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e, MobEvent::DigParticles { .. })),
+            "the animation is over: {out:?}"
+        );
     }
 }

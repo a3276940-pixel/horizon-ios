@@ -66,14 +66,19 @@ class Oracle:
                                  'dev.horizonlab.parity.VanillaChunkGenerationOracle', *map(str, [args[0], out, *args[1:]])],
                                 capture_output=True, text=True, env=dict(os.environ))
         if result.returncode:
-            lines = [l for l in (result.stdout + result.stderr).splitlines() if 'Exception' in l or 'Caused' in l or '\tat ' in l]
-            raise SystemExit('oracle failed: ' + ' | '.join(lines[:10]))
+            output = (result.stdout + result.stderr).splitlines()
+            lines = [l for l in output if 'Exception' in l or 'Caused' in l or '\tat ' in l]
+            # A JVM that dies without an exception (killed for memory, no heap to reserve) has none of those lines:
+            # say how it ended and show its last output, or the failure reads as an empty message.
+            how = f'exit {result.returncode}' + (' (killed by signal %d)' % -result.returncode if result.returncode < 0 else '')
+            raise SystemExit(f'oracle failed ({how}): ' + ' | '.join(lines[:10] or output[-10:]))
 
 
 def rust_binary():
-    subprocess.run(['cargo', 'build', '--release', '-q', '-p', 'horizon-world', '--example', 'world_probe'], check=True, cwd=lab.ROOT)
+    # The fast profile is optimized without thin LTO; never --release.
+    subprocess.run(['cargo', 'build', '--profile', 'fast', '-q', '-p', 'horizon-world', '--example', 'world_probe'], check=True, cwd=lab.ROOT)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
-    return Path(metadata['target_directory']) / 'release/examples/world_probe'
+    return Path(metadata['target_directory']) / 'fast/examples/world_probe'
 
 
 def run_rust(binary, out, seed, dimension, rects, scan=False):

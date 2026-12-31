@@ -14,7 +14,7 @@ import net.minecraft.client.Options;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.*;
 import net.minecraft.network.chat.contents.TranslatableContents;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.sounds.SoundSource;
 import org.lwjgl.openal.AL10;
 
@@ -64,11 +64,7 @@ public final class VanillaSoundRig {
         }
 
         @Override
-        public void shutDown() {
-        }
-
-        @Override
-        public void startUp() {
+        public void flush() {
         }
     }
 
@@ -81,12 +77,12 @@ public final class VanillaSoundRig {
         }
 
         @Override
-        public CompletableFuture<SoundBuffer> getCompleteBuffer(final Identifier location) {
+        public CompletableFuture<SoundBuffer> getCompleteBuffer(final ResourceLocation location) {
             return CompletableFuture.completedFuture(silence);
         }
 
         @Override
-        public CompletableFuture<AudioStream> getStream(final Identifier location, final boolean looping) {
+        public CompletableFuture<AudioStream> getStream(final ResourceLocation location, final boolean looping) {
             return CompletableFuture.completedFuture(new Silence());
         }
     }
@@ -121,12 +117,19 @@ public final class VanillaSoundRig {
         manager = VanillaSoundEventOracle.load(root);
         engine = (SoundEngine) get(manager, SoundManager.class, "soundEngine");
         options = (Options) get(engine, SoundEngine.class, "options");
+        // Suppress the periodic device re-check: the null OpenAL driver's name
+        // differs from the default option and switching would reload the engine.
+        try {
+            var deviceCheck = field(SoundEngine.class, "lastDeviceCheckTime");
+            if (deviceCheck.getType() == long.class) deviceCheck.setLong(engine, System.currentTimeMillis() + 86_400_000L);
+        } catch (Exception ignored) {
+        }
         var inline = make(Inline.class);
         set(engine, SoundEngine.class, "executor", inline);
         set(get(engine, SoundEngine.class, "channelAccess"), ChannelAccess.class, "executor", inline);
         set(engine, SoundEngine.class, "soundBuffers", make(Buffers.class));
         Library library = (Library) get(engine, SoundEngine.class, "library");
-        library.init(null, DeviceList.query(), false);
+        library.init(null, false);
         ByteBuffer data = ByteBuffer.allocateDirect(8000 * 3600);
         for (int i = 0; i < data.capacity(); i++) data.put(i, (byte) 0x80);
         silence = new SoundBuffer(data, new AudioFormat(8000.0F, 8, 1, false, false));
@@ -141,7 +144,7 @@ public final class VanillaSoundRig {
         manager.addListener((sound, event, range) -> {
             String subtitle = "-";
             if (event.getSubtitle() != null && event.getSubtitle().getContents() instanceof TranslatableContents t) subtitle = t.getKey();
-            heard.add(String.format("notify %s %s %08x %s %016x %016x %016x", sound.getIdentifier(), subtitle, Float.floatToRawIntBits(range),
+            heard.add(String.format("notify %s %s %08x %s %016x %016x %016x", sound.getLocation(), subtitle, Float.floatToRawIntBits(range),
                 sound.isLooping(), Double.doubleToRawLongBits(sound.getX()), Double.doubleToRawLongBits(sound.getY()),
                 Double.doubleToRawLongBits(sound.getZ())));
         });
@@ -199,6 +202,6 @@ public final class VanillaSoundRig {
     public void flush(PrintWriter out) {
         for (String h : heard) out.println(h);
         heard.clear();
-        out.println("  " + manager.getChannelDebugString());
+        out.println("  " + manager.getDebugString());
     }
 }

@@ -10,7 +10,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ServerboundRecipeBookChangeSettingsPacket;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.stats.ServerRecipeBook;
@@ -45,12 +45,19 @@ public final class VanillaRecipeBookOracle {
 
     static String ids(Collection<ResourceKey<Recipe<?>>> keys) {
         List<String> out = new ArrayList<>();
-        for (var k : keys) out.add(k.identifier().toString());
+        for (var k : keys) out.add(k.location().toString());
         return out.size() + ":" + Long.toHexString(fnv(out));
     }
 
     static ResourceKey<Recipe<?>> key(String id) {
-        return ResourceKey.create(Registries.RECIPE, Identifier.parse(id));
+        return ResourceKey.create(Registries.RECIPE, ResourceLocation.parse(id));
+    }
+
+    @SuppressWarnings("unchecked")
+    static Set<ResourceKey<Recipe<?>>> listed(ServerRecipeBook book, String name) throws Exception {
+        var f = ServerRecipeBook.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return (Set<ResourceKey<Recipe<?>>>) f.get(book);
     }
 
     static String compound(CompoundTag tag) {
@@ -86,7 +93,6 @@ public final class VanillaRecipeBookOracle {
                 try {
                     var player = VanillaMenuOracle.make(VanillaMenuOracle.FakePlayer.class);
                     player.advancements = VanillaMenuOracle.make(net.minecraft.server.PlayerAdvancements.class);
-                    VanillaMenuOracle.set(player.advancements, net.minecraft.server.PlayerAdvancements.class, "activeTriggers", new IdentityHashMap<>());
                     VanillaMenuOracle.set(player, ServerPlayer.class, "connection", VanillaMenuOracle.make(VanillaMenuOracle.Connection.class));
                     player.inv = new Inventory(player, new EntityEquipment());
                     ServerRecipeBook book = new ServerRecipeBook(recipes::listDisplaysForRecipe);
@@ -122,7 +128,7 @@ public final class VanillaRecipeBookOracle {
                                 }
                             }
                             case "save" -> {
-                                saved = (CompoundTag) ServerRecipeBook.Packed.CODEC.encodeStart(NbtOps.INSTANCE, book.pack()).getOrThrow();
+                                saved = book.toNbt();
                                 extra = compound(saved);
                             }
                             case "load" -> {
@@ -136,18 +142,17 @@ public final class VanillaRecipeBookOracle {
                                 }
                                 if (op.has("drop")) tag.remove(op.get("drop").getAsString());
                                 book = new ServerRecipeBook(recipes::listDisplaysForRecipe);
-                                ServerRecipeBook fresh = book;
-                                ServerRecipeBook.Packed.CODEC.parse(NbtOps.INSTANCE, tag).result()
-                                    .ifPresent(p -> fresh.loadUntrusted(p, k -> recipes.byKey(k).isPresent()));
+                                if (tag.get("recipes") instanceof ListTag && tag.get("toBeDisplayed") instanceof ListTag) {
+                                    book.fromNbt(tag, k -> recipes.byKey(k).isPresent());
+                                }
                             }
                             default -> throw new IllegalArgumentException(kind);
                         }
-                        var packed = book.pack();
                         StringBuilder settings = new StringBuilder();
                         for (RecipeBookType t : RecipeBookType.values()) {
                             settings.append(book.isOpen(t) ? '1' : '0').append(book.isFiltering(t) ? '1' : '0');
                         }
-                        out.println(kind + " " + count + " known=" + ids(packed.known()) + " highlight=" + ids(packed.highlight())
+                        out.println(kind + " " + count + " known=" + ids(listed(book, "known")) + " highlight=" + ids(listed(book, "highlight"))
                             + " settings=" + settings + extra);
                     }
                     out.println("end");

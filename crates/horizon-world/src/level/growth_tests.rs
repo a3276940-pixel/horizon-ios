@@ -1,12 +1,9 @@
-//! Sapling growth and bone meal through live feature placement. Needs the
-//! prepared client resources and worldgen bundle (skipped when absent).
+//! Sapling growth, bone meal and templates through live feature placement.
+//! Needs the prepared client resources and worldgen bundle (skipped when
+//! absent).
 use super::*;
 use crate::{chunk::BlockState, worldgen::generator::GeneratorData, worldgen::live::LiveFeatures};
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::PathBuf,
-    sync::OnceLock,
-};
+use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
 
 struct Fixture {
     registry: &'static BlockRegistry,
@@ -120,7 +117,7 @@ impl World {
             properties: props
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect::<BTreeMap<_, _>>(),
+                .collect(),
         };
         self.f
             .registry
@@ -223,7 +220,6 @@ fn single_saplings_grow() {
     grow("jungle_sapling", "dirt", &[(0, 0)], "jungle_log");
     grow("acacia_sapling", "dirt", &[(0, 0)], "acacia_log");
     grow("cherry_sapling", "grass_block", &[(0, 0)], "cherry_log");
-    grow("poplar_sapling", "grass_block", &[(0, 0)], "poplar_log");
 }
 #[test]
 fn two_by_two_saplings_grow() {
@@ -234,14 +230,191 @@ fn two_by_two_saplings_grow() {
     grow("jungle_sapling", "grass_block", &square, "jungle_log");
 }
 #[test]
-fn lone_dark_oak_sapling_cannot_grow() {
+fn lone_dark_oak_sapling_never_grows_a_tree() {
     let Some(f) = fixture() else { return };
     let mut w = World::new(f, 1);
     w.floor("grass_block", 4);
+    let pos = BlockPos::new(0, 64, 0);
     let sapling = w.id("dark_oak_sapling", &[]);
-    w.put(BlockPos::new(0, 64, 0), sapling);
-    assert!(!w.bone_meal(BlockPos::new(0, 64, 0)));
+    w.put(pos, sapling);
+    // 1.21.5 SaplingBlock.isValidBonemealTarget is always true; only the
+    // 2x2 check in TreeGrower stops a lone dark oak from growing.
+    for _ in 0..16 {
+        assert!(w.bone_meal(pos), "a sapling is a bone meal target");
+    }
+    assert_eq!(w.count("dark_oak_log"), 0);
 }
+#[test]
+fn bone_meal_on_a_client_succeeds_only_where_its_level_can_tell() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 1);
+    w.floor("grass_block", 4);
+    let sapling = w.id("oak_sapling", &[]);
+    w.put(BlockPos::new(0, 64, 0), sapling);
+    w.put(BlockPos::new(1, 64, 0), w.id("wheat", &[("age", "0")]));
+    w.put(BlockPos::new(2, 64, 0), w.id("wheat", &[("age", "7")]));
+    w.put(BlockPos::new(3, 64, 0), w.id("water", &[("level", "0")]));
+    let before = w.level.blocks.clone();
+    let mut client = |pos| {
+        f.behaviours
+            .bone_meal_succeeds_on_client(&mut w.level, pos, Direction::Up)
+    };
+    // SaplingBlock.isValidBonemealTarget needs a ServerLevel: the client passes.
+    assert!(!client(BlockPos::new(0, 64, 0)));
+    // CropBlock: below its max age.
+    assert!(client(BlockPos::new(1, 64, 0)));
+    assert!(!client(BlockPos::new(2, 64, 0)));
+    // GrassBlock with air above; under water, growWaterPlant above its top face.
+    assert!(client(BlockPos::new(-1, 63, 0)));
+    assert!(client(BlockPos::new(3, 63, 0)));
+    assert!(!client(BlockPos::new(-1, 62, 0)));
+    assert_eq!(w.level.blocks, before, "nothing grows on a client");
+    assert!(w.level.events.is_empty());
+    // The server's growCrop takes the sapling.
+    assert!(w.bone_meal(BlockPos::new(0, 64, 0)));
+}
+/// A mod block answers vanilla's three `BonemealableBlock` questions itself,
+/// ahead of the `BonemealableBlock` its template would give it, and the meal
+/// is used up with the growth particles and sound as vanilla's are.
+#[test]
+fn bone_meal_answers_a_mod_blocks_three_questions() {
+    /// A level whose bone meal answers are the test's.
+    struct ModLevel<'a> {
+        inner: &'a mut Level,
+        valid: Option<bool>,
+        success: bool,
+        /// `isBonemealSuccess` was asked, and what it saw.
+        rolls: Vec<(BlockPos, BlockStateId)>,
+        /// `performBonemeal` ran, and what it saw.
+        performed: Vec<(BlockPos, BlockStateId)>,
+    }
+    impl LevelAccess for ModLevel<'_> {
+        fn day_time(&self) -> i64 {
+            self.inner.day_time()
+        }
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.inner.block_state(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            self.inner.set_raw(pos, state)
+        }
+        fn is_loaded(&self, pos: BlockPos) -> bool {
+            self.inner.is_loaded(pos)
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            self.inner.random()
+        }
+        fn game_time(&self) -> i64 {
+            self.inner.game_time()
+        }
+        fn emit(&mut self, event: LevelEvent) {
+            self.inner.emit(event);
+        }
+        fn is_valid_bonemeal_target(&self, _pos: BlockPos, _state: BlockStateId) -> Option<bool> {
+            self.valid
+        }
+        fn is_bonemeal_success(&mut self, pos: BlockPos, state: BlockStateId) -> bool {
+            self.rolls.push((pos, state));
+            self.success
+        }
+        fn perform_bonemeal(&mut self, _ticks: &mut Ticks, pos: BlockPos, state: BlockStateId) {
+            self.performed.push((pos, state));
+        }
+    }
+    let Some(f) = fixture() else { return };
+    let b = &f.behaviours;
+    let mut w = World::new(f, 1);
+    w.floor("stone", 4);
+    let pos = BlockPos::new(0, 64, 0);
+    let stone = w.id("stone", &[]);
+    let crop = w.id("wheat", &[("age", "0")]);
+    // A block nothing in Horizon bonemeals: the level's answers take the meal,
+    // the roll grows it, and the caller fires the growth particles and sound.
+    w.put(pos, stone);
+    let mut level = ModLevel {
+        inner: &mut w.level,
+        valid: Some(true),
+        success: true,
+        rolls: Vec::new(),
+        performed: Vec::new(),
+    };
+    assert!(b.use_bone_meal(&mut level, &mut w.ticks, pos, Direction::Up));
+    assert_eq!(level.rolls, vec![(pos, stone)]);
+    assert_eq!(level.performed, vec![(pos, stone)]);
+    assert!(level.inner.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::LevelEvent { id: 1505, pos: at, data: 15 } if *at == pos
+    )));
+    // A roll that fails still uses the meal up, without growing it.
+    let mut level = ModLevel {
+        inner: &mut w.level,
+        valid: Some(true),
+        success: false,
+        rolls: Vec::new(),
+        performed: Vec::new(),
+    };
+    assert!(b.use_bone_meal(&mut level, &mut w.ticks, pos, Direction::Up));
+    assert!(level.performed.is_empty());
+    // Refused: not a target, no roll, no growth, no meal used.
+    let mut level = ModLevel {
+        inner: &mut w.level,
+        valid: Some(false),
+        success: true,
+        rolls: Vec::new(),
+        performed: Vec::new(),
+    };
+    assert!(!b.use_bone_meal(&mut level, &mut w.ticks, pos, Direction::Up));
+    assert!(level.rolls.is_empty() && level.performed.is_empty());
+    // A block whose template bonemeals (a crop) is the mod's instead: the
+    // block's own growth doesn't run.
+    w.put(pos, crop);
+    let mut level = ModLevel {
+        inner: &mut w.level,
+        valid: Some(true),
+        success: true,
+        rolls: Vec::new(),
+        performed: Vec::new(),
+    };
+    assert!(b.grow_crop(&mut level, &mut w.ticks, pos));
+    assert_eq!(level.performed, vec![(pos, crop)]);
+    assert_eq!(level.inner.block_state(pos), crop);
+    // Refused by the mod: vanilla's growCrop stops, the crop keeps its meal
+    // and doesn't grow.
+    let mut level = ModLevel {
+        inner: &mut w.level,
+        valid: Some(false),
+        success: true,
+        rolls: Vec::new(),
+        performed: Vec::new(),
+    };
+    assert!(!b.grow_crop(&mut level, &mut w.ticks, pos));
+    assert_eq!(level.inner.block_state(pos), crop);
+    // Answered nothing, the crop keeps its own bone meal and grows.
+    let mut level = ModLevel {
+        inner: &mut w.level,
+        valid: None,
+        success: true,
+        rolls: Vec::new(),
+        performed: Vec::new(),
+    };
+    assert!(b.grow_crop(&mut level, &mut w.ticks, pos));
+    assert!(level.rolls.is_empty() && level.performed.is_empty());
+    assert_ne!(level.inner.block_state(pos), crop, "the crop grew");
+    // A client predicts the use with the same answer, where the block itself
+    // takes no bone meal on a client.
+    w.put(pos, stone);
+    let mut level = ModLevel {
+        inner: &mut w.level,
+        valid: Some(true),
+        success: true,
+        rolls: Vec::new(),
+        performed: Vec::new(),
+    };
+    assert!(b.bone_meal_succeeds_on_client(&mut level, pos, Direction::Up));
+    level.valid = Some(false);
+    assert!(!b.bone_meal_succeeds_on_client(&mut level, pos, Direction::Up));
+}
+
 #[test]
 fn azalea_and_mangrove_grow() {
     let Some(f) = fixture() else { return };
@@ -403,6 +576,77 @@ fn snowy_biomes_freeze_and_snow() {
 }
 
 #[test]
+fn a_template_with_entities_and_no_blocks_places_them() {
+    use crate::{
+        nbt::{Compound, JavaString, Tag},
+        worldgen::structure::{EntityInfo, Mirror, Rotation, StructureTemplate, save_nbt},
+    };
+    let Some(f) = fixture() else { return };
+    let resources = f
+        .behaviours
+        .live_features()
+        .and_then(|features| features.structure_resources())
+        .expect("structure resources");
+    let mut pig = Compound::new();
+    pig.insert("id".into(), Tag::String("minecraft:pig".into()));
+    let pig = EntityInfo {
+        pos: [0.5, 0.0, 0.5],
+        block_pos: [0, 0, 0],
+        nbt: pig,
+    };
+    // StructureTemplate.placeInWorld places when there are blocks, or entities
+    // it does not ignore.
+    for (entities, ignore_entities, expected) in [
+        (vec![pig.clone()], false, true),
+        (vec![pig], true, false),
+        (vec![], false, false),
+    ] {
+        let mut w = World::new(f, 0);
+        let tag = save_nbt(
+            f.registry,
+            &resources.transforms,
+            [1, 1, 1],
+            Vec::new(),
+            &entities,
+            horizon_core::version::DATA_VERSION,
+        );
+        let template = StructureTemplate::from_nbt(&tag, f.registry, &resources.transforms);
+        let settings = TemplateSettings {
+            mirror: Mirror::None,
+            rotation: Rotation::None,
+            ignore_entities,
+            known_shape: false,
+            integrity: 1.0,
+            seed: 0,
+            flags: flags::UPDATE_CLIENTS,
+        };
+        let (placed, spawned) = f
+            .behaviours
+            .place_template(
+                &mut w.level,
+                &mut w.ticks,
+                &template,
+                BlockPos::new(3, 64, -2),
+                settings,
+            )
+            .expect("structure resources");
+        let what = format!("{} entities, ignored {ignore_entities}", entities.len());
+        assert_eq!(placed, expected, "{what}");
+        assert_eq!(spawned.len(), usize::from(expected), "{what}");
+        if let Some(nbt) = spawned.first() {
+            assert_eq!(
+                nbt.get(&JavaString::from("id")),
+                Some(&Tag::String("minecraft:pig".into()))
+            );
+            let pos = [3.5, 64.0, -1.5].map(|v: f64| Tag::Double(v.to_bits()));
+            assert_eq!(
+                nbt.get(&JavaString::from("Pos")),
+                Some(&Tag::List(pos.to_vec()))
+            );
+        }
+    }
+}
+#[test]
 fn eyeblossoms_open_at_night_and_wake_neighbours() {
     let Some(f) = fixture() else { return };
     let mut w = World::new(f, 2);
@@ -478,4 +722,245 @@ fn sniffer_eggs_crack_twice_then_hatch_a_snifflet() {
             ..
         }
     )));
+}
+#[test]
+fn crops_and_stems_survive_only_on_farmland() {
+    let Some(f) = fixture() else { return };
+    let plants = [
+        "wheat",
+        "carrots",
+        "potatoes",
+        "beetroots",
+        "torchflower_crop",
+        "pumpkin_stem",
+        "melon_stem",
+        "attached_pumpkin_stem",
+        "attached_melon_stem",
+    ];
+    for ground in ["farmland", "dirt", "coarse_dirt", "grass_block", "stone"] {
+        let mut w = World::new(f, 1);
+        let pos = BlockPos::new(0, 64, 0);
+        w.put(BlockPos::new(0, 63, 0), w.id(ground, &[]));
+        for name in plants {
+            let state = w.id(name, &[]);
+            assert_eq!(
+                f.behaviours
+                    .can_survive(&mut w.level, &mut w.ticks, pos, state),
+                ground == "farmland",
+                "{name} on {ground}"
+            );
+        }
+        let lower = w.id("pitcher_crop", &[("half", "lower")]);
+        let upper = w.id("pitcher_crop", &[("half", "upper")]);
+        assert_eq!(
+            f.behaviours
+                .can_survive(&mut w.level, &mut w.ticks, pos, lower),
+            ground == "farmland",
+            "pitcher crop lower half on {ground}"
+        );
+        w.put(pos, lower);
+        let upper_pos = BlockPos::new(0, 65, 0);
+        assert!(
+            f.behaviours
+                .can_survive(&mut w.level, &mut w.ticks, upper_pos, upper),
+            "pitcher crop upper half rests on its lower half ({ground})"
+        );
+        let air = w.level.air;
+        w.put(pos, air);
+        assert!(
+            !f.behaviours
+                .can_survive(&mut w.level, &mut w.ticks, upper_pos, upper),
+            "pitcher crop upper half needs its lower half ({ground})"
+        );
+    }
+}
+
+#[test]
+fn crop_growth_speed_counts_farmland_moisture_and_neighbours() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 1);
+    let pos = BlockPos::new(0, 64, 0);
+    let block = f.behaviours.block(w.id("wheat", &[]));
+    fn fill(w: &mut World, ground: &str, moisture: &str) {
+        for x in -1..=1 {
+            for z in -1..=1 {
+                let state = if ground == "farmland" {
+                    w.id("farmland", &[("moisture", moisture)])
+                } else {
+                    w.id(ground, &[])
+                };
+                w.put(BlockPos::new(x, 63, z), state);
+            }
+        }
+    }
+    fill(&mut w, "dirt", "");
+    let speed = f
+        .behaviours
+        .sim(&mut w.level, &mut w.ticks)
+        .crop_growth_speed(block, pos);
+    assert_eq!(speed, 1.0);
+    fill(&mut w, "farmland", "0");
+    let speed = f
+        .behaviours
+        .sim(&mut w.level, &mut w.ticks)
+        .crop_growth_speed(block, pos);
+    assert_eq!(speed, 4.0);
+    fill(&mut w, "farmland", "7");
+    let speed = f
+        .behaviours
+        .sim(&mut w.level, &mut w.ticks)
+        .crop_growth_speed(block, pos);
+    assert_eq!(speed, 10.0);
+}
+
+#[test]
+fn stem_fruit_needs_farmland_or_dirt_below() {
+    let Some(f) = fixture() else { return };
+    for (stem, fruit, attached) in [
+        ("pumpkin_stem", "pumpkin", "attached_pumpkin_stem"),
+        ("melon_stem", "melon", "attached_melon_stem"),
+    ] {
+        for ground in ["farmland", "dirt", "stone"] {
+            let mut w = World::new(f, 7);
+            w.floor(ground, 1);
+            let pos = BlockPos::new(0, 64, 0);
+            let ripe = w.id(stem, &[("age", "7")]);
+            w.put(pos, ripe);
+            for _ in 0..2000 {
+                if w.count(fruit) > 0 {
+                    break;
+                }
+                f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+            }
+            let fruits = ground != "stone";
+            assert_eq!(w.count(fruit) > 0, fruits, "{stem} fruit on {ground}");
+            if fruits {
+                assert_eq!(
+                    w.name(pos),
+                    format!("minecraft:{attached}"),
+                    "{stem} became {attached} on {ground}"
+                );
+            } else {
+                assert_eq!(w.level.block_state(pos), ripe);
+            }
+        }
+    }
+}
+
+#[test]
+fn farmland_can_survive_and_turns_to_dirt_when_dry() {
+    let Some(f) = fixture() else { return };
+    let pos = BlockPos::new(0, 64, 0);
+    let above = BlockPos::new(0, 65, 0);
+    let dry = {
+        let w = World::new(f, 1);
+        w.id("farmland", &[("moisture", "0")])
+    };
+    for (block, survives) in [
+        ("stone", false),
+        ("oak_fence_gate", true),
+        ("moving_piston", true),
+    ] {
+        let mut w = World::new(f, 1);
+        w.put(pos, dry);
+        w.put(above, w.id(block, &[]));
+        assert_eq!(
+            f.behaviours
+                .can_survive(&mut w.level, &mut w.ticks, pos, dry),
+            survives,
+            "{block} above farmland"
+        );
+    }
+    // Dry farmland with air above turns to dirt on a random tick.
+    let mut w = World::new(f, 1);
+    w.put(pos, dry);
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.name(pos), "minecraft:dirt");
+    // A crop keeps dry farmland from turning to dirt.
+    let mut w = World::new(f, 1);
+    w.put(pos, dry);
+    w.put(above, w.id("wheat", &[]));
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.name(pos), "minecraft:farmland");
+    // Moisture falls one step without water or rain.
+    let wet = w.id("farmland", &[("moisture", "7")]);
+    w.put(pos, wet);
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(
+        w.level.block_state(pos),
+        w.id("farmland", &[("moisture", "6")])
+    );
+}
+
+#[test]
+fn a_non_strict_template_updates_its_shapes_and_neighbours() {
+    use crate::worldgen::structure::{BlockInfo, Mirror, Rotation, StructureTemplate, save_nbt};
+    let Some(f) = fixture() else { return };
+    let resources = f
+        .behaviours
+        .live_features()
+        .and_then(|features| features.structure_resources())
+        .expect("structure resources");
+    for strict in [false, true] {
+        let mut w = World::new(f, 0);
+        let fence = w.id("oak_fence", &[]);
+        let power = w.id("redstone_block", &[]);
+        let block = |pos: [i32; 3], state: BlockStateId| BlockInfo {
+            pos,
+            state,
+            nbt: None,
+        };
+        let blocks = vec![
+            block([0, 0, 0], fence),
+            block([1, 0, 0], fence),
+            block([2, 0, 0], power),
+        ];
+        let tag = save_nbt(
+            f.registry,
+            &resources.transforms,
+            [3, 1, 1],
+            blocks,
+            &[],
+            horizon_core::version::DATA_VERSION,
+        );
+        let template = StructureTemplate::from_nbt(&tag, f.registry, &resources.transforms);
+        let lamp = w.id("redstone_lamp", &[("lit", "false")]);
+        w.put(BlockPos::new(3, 64, 0), lamp);
+        let settings = TemplateSettings {
+            mirror: Mirror::None,
+            rotation: Rotation::None,
+            ignore_entities: true,
+            known_shape: strict,
+            integrity: 1.0,
+            seed: 0,
+            // StructureBlockEntity.placeStructure's `2 | (strict ? 816 : 0)`.
+            flags: flags::UPDATE_CLIENTS | if strict { 816 } else { 0 },
+        };
+        let (placed, _) = f
+            .behaviours
+            .place_template(
+                &mut w.level,
+                &mut w.ticks,
+                &template,
+                BlockPos::new(0, 64, 0),
+                settings,
+            )
+            .expect("structure resources");
+        assert!(placed);
+        // The middle fence: placing the redstone block connects its east side,
+        // only the shape pass connects its west side to the fence placed before
+        // it.
+        let connected = w.id("oak_fence", &[("east", "true"), ("west", "true")]);
+        let lit = w.id("redstone_lamp", &[("lit", "true")]);
+        assert_eq!(
+            w.level.block_state(BlockPos::new(1, 64, 0)) == connected,
+            !strict,
+            "strict {strict}: the middle fence connects to the fence placed before it"
+        );
+        assert_eq!(
+            w.level.block_state(BlockPos::new(3, 64, 0)) == lit,
+            !strict,
+            "strict {strict}: the lamp next to the template lights"
+        );
+    }
 }

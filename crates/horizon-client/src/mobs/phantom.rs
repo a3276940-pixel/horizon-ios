@@ -4,8 +4,9 @@ use super::{
     Mob, MobEvent, MobWorld, Species, Who,
     control::MoveKind,
     goals::{Cx, Goal, MOVE, TARGET, goal_clone, reduced},
+    living::{approach, approach_degrees, degrees_difference_abs, wrap},
 };
-use horizon_core::geometry::trig::Mth;
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{geometry::Vec3, random::RandomSource};
 
 /// Phantom state in `Extra`: `flag` swooping, `home` the anchor,
@@ -34,10 +35,26 @@ pub fn register(m: &mut Mob) {
         },
     );
 }
+/// `Phantom.setPhantomSize` with `updatePhantomSizeInfo`: the size, clamped to
+/// 0 to 64, and an attack damage base of 6 plus the size. The box and the
+/// drawn model grow by `1 + 0.15 * size` (the mob's dimensions, `PhantomRenderer.scale`).
+pub fn set_size(m: &mut Mob, size: i32) {
+    use super::finalize::{Attr, set_base};
+    let size = size.clamp(0, 64);
+    if size != m.extra.size {
+        m.extra.size = size;
+        set_base(m, Attr::AttackDamage, f64::from(6 + size));
+    }
+}
 fn can_attack(w: &MobWorld) -> bool {
     w.player
         .as_ref()
         .is_some_and(|p| p.alive && !p.creative && !p.spectator)
+}
+/// `Phantom.canAttack(level, player, TargetingConditions.DEFAULT)`: as above,
+/// and in sight (`Sensing.hasLineOfSight`), so a roof or a wall hides the player.
+fn can_attack_seen(m: &mut Mob, w: &MobWorld) -> bool {
+    can_attack(w) && m.sees(w, Who::Player)
 }
 fn sea_level() -> i32 {
     63
@@ -66,14 +83,14 @@ impl Goal for AttackPlayerTarget {
         let near = (d.x - m.position.x).abs() <= 16.0 + f64::from(m.width())
             && (d.y - m.position.y).abs() <= 64.0
             && (d.z - m.position.z).abs() <= 16.0 + f64::from(m.width());
-        if near && can_attack(cx.w) {
+        if near && can_attack_seen(m, cx.w) {
             m.ai.target = Some(Who::Player);
             return true;
         }
         false
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.ai.target.is_some() && can_attack(cx.w)
+        m.ai.target.is_some() && can_attack_seen(m, cx.w)
     }
 }
 /// `PhantomAttackStrategyGoal`: circle, then swoop.
@@ -97,7 +114,7 @@ impl Goal for AttackStrategy {
         0
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.ai.target.is_some() && can_attack(cx.w)
+        m.ai.target.is_some() && can_attack_seen(m, cx.w)
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.next_sweep = reduced(10);
@@ -265,23 +282,19 @@ impl Goal for SweepAttack {
             super::ai::do_hurt_target(m, who, cx);
             m.extra.flag = false;
             // LevelEvent 1039: the bite.
-            cx.events
-                .push(MobEvent::Sound("entity.phantom.bite", m.center(), 1.0, 1.0));
+            cx.events.push(MobEvent::LevelEvent {
+                id: 1039,
+                pos: [
+                    m.position.x.floor() as i32,
+                    m.position.y.floor() as i32,
+                    m.position.z.floor() as i32,
+                ],
+                data: 0,
+            });
         } else if m.horizontal_collision || m.hurt_time > 0 {
             m.extra.flag = false;
         }
     }
-}
-fn approach(from: f32, to: f32, step: f32) -> f32 {
-    if from < to {
-        (from + step).min(to)
-    } else {
-        (from - step).max(to)
-    }
-}
-fn wrap(d: f32) -> f32 {
-    let r = d.rem_euclid(360.0);
-    if r >= 180.0 { r - 360.0 } else { r }
 }
 /// `PhantomMoveControl`: bank toward the move target, faster on a straight
 /// line.
@@ -298,31 +311,31 @@ pub fn move_control(m: &mut Mob) {
         t[2] - m.position.z,
     );
     let mut sd = (dx * dx + dz * dz).sqrt();
-    if sd.abs() > 1.0e-5 {
-        let scale = 1.0 - (dy * 0.7).abs() / sd;
+    if sd.abs() > f64::from(1.0e-5_f32) {
+        let scale = 1.0 - (dy * f64::from(0.7_f32)).abs() / sd;
         dx *= scale;
         dz *= scale;
         sd = (dx * dx + dz * dz).sqrt();
         let sd2 = (dx * dx + dz * dz + dy * dy).sqrt();
         let prev = m.yaw;
-        let angle = dz.atan2(dx) as f32;
+        // `(float) Mth.atan2(dz, dx)`, then the float product with `57.295776F`.
+        let angle = trig::atan2(dz, dx) as f32;
         let a = wrap(m.yaw + 90.0);
-        let b = wrap(angle.to_degrees());
-        // Mth.approachDegrees
-        let diff = wrap(b - a);
-        m.yaw = a + diff.clamp(-4.0, 4.0) - 90.0;
+        let b = wrap(angle * trig::RAD_TO_DEG);
+        m.yaw = approach_degrees(a, b, 4.0) - 90.0;
         m.body_yaw = m.yaw;
-        if wrap(prev - m.yaw).abs() < 3.0 {
+        if degrees_difference_abs(prev, m.yaw) < 3.0 {
             speed = approach(speed, 1.8, 0.005 * (1.8 / speed));
         } else {
             speed = approach(speed, 0.2, 0.025);
         }
-        let x_rot = -((-dy).atan2(sd) as f32).to_degrees();
+        // `(float) (-(Mth.atan2(-dy, sd) * 57.2957763671875))`.
+        let x_rot = -trig::atan2_degrees(-dy, sd);
         m.head_pitch = x_rot;
-        let move_angle = (m.yaw + 90.0).to_radians();
+        let move_angle = (m.yaw + 90.0) * trig::DEG_TO_RAD;
         let tx = f64::from(speed * move_angle.mcos()) * (dx / sd2).abs();
         let tz = f64::from(speed * move_angle.msin()) * (dz / sd2).abs();
-        let ty = f64::from(speed * x_rot.to_radians().msin()) * (dy / sd2).abs();
+        let ty = f64::from(speed * (x_rot * trig::DEG_TO_RAD).msin()) * (dy / sd2).abs();
         let v = m.velocity;
         m.velocity = Vec3::new(
             v.x + (tx - v.x) * 0.2,
@@ -358,5 +371,201 @@ pub fn flap_sound(m: &Mob, events: &mut Vec<MobEvent>) {
             0.95 + 0.05,
             0.95,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_built_test_world};
+
+    /// The press geometry shared by the pane tests (#4928): a pane wall at
+    /// x=2 (its post spans x 2.4375..2.5625), the player pressed against its
+    /// east face at (2.8625, 64, 2.5) and the phantom pressed against the
+    /// west face at (1.9875, 64.2, 2.5), so the two boxes are 0.125 (the
+    /// pane's thickness) apart and `inflate(0.2)` reaches through.
+    fn press_setup(
+        wall_top: i32,
+    ) -> impl FnOnce(&mut crate::world::World, &horizon_world::registry::BlockRegistry) {
+        move |world, registry| {
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    world.chunks.insert(
+                        (x, z),
+                        std::sync::Arc::new(crate::chunk::Chunk::empty(x, z)),
+                    );
+                }
+            }
+            let pane = registry.default_state("minecraft:glass_pane").unwrap();
+            for y in 64..wall_top {
+                world.set(2, y, 2, pane).unwrap();
+            }
+        }
+    }
+
+    /// The swoop's bite is a plain box check (`PhantomSweepAttackGoal.tick`:
+    /// `getBoundingBox().inflate(0.2).intersects(target)`), so a phantom
+    /// pressed against the far side of a foot-high pane wall — its eye-ray
+    /// passes over the wall, so the player stays a valid target — bites
+    /// through the pane, exactly as vanilla 26.3 does.
+    #[test]
+    fn a_phantom_bites_a_player_pressed_behind_a_foot_high_pane_wall() {
+        with_built_test_world(&[], press_setup(65), |w, types| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.8625, 64.0, 2.5)));
+            let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(1.9875, 64.2, 2.5), 0.0);
+            register(&mut m);
+            // The eye-ray clears the wall, so targeting holds (#4929's
+            // rule is about roofs and full walls, not foot walls).
+            let mut target = AttackPlayerTarget { next_scan: 0 };
+            let mut events = Vec::new();
+            let mut lr = horizon_core::random::LegacyRandom::new(0);
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            m.ai.seen_cache.clear();
+            assert!(target.can_use(&mut m, &mut cx));
+            // Swooping (`PhantomAttackStrategyGoal` set the phase), the
+            // sweep bites on the box overlap alone.
+            m.ai.target = Some(Who::Player);
+            m.extra.flag = true;
+            let mut sweep = SweepAttack {
+                scared: false,
+                cat_search: 0,
+            };
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            sweep.tick(&mut m, &mut cx);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::AttackPlayer(_, _))),
+                "the swoop should bite through the pane: {events:?}"
+            );
+        });
+    }
+
+    /// A window-height (three-block) pane wall blocks the eye-ray, so
+    /// `PhantomAttackPlayerTargetGoal` never takes the player pressed behind
+    /// it (`TargetingConditions` line of sight) — that gate is what protects
+    /// the player, in Horizon as in vanilla 26.3; the bite's box check alone
+    /// would reach through the 0.125-thick pane.
+    #[test]
+    fn a_phantom_cannot_target_a_player_behind_a_window_of_panes() {
+        with_built_test_world(&[], press_setup(67), |w, types| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.8625, 64.0, 2.5)));
+            let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(1.9875, 64.2, 2.5), 0.0);
+            register(&mut m);
+            let mut target = AttackPlayerTarget { next_scan: 0 };
+            let mut events = Vec::new();
+            let mut lr = horizon_core::random::LegacyRandom::new(0);
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            m.ai.seen_cache.clear();
+            assert!(!target.can_use(&mut m, &mut cx));
+            m.ai.target = Some(Who::Player);
+            m.ai.seen_cache.clear();
+            assert!(!target.can_continue(&mut m, &mut cx));
+        });
+    }
+
+    /// `TargetingConditions.DEFAULT` checks line of sight (#4929): a phantom
+    /// above takes a player in the open, not one boxed in stone or glass.
+    #[test]
+    fn a_phantom_cannot_target_a_player_it_cannot_see() {
+        for roof in [None, Some("minecraft:stone"), Some("minecraft:glass")] {
+            with_built_test_world(
+                &[],
+                |world, registry| {
+                    for x in -1..=1 {
+                        for z in -1..=1 {
+                            world.chunks.insert(
+                                (x, z),
+                                std::sync::Arc::new(crate::chunk::Chunk::empty(x, z)),
+                            );
+                        }
+                    }
+                    let Some(block) = roof.and_then(|b| registry.default_state(b)) else {
+                        return;
+                    };
+                    // A hollow 5x5x5 box around the player at (0.5, 64, 0.5).
+                    for x in -2i32..=2 {
+                        for y in 63..=67 {
+                            for z in -2i32..=2 {
+                                let shell = x.abs() == 2 || z.abs() == 2 || y == 63 || y == 67;
+                                if shell {
+                                    world.set(x, y, z, block).unwrap();
+                                }
+                            }
+                        }
+                    }
+                },
+                |w, types| {
+                    let mut w = w.clone();
+                    w.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
+                    let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
+                    let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+                    let mut target = AttackPlayerTarget { next_scan: 0 };
+                    let mut events = Vec::new();
+                    let mut lr = horizon_core::random::LegacyRandom::new(0);
+                    let mut cx = Cx {
+                        w: &w,
+                        lr: &mut lr,
+                        events: &mut events,
+                    };
+                    assert_eq!(target.can_use(&mut m, &mut cx), roof.is_none(), "{roof:?}");
+                    m.ai.target = Some(Who::Player);
+                    m.ai.seen_cache.clear();
+                    assert_eq!(
+                        target.can_continue(&mut m, &mut cx),
+                        roof.is_none(),
+                        "{roof:?}"
+                    );
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod move_control_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `PhantomMoveControl.tick` under HotSpot, from a phantom at (0, 64, 0) facing 30 degrees at
+    /// speed 0.3 with a move target at (10.5, 70.25, -7.75): `Mth.atan2`, the float product with
+    /// `57.295776F`, `Mth.approachDegrees` and the table sine and cosine of the float angles.
+    #[test]
+    fn the_phantom_banks_toward_its_target_as_1_21_5_does() {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.species = Species::Phantom;
+        let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.0, 64.0, 0.0), 30.0);
+        m.attrs.speed = f64::from(0.3_f32);
+        m.extra.vector = [10.5, 70.25, -7.75];
+        m.velocity = Vec3::new(0.1, -0.05, 0.2);
+        move_control(&mut m);
+        assert_eq!(m.yaw.to_bits(), 0x41d0_0000);
+        assert_eq!(m.head_pitch.to_bits(), 0x420f_1456);
+        assert_eq!(m.attrs.speed, f64::from(f32::from_bits(0x3e8c_cccd)));
+        assert_eq!(
+            [m.velocity.x, m.velocity.y, m.velocity.z].map(f64::to_bits),
+            [
+                0x3fb0_7369_6bd4_19d5,
+                0xbf95_b7ee_72b1_e7bd,
+                0x3fc7_8761_4b33_3ea1
+            ]
+        );
     }
 }

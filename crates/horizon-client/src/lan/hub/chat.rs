@@ -3,12 +3,29 @@
 //! messages checked link by link, the acknowledged window, and messages
 //! relayed with each connection's numbering and signature cache.
 use super::{HostEvent, Hub};
+use horizon_client_core::text::Text;
 use horizon_protocol::{
     packets::play::{self, Clientbound as C},
     secure_chat::{self, Body, Chain, ChatSession, DecodeError, ProfileKey, Signature, Unpacked},
     text::{literal, translatable},
 };
 use horizon_world::nbt::{JavaString, Tag};
+
+/// A player's chat message is about to be sent to everyone (after the secure-chat chain and the chat
+/// filter took it). A mod may cancel it, which drops it for everybody (the sender is not told, so push
+/// a line to `replies` to answer them), or only answer. It cannot change the text: a signed message
+/// would no longer verify. Once for each message a player sends, on a server. Commands are
+/// `native_player_command`. API 399.
+#[inline(never)]
+pub fn native_player_chat(
+    player: u128,
+    name: &str,
+    message: &str,
+    replies: &mut Vec<Text>,
+    cancel: &mut bool,
+) {
+    crate::native_client_hooks::player_chat(player, name, message, replies, cancel);
+}
 
 /// Now, in epoch milliseconds (Instant.now()).
 pub fn now_millis() -> i64 {
@@ -48,6 +65,8 @@ pub struct ChatMessage {
     pub last_seen: Vec<Signature>,
     /// What clients show instead of the signed text (withUnsignedContent).
     pub unsigned_content: Option<Tag>,
+    /// The server's filter mask for the signed content (filter).
+    pub filter: play::FilterMask,
 }
 
 impl ChatMessage {
@@ -73,6 +92,7 @@ impl ChatMessage {
             salt,
             last_seen,
             unsigned_content: None,
+            filter: play::FilterMask::PASS_THROUGH,
         }
     }
     /// hasExpiredServer.
@@ -82,6 +102,32 @@ impl ChatMessage {
     /// PlayerList.verifyChatTrusted: signed and not expired.
     pub fn trusted(&self, now: i64) -> bool {
         self.signature.is_some() && !self.expired(now)
+    }
+    /// `PlayerChatMessage.withUnsignedContent`: a decoration that differs
+    /// from the signed literal becomes the unsigned content; the same text
+    /// leaves it unset.
+    pub fn with_unsigned_content(mut self, content: Tag) -> Self {
+        use horizon_client_core::scoreboard::{comp_text, tag_to_json};
+        let signed = comp_text(&serde_json::Value::from(self.content.as_str()));
+        let decorated = comp_text(&tag_to_json(&content));
+        self.unsigned_content = (decorated != signed).then_some(content);
+        self
+    }
+    /// `PlayerChatMessage.removeUnsignedContent`.
+    pub fn remove_unsigned_content(mut self) -> Self {
+        self.unsigned_content = None;
+        self
+    }
+    /// `PlayerChatMessage.filter`: the message with this filter mask.
+    pub fn filter(mut self, mask: play::FilterMask) -> Self {
+        if self.filter != mask {
+            self.filter = mask;
+        }
+        self
+    }
+    /// `PlayerChatMessage.hasSignatureFrom`: signed by this sender.
+    pub fn has_signature_from(&self, sender: u128) -> bool {
+        self.signature.is_some() && self.sender == sender
     }
 }
 
@@ -135,9 +181,9 @@ impl Hub {
         {
             Ok(seen) => Some(seen),
             // Vanilla logs the ValidationException's stack trace after the line.
-            Err(_) => {
+            Err(e) => {
                 events.push(HostEvent::Error(format!(
-                    "Failed to validate message acknowledgements from {}",
+                    "Failed to validate message acknowledgements from {}: {e}",
                     g.name
                 )));
                 let conn = g.conn;
@@ -153,9 +199,9 @@ impl Hub {
     /// handleChatAck.
     pub(super) fn chat_ack(&mut self, i: usize, offset: i32, events: &mut Vec<HostEvent>) {
         let g = &mut self.guests[i];
-        if g.last_seen.apply_offset(offset).is_err() {
+        if let Err(e) = g.last_seen.apply_offset(offset) {
             events.push(HostEvent::Error(format!(
-                "Failed to validate message acknowledgement offset from {}",
+                "Failed to validate message acknowledgement offset from {}: {e}",
                 g.name
             )));
             let conn = g.conn;
@@ -211,6 +257,29 @@ impl Hub {
                 "Received expired chat: '{}'. Is the client/server system time unsynchronized?",
                 message.content
             )));
+        }
+        // The chat filter (docs/chat-filter.md): after the chain took the message, before anyone sees it.
+        if !self.chat_allowed(
+            i,
+            &[&message.content],
+            super::chat_filter::Place::Chat,
+            events,
+        ) {
+            return;
+        }
+        // The mods may refuse it (a muted player), before anyone sees it.
+        if self.mods_loaded {
+            let (mut cancel, mut replies) = (false, Vec::new());
+            native_player_chat(uuid, &name, &message.content, &mut replies, &mut cancel);
+            for line in replies {
+                self.guests[i].send(&C::SystemChat(play::SystemChat {
+                    content: crate::lan::data::component_nbt(&line.component()),
+                    overlay: false,
+                }));
+            }
+            if cancel {
+                return;
+            }
         }
         let bound = play::ChatTypeBound {
             chat_type: self.chat_type,
@@ -325,7 +394,7 @@ impl Hub {
             salt: message.salt,
             last_seen,
             unsigned_content: message.unsigned_content.clone(),
-            filter: (0, Vec::new()),
+            filter: message.filter.clone(),
             chat_type: bound.clone(),
         }));
         g.chat_index += 1;
@@ -500,5 +569,58 @@ impl Hub {
         self.sync
             .id("minecraft:chat_type", &format!("minecraft:{name}"))
             .unwrap_or(self.chat_type)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(sender: u128, signed: bool) -> ChatMessage {
+        let body = Body {
+            content: "hello",
+            timestamp: 7,
+            salt: 2,
+            last_seen: &[],
+        };
+        let unpacked = if signed {
+            Unpacked::Signed {
+                index: 3,
+                signature: [9; secure_chat::SIGNATURE_BYTES],
+            }
+        } else {
+            Unpacked::Unsigned
+        };
+        ChatMessage::new(sender, unpacked, &body, 7)
+    }
+
+    #[test]
+    fn unsigned_content_is_set_only_when_it_differs_from_the_signed_literal() {
+        let same_text = Tag::compound([("text", Tag::String("hello".into()))]);
+        let unmarked = message(1, true).with_unsigned_content(same_text);
+        assert_eq!(unmarked.unsigned_content, None);
+
+        let decorated = Tag::compound([
+            ("text", Tag::String("hello".into())),
+            ("color", Tag::String("gold".into())),
+        ]);
+        let marked = message(1, true).with_unsigned_content(decorated.clone());
+        assert_eq!(marked.unsigned_content, Some(decorated));
+        assert_eq!(marked.remove_unsigned_content().unsigned_content, None);
+    }
+
+    #[test]
+    fn filter_sets_the_mask_and_has_signature_from_checks_sender_and_signature() {
+        let signed = message(5, true);
+        assert!(signed.has_signature_from(5));
+        assert!(!signed.has_signature_from(6));
+        let unsigned = message(5, false);
+        assert!(!unsigned.has_signature_from(5));
+
+        let mut mask = play::FilterMask::partial(Vec::new());
+        mask.set_filtered(2);
+        let filtered = signed.clone().filter(mask.clone());
+        assert_eq!(filtered.filter, mask);
+        assert_ne!(filtered, signed);
     }
 }

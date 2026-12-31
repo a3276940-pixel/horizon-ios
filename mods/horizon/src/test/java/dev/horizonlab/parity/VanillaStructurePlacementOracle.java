@@ -9,7 +9,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.RegistryLayer;
@@ -52,7 +52,7 @@ public final class VanillaStructurePlacementOracle {
      */
     private static final class NoEntityLevel extends net.minecraft.server.level.ServerLevel {
         private NoEntityLevel() {
-            super(null, null, null, null, null, null, false, 0L, null, false);
+            super(null, null, null, null, null, null, null, false, 0L, List.of(), false, null);
         }
         static long seed;
         @Override
@@ -72,12 +72,12 @@ public final class VanillaStructurePlacementOracle {
         var resources=new MultiPackResourceManager(PackType.SERVER_DATA,repo.openAllSelected());
         var layers=RegistryLayer.createRegistryAccess();
         var staticTags=TagLoader.loadTagsForExistingRegistries(resources,layers.getLayer(RegistryLayer.STATIC));
-        var context=TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD),staticTags);
-        RegistryAccess.Frozen world=RegistryDataLoader.load(resources,context,RegistryDataLoader.WORLD_REGISTRIES,Runnable::run).join();
-        var loaded=net.minecraft.server.ReloadableServerRegistries.reload(layers.replaceFrom(RegistryLayer.WORLD,world),staticTags,resources,Runnable::run).join();
-        var components=BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(loaded.lookupWithUpdatedTags());
+        var context=TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLDGEN),staticTags);
+        RegistryAccess.Frozen world=RegistryDataLoader.load(resources,context,RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dimensionContext=java.util.stream.Stream.concat(context.stream(),world.listRegistries()).toList();
+        RegistryAccess.Frozen dimensions=RegistryDataLoader.load(resources,dimensionContext,RegistryDataLoader.DIMENSION_REGISTRIES);
+        var loaded=net.minecraft.server.ReloadableServerRegistries.reload(layers.replaceFrom(RegistryLayer.WORLDGEN,world,dimensions),staticTags,resources,Runnable::run).join();
         staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
         RegistryAccess access=loaded.layers().compositeAccess();
         var settings=world.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(switch(dimension){case "the_nether"->NoiseGeneratorSettings.NETHER;case "the_end"->NoiseGeneratorSettings.END;default->NoiseGeneratorSettings.OVERWORLD;});
         var presets=world.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
@@ -86,16 +86,16 @@ public final class VanillaStructurePlacementOracle {
             case "the_end"->TheEndBiomeSource.create(world.lookupOrThrow(Registries.BIOME));
             default->MultiNoiseBiomeSource.createFromPreset(presets.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));};
         var levelKey=switch(dimension){case "the_nether"->Level.NETHER;case "the_end"->Level.END;default->Level.OVERWORLD;};
-        var randomState=RandomState.create(world.lookupOrThrow(Registries.NOISE),seed,settings.value());
+        var randomState=RandomState.create(settings.value(),world.lookupOrThrow(Registries.NOISE),seed);
         var generator=new NoiseBasedChunkGenerator(biomeSource,settings);
-        var state=ChunkGeneratorStructureState.createForNormal(randomState,seed,new ChunkPos(0,0),biomeSource,world.lookupOrThrow(Registries.STRUCTURE_SET));
+        var state=ChunkGeneratorStructureState.createForNormal(randomState,seed,biomeSource,world.lookupOrThrow(Registries.STRUCTURE_SET));
         Path tmp=Files.createTempDirectory("horizon-structures");
         var storage=LevelStorageSource.createDefault(tmp).createAccess("oracle");
         var templates=new StructureTemplateManager(resources,storage,DataFixers.getDataFixer(),BuiltInRegistries.BLOCK);
         LevelHeightAccessor height=dimension.equals("overworld")?LevelHeightAccessor.create(-64,384):LevelHeightAccessor.create(0,256);
-        var climate=randomState.createClimateSampler(net.minecraft.world.level.levelgen.densityfunction.SamplerContext.builder().enableCaches().build());
+        var climate=randomState.sampler();
         var structures=world.lookupOrThrow(Registries.STRUCTURE);
-        var factory=PalettedContainerFactory.create(access);
+        var factory=Compat1215.plainsOnly();
         var unsafeField=Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");unsafeField.setAccessible(true);Object unsafe=unsafeField.get(null);
         NoEntityLevel.seed=seed;
         var noEntities=(net.minecraft.server.level.ServerLevel)unsafe.getClass().getMethod("allocateInstance",Class.class).invoke(unsafe,NoEntityLevel.class);
@@ -103,7 +103,7 @@ public final class VanillaStructurePlacementOracle {
             for(int t=3;t<args.length;t++) {
                 String[] xz=args[t].split(",");int cx=Integer.parseInt(xz[0]),cz=Integer.parseInt(xz[1]);
                 Map<Long,ProtoChunk> chunks=new HashMap<>();
-                java.util.function.BiFunction<Integer,Integer,ProtoChunk> chunkAt=(x,z)->chunks.computeIfAbsent(ChunkPos.pack(x,z),k->new ProtoChunk(new ChunkPos(x,z),UpgradeData.EMPTY,height,factory,null));
+                java.util.function.BiFunction<Integer,Integer,ProtoChunk> chunkAt=(x,z)->chunks.computeIfAbsent(ChunkPos.asLong(x,z),k->new ProtoChunk(new ChunkPos(x,z),UpgradeData.EMPTY,height,factory,null));
                 // STRUCTURE_STARTS within reference range of the 3x3 region.
                 for(int x=cx-9;x<=cx+9;x++)for(int z=cz-9;z<=cz+9;z++) {
                     ChunkPos pos=new ChunkPos(x,z);ProtoChunk chunk=chunkAt.apply(x,z);
@@ -118,7 +118,7 @@ public final class VanillaStructurePlacementOracle {
                             if(entries.size()==1){selected=options.get(0);}
                             else{int choice=random.nextInt(total);for(var o:options){choice-=o.weight();if(choice<0)break;index++;}selected=options.get(index);}
                             var structure=selected.structure();
-                            StructureStart start=structure.value().generate(structure,levelKey,access,generator,biomeSource,climate,randomState,templates,seed,pos,0,height,structure.value().biomes()::contains);
+                            StructureStart start=structure.value().generate(structure,levelKey,access,generator,biomeSource,randomState,templates,seed,pos,0,height,structure.value().biomes()::contains);
                             if(start.isValid()){chunk.setStartForStructure(structure.value(),start);break;}
                             if(entries.size()==1)break;
                             options.remove(index);total-=selected.weight();
@@ -130,13 +130,11 @@ public final class VanillaStructurePlacementOracle {
                     ProtoChunk chunk=chunkAt.apply(x,z);int bx=x<<4,bz=z<<4;
                     for(int sx=x-8;sx<=x+8;sx++)for(int sz=z-8;sz<=z+8;sz++)
                         for(StructureStart start:chunkAt.apply(sx,sz).getAllStarts().values())
-                            if(start.isValid()&&start.getBoundingBox().intersects(bx,bz,bx+15,bz+15))chunk.addReferenceForStructure(start.getStructure(),ChunkPos.pack(sx,sz));
+                            if(start.isValid()&&start.getBoundingBox().intersects(bx,bz,bx+15,bz+15))chunk.addReferenceForStructure(start.getStructure(),ChunkPos.asLong(sx,sz));
                 }
                 int[] center={cx,cz};
                 var heightRef=new Object(){LevelHeightAccessor value=height;};
                 BiomeManager[] zoom=new BiomeManager[1];
-                // WorldGenRegion's static attribute layers (lava's tick delay reads FAST_LAVA).
-                net.minecraft.world.attribute.EnvironmentAttributeSystem[] attributes=new net.minecraft.world.attribute.EnvironmentAttributeSystem[1];
                 var uncached=biomeSource;
                 Object[] self=new Object[1];
                 var level=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class<?>[]{WorldGenLevel.class},(proxy,method,values)->{
@@ -164,7 +162,7 @@ public final class VanillaStructurePlacementOracle {
                             BlockState old=chunk.setBlockState(p,blockState,flags);
                             if(blockState.hasBlockEntity()){var tag=new net.minecraft.nbt.CompoundTag();tag.putInt("x",p.getX());tag.putInt("y",p.getY());tag.putInt("z",p.getZ());tag.putString("id","DUMMY");chunk.setBlockEntityNbt(tag);}
                             else if(old!=null&&old.hasBlockEntity())chunk.removeBlockEntity(p);
-                            if((flags&16)==0){BlockPos post=blockState.getPostProcessPos((BlockGetter)proxy,p);if(post!=null)chunkAt.apply(post.getX()>>4,post.getZ()>>4).markPosForPostProcessing(post);}
+                            if((flags&16)==0&&blockState.hasPostProcess((BlockGetter)proxy,p))chunkAt.apply(p.getX()>>4,p.getZ()>>4).markPosForPostprocessing(p);
                             return true;
                         }
                         case "getBlockEntity":{
@@ -182,15 +180,14 @@ public final class VanillaStructurePlacementOracle {
                         case "getChunk":{
                             int x,z;
                             if(values[0] instanceof BlockPos p){x=p.getX()>>4;z=p.getZ()>>4;}else{x=(Integer)values[0];z=(Integer)values[1];}
-                            if(values.length==4&&!(Boolean)values[3]&&!chunks.containsKey(ChunkPos.pack(x,z)))return null;
+                            if(values.length==4&&!(Boolean)values[3]&&!chunks.containsKey(ChunkPos.asLong(x,z)))return null;
                             return chunkAt.apply(x,z);
                         }
                         case "hasChunk":return true;
                         case "getBiomeManager":return zoom[0];
-                        case "environmentAttributes":return attributes[0];
                         case "getBiome":return zoom[0].getBiome((BlockPos)values[0]);
                         case "getNoiseBiome":{int qx=(Integer)values[0],qy=(Integer)values[1],qz=(Integer)values[2];return chunkAt.apply(qx>>2,qz>>2).getNoiseBiome(qx,qy,qz);}
-                        case "getUncachedNoiseBiome":return uncached.createResolver(climate).getNoiseBiome((Integer)values[0],(Integer)values[1],(Integer)values[2]);
+                        case "getUncachedNoiseBiome":return uncached.getNoiseBiome((Integer)values[0],(Integer)values[1],(Integer)values[2],climate);
                         case "setCurrentlyGenerating","scheduleTick","blockUpdated","updateNeighborsAt","gameEvent","playSound","levelEvent","addParticle":return null;
                         case "addFreshEntity":return true;
                         case "addFreshEntityWithPassengers":return null;
@@ -205,20 +202,20 @@ public final class VanillaStructurePlacementOracle {
                     if(method.isDefault())return InvocationHandler.invokeDefault(proxy,method,values);
                     throw new AssertionError(method);
                 });
-                self[0]=randomState.getOrCreateRandomFactory(Identifier.withDefaultNamespace("worldgen_region_random")).at(new ChunkPos(cx,cz).getWorldPosition());
+                self[0]=randomState.getOrCreateRandomFactory(ResourceLocation.withDefaultNamespace("worldgen_region_random")).at(new ChunkPos(cx,cz).getWorldPosition());
                 zoom[0]=new BiomeManager(level,BiomeManager.obfuscateSeed(seed));
-                attributes[0]=net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().addStaticLayers(level).build();
                 var manager=new StructureManager(level,new WorldOptions(seed,true,false),null);
                 // BIOMES for the 5x5 area, then TERRAIN for the 3x3 region.
                 for(int x=cx-2;x<=cx+2;x++)for(int z=cz-2;z<=cz+2;z++){generator.createBiomes(randomState,Blender.empty(),manager,chunkAt.apply(x,z)).join();chunkAt.apply(x,z).setPersistedStatus(ChunkStatus.BIOMES);}
                 for(int x=cx-1;x<=cx+1;x++)for(int z=cz-1;z<=cz+1;z++) {
                     ProtoChunk chunk=chunkAt.apply(x,z);
                     Set<Holder<Biome>> possible=new HashSet<>();
-                    for(int dx=-1;dx<=1;dx++)for(int dz=-1;dz<=1;dz++)chunkAt.apply(x+dx,z+dz).collectBiomesInPalette(possible);
+                    for(int dx=-1;dx<=1;dx++)for(int dz=-1;dz<=1;dz++)for(var section:chunkAt.apply(x+dx,z+dz).getSections())section.getBiomes().getAll(possible::add);
                     var region=new BiomeManager(level,BiomeManager.obfuscateSeed(seed));
-                    generator.buildTerrain(chunk,Blender.empty(),randomState,manager,region,null,possible).join();
+                    generator.fillFromNoise(Blender.empty(),randomState,manager,chunk).join();
+                    generator.buildSurface(chunk,new WorldGenerationContext(generator,height),randomState,manager,region,world.lookupOrThrow(Registries.BIOME),Blender.empty());
                     Heightmap.primeHeightmaps(chunk,EnumSet.of(Heightmap.Types.MOTION_BLOCKING,Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,Heightmap.Types.OCEAN_FLOOR,Heightmap.Types.WORLD_SURFACE));
-                    chunk.setPersistedStatus(ChunkStatus.TERRAIN);
+                    chunk.setPersistedStatus(ChunkStatus.CARVERS);
                 }
                 // FEATURES: structure pieces only.
                 ProtoChunk target=chunkAt.apply(cx,cz);
@@ -232,7 +229,7 @@ public final class VanillaStructurePlacementOracle {
                     int index=0;
                     for(Structure structure:structuresByStep.getOrDefault(step,List.of())) {
                         random.setFeatureSeed(decorationSeed,index,step);
-                        for(StructureStart start:manager.startsForStructure(sectionPos.x(),sectionPos.z(),structure)) {
+                        for(StructureStart start:manager.startsForStructure(sectionPos,structure)) {
                             try{start.placeInChunk(level,manager,generator,random,chunkBox,new ChunkPos(cx,cz));}
                             catch(Ignored e){w.println("note entity skipped");}
                         }
@@ -249,8 +246,8 @@ public final class VanillaStructurePlacementOracle {
                 entities.putAll(target.getBlockEntities());
                 for(var e:entities.values()) {
                     var p=e.getBlockPos();String table="-",lootSeed="-";
-                    if(e instanceof RandomizableContainer rc&&rc.getLootTable()!=null){table=rc.getLootTable().identifier().toString();lootSeed=Long.toString(rc.getLootTableSeed());}
-                    if(e instanceof net.minecraft.world.level.block.entity.BrushableBlockEntity){try{var f=e.getClass().getDeclaredField("lootTable");f.setAccessible(true);var key=(net.minecraft.resources.ResourceKey<?>)f.get(e);var s=e.getClass().getDeclaredField("lootTableSeed");s.setAccessible(true);if(key!=null){table=key.identifier().toString();lootSeed=Long.toString(s.getLong(e));}}catch(ReflectiveOperationException ex){throw new RuntimeException(ex);}}
+                    if(e instanceof RandomizableContainer rc&&rc.getLootTable()!=null){table=rc.getLootTable().location().toString();lootSeed=Long.toString(rc.getLootTableSeed());}
+                    if(e instanceof net.minecraft.world.level.block.entity.BrushableBlockEntity){try{var f=e.getClass().getDeclaredField("lootTable");f.setAccessible(true);var key=(net.minecraft.resources.ResourceKey<?>)f.get(e);var s=e.getClass().getDeclaredField("lootTableSeed");s.setAccessible(true);if(key!=null){table=key.location().toString();lootSeed=Long.toString(s.getLong(e));}}catch(ReflectiveOperationException ex){throw new RuntimeException(ex);}}
                     w.println("be "+p.getX()+" "+p.getY()+" "+p.getZ()+" "+BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(e.getType())+" "+table+" "+lootSeed);
                 }
             }

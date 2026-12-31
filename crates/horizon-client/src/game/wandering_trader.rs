@@ -4,7 +4,7 @@
 use super::{Dim, Game, creatures::Creatures};
 use horizon_client::{
     mobs::{Species, leash::Holder, spawning, trader},
-    save::{read_dat, write_dat},
+    save,
 };
 use horizon_core::{geometry::Vec3, random::RandomSource};
 use horizon_world::nbt::Tag;
@@ -41,18 +41,13 @@ impl Creatures {
     }
 }
 impl Game<'_> {
-    fn trader_path(&self) -> std::path::PathBuf {
-        self.world_root
-            .join("data")
-            .join("minecraft")
-            .join("wandering_trader.dat")
-    }
     fn load_trader_data(&mut self) {
         if self.creatures.trader.loaded {
             return;
         }
-        let tag = read_dat(&self.trader_path());
-        let data = tag.as_ref().and_then(|t| t.get("data"));
+        // level.dat's WanderingTraderSpawnDelay and WanderingTraderSpawnChance.
+        let tag = save::read_level_part(&self.world_root, save::LevelPart::WanderingTrader);
+        let data = tag.as_ref();
         let get = |k: &str, d: i32| match data.and_then(|d| d.get(k)) {
             Some(Tag::Int(v)) => *v,
             _ => d,
@@ -60,6 +55,12 @@ impl Game<'_> {
         let t = &mut self.creatures.trader;
         t.spawn_delay = get("spawn_delay", SPAWN_DELAY);
         t.chance = get("spawn_chance", MIN_CHANCE);
+        // The constructor: a world that never had one (both 0) starts at the defaults.
+        if t.spawn_delay == 0 && t.chance == 0 {
+            t.spawn_delay = SPAWN_DELAY;
+            t.chance = MIN_CHANCE;
+            t.dirty = true;
+        }
         t.loaded = true;
     }
     pub(super) fn save_wandering_trader(&mut self) {
@@ -68,16 +69,11 @@ impl Game<'_> {
         }
         let t = &self.creatures.trader;
         let tag = Tag::compound([
-            (
-                "data",
-                Tag::compound([
-                    ("spawn_delay", Tag::Int(t.spawn_delay)),
-                    ("spawn_chance", Tag::Int(t.chance)),
-                ]),
-            ),
-            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            ("spawn_delay", Tag::Int(t.spawn_delay)),
+            ("spawn_chance", Tag::Int(t.chance)),
         ]);
-        if write_dat(&self.trader_path(), tag).is_ok() {
+        if save::write_level_part(&self.world_root, save::LevelPart::WanderingTrader, &tag).is_ok()
+        {
             self.creatures.trader.dirty = false;
         }
     }
@@ -240,7 +236,7 @@ impl Game<'_> {
                 if !self.world.loaded(x, z) {
                     continue;
                 }
-                for y in (from[1] - range).max(horizon_client::chunk::MIN_Y)..=from[1] + range {
+                for y in (from[1] - range).max(self.world.bottom_y())..=from[1] + range {
                     if &*self.res.facts().get(self.world.block(x, y, z)).name != "minecraft:bell" {
                         continue;
                     }

@@ -11,7 +11,8 @@ use super::{
 };
 pub use canyon::{CanyonCarver, CanyonShape};
 pub use generation::{
-    CarverCatalog, MaskGenerationError, WorldCarver, generate_carving_mask, large_feature_random,
+    CarveRule, CarverCatalog, MaskGenerationError, WorldCarver, generate_carving_mask,
+    large_feature_random,
 };
 use horizon_core::{
     carving::{CarveError, CarverOutput, can_reach, carve_ellipsoid_with_budget},
@@ -86,9 +87,8 @@ impl CaveCarver {
             return Err(DecodeError::Field("carver thickness"));
         }
         let floor_level = provider("floor_level")?;
-        if floor_level.bounds()[0] < -1. || floor_level.bounds()[1] > 1. {
-            return Err(DecodeError::Field("carver floor"));
-        }
+        FloatProvider::validate(&floor_level, -1., 1.)
+            .map_err(|_| DecodeError::Field("carver floor"))?;
         Ok(Self {
             probability,
             y: HeightProvider::from_json(required(&object, "y")?.get())?,

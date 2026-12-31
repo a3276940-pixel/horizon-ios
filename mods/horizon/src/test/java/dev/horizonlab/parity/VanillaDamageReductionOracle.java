@@ -1,6 +1,6 @@
 package dev.horizonlab.parity;
 import com.google.gson.*;import java.io.*;import java.lang.reflect.*;import java.nio.file.*;import java.util.*;
-import net.minecraft.core.Holder;import net.minecraft.resources.Identifier;import net.minecraft.tags.*;import net.minecraft.world.entity.*;import net.minecraft.world.entity.ai.attributes.*;import net.minecraft.world.damagesource.*;import net.minecraft.world.effect.*;import net.minecraft.world.item.ItemStack;import net.minecraft.world.level.Level;import net.minecraft.server.level.*;import net.minecraft.stats.Stats;
+import net.minecraft.core.Holder;import net.minecraft.resources.ResourceLocation;import net.minecraft.tags.*;import net.minecraft.world.entity.*;import net.minecraft.world.entity.ai.attributes.*;import net.minecraft.world.damagesource.*;import net.minecraft.world.effect.*;import net.minecraft.world.item.ItemStack;import net.minecraft.world.level.Level;import net.minecraft.server.level.*;import net.minecraft.stats.Stats;
 /** Actual living armor/resistance/protection dispatch, with empty equipment. */
 public final class VanillaDamageReductionOracle {
     static final class Stop extends RuntimeException {}
@@ -16,7 +16,7 @@ public final class VanillaDamageReductionOracle {
         @Override public boolean is(TagKey<DamageType> tag){String n=tag==DamageTypeTags.BYPASSES_ARMOR?"armor":tag==DamageTypeTags.BYPASSES_EFFECTS?"effects":tag==DamageTypeTags.BYPASSES_RESISTANCE?"resistance":tag==DamageTypeTags.BYPASSES_ENCHANTMENTS?"enchantments":null;if(n==null)throw new AssertionError();d.query("bypass "+n);return d.state().get("bypass_"+n).getAsBoolean();}
         @Override public ItemStack getWeaponItem(){d.query("weapon");return d.state().get("weapon").getAsBoolean()?ItemStack.EMPTY:null;}
         @Override public Entity getEntity(){d.query("attacker");return switch(d.f.get("attacker").getAsInt()){case 0->null;case 1->d.other;case 2->d.attacker;default->throw new AssertionError();};}}
-    static final class Server extends ServerLevel {Server(){super(null,null,null,null,null,null,false,0L,List.of(),false);}}
+    static final class Server extends ServerLevel {Server(){super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);}}
     static final class Actor extends net.minecraft.world.entity.decoration.ArmorStand {Actor(){super(null,null);}
 
         Data d;
@@ -41,7 +41,7 @@ public final class VanillaDamageReductionOracle {
         float armor(DamageSource s,float v){return super.getDamageAfterArmorAbsorb(s,v);}
         float magic(DamageSource s,float v){return super.getDamageAfterMagicAbsorb(s,v);}
 
-        @Override public void awardStat(Identifier stat,int v){String n=stat==Stats.DAMAGE_RESISTED?"resisted":stat==Stats.DAMAGE_DEALT_RESISTED?"dealt-resisted":null;if(n==null)throw new AssertionError();d.query("stat "+(d.actor==this?"self":"attacker")+" "+n+" "+v);}
+        @Override public void awardStat(ResourceLocation stat,int v){String n=stat==Stats.DAMAGE_RESISTED?"resisted":stat==Stats.DAMAGE_DEALT_RESISTED?"dealt-resisted":null;if(n==null)throw new AssertionError();d.query("stat "+(d.actor==this?"self":"attacker")+" "+n+" "+v);}
     }
     public static void main(String[] args)throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();Path dir=Path.of(args[1]);if(args[0].equals("export")){var slots=new JsonArray();for(var slot:EquipmentSlot.VALUES)slots.add(slot.ordinal());Files.writeString(dir.resolve("slots.json"),slots.toString());return;}

@@ -116,11 +116,6 @@ impl BlockLandingWorld for World<'_, '_> {
         self.query(format!("int {b}"))?;
         Ok(self.f["random_int"].as_i64().unwrap() as i32)
     }
-    fn under_spawn_protection(&mut self, p: BlockPos) -> io::Result<bool> {
-        self.query("server".into())?;
-        self.query(format!("protection {}", pos(p)))?;
-        Ok(self.flag("protected"))
-    }
     fn mob_griefing(&mut self) -> io::Result<bool> {
         self.query("rules".into())?;
         self.query("mob-griefing".into())?;

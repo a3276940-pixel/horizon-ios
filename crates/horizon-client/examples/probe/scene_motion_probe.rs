@@ -7,6 +7,7 @@ use horizon_client::{
     motion::{LAVA, MotionEvent, MotionResources, MotionWorld, PlayerMotion, WATER},
     world::World,
 };
+use horizon_core::geometry::Aabb;
 use horizon_core::geometry::Vec3;
 use horizon_core::{position::BlockPos, random::RandomSource};
 use horizon_world::attributes::{Modifier, Operation};
@@ -282,14 +283,14 @@ pub fn main() -> Result<()> {
             .collect::<Vec<_>>()
             .into_iter();
         let count = instances.len();
-        let used = std::rc::Rc::new(std::cell::Cell::new(0));
+        let used = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = used.clone();
         let mut player = PlayerMotion::with_attribute_identities(
             &resources,
             vector(&f["position"]),
             &hashes,
             Box::new(move || {
-                counter.set(counter.get() + 1);
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 instances.next().expect("unexpected instance allocation")
             }),
         )?;
@@ -299,14 +300,31 @@ pub fn main() -> Result<()> {
         // portal_tick that went through.
         let mut portal = horizon_client::nether_portal::PortalState::default();
         let mut travel: Option<horizon_core::position::BlockPos> = None;
+        // The fixture's other entities, as the boxes `Level.getEntityCollisions`
+        // selects from: the resident scene holds only the player.
+        let entities: Vec<Aabb> = f["entities"]
+            .as_array()
+            .map(|boxes| {
+                boxes
+                    .iter()
+                    .map(|b| {
+                        Aabb::new(
+                            Vec3::new(number(&b[0]), number(&b[1]), number(&b[2])),
+                            Vec3::new(number(&b[3]), number(&b[4]), number(&b[5])),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         for op in f["ops"].as_array().unwrap() {
             let mut world = MotionWorld {
-                entities: &[],
+                entities: &entities,
                 player: &mut player,
                 scene: &mut scene,
                 assets: &assets,
                 collision_binding: &binding,
                 resources: &resources,
+                health: &resources.health,
             };
             match op["mode"].as_str().unwrap() {
                 "shift" => world.player.shift_key_down = op["value"].as_bool().unwrap(),
@@ -418,14 +436,18 @@ pub fn main() -> Result<()> {
                     )?;
                 }
                 "seed" => world.scene.random.set_seed(op["value"].as_i64().unwrap()),
-                "impulse" => world.player.impulse.set_ignore_fall_damage(
-                    op["ignore"].as_bool().unwrap(),
-                    if op["value"].is_null() {
-                        None
-                    } else {
-                        Some(vector(&op["value"]))
-                    },
-                ),
+                "impulse" => {
+                    if !op["value"].is_null() {
+                        world
+                            .player
+                            .impulse
+                            .set_impact_position(vector(&op["value"]));
+                    }
+                    world
+                        .player
+                        .impulse
+                        .set_ignore_fall_damage(op["ignore"].as_bool().unwrap());
+                }
                 // A block, or every block of the box from position to "to".
                 "block" | "fill" => {
                     let p = &op["position"];
@@ -536,6 +558,9 @@ pub fn main() -> Result<()> {
                     let flying = op["value"].as_bool().unwrap();
                     world.player.may_fly = op["may_fly"].as_bool().unwrap_or(flying);
                     world.player.flying = flying;
+                    if let Some(speed) = op.get("speed") {
+                        world.player.flying_speed = single(speed);
+                    }
                 }
                 "trigger" => world.player.jump_trigger_time = op["value"].as_i64().unwrap() as i32,
                 "delay" => world.player.no_jump_delay = op["value"].as_i64().unwrap() as i32,
@@ -712,7 +737,7 @@ pub fn main() -> Result<()> {
             )?;
         }
         writeln!(out, "end")?;
-        if used.get() != count {
+        if used.load(std::sync::atomic::Ordering::Relaxed) != count {
             return Err("reference instance allocation count differs".into());
         }
     }

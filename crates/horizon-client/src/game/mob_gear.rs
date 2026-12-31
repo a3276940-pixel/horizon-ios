@@ -7,7 +7,7 @@ use horizon_client::{
         Species,
         drops::{self, SLOTS},
         finalize::equip_stack,
-        gear::{self, ARMOR, MAIN},
+        gear::{self, MAIN},
         spawner::equipment_table,
     },
     raid::{self, RaiderType},
@@ -59,8 +59,10 @@ impl Game<'_> {
         let Some((name, chances)) = equipment_table(table) else {
             return;
         };
-        let Some(loot) = horizon_client::structure_blocks::loot_data(&self.options.resources)
-        else {
+        let Some(loot) = horizon_client::structure_blocks::loot_data(
+            &self.options.resources,
+            &self.pack_files(),
+        ) else {
             return;
         };
         let Some(m) = self.mobs.iter().find(|m| m.id == id) else {
@@ -69,8 +71,10 @@ impl Game<'_> {
         if !loot.has_table(&name) {
             return;
         }
+        let mut this = drops::loot_entity(m, None);
+        this.score_holder = self.mob_score_holder(m.id);
         let params = EntityLootParams {
-            this: drops::loot_entity(m, None),
+            this,
             ..EntityLootParams::default()
         };
         let seed = self.level.seed;
@@ -118,13 +122,23 @@ impl Game<'_> {
             .local_difficulty([m.position.x, m.position.y, m.position.z])
             .special();
         self.enchant_slot(id, MAIN, 0.25, special);
-        for slot in ARMOR {
-            self.enchant_slot(id, slot, 0.5, special);
-        }
         // Pillager.enchantSpawnedWeapon: one crossbow in 300 pierces.
         if species == Species::Pillager && self.world.random.next_int_bound(300).unwrap_or(1) == 0 {
             self.enchant_single(id, MAIN, "minecraft:piercing", 1, "minecraft:crossbow");
         }
+        // EquipmentSlot.VALUES order: feet, legs, chest, head.
+        for slot in [gear::FEET, gear::LEGS, gear::CHEST, gear::HEAD] {
+            self.enchant_slot(id, slot, 0.5, special);
+        }
+    }
+    /// `Zombie` / `AbstractSkeleton` halloween pumpkin after spawn gear.
+    pub(super) fn halloween_spawn_head(&mut self, id: u32) {
+        let halloween = horizon_client::mobs::finalize::is_halloween();
+        let Some(i) = self.mobs.iter().position(|m| m.id == id) else {
+            return;
+        };
+        let m = &mut self.mobs[i];
+        horizon_client::mobs::finalize::halloween_head(m, &mut self.world.random, halloween);
     }
     fn enchant_slot(&mut self, id: u32, slot: usize, chance: f32, special: f32) {
         let Some(item) = self
@@ -147,9 +161,9 @@ impl Game<'_> {
         let cost = random
             .next_int_between_inclusive(MIN_COST, top)
             .unwrap_or(MIN_COST);
-        let e = &self.res.stations().enchantments;
+        let e = &world_stations!(self).enchantments;
         let pool = e.tag("minecraft:on_mob_spawn_equipment");
-        let picked = e.select(self.res.items(), random, item, cost, pool);
+        let picked = e.select(world_items!(self), random, item, cost, pool);
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
             for (enchantment, level) in picked {
                 gear::upgrade(m, slot, &enchantment, level);
@@ -182,13 +196,13 @@ impl Game<'_> {
                     0
                 };
                 if level > 0 {
-                    m.extra.main_hand = Some("minecraft:crossbow".into());
+                    m.extra.set_main_hand(Some("minecraft:crossbow".into()));
                     gear::set(m, MAIN, Vec::new());
                     gear::upgrade(m, MAIN, "minecraft:quick_charge", level);
                 }
             }
             RaiderType::Vindicator => {
-                m.extra.main_hand = Some("minecraft:iron_axe".into());
+                m.extra.set_main_hand(Some("minecraft:iron_axe".into()));
                 gear::set(m, MAIN, Vec::new());
                 if enchant {
                     let level = if wave > raid::num_groups(2) { 2 } else { 1 };

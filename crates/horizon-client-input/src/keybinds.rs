@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use winit::{event::MouseButton, keyboard::KeyCode};
 
-/// (name, default key, category) in Options.keyMappings order.
+/// (name, default key, category) in Options.keyMappings order (1.21.5).
 pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.attack", "key.mouse.left", "gameplay"),
     ("key.use", "key.mouse.right", "gameplay"),
@@ -22,27 +22,16 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.playerlist", "key.keyboard.tab", "multiplayer"),
     ("key.pickItem", "key.mouse.middle", "gameplay"),
     ("key.command", "key.keyboard.slash", "multiplayer"),
-    ("key.friends", "key.keyboard.o", "multiplayer"),
     ("key.socialInteractions", "key.keyboard.p", "multiplayer"),
-    ("key.toggleGui", "key.keyboard.f1", "misc"),
-    (
-        "key.toggleSpectatorShaderEffects",
-        "key.keyboard.f4",
-        "misc",
-    ),
     ("key.screenshot", "key.keyboard.f2", "misc"),
     ("key.togglePerspective", "key.keyboard.f5", "misc"),
     ("key.smoothCamera", "key.keyboard.unknown", "misc"),
     ("key.fullscreen", "key.keyboard.f11", "misc"),
-    ("key.spectatorOutlines", "key.keyboard.unknown", "spectator"),
-    ("key.spectatorHotbar", "key.mouse.middle", "spectator"),
+    ("key.spectatorOutlines", "key.keyboard.unknown", "misc"),
     ("key.swapOffhand", "key.keyboard.f", "inventory"),
     ("key.saveToolbarActivator", "key.keyboard.c", "creative"),
     ("key.loadToolbarActivator", "key.keyboard.x", "creative"),
     ("key.advancements", "key.keyboard.l", "misc"),
-    ("key.quickActions", "key.keyboard.g", "misc"),
-    ("key.debug.overlay", "key.keyboard.f3", "debug"),
-    ("key.debug.modifier", "key.keyboard.f3", "debug"),
     ("key.hotbar.1", "key.keyboard.1", "inventory"),
     ("key.hotbar.2", "key.keyboard.2", "inventory"),
     ("key.hotbar.3", "key.keyboard.3", "inventory"),
@@ -52,43 +41,26 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.hotbar.7", "key.keyboard.7", "inventory"),
     ("key.hotbar.8", "key.keyboard.8", "inventory"),
     ("key.hotbar.9", "key.keyboard.9", "inventory"),
-    ("key.debug.reloadChunk", "key.keyboard.a", "debug"),
-    ("key.debug.showHitboxes", "key.keyboard.b", "debug"),
-    ("key.debug.clearChat", "key.keyboard.d", "debug"),
-    ("key.debug.crash", "key.keyboard.c", "debug"),
-    ("key.debug.showChunkBorders", "key.keyboard.g", "debug"),
-    ("key.debug.showAdvancedTooltips", "key.keyboard.h", "debug"),
-    ("key.debug.copyRecreateCommand", "key.keyboard.i", "debug"),
-    ("key.debug.spectate", "key.keyboard.n", "debug"),
-    ("key.debug.switchGameMode", "key.keyboard.f4", "debug"),
-    ("key.debug.debugOptions", "key.keyboard.f6", "debug"),
-    ("key.debug.focusPause", "key.keyboard.p", "debug"),
-    ("key.debug.dumpDynamicTextures", "key.keyboard.s", "debug"),
-    ("key.debug.reloadResourcePacks", "key.keyboard.t", "debug"),
-    ("key.debug.profiling", "key.keyboard.l", "debug"),
-    ("key.debug.copyLocation", "key.keyboard.c", "debug"),
-    ("key.debug.dumpVersion", "key.keyboard.v", "debug"),
-    ("key.debug.profilingChart", "key.keyboard.1", "debug"),
-    ("key.debug.fpsCharts", "key.keyboard.2", "debug"),
-    ("key.debug.networkCharts", "key.keyboard.3", "debug"),
-    ("key.debug.lightmapTexture", "key.keyboard.4", "debug"),
-    ("key.debug.improvedTransparency", "key.keyboard.x", "debug"),
 ];
-/// Mappings Options builds as `ToggleKeyMapping` (hold or toggle by option).
+/// Mappings Options builds as `ToggleKeyMapping` (hold or toggle by option):
+/// 1.21.5 has sneak and sprint only.
 pub fn is_toggle(name: &str) -> bool {
-    matches!(name, "key.sneak" | "key.sprint" | "key.use" | "key.attack")
+    matches!(name, "key.sneak" | "key.sprint")
 }
-/// KeyMapping.Category sort order.
-pub const CATEGORIES: [&str; 8] = [
+/// `KeyMapping.CATEGORY_SORT_ORDER` (1.21.5), by the id's path.
+pub const CATEGORIES: [&str; 7] = [
     "movement",
-    "misc",
-    "multiplayer",
     "gameplay",
     "inventory",
     "creative",
-    "spectator",
-    "debug",
+    "multiplayer",
+    "ui",
+    "misc",
 ];
+/// The translation key of a key-mapping category (`KeyMapping.Category`).
+pub fn category_lang_key(category: &str) -> String {
+    format!("key.categories.{category}")
+}
 
 /// InputConstants key names <-> winit physical keys.
 const KEYS: &[(&str, KeyCode)] = &[
@@ -284,6 +256,25 @@ pub fn mouse_button(name: &str) -> Option<MouseButton> {
 }
 pub use horizon_client_core::key_display::display_name;
 
+/// A key event: what the layout writes on its key, without modifiers, names
+/// that key from now on (`key_display::learn_layout`), so an AZERTY player's
+/// Q key shows A.
+pub fn learn_layout(event: &crate::events::KeyInput) {
+    use winit::keyboard::{Key, PhysicalKey};
+    let PhysicalKey::Code(code) = event.physical_key else {
+        return;
+    };
+    let Some(name) = key_name(code) else {
+        return;
+    };
+    let learn = horizon_client_core::key_display::learn_layout;
+    match &event.without_modifiers {
+        Key::Character(text) => learn(name, text),
+        Key::Dead(Some(c)) => learn(name, c.encode_utf8(&mut [0; 4])),
+        _ => {}
+    }
+}
+
 /// Current bindings by mapping name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyBinds {
@@ -300,9 +291,8 @@ impl Default for KeyBinds {
     }
 }
 /// Each default key once, in order: two mappings that share a default key
-/// (Advancements and the debug profiler both on L) are one press of it, not
-/// two (the second would close the screen the first opened). Vanilla clicks
-/// both mappings, but the profiler one only acts with F3 held.
+/// (Pick Block and the spectator hotbar both on the middle button) are one
+/// press of it, not two.
 fn distinct<T: PartialEq>(keys: Vec<T>) -> Vec<T> {
     let mut out = Vec::with_capacity(keys.len());
     for k in keys {
@@ -368,6 +358,25 @@ impl KeyBinds {
             .map(|m| m.0)
             .filter(move |n| self.get(n) == key)
     }
+    /// The mappings bound to `key` that [`KeyBinds::translate_all`] follows:
+    /// all but the debug keys. Those act only with F3 held
+    /// (`KeyboardHandler.handleDebugKeys`, `debug_keys.rs` reads the physical
+    /// key and the binding itself); their defaults (A, S, D, T, L, 1 to 4...)
+    /// would otherwise turn the key back into its old gameplay meaning.
+    fn translated_mappings<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'static str> + 'a {
+        MAPPINGS
+            .iter()
+            .filter(|m| m.2 != "debug")
+            .map(|m| m.0)
+            .filter(move |n| self.get(n) == key)
+    }
+    /// Whether a mapping (other than a debug key) whose default is `key` was
+    /// bound elsewhere.
+    fn default_moved(&self, key: &str) -> bool {
+        MAPPINGS
+            .iter()
+            .any(|(n, d, c)| *d == key && *c != "debug" && !self.is_default(n))
+    }
     /// Translate a physical key into the default key of the mapping it is
     /// bound to, so game code written against vanilla defaults follows the
     /// player's bindings. `None` means the key now does nothing; mouse
@@ -384,7 +393,7 @@ impl KeyBinds {
             return vec![Ok(key)];
         };
         let bound: Vec<_> = self
-            .mappings_for(name)
+            .translated_mappings(name)
             .filter_map(|mapping| {
                 let default = Self::default_of(mapping);
                 match key_code(default) {
@@ -397,10 +406,7 @@ impl KeyBinds {
             return distinct(bound);
         }
         // An unbound key whose default meaning was moved elsewhere is inert.
-        if MAPPINGS
-            .iter()
-            .any(|(n, d, _)| *d == name && !self.is_default(n))
-        {
+        if self.default_moved(name) {
             return Vec::new();
         }
         vec![Ok(key)]
@@ -413,7 +419,7 @@ impl KeyBinds {
     pub fn translate_mouse_all(&self, button: MouseButton) -> Vec<Result<KeyCode, MouseButton>> {
         let name = mouse_name(button);
         let bound: Vec<_> = self
-            .mappings_for(&name)
+            .translated_mappings(&name)
             .filter_map(|mapping| {
                 let default = Self::default_of(mapping);
                 match mouse_button(default) {
@@ -425,10 +431,7 @@ impl KeyBinds {
         if !bound.is_empty() {
             return distinct(bound);
         }
-        if MAPPINGS
-            .iter()
-            .any(|(n, d, _)| *d == name && !self.is_default(n))
-        {
+        if self.default_moved(&name) {
             return Vec::new();
         }
         vec![Err(button)]
@@ -450,6 +453,21 @@ impl KeyBinds {
             )
             .find(|mapping| self.get(mapping) == name)
             .and_then(|mapping| key_code(Self::default_of(mapping)))
+    }
+    /// `AbstractContainerScreen.checkHotbarKeyPressed`: the off hand and the
+    /// hotbar slots, as the controls bind them now. Answers the key the menu
+    /// acts on (`KeyF` for the off hand, `DigitN` for a slot), so a rebound key
+    /// swaps instead of reaching the screen.
+    pub fn container_hotbar_key(&self, key: KeyCode) -> Option<KeyCode> {
+        let name = key_name(key)?;
+        if self.get("key.swapOffhand") == name {
+            return Some(KeyCode::KeyF);
+        }
+        MAPPINGS
+            .iter()
+            .filter(|m| m.0.starts_with("key.hotbar."))
+            .find(|m| self.get(m.0) == name)
+            .and_then(|m| key_code(Self::default_of(m.0)))
     }
 }
 
@@ -488,6 +506,29 @@ mod tests {
     }
 
     #[test]
+    fn container_hotkeys_follow_the_bound_keys() {
+        let mut keys = KeyBinds::default();
+        assert_eq!(
+            keys.container_hotbar_key(KeyCode::KeyF),
+            Some(KeyCode::KeyF)
+        );
+        assert_eq!(
+            keys.container_hotbar_key(KeyCode::Digit3),
+            Some(KeyCode::Digit3)
+        );
+        assert_eq!(keys.container_hotbar_key(KeyCode::Tab), None);
+        // The report's key: bound to the off hand, the menu takes it first.
+        keys.set("key.swapOffhand", "key.keyboard.tab");
+        assert_eq!(keys.container_hotbar_key(KeyCode::Tab), Some(KeyCode::KeyF));
+        assert_eq!(keys.container_hotbar_key(KeyCode::KeyF), None);
+        keys.set("key.hotbar.3", "key.keyboard.t");
+        assert_eq!(
+            keys.container_hotbar_key(KeyCode::KeyT),
+            Some(KeyCode::Digit3)
+        );
+    }
+
+    #[test]
     fn rebinding_translates_to_defaults() {
         let mut k = KeyBinds::default();
         assert_eq!(k.translate(KeyCode::KeyW), Some(Ok(KeyCode::KeyW)));
@@ -506,6 +547,90 @@ mod tests {
         assert!(k.conflicts("key.forward").is_empty());
         k.set("key.jump", "key.keyboard.up");
         assert_eq!(k.conflicts("key.forward"), ["key.jump"]);
+    }
+    #[test]
+    fn a_moved_key_keeps_no_default_action() {
+        let mut k = KeyBinds::default();
+        k.set("key.hotbar.1", "key.keyboard.q");
+        assert_eq!(k.translate_all(KeyCode::Digit1), []);
+        assert_eq!(
+            k.translate_all(KeyCode::KeyQ),
+            [Ok(KeyCode::KeyQ), Ok(KeyCode::Digit1)]
+        );
+        k.set("key.inventory", "key.keyboard.a");
+        k.set("key.left", "key.keyboard.e");
+        assert_eq!(k.translate_all(KeyCode::KeyA), [Ok(KeyCode::KeyE)]);
+        assert_eq!(k.translate_all(KeyCode::KeyE), [Ok(KeyCode::KeyA)]);
+        k.set("key.back", "key.keyboard.down");
+        assert_eq!(k.translate_all(KeyCode::KeyS), []);
+        // Keys left alone still act, and F3 is not a mapping to move.
+        assert_eq!(k.translate_all(KeyCode::Digit2), [Ok(KeyCode::Digit2)]);
+        assert_eq!(k.translate_all(KeyCode::Digit9), [Ok(KeyCode::Digit9)]);
+        assert_eq!(k.translate_all(KeyCode::F3), [Ok(KeyCode::F3)]);
+    }
+    #[test]
+    fn mappings_are_the_1_21_5_options_key_mappings() {
+        let names: Vec<&str> = MAPPINGS.iter().map(|m| m.0).collect();
+        assert_eq!(
+            names,
+            [
+                "key.attack",
+                "key.use",
+                "key.forward",
+                "key.left",
+                "key.back",
+                "key.right",
+                "key.jump",
+                "key.sneak",
+                "key.sprint",
+                "key.drop",
+                "key.inventory",
+                "key.chat",
+                "key.playerlist",
+                "key.pickItem",
+                "key.command",
+                "key.socialInteractions",
+                "key.screenshot",
+                "key.togglePerspective",
+                "key.smoothCamera",
+                "key.fullscreen",
+                "key.spectatorOutlines",
+                "key.swapOffhand",
+                "key.saveToolbarActivator",
+                "key.loadToolbarActivator",
+                "key.advancements",
+                "key.hotbar.1",
+                "key.hotbar.2",
+                "key.hotbar.3",
+                "key.hotbar.4",
+                "key.hotbar.5",
+                "key.hotbar.6",
+                "key.hotbar.7",
+                "key.hotbar.8",
+                "key.hotbar.9",
+            ]
+        );
+        // 1.21.5 has no key.debug.* mappings (F3 combinations are fixed keys).
+        assert!(!MAPPINGS.iter().any(|m| m.0.starts_with("key.debug")));
+        // Every category is one of KeyMapping.Category's, ordered as in 1.21.5.
+        assert_eq!(
+            CATEGORIES,
+            [
+                "movement",
+                "gameplay",
+                "inventory",
+                "creative",
+                "multiplayer",
+                "ui",
+                "misc"
+            ]
+        );
+        for (_, _, category) in MAPPINGS {
+            assert!(CATEGORIES.contains(category), "{category}");
+        }
+        assert_eq!(category_lang_key("movement"), "key.categories.movement");
+        assert!(is_toggle("key.sneak") && is_toggle("key.sprint"));
+        assert!(!is_toggle("key.attack") && !is_toggle("key.use"));
     }
     #[test]
     fn display_names() {

@@ -15,7 +15,7 @@ use horizon_world::{
         biome_predicate::BiomePredicateBindings,
         feature::FeatureWorld,
         placement::{PlacementContext, PlacementQueryError},
-        state_provider::{StateProviderBindings, StateProviderCatalog},
+        state_provider::{BlockStateProvider, StateProviderBindings, StateProviderCatalog},
         tags::TagDefinitions,
     },
 };
@@ -212,22 +212,24 @@ impl<W: Write> PlacementContext for World<'_, W> {
 fn fixture(
     f: &Value,
     bindings: &StateProviderBindings<'_>,
-    catalog: &StateProviderCatalog,
+    _catalog: &StateProviderCatalog,
     tags: &BTreeMap<String, BTreeSet<BlockStateId>>,
     support: (&BlockSupportRegistry<'_>, &BlockSurvivalRegistry<'_>),
     mut random: impl RandomSource,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let json = f["definition"].as_str().unwrap();
-    let decoded = if f["holder"].as_bool().unwrap_or(false) {
-        catalog.provider(json, bindings)
-    } else if f["typed"].as_bool().unwrap() {
-        catalog.typed_provider(json, bindings)
+    let rule_based = serde_json::from_str::<Value>(json)
+        .ok()
+        .and_then(|value| value.as_object().map(|o| !o.get("type").is_some_and(Value::is_string)))
+        .unwrap_or(true);
+    let decoded = if rule_based {
+        BlockStateProvider::rule_based_1215_json(json, bindings)
     } else {
-        catalog.direct_provider(json, bindings)
+        BlockStateProvider::from_1215_json(json, bindings)
     };
     match decoded {
-        Err(_) => writeln!(out, "decode error")?,
+        Err(error) => { eprintln!("decode error: {error}"); writeln!(out, "decode error")?; },
         Ok(provider) => {
             writeln!(out, "decode ok")?;
             let mut world = World {
@@ -269,12 +271,10 @@ fn fixture(
                     } else {
                         [17, repeat - 64, -33]
                     };
-                    for optional in [false, true] {
-                        let result = if optional {
-                            provider.get_optional_state(&mut world, &mut random, p)
-                        } else {
-                            provider.get_state(&mut world, &mut random, p).map(Some)
-                        };
+                    for _ in [false, true] {
+                        let result = provider
+                            .get_state(&mut world, &mut random, p)
+                            .map(Some);
                         match result {
                             Ok(Some(state)) => writeln!(world.out, "state {}", state.0)?,
                             Ok(None) => writeln!(world.out, "state none")?,
@@ -396,6 +396,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "BigDripleaf" => BigDripleaf,
                 "BigDripleafStem" => BigDripleafStem,
                 "Farmland" => Farmland,
+                "FarmlandBelow" => FarmlandBelow,
                 "Cocoa" => Cocoa,
                 "Crop" => Crop,
                 "GrowingPlant" => GrowingPlant,

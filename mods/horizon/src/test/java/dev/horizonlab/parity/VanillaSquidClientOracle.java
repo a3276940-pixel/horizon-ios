@@ -3,14 +3,13 @@ package dev.horizonlab.parity;
 import com.google.gson.JsonParser;
 import java.io.PrintWriter;
 import java.lang.reflect.Field;
-import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.Holder;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.*;
-import net.minecraft.world.entity.animal.squid.Squid;
+import net.minecraft.world.entity.animal.Squid;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -20,11 +19,16 @@ public final class VanillaSquidClientOracle {
     static Field field(Class<?> owner, String name) throws Exception {
         var f = owner.getDeclaredField(name); f.setAccessible(true); return f;
     }
+    static final class ActiveInterpolation extends InterpolationHandler {
+        ActiveInterpolation(Entity entity) { super(entity); }
+        @Override public boolean hasActiveInterpolation() { return true; }
+        @Override public void interpolate() {}
+    }
     static final class Shell extends Squid {
         Level world; boolean water;
-        Shell() { super(EntityTypes.SQUID, null); }
+        Shell() { super(EntityType.SQUID, null); }
         @Override public Level level() { return world; }
-        @Override public boolean isAgeLocked() { return true; }
+        public boolean isAgeLocked() { return true; }
         @Override public boolean isInWater() { return water; }
         @Override protected boolean isImmobile() { return true; }
         @Override protected void applyInput() {}
@@ -53,11 +57,10 @@ public final class VanillaSquidClientOracle {
                 var row = JsonParser.parseString(line).getAsJsonObject();
                 var m = (Shell) allocate.invoke(unsafe, Shell.class);
                 m.world = world; field(Entity.class, "level").set(m, world); m.water = row.get("water").getAsBoolean();
-                field(Entity.class, "type").set(m, EntityTypes.SQUID);
+                field(Entity.class, "type").set(m, EntityType.SQUID);
                 field(LivingEntity.class, "equipment").set(m, new EntityEquipment());
-                field(Entity.class, "interpolationHandler").set(m, Proxy.newProxyInstance(
-                    InterpolationHandler.class.getClassLoader(), new Class<?>[]{InterpolationHandler.class},
-                    (proxy, method, arguments) -> method.getName().equals("hasActiveInterpolation") ? true : null));
+                // 1.21.5 keeps the interpolation handler on LivingEntity.
+                field(LivingEntity.class, "interpolation").set(m, new ActiveInterpolation(m));
                 m.setBoundingBox(new AABB(0, 0, 0, 1, 1, 1));
                 m.setDeltaMovement(new Vec3(row.get("x").getAsDouble(), row.get("y").getAsDouble(), row.get("z").getAsDouble()));
                 m.yBodyRot = row.get("body").getAsFloat();

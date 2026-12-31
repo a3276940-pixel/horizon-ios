@@ -167,7 +167,7 @@ def corpus():
         w.kv.pop('unloaded', None)
         w.kv.pop('respawn', None)
         if rng.random() < 0.05:
-            w.kv['spawners'] = 0
+            pass  # 26.x's spawner_blocks_work rule does not exist in 1.21.5: every spawner works
         if rng.random() < 0.05:
             w.kv['rules'] = 0
         t0 = rng.choice([0, 1, 19, 1000, rng.randrange(0, 10**6), rng.randrange(10**9, 10**12)])
@@ -215,12 +215,14 @@ def main():
             base.run(list(map(str, command)), stdout=log, stderr=subprocess.STDOUT)
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath', str(lab.ROOT / 'mods/horizon/src/test/java'),
          '-cp', str(jars['server']) + os.pathsep + deps, '-d', classes, oracle], 'compile-java')
-    run(['java', '-Xmx3G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
-         'dev.horizonlab.parity.VanillaNaturalSpawnOracle', inputs, build / 'server.txt'], 'server')
-    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--example', 'client_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast/examples/client_probe'
-    run([binary, 'natural_spawn_fixture', resources, inputs, build / 'rust.txt'], 'rust')
+    base.run_logged_parallel(build, [
+        ('server', ['java', '-Xmx3G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
+                    'dev.horizonlab.parity.VanillaNaturalSpawnOracle', inputs, build / 'server.txt']),
+        ('rust', [binary, 'natural_spawn_fixture', resources, inputs, build / 'rust.txt']),
+    ])
     vanilla = (build / 'server.txt').read_text().splitlines()
     errors = [l for l in vanilla if ' error ' in l]
     if errors:

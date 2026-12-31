@@ -8,6 +8,8 @@
 //! in index order, and the value that did not fit is added last. Palettes
 //! never shrink while resident; `pack` writes the canonical saved form.
 
+use crate::storage::{locate, mask};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// `Strategy.createForBlockStates`: 4096 entries, linear palettes up to 4
@@ -106,20 +108,6 @@ enum Palette {
     List(Vec<u32>),
     Global,
 }
-/// `n / per_word` for `n < 4096` by multiplication: `MAGIC[bits].0 = ceil(2^20 /
-/// (64 / bits))` is exact while `n * (64 / bits) < 2^20`. `.1` is the bits a
-/// word's entries fill (`64 / bits * bits`): looked up, not divided for, as a
-/// division by a run-time value costs tens of cycles on x86.
-const MAGIC: [(u32, u32); 33] = {
-    let mut table = [(0, 0); 33];
-    let mut bits = 1;
-    while bits <= 32 {
-        let per = 64 / bits as u32;
-        table[bits] = ((1u32 << 20).div_ceil(per), per * bits as u32);
-        bits += 1;
-    }
-    table
-};
 /// Words of `bits`-wide values: `entries.div_ceil(64 / bits)`.
 pub fn storage_len(bits: u8, entries: usize) -> usize {
     if bits == 0 {
@@ -127,23 +115,6 @@ pub fn storage_len(bits: u8, entries: usize) -> usize {
     } else {
         entries.div_ceil(64 / usize::from(bits))
     }
-}
-#[inline]
-fn locate(bits: u8, i: usize) -> (usize, u32) {
-    if bits.is_power_of_two() {
-        // 64 / bits is a power of two: shifts instead of the multiplication.
-        let log = bits.trailing_zeros();
-        let word = i >> (6 - log);
-        (word, ((i & ((64 >> log) - 1)) as u32) << log)
-    } else {
-        let (magic, filled) = MAGIC[usize::from(bits)];
-        let word = (i as u32 * magic) >> 20;
-        (word as usize, i as u32 * u32::from(bits) - word * filled)
-    }
-}
-#[inline]
-fn mask(bits: u8) -> u64 {
-    (1u64 << bits) - 1
 }
 fn read(words: &[u64], bits: u8, i: usize) -> u32 {
     let (word, shift) = locate(bits, i);
@@ -278,6 +249,7 @@ impl PalettedContainer {
         self.bits
     }
     /// Entries in the palette (the global palette reports its bit capacity).
+    #[inline]
     pub fn palette_len(&self) -> usize {
         match &self.palette {
             Palette::Single(_) => 1,
@@ -285,6 +257,7 @@ impl PalettedContainer {
             Palette::Global => 1 << self.bits.min(31),
         }
     }
+    #[inline]
     pub fn is_global(&self) -> bool {
         matches!(self.palette, Palette::Global)
     }
@@ -301,6 +274,78 @@ impl PalettedContainer {
             Palette::Global => self.raw(i) as u32,
         }
     }
+    /// `get` of the entries `start..start + out.len()`, the palette matched once.
+    #[inline]
+    pub fn get_run(&self, start: usize, out: &mut [u32]) {
+        match &self.palette {
+            Palette::Single(value) => out.fill(*value),
+            Palette::List(list) => {
+                for (k, cell) in out.iter_mut().enumerate() {
+                    *cell = list[self.raw(start + k)];
+                }
+            }
+            Palette::Global => {
+                for (k, cell) in out.iter_mut().enumerate() {
+                    *cell = self.raw(start + k) as u32;
+                }
+            }
+        }
+    }
+    /// `PalettedContainer.getAll`: visits each distinct value held by at
+    /// least one entry once; unused palette entries are skipped.
+    pub fn get_all(&self, mut consumer: impl FnMut(u32)) {
+        let entries = self.strategy.entries();
+        match &self.palette {
+            Palette::Single(value) => consumer(*value),
+            Palette::List(list) => {
+                let mut seen = vec![false; list.len()];
+                for i in 0..entries {
+                    let id = self.raw(i);
+                    if !seen[id] {
+                        seen[id] = true;
+                        consumer(list[id]);
+                    }
+                }
+            }
+            Palette::Global => {
+                let mut seen = std::collections::HashSet::new();
+                for i in 0..entries {
+                    let value = self.raw(i) as u32;
+                    if seen.insert(value) {
+                        consumer(value);
+                    }
+                }
+            }
+        }
+    }
+    /// `PalettedContainer.count`: how many entries hold each value, calling
+    /// `consumer(value, count)` once per stored palette id that is used.
+    pub fn count(&self, mut consumer: impl FnMut(u32, u32)) {
+        let entries = self.strategy.entries();
+        match &self.palette {
+            Palette::Single(value) => consumer(*value, entries as u32),
+            Palette::List(list) => {
+                let mut counts = vec![0u32; list.len()];
+                for i in 0..entries {
+                    counts[self.raw(i)] += 1;
+                }
+                for (id, &count) in counts.iter().enumerate() {
+                    if count != 0 {
+                        consumer(list[id], count);
+                    }
+                }
+            }
+            Palette::Global => {
+                let mut counts: std::collections::HashMap<u32, u32> = Default::default();
+                for i in 0..entries {
+                    *counts.entry(self.raw(i) as u32).or_default() += 1;
+                }
+                for (value, count) in counts {
+                    consumer(value, count);
+                }
+            }
+        }
+    }
     /// The value when every entry is equal, without the palette having to be
     /// minimal.
     pub fn uniform(&self) -> Option<u32> {
@@ -313,6 +358,12 @@ impl PalettedContainer {
                 self.all_equal(first).then_some(first)
             }
         }
+    }
+    /// Whether `other` is stored the same way (bits, palette and words): then
+    /// it holds the same values, found without unpacking either. (Containers
+    /// stored differently can still hold the same values.)
+    pub fn same_storage(&self, other: &Self) -> bool {
+        self.bits == other.bits && self.palette == other.palette && self.words == other.words
     }
     /// Whether all entries equal `value`.
     pub fn is_uniform(&self, value: u32) -> bool {
@@ -467,6 +518,25 @@ impl PalettedContainer {
                 }
             }
         }
+    }
+    /// The palette id of every entry in index order, and the list palette
+    /// they index (`get(i)` is `list[ids[i]]`), without looking the values
+    /// up; `None` (and `ids` untouched) for a single-value or global palette.
+    pub fn unpack_ids(&self, ids: &mut [u16]) -> Option<&[u32]> {
+        let Palette::List(list) = &self.palette else {
+            return None;
+        };
+        assert_eq!(ids.len(), self.strategy.entries());
+        let bits = usize::from(self.bits);
+        let per = 64 / bits;
+        let m = mask(self.bits);
+        for (chunk, &word) in ids.chunks_mut(per).zip(&self.words) {
+            for (slot, cell) in chunk.iter_mut().enumerate() {
+                // List palettes stay at a few bits (eight at most for blocks).
+                *cell = ((word >> (slot * bits)) & m) as u16;
+            }
+        }
+        Some(list)
     }
     /// A container holding `values` in the smallest configuration for their
     /// distinct count, with palette ids in first-occurrence order, like a
@@ -710,10 +780,23 @@ impl PalettedContainer {
     }
 }
 impl PartialEq for PalettedContainer {
-    /// Equal when every entry is.
+    /// Equal when every entry is. The same width, palette and words are the
+    /// same entries, whatever they are: compared without reading each.
     fn eq(&self, other: &Self) -> bool {
         let entries = self.strategy.entries();
-        entries == other.strategy.entries() && (0..entries).all(|i| self.get(i) == other.get(i))
+        if entries != other.strategy.entries() {
+            return false;
+        }
+        let same_palette = match (&self.palette, &other.palette) {
+            (Palette::Single(a), Palette::Single(b)) => a == b,
+            (Palette::List(a), Palette::List(b)) => a == b,
+            (Palette::Global, Palette::Global) => true,
+            _ => false,
+        };
+        if same_palette && self.bits == other.bits && self.words == other.words {
+            return true;
+        }
+        (0..entries).all(|i| self.get(i) == other.get(i))
     }
 }
 
@@ -738,6 +821,50 @@ mod tests {
         *state ^= *state >> 7;
         *state ^= *state << 17;
         *state
+    }
+    #[test]
+    fn runs_read_the_stored_values() {
+        let mut state = 0x9E37_79B9_7F4A_7C15;
+        // One value, a list palette, and the global palette.
+        for distinct in [1u64, 5, 3000] {
+            let values: Vec<u32> = (0..4096)
+                .map(|_| (rng(&mut state) % distinct) as u32)
+                .collect();
+            let container = PalettedContainer::from_values(BLOCKS, &values);
+            for _ in 0..200 {
+                let start = (rng(&mut state) % 4096) as usize;
+                let len = (rng(&mut state) % 20) as usize;
+                let len = len.min(4096 - start);
+                let mut run = vec![u32::MAX; len];
+                container.get_run(start, &mut run);
+                assert_eq!(
+                    run,
+                    values[start..start + len],
+                    "{distinct} values, {start}+{len}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn containers_stored_alike_are_the_same() {
+        let values: Vec<u32> = (0..4096).map(|i| (i % 7) as u32).collect();
+        let a = PalettedContainer::from_values(BLOCKS, &values);
+        assert!(a.same_storage(&a.clone()));
+        let mut b = a.clone();
+        b.set(100, 3);
+        assert!(!a.same_storage(&b));
+        // the same values stored another way are not found alike (the caller unpacks those)
+        let mut c = PalettedContainer::new(BLOCKS, 0);
+        for (i, &v) in values.iter().enumerate() {
+            c.set(i, v);
+        }
+        assert!(PalettedContainer::new(BLOCKS, 5).same_storage(&PalettedContainer::new(BLOCKS, 5)));
+        assert!(
+            !PalettedContainer::new(BLOCKS, 5).same_storage(&PalettedContainer::new(BLOCKS, 6))
+        );
+        let mut out = vec![0; 4096];
+        c.unpack(&mut out);
+        assert_eq!(out, values);
     }
     #[test]
     fn grows_through_vanilla_widths() {
@@ -1188,6 +1315,65 @@ mod tests {
             );
         }
         DENSE_IDS.with(|t| assert!(t.borrow().iter().all(|&slot| slot == 0)));
+    }
+    #[test]
+    fn get_all_and_count_match_a_plain_scan() {
+        let mut state = 0x5EED_1234_ABCD_9876u64;
+        for (strategy, distinct) in [
+            (BLOCKS, 1u64),
+            (BLOCKS, 5),
+            (BLOCKS, 40),
+            (BLOCKS, 3000),
+            (BIOMES, 1),
+            (BIOMES, 4),
+            (BIOMES, 40),
+        ] {
+            let entries = strategy.entries();
+            let step = if distinct <= 1 { 1 } else { 3 };
+            let values: Vec<u32> = (0..entries)
+                .map(|_| (rng(&mut state) % distinct) as u32 * step)
+                .collect();
+            let container = PalettedContainer::from_values(strategy, &values);
+            let mut all = Vec::new();
+            container.get_all(|value| all.push(value));
+            let expected: std::collections::BTreeSet<u32> = values.iter().copied().collect();
+            assert_eq!(
+                all.len(),
+                expected.len(),
+                "each value once for {strategy:?}/{distinct}"
+            );
+            assert_eq!(
+                all.into_iter().collect::<std::collections::BTreeSet<_>>(),
+                expected
+            );
+
+            let mut counts = std::collections::BTreeMap::new();
+            container.count(|value, count| {
+                assert!(
+                    counts.insert(value, count).is_none(),
+                    "counted {value} twice"
+                );
+            });
+            let mut expected_counts = std::collections::BTreeMap::new();
+            for &value in &values {
+                *expected_counts.entry(value).or_default() += 1u32;
+            }
+            assert_eq!(counts, expected_counts);
+        }
+        // Palette entries no position uses any more are neither visited nor counted.
+        let mut c = PalettedContainer::new(BLOCKS, 0);
+        for i in 0..4096 {
+            c.set(i, (i % 5) as u32);
+        }
+        for i in 0..4096 {
+            c.set(i, 99);
+        }
+        let mut all = Vec::new();
+        c.get_all(|value| all.push(value));
+        assert_eq!(all, [99]);
+        let mut counts = Vec::new();
+        c.count(|value, count| counts.push((value, count)));
+        assert_eq!(counts, [(99, 4096)]);
     }
     /// `palette_ids` against the pre-optimization implementation over the
     /// cases above. 25 measured rounds alternate order and report the median

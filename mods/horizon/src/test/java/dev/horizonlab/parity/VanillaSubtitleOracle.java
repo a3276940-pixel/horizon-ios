@@ -10,21 +10,22 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.Options;
 import net.minecraft.client.gui.Font;
-import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.SubtitleOverlay;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.SoundEventListener;
 import net.minecraft.client.sounds.SoundManager;
 import net.minecraft.client.sounds.WeighedSoundEvents;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.util.RandomSource;
-import net.minecraft.util.Util;
+import net.minecraft.Util;
 import net.minecraft.world.phys.Vec3;
-import org.joml.Matrix3x2f;
-import org.joml.Matrix3x2fStack;
+import com.mojang.blaze3d.vertex.PoseStack;
+import org.joml.Matrix4f;
 
 /**
  * Runs vanilla's own {@link SubtitleOverlay} on scripted cases: sounds the sound engine reports to its listeners
@@ -92,14 +93,14 @@ public final class VanillaSubtitleOracle {
         }
     }
 
-    /** Records fill and text calls with the pose. */
-    public static final class Capture extends GuiGraphicsExtractor {
+    /** Records 1.21.5 GuiGraphics fill and drawString calls with the PoseStack 2D transform. */
+    public static final class Capture extends GuiGraphics {
         JsonArray draws;
-        Matrix3x2fStack stack;
+        PoseStack stack;
         int width, height;
 
         private Capture() {
-            super(null, null, 0, 0);
+            super(null, null);
         }
 
         @Override
@@ -113,21 +114,14 @@ public final class VanillaSubtitleOracle {
         }
 
         @Override
-        public Matrix3x2fStack pose() {
+        public PoseStack pose() {
             return this.stack;
         }
 
-        @Override
-        public void nextStratum() {
-            JsonObject o = new JsonObject();
-            o.addProperty("type", "stratum");
-            this.draws.add(o);
-        }
-
         void pose(JsonObject o) {
-            Matrix3x2f m = this.stack;
+            Matrix4f m = this.stack.last().pose();
             JsonArray a = new JsonArray();
-            for (float v : new float[] {m.m00, m.m01, m.m10, m.m11, m.m20, m.m21}) {
+            for (float v : new float[] {m.m00(), m.m01(), m.m10(), m.m11(), m.m30(), m.m31()}) {
                 a.add(v);
             }
             o.add("pose", a);
@@ -146,8 +140,7 @@ public final class VanillaSubtitleOracle {
             this.draws.add(o);
         }
 
-        @Override
-        public void text(final Font font, final FormattedCharSequence str, final int x, final int y, final int color, final boolean shadow) {
+        void text(FormattedCharSequence str, final int x, final int y, final int color, final boolean shadow) {
             JsonObject o = new JsonObject();
             o.addProperty("type", "text");
             StringBuilder sb = new StringBuilder();
@@ -162,6 +155,18 @@ public final class VanillaSubtitleOracle {
             o.addProperty("shadow", shadow);
             this.pose(o);
             this.draws.add(o);
+        }
+
+        @Override
+        public int drawString(final Font font, final String str, final int x, final int y, final int color) {
+            this.text(FormattedCharSequence.forward(str, net.minecraft.network.chat.Style.EMPTY), x, y, color, true);
+            return 0;
+        }
+
+        @Override
+        public int drawString(final Font font, final Component component, final int x, final int y, final int color) {
+            this.text(component.getVisualOrderText(), x, y, color, true);
+            return 0;
         }
     }
 
@@ -185,7 +190,7 @@ public final class VanillaSubtitleOracle {
         unsafe = unsafeField.get(null);
         allocate = unsafe.getClass().getMethod("allocateInstance", Class.class);
         Font font = ParityFont.create(ParityFont.resources());
-        Util.setTimeSource(() -> nanos);
+        Util.timeSource = () -> nanos;
         Gson gson = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
         StringBuilder out = new StringBuilder();
         for (String line : Files.readAllLines(Path.of(args[0]), StandardCharsets.UTF_8)) {
@@ -213,8 +218,8 @@ public final class VanillaSubtitleOracle {
                         case "play" -> {
                             Vec3 at = vec(op.get("at"));
                             JsonElement key = op.get("key");
-                            WeighedSoundEvents event = new WeighedSoundEvents(Identifier.withDefaultNamespace("test"), key.isJsonNull() ? null : key.getAsString());
-                            SoundInstance sound = new SimpleSoundInstance(Identifier.withDefaultNamespace("test"), SoundSource.MASTER, 1.0F, 1.0F,
+                            WeighedSoundEvents event = new WeighedSoundEvents(ResourceLocation.withDefaultNamespace("test"), key.isJsonNull() ? null : key.getAsString());
+                            SoundInstance sound = new SimpleSoundInstance(ResourceLocation.withDefaultNamespace("test"), SoundSource.MASTER, 1.0F, 1.0F,
                                 RandomSource.create(0L), op.get("looping").getAsBoolean(), 0, SoundInstance.Attenuation.LINEAR, at.x, at.y, at.z, false);
                             float range = op.get("range").isJsonNull() ? Float.POSITIVE_INFINITY : op.get("range").getAsFloat();
                             for (SoundEventListener listener : List.copyOf(sounds.listeners)) {
@@ -229,10 +234,10 @@ public final class VanillaSubtitleOracle {
                             option(options, "backgroundForChatOnly", op.get("chat_only").getAsBoolean());
                             Capture g = alloc(Capture.class);
                             g.draws = new JsonArray();
-                            g.stack = new Matrix3x2fStack(16);
+                            g.stack = new PoseStack();
                             g.width = op.get("w").getAsInt();
                             g.height = op.get("h").getAsInt();
-                            overlay.extractRenderState(g);
+                            overlay.render(g);
                             frames.add(g.draws);
                         }
                         default -> throw new IllegalArgumentException(op.toString());

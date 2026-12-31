@@ -330,12 +330,12 @@ public final class SecureChatClient {
                 } else if (p instanceof ClientboundLoginCompressionPacket compression) {
                     threshold = compression.getCompressionThreshold();
                 } else if (p instanceof ClientboundLoginFinishedPacket finished) {
-                    id = finished.gameProfile().id();
+                    id = finished.gameProfile().getId();
                     record("logged in");
                     send(ServerboundLoginAcknowledgedPacket.INSTANCE);
                     break;
                 } else if (p instanceof ClientboundLoginDisconnectPacket d) {
-                    record("refused " + json(d.reason()));
+                    record("refused " + json(d.getReason()));
                     closed = true;
                     return;
                 }
@@ -365,11 +365,6 @@ public final class SecureChatClient {
                 public boolean hasInfiniteMaterials() {
                     return false;
                 }
-
-                @Override
-                public boolean canUseCommandBlocks() {
-                    return false;
-                }
             };
             outbound = GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(ParityData.access), context);
             inbound = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(ParityData.access));
@@ -379,7 +374,7 @@ public final class SecureChatClient {
                 Packet<?> p = read();
                 if (p instanceof ClientboundLoginPacket login) {
                     enforced = login.enforcesSecureChat();
-                    record("login online " + login.onlineMode() + " enforces " + login.enforcesSecureChat());
+                    record("login enforces " + login.enforcesSecureChat());
                     if (signs) startSession(keyOwner == null ? id : keyOwner);
                     break;
                 }
@@ -445,7 +440,7 @@ public final class SecureChatClient {
             long salt = Crypt.SaltSupplier.getLong();
             LastSeenMessagesTracker.Update update = lastSeen.generateAndApplyUpdate();
             MessageSignature signature = encoder.pack(new SignedMessageBody(content, now, salt, update.lastSeen()));
-            send(new ServerboundChatPacket(content, now, salt, Optional.ofNullable(signature), update.update()));
+            send(new ServerboundChatPacket(content, now, salt, signature, update.update()));
         }
 
         /** A chat whose signature doesn't match its text. */
@@ -454,7 +449,7 @@ public final class SecureChatClient {
             long salt = Crypt.SaltSupplier.getLong();
             LastSeenMessagesTracker.Update update = lastSeen.generateAndApplyUpdate();
             MessageSignature signature = encoder.pack(new SignedMessageBody(content + "!", now, salt, update.lastSeen()));
-            send(new ServerboundChatPacket(content, now, salt, Optional.ofNullable(signature), update.update()));
+            send(new ServerboundChatPacket(content, now, salt, signature, update.update()));
         }
 
         /** ClientPacketListener.sendCommand for a command with one message argument (none: no signatures). */
@@ -502,8 +497,9 @@ public final class SecureChatClient {
                 send(new ServerboundPongPacket(ping.getId()));
             } else if (packet instanceof ClientboundPlayerPositionPacket pos) {
                 position = net.minecraft.world.entity.PositionMoveRotation.calculateAbsolute(position, pos.change(), pos.relatives());
-                send(new ServerboundAcceptTeleportationPacket(pos.id(), position.position().x, position.position().y,
-                    position.position().z, position.yRot(), position.xRot()));
+                send(new ServerboundAcceptTeleportationPacket(pos.id()));
+                send(new net.minecraft.network.protocol.game.ServerboundMovePlayerPacket.PosRot(position.position(), position.yRot(),
+                    position.xRot(), false, false));
                 if (!loaded) {
                     send(new ServerboundPlayerLoadedPacket());
                     loaded = true;
@@ -513,7 +509,7 @@ public final class SecureChatClient {
             } else if (packet instanceof ClientboundPlayerInfoUpdatePacket info) {
                 for (ClientboundPlayerInfoUpdatePacket.Entry e : info.entries()) {
                     if (info.actions().contains(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER)) {
-                        names.put(e.profileId(), e.profile().name());
+                        names.put(e.profileId(), e.profile().getName());
                     }
                     if (info.actions().contains(ClientboundPlayerInfoUpdatePacket.Action.INITIALIZE_CHAT)) {
                         RemoteChatSession.Data data = e.chatSession();
@@ -566,21 +562,21 @@ public final class SecureChatClient {
                 record("chat out of order or unknown signature: index " + p.globalIndex() + " expected " + expected);
                 return;
             }
-            MessageSignature signature = p.signature().orElse(null);
+            MessageSignature signature = p.signature();
             cache.push(body.get(), signature);
             SignedMessageValidator validator = validators.get(p.sender());
             String verdict;
             if (validator != null) {
                 PlayerChatMessage message = new PlayerChatMessage(
                     new SignedMessageLink(p.index(), p.sender(), sessionId(p.sender())), signature, body.get(),
-                    p.unsignedContent().orElse(null), p.filterMask());
+                    p.unsignedContent(), p.filterMask());
                 verdict = validator.updateAndValidate(message) != null ? "verified" : "rejected";
             } else {
                 verdict = signature == null ? (enforced ? "unsigned-rejected" : "unsigned") : "no-session";
             }
             record("chat #" + p.globalIndex() + " from " + sender + " link " + p.index() + " " + verdict + " '" + body.get().content()
                 + "' seen [" + lastSeenPacked + "] " + body.get().lastSeen().entries().size() + " unsigned "
-                + p.unsignedContent().map(SecureChatClient::json) + " " + p.chatType().chatType().getRegisteredName() + " "
+                + Optional.ofNullable(p.unsignedContent()).map(SecureChatClient::json) + " " + p.chatType().chatType().getRegisteredName() + " "
                 + json(p.chatType().name()) + " " + p.chatType().targetName().map(SecureChatClient::json));
             if (signature != null) lastSeen.addPending(signature, true);
         }

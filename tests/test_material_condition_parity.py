@@ -11,7 +11,7 @@ class MaterialConditionCorpusTests(unittest.TestCase):
         self.assertEqual({f['legacy'] for f in fixtures},{False,True})
         conditions=fixtures[0]['conditions']
         self.assertEqual({c[0] for c in conditions},{'hole','steep','y','water','stone','gradient','not'})
-        self.assertEqual({c[1][0] for c in conditions if c[0]=='y'},set(range(4)))
+        self.assertEqual({c[1][0] for c in conditions if c[0]=='y'},set(range(3)))
         self.assertEqual({c[4] for c in conditions if c[0]=='stone'},{False,True})
         gradients=[c for c in conditions if c[0]=='gradient']
         self.assertTrue(any(c[2]==c[3] for c in gradients))
@@ -21,17 +21,21 @@ class MaterialConditionCorpusTests(unittest.TestCase):
         self.assertTrue(any(op[0]=='add' for op in ops))
         self.assertTrue({'7f800000','ff800000','7fc00000'}<={op[2] for op in ops if op[0]=='input'})
 
-    def test_codec_mutations_and_named_references(self):
+    def test_codec_mutations_and_inline_definitions(self):
         definitions={"horizon:forward":'{"type":"not","invert":"horizon:leaf"}',"horizon:leaf":'{"type":"hole"}'}
         fixtures=list(material.codec_corpus(definitions))
         self.assertEqual(len(fixtures),8)
         self.assertEqual(fixtures,list(material.codec_corpus(definitions)))
         decoded=[json.loads(s) for s in fixtures[0]['json']]
-        self.assertIn('horizon:forward',decoded)
-        self.assertIn({'type':'not','invert':'horizon:forward'},decoded)
+        # 1.21.5 conditions are inline objects; holder/reference strings are rejected.
+        self.assertIn({'type':'hole'},decoded)
+        self.assertIn({'type':'not','invert':'horizon:leaf'},decoded)
+        self.assertNotIn('horizon:forward',[v for v in decoded if isinstance(v,str)])
         self.assertIn({'type':'water','offset':0,'surface_depth_multiplier':21,'add_stone_depth':False},decoded)
         self.assertIn({'type':'water','offset':0,'surface_depth_multiplier':0,'add_stone_depth':None},decoded)
         self.assertTrue(any('4294967296' in s for s in fixtures[0]['json']))
+        self.assertIn({'type':'noise_threshold','noise':'surface','min_threshold':-1.0,'max_threshold':1.0},decoded)
+        self.assertFalse(any(isinstance(v,dict) and 'is_3d' in v for v in decoded))
         self.assertIn('{"type":"hole","type":null}',fixtures[0]['json'])
 
     def test_rule_composition_and_independent_application_positions(self):
@@ -55,19 +59,20 @@ class MaterialConditionCorpusTests(unittest.TestCase):
         fake=next(f for f in fixtures if not f['real_noise'])
         thresholds={b for c in fake['conditions'] if c[0]=='noise' for b in c[2:4]}
         self.assertTrue({'7ff0000000000000','fff0000000000000','7ff8000000000000'}<=thresholds)
-        self.assertEqual({c[4] for c in fake['conditions'] if c[0]=='noise'},{False,True})
+        self.assertTrue(all(len(c)==4 for c in fake['conditions'] if c[0]=='noise'))
         self.assertEqual(fake['ops'][:2],[['eval'],['eval']])
         self.assertTrue(any(op[0]=='add' for op in fake['ops']))
 
-    def test_biome_folding_null_results_and_failed_retry_sequences(self):
+    def test_biome_climate_null_results_and_failed_retry_sequences(self):
         resources={'minecraft:plains':'unused','minecraft:desert':'unused'}
         fixtures=list(material.biome_corpus(resources))
         self.assertEqual(fixtures,list(material.biome_corpus(resources)))
-        self.assertEqual(len(fixtures),18)
-        self.assertTrue(any(f['possible_biomes'] is None for f in fixtures))
-        self.assertTrue(any(f['possible_biomes']==[] for f in fixtures))
+        self.assertEqual(len(fixtures),3)
+        self.assertEqual({f['context'][2] for f in fixtures},{-1000,2**31-1,63})
+        self.assertTrue(all(f['possible_biomes'] is None for f in fixtures))
         self.assertIn(['temperature'],fixtures[0]['conditions'])
         self.assertIn(['biome',[]],fixtures[0]['conditions'])
+        self.assertIn(['biome',['minecraft:plains']],fixtures[0]['conditions'])
         self.assertIn(['biome','#throw'],fixtures[0]['ops'])
         self.assertIn(['biome',None],fixtures[0]['ops'])
         self.assertTrue(any(op[0]=='add' for op in fixtures[0]['ops']))

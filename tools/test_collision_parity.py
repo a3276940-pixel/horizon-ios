@@ -22,7 +22,7 @@ def counts(output):
     if len(found) != 1:
         raise AssertionError(f"Missing collision counts: {found}")
     result = found[0]
-    if result["registry_states"] != 35723 or result["cached_states"] + result["uncached_states"] != result["registry_states"] or result["queries"] != result["cached_states"] * 6 or result["unique_shapes"] <= 0:
+    if result["registry_states"] != 27914 or result["cached_states"] + result["uncached_states"] != result["registry_states"] or result["queries"] != result["cached_states"] * 6 or result["unique_shapes"] <= 0:
         raise AssertionError(f"Incomplete collision coverage: {result}")
     return result
 
@@ -47,7 +47,7 @@ def main():
     classes = base / "classes"
     classes.mkdir()
     dependency_path = os.pathsep.join(map(str, libraries))
-    test_rust_parity.run(["javac", "--release", "25", "-proc:none", "-cp", os.pathsep.join([str(jars["server"]), dependency_path]), "-d", str(classes), str(oracle)])
+    test_rust_parity.run(["javac", "--release", "21", "-proc:none", "-cp", os.pathsep.join([str(jars["server"]), dependency_path]), "-d", str(classes), str(oracle)])
     def java(side, mode):
         result = subprocess.run(["java", "-Xmx1G", "-cp", os.pathsep.join([str(classes), str(jars[side]), dependency_path]), "dev.horizonlab.parity.VanillaCollisionOracle", mode, str(base)], cwd=lab.ROOT, capture_output=True, text=True, timeout=300)
         (base / f"{side}-{mode}.log").write_text(result.stdout + result.stderr, encoding="utf-8")

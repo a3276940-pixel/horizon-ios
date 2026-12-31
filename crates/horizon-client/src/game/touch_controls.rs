@@ -3,9 +3,9 @@
 //! over everything like Pojav's buttons. The layout is Pojav's `controlmap/default.json` in
 //! the game folder when there is one, else Pojav's built-in default.
 
-use super::{Event, Game, Screen};
+use super::{Game, Screen};
 use horizon_client::hud::{HudAtlas, HudBatch};
-use horizon_client_input::events::glfw_key;
+use horizon_client_input::events::{Event, glfw_key};
 use horizon_client_input::touch::{LayoutData, MouseButton, PojavControls, Tuning, Virtual};
 use horizon_ios::host::Host;
 use std::time::Instant;
@@ -178,7 +178,7 @@ impl Game<'_> {
                     } else {
                         ElementState::Released
                     };
-                    self.game_event(event_loop, Event::MouseInput { state, button });
+                    self.game_event(event_loop, Event::button(state, button));
                 }
                 Virtual::Look { dx, dy } => {
                     if self.pending_save.is_none()
@@ -193,11 +193,11 @@ impl Game<'_> {
                 }
                 Virtual::Cursor { x, y } => {
                     let position = winit::dpi::PhysicalPosition::new(x as f64, y as f64);
-                    self.game_event(event_loop, Event::CursorMoved { position });
+                    self.game_event(event_loop, Event::moved(position));
                 }
                 Virtual::Scroll { dy } => {
                     let delta = MouseScrollDelta::LineDelta(0.0, -dy);
-                    self.game_event(event_loop, Event::MouseWheel { delta });
+                    self.game_event(event_loop, Event::wheel(delta));
                 }
                 Virtual::ToggleKeyboard => {
                     self.touch_keyboard = !self.keyboard_shown;

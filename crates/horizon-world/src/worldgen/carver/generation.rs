@@ -52,6 +52,15 @@ impl WorldCarver {
 /// supported; tagged sets and live registry reloads remain separate work.
 pub struct CarverCatalog {
     definitions: BTreeMap<String, Arc<WorldCarver>>,
+    rules: BTreeMap<String, CarveRule>,
+}
+/// 1.21.5's carving rule of a carver (prepare writes it on 26.3's carver): the blocks its
+/// carver replaces, and whether it fills with cave air (NetherWorldCarver).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CarveRule {
+    /// A block id or `#tag`.
+    pub replaceable: String,
+    pub cave_air: bool,
 }
 impl CarverCatalog {
     pub fn from_json(definitions: &BTreeMap<String, String>) -> Result<Self, DecodeError> {
@@ -59,8 +68,23 @@ impl CarverCatalog {
             return Err(DecodeError::Field("carver registry size"));
         }
         let mut result = BTreeMap::new();
+        let mut rules = BTreeMap::new();
         for (name, json) in definitions {
             let name = identifier(name)?;
+            let object: Object = serde_json::from_str(json)?;
+            if let Some(raw) = crate::worldgen::optional(&object, "replaceable") {
+                let cave_air = crate::worldgen::optional(&object, "cave_air")
+                    .map(|raw| serde_json::from_str::<bool>(raw.get()))
+                    .transpose()?
+                    .unwrap_or(false);
+                rules.insert(
+                    name.clone(),
+                    CarveRule {
+                        replaceable: serde_json::from_str(raw.get())?,
+                        cave_air,
+                    },
+                );
+            }
             if result
                 .insert(name, Arc::new(WorldCarver::from_json(json)?))
                 .is_some()
@@ -70,7 +94,31 @@ impl CarverCatalog {
         }
         Ok(Self {
             definitions: result,
+            rules,
         })
+    }
+    /// The carving rule a biome's carvers (names) share, if they have one.
+    pub fn rule(&self, json: &str) -> Result<Option<CarveRule>, DecodeError> {
+        let names: Vec<String> = match serde_json::from_str::<Vec<String>>(json) {
+            Ok(names) => names,
+            Err(_) => match serde_json::from_str::<String>(json) {
+                Ok(name) => vec![name],
+                Err(_) => return Ok(None),
+            },
+        };
+        let mut rule = None;
+        for name in names {
+            let Some(found) = self.rules.get(&identifier(&name)?) else {
+                continue;
+            };
+            if rule.as_ref().is_some_and(|r| r != found) {
+                return Err(DecodeError::Field(
+                    "a biome's carvers carve different blocks",
+                ));
+            }
+            rule = Some(found.clone());
+        }
+        Ok(rule)
     }
     pub fn decode_set(&self, json: &str) -> Result<Vec<Arc<WorldCarver>>, DecodeError> {
         use serde_json::value::RawValue;

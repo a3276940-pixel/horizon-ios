@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the sound engine's bookkeeping with the vanilla 26.3 client.
+"""Compare the sound engine's bookkeeping with the vanilla 1.21.5 client.
 
 The oracle runs the real `SoundManager`/`SoundEngine` on OpenAL Soft's "No
 Output" device (see VanillaSoundRig) and replays scripts of plays (simple,
@@ -32,12 +32,16 @@ class Script:
     def add(self, *parts):
         self.lines.append(' '.join(map(str, parts)))
 
-    def play(self, name, event, source=4, volume=1.0, pitch=1.0, at=(0.0, 0.0, 0.0), looping=0, delay=0, linear=True, relative=0, seed=0, kind='simple'):
+    def play(self, name, event, source=4, volume=1.0, pitch=1.0, at=(0.0, 0.0, 0.0), looping=0, delay=0, linear=True, relative=0, seed=0, kind='simple', target=None):
         self.add('play', name, kind, event, source, h.bits(volume), h.bits(pitch), *map(lab.dbits, at), looping, delay,
                  'linear' if linear else 'none', relative, seed)
+        if target is not None:
+            self.lines[-1] += ' ' + target
 
-    def cart(self, name, at, delta, removed=0):
-        self.add('cart', name, *map(lab.dbits, at), *map(lab.dbits, delta), removed)
+    def cart(self, name, at, delta, removed=0, silent=None, new=False):
+        self.add('cartnew' if new else 'cart', name, *map(lab.dbits, at), *map(lab.dbits, delta), removed)
+        if silent is not None:
+            self.lines[-1] += ' ' + str(silent)
 
     def tick(self, n=1, paused=0):
         for _ in range(n):
@@ -45,9 +49,51 @@ class Script:
 
     def reset(self):
         self.add('stopmatch', '-', '-')
-        for source in range(11):
+        for source in range(10):
             self.add('volume', source, h.bits(1.0))
         self.tick()
+
+
+def entity_bound_cases(s):
+    event = 'minecraft:block.stone.break'
+    for seed in [42, -1, 9223372036854775807]:
+        s.cart('bound_target', (.123456789, 64.123456789, -3.123456789), (0, 0, 0), new=True)
+        s.play('bound', event, 6, .7, 1.2, seed=seed, kind='bound', target='bound_target')
+        s.tick()
+        s.cart('bound_target', (3.248456789, 65.25, -3.623456789), (0, 0, 0))
+        s.tick(2)
+        s.add('pause')
+        s.cart('bound_target', (30000000.125, 65.3, -30000000.125), (0, 0, 0))
+        s.tick(paused=1)
+        s.add('resume')
+        s.tick()
+        s.add('freeze', 1)
+        s.cart('bound_target', (.3, 63.7, -2.8), (0, 0, 0))
+        s.tick()
+        s.add('freeze', 0)
+        s.cart('bound_target', (1, 2, 3), (0, 0, 0), silent=1)
+        s.tick()
+        s.cart('bound_target', (2, 3, 4), (0, 0, 0), silent=0)
+        s.add('replay', 'bound')
+        s.tick()
+        s.cart('bound_target', (9, 9, 9), (0, 0, 0), removed=1)
+        s.cart('bound_target', (100, 100, 100), (0, 0, 0), new=True)
+        s.tick()
+        s.play('replacement', event, 6, .7, 1.2, seed=seed, kind='bound', target='bound_target')
+        s.tick()
+        s.add('stopmatch', '-', '-')
+        s.tick(25)
+        s.add('forget', 'bound')
+        s.add('forget', 'replacement')
+    s.cart('bound_target', (1, 2, 3), (0, 0, 0), silent=1, new=True)
+    s.play('initialsilent', event, 6, kind='bound', target='bound_target')
+    s.tick()
+    s.cart('bound_target', (2, 3, 4), (0, 0, 0), silent=0)
+    s.add('replay', 'initialsilent')
+    s.tick()
+    s.add('stopmatch', '-', '-')
+    s.tick(25)
+    s.add('forget', 'initialsilent')
 
 
 def scripted(s):
@@ -55,7 +101,7 @@ def scripted(s):
     music, loop, uloop = 'minecraft:music.game', 'minecraft:ambient.crimson_forest.loop', 'minecraft:ambient.underwater.loop'
     # Positional and relative sounds, lifetimes and channel ends.
     s.play('a', stone, 4, 1.0, 0.8, (10.5, 64.0, -3.25), seed=5)
-    s.play('b', click, 10, 0.25, 1.0, linear=False, relative=1, seed=6)
+    s.play('b', click, 0, 0.25, 1.0, linear=False, relative=1, seed=6)
     s.play('c', cave, 8, 4.0, 1.0, (100.0, 20.0, 100.0), seed=7)
     s.play('d', stone, 4, 1.5, 3.0, (0.5, 0.5, 0.5), seed=8)
     s.play('e', stone, 4, 0.5, 0.1, (1.0, 2.0, 3.0), seed=9)
@@ -166,7 +212,7 @@ def scripted(s):
     s.play('b', stone, 5, seed=42)
     s.play('c', cave, 8, seed=43)
     s.play('m', music, 1, linear=False, relative=1, seed=44)
-    s.play('u', click, 10, linear=False, relative=1, seed=45)
+    s.play('u', click, 0, linear=False, relative=1, seed=45)
     s.add('pause')
     s.tick(1, paused=1)
     s.add('stop', 'm')
@@ -176,7 +222,7 @@ def scripted(s):
     s.tick(25)
     s.add('stopmatch', '-', 8)
     s.add('stopmatch', click, 4)
-    s.add('stopmatch', click, 10)
+    s.add('stopmatch', click, 0)
     s.tick(2)
     s.reset()
     # Unknown, empty and intentionally empty events; replaying an instance.
@@ -209,7 +255,7 @@ def fuzz(s, rng, steps):
             kind = rng.choice(['simple', 'simple', 'simple', 'loop', 'uloop', 'usub'])
             event = rng.choice(s.streams if kind != 'simple' and rng.random() < 0.5 else s.events)
             at = tuple(rng.choice([0.0, rng.uniform(-200, 200)]) for _ in range(3))
-            s.play(name, event, rng.randrange(11), rng.choice([1.0, 0.5, 2.0, 0.0, 4.0, rng.uniform(0, 3)]), rng.choice([1.0, 0.5, 2.5, rng.uniform(0.2, 3)]),
+            s.play(name, event, rng.randrange(10), rng.choice([1.0, 0.5, 2.0, 0.0, 4.0, rng.uniform(0, 3)]), rng.choice([1.0, 0.5, 2.5, rng.uniform(0.2, 3)]),
                    at, int(rng.random() < 0.2), rng.choice([0, 0, 0, 3]), rng.random() < 0.7, int(rng.random() < 0.3), rng.getrandbits(63), kind)
             live.add(name)
         elif not live:
@@ -221,13 +267,13 @@ def fuzz(s, rng, steps):
         elif op < 0.40:
             s.add('fade', rng.choice(sorted(live)), rng.choice(['in', 'out']))
         elif op < 0.42:
-            s.add('stopmatch', rng.choice(['-', rng.choice(s.events)]), rng.choice(['-', rng.randrange(11)]))
+            s.add('stopmatch', rng.choice(['-', rng.choice(s.events)]), rng.choice(['-', rng.randrange(10)]))
         elif op < 0.45:
-            s.add('volume', rng.randrange(11), h.bits(rng.choice([0.0, 1.0, 0.5, rng.random()])))
+            s.add('volume', rng.randrange(10), h.bits(rng.choice([0.0, 1.0, 0.5, rng.random()])))
         elif op < 0.48:
-            s.add('refresh', rng.randrange(11))
+            s.add('refresh', rng.randrange(10))
         elif op < 0.51:
-            s.add('gain', rng.randrange(11), h.bits(rng.choice([0.0, 1.0, 0.3, 1.2])))
+            s.add('gain', rng.randrange(10), h.bits(rng.choice([0.0, 1.0, 0.3, 1.2])))
         elif op < 0.53:
             s.add('player', int(rng.random() < 0.6), int(rng.random() < 0.05))
         elif op < 0.55:
@@ -262,6 +308,7 @@ def fixtures():
     rng = random.Random(0x454e47494e45)
     events = sorted(set(['minecraft:' + rng.choice(names) for _ in range(60)] + ['minecraft:ambient.cave', 'minecraft:block.stone.break']))
     s = Script(events, streams)
+    entity_bound_cases(s)
     scripted(s)
     for _ in range(40):
         s.reset()
@@ -278,7 +325,7 @@ def main():
         scope='Real SoundEngine (OpenAL Soft null device, inline executor, silent static buffers, never-ready streams): play results, '
               'AL source parameters set by play/tickInGameSound/refreshCategoryVolume (gain from calculateVolume, clamped pitch, linear '
               'attenuation distance, looping, position, relative), isActive, the 20-tick minimum lifetime, channel ends, stop by instance/sound/source/all, '
-              'pauseAllExcept/resume, tickMusicWhenPaused, queued tickables, playDelayed and manual looping, LoopSoundInstance, '
+              'pause (all channels, music included)/resume, tickMusicWhenPaused, queued tickables, playDelayed and manual looping, LoopSoundInstance, '
               'UnderLiquidAmbientSoundInstance and UnderLiquidSubSound ticks, MinecartSoundInstance and RidingMinecartSoundInstance ticks (speed, '
               'riding, underwater, frozen ticks, removal), subtitle notifications and ranges, and the 247/8 channel pools. '
               'Not compared: decoded sample output, OpenAL panning/HRTF and distance gain inside the mixer, asset loading timing.')

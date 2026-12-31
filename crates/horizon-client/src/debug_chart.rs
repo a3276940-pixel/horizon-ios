@@ -21,6 +21,13 @@ pub const TICK_SERVER_METHOD: usize = 1;
 pub const SCHEDULED_TASKS: usize = 2;
 pub const IDLE: usize = 3;
 
+/// `RemoteDebugSampleType`: 1.21.5 has only the TICK_TIME type, which feeds
+/// the tick-time logger (`DebugScreenOverlay.remoteSupportingLoggers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteDebugSampleType {
+    TickTime,
+}
+
 /// `LocalSampleLogger`: the last [`CAPACITY`] samples, oldest first; a
 /// sample has up to four values (`TpsDebugDimensions`), the first the main.
 #[derive(Clone, Debug, Default)]
@@ -38,6 +45,15 @@ impl SampleLogger {
             self.samples.pop_front();
         }
         self.samples.push_back(sample);
+    }
+    /// `AbstractSampleLogger.logFullSample(long[])`: the packet's values,
+    /// with the dimensions it does not carry left at their zero default.
+    pub fn log_full_sample(&mut self, sample: &[i64]) {
+        let mut values = [0i64; 4];
+        for (dst, src) in values.iter_mut().zip(sample) {
+            *dst = *src;
+        }
+        self.log_full(values);
     }
     pub fn len(&self) -> usize {
         self.samples.len()
@@ -60,8 +76,8 @@ pub struct DebugCharts {
     pub fps: bool,
     /// `renderNetworkCharts` (F3+3).
     pub network: bool,
-    /// `renderLightmapTexture` (F3+4).
-    pub lightmap: bool,
+    /// `renderProfilerChart` (F3+1): only the overlay's "visible" text; the pie chart is not drawn.
+    pub profiler: bool,
     /// `frameTimeLogger`: nanoseconds between frames.
     pub frame_times: SampleLogger,
     /// `tickTimeLogger`: the integrated server's ticks.
@@ -86,7 +102,6 @@ impl DebugCharts {
         if self.fps {
             *overlay = true;
             self.network = false;
-            self.lightmap = false;
         }
     }
     /// `toggleNetworkCharts`.
@@ -95,16 +110,13 @@ impl DebugCharts {
         if self.network {
             *overlay = true;
             self.fps = false;
-            self.lightmap = false;
         }
     }
-    /// `toggleLightmapTexture`.
-    pub fn toggle_lightmap(&mut self, overlay: &mut bool) {
-        self.lightmap = !*overlay || !self.lightmap;
-        if self.lightmap {
+    /// `toggleProfilerChart`.
+    pub fn toggle_profiler(&mut self, overlay: &mut bool) {
+        self.profiler = !*overlay || !self.profiler;
+        if self.profiler {
             *overlay = true;
-            self.fps = false;
-            self.network = false;
         }
     }
     /// `reset`: leaving a world.
@@ -133,6 +145,13 @@ impl DebugCharts {
         self.tick_times.log_full([full, method, 0, full - method]);
         self.smoothed_tick_ms = self.smoothed_tick_ms * 0.8 + method as f32 / 1e6 * 0.199_999_99;
     }
+    /// `DebugScreenOverlay.logRemoteSample`: a server's sample goes to the
+    /// logger for its type; 1.21.5 maps only TICK_TIME, to the tick logger.
+    pub fn log_remote_sample(&mut self, sample: &[i64], kind: RemoteDebugSampleType) {
+        match kind {
+            RemoteDebugSampleType::TickTime => self.tick_times.log_full_sample(sample),
+        }
+    }
     /// `BandwidthDebugMonitor.tick`: the bytes received since the last
     /// tick, from the connection's running total.
     pub fn log_bandwidth(&mut self, total: i64) {
@@ -151,6 +170,14 @@ impl DebugCharts {
             self.packet_totals = totals;
         }
         self.packet_tick = (self.packet_tick + 1) % 20;
+    }
+    /// Whether `draw` puts something in the bottom
+    /// left and the bottom right corner, for a `remote` server or not.
+    pub fn corners(&self, remote: bool) -> [bool; 2] {
+        [
+            self.fps || (self.network && remote),
+            (self.fps && !self.tick_times.is_empty()) || self.network,
+        ]
     }
     /// The charts along the bottom of the screen (`extractRenderState`):
     /// frame times left and tick times right, or bandwidth left (remote
@@ -196,22 +223,6 @@ impl DebugCharts {
         }
         out
     }
-}
-
-/// The lightmap view (`showLightmapTexture`): the 16 by 16 texture at 64
-/// by 64 in the bottom right corner on a black border, sky light up and
-/// block light right (the blit flips the texture's rows). `pixels` are RGBA
-/// rows of sky level by block level.
-pub fn lightmap(pixels: &[u8; 16 * 16 * 4], width: i32, height: i32) -> Vec<GuiDraw> {
-    let (x, y) = (width - 64 - 2, height - 64 - 2);
-    let mut out = vec![fill(x - 1, y - 1, x + 64 + 1, y + 64 + 1, 0xFF00_0000)];
-    for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
-        let (sky, block) = ((i / 16) as i32, (i % 16) as i32);
-        let color = argb(255, u32::from(p[0]), u32::from(p[1]), u32::from(p[2]));
-        let (cx, cy) = (x + block * 4, y + (15 - sky) * 4);
-        out.push(fill(cx, cy, cx + 4, cy + 4, color));
-    }
-    out
 }
 
 /// The four charts and what each needs to scale its bars.
@@ -460,7 +471,7 @@ fn gradient(
     }
 }
 /// `ARGB.srgbLerp`: each channel by `Mth.lerpInt`.
-fn srgb_lerp(alpha: f32, p0: u32, p1: u32) -> u32 {
+pub fn srgb_lerp(alpha: f32, p0: u32, p1: u32) -> u32 {
     let channel = |shift: u32| {
         let (a, b) = (((p0 >> shift) & 255) as i32, ((p1 >> shift) & 255) as i32);
         (a + (alpha * (b - a) as f32).floor() as i32) as u32
@@ -506,6 +517,30 @@ mod tests {
     }
 
     #[test]
+    fn remote_tick_samples_feed_the_tick_logger_only() {
+        let mut c = DebugCharts::default();
+        c.log_remote_sample(&[1000, 200, 300, 500], RemoteDebugSampleType::TickTime);
+        c.log_remote_sample(&[2000, 400, 600, 1000], RemoteDebugSampleType::TickTime);
+        assert_eq!(c.tick_times.len(), 2);
+        assert_eq!(c.tick_times.get(0, 0), 1000);
+        assert_eq!(c.tick_times.get(0, 1), 200);
+        assert_eq!(c.tick_times.get(0, 2), 300);
+        assert_eq!(c.tick_times.get(0, 3), 500);
+        assert_eq!(c.tick_times.get(1, 0), 2000);
+        assert_eq!(c.tick_times.get(1, 1), 400);
+        // A short sample keeps the reset defaults for the dimensions after it.
+        c.log_remote_sample(&[3000], RemoteDebugSampleType::TickTime);
+        assert_eq!(c.tick_times.len(), 3);
+        assert_eq!(c.tick_times.get(2, 0), 3000);
+        assert_eq!(c.tick_times.get(2, 1), 0);
+        assert_eq!(c.tick_times.get(2, 2), 0);
+        assert_eq!(c.tick_times.get(2, 3), 0);
+        assert!(c.frame_times.is_empty());
+        assert!(c.ping.is_empty());
+        assert!(c.bandwidth.is_empty());
+    }
+
+    #[test]
     fn chart_toggles_show_the_overlay_and_exclude_each_other() {
         let mut c = DebugCharts::default();
         let mut overlay = false;
@@ -515,9 +550,10 @@ mod tests {
         assert!(c.network && !c.fps);
         c.toggle_network(&mut overlay);
         assert!(!c.network && overlay);
-        c.toggle_lightmap(&mut overlay);
+        // The profiler chart excludes neither (toggleProfilerChart only shows the overlay).
+        c.toggle_profiler(&mut overlay);
         c.toggle_fps(&mut overlay);
-        assert!(c.fps && !c.lightmap);
+        assert!(c.fps && c.profiler);
         // With the overlay hidden, the key shows it again with the chart on.
         c.toggle_fps(&mut overlay);
         overlay = false;
@@ -526,14 +562,19 @@ mod tests {
     }
 
     #[test]
-    fn the_lightmap_puts_full_sky_light_at_the_top_left() {
-        let mut pixels = [0u8; 16 * 16 * 4];
-        // Sky 15, block 0: the last row's first texel.
-        pixels[15 * 64..15 * 64 + 4].copy_from_slice(&[10, 20, 30, 255]);
-        let draws = lightmap(&pixels, 427, 240);
-        assert_eq!(draws[0], fill(360, 173, 426, 239, 0xFF00_0000));
-        assert_eq!(draws.len(), 257);
-        assert!(draws.contains(&fill(361, 174, 365, 178, 0xFF0A_141E)));
+    fn corners_are_where_the_charts_are_drawn() {
+        let mut c = DebugCharts::default();
+        assert_eq!(c.corners(true), [false, false]);
+        // Frame times left; tick times right once the server logged a tick.
+        c.fps = true;
+        assert_eq!(c.corners(false), [true, false]);
+        c.tick_times.log(1);
+        assert_eq!(c.corners(false), [true, true]);
+        // Ping right; bandwidth left on a remote server only.
+        c.fps = false;
+        c.network = true;
+        assert_eq!(c.corners(false), [false, true]);
+        assert_eq!(c.corners(true), [true, true]);
     }
 
     #[test]

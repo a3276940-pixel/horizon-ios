@@ -80,7 +80,7 @@ fn parser_id(ty: &ArgType) -> String {
         ArgType::Criteria => "minecraft:objective_criteria".into(),
         ArgType::ScoreboardSlot => "minecraft:scoreboard_slot".into(),
         ArgType::Operation => "minecraft:operation".into(),
-        ArgType::TeamColor => "minecraft:team_color".into(),
+        ArgType::TeamColor => "minecraft:color".into(),
         ArgType::IntRange => "minecraft:int_range".into(),
         ArgType::FloatRange => "minecraft:float_range".into(),
         ArgType::NbtPath => "minecraft:nbt_path".into(),
@@ -90,7 +90,7 @@ fn parser_id(ty: &ArgType) -> String {
         ArgType::Particle => "minecraft:particle".into(),
         ArgType::Enum(words) => format!("enum:{}", words.join("|")),
         ArgType::Function => "minecraft:function".into(),
-        ArgType::Slots => "minecraft:slots".into(),
+        ArgType::Slots => "minecraft:item_slots".into(),
         ArgType::Slot => "minecraft:item_slot".into(),
         ArgType::SlotSource => "minecraft:slot_source".into(),
         ArgType::ResourceOrId(r) => match *r {
@@ -99,7 +99,6 @@ fn parser_id(ty: &ArgType) -> String {
             "minecraft:predicate" => "minecraft:loot_predicate".into(),
             "minecraft:context_int_provider" => "minecraft:context_int_provider".into(),
             "minecraft:context_float_provider" => "minecraft:context_float_provider".into(),
-            "minecraft:dialog" => "minecraft:dialog".into(),
             _ => "minecraft:feature".into(),
         },
     }
@@ -178,6 +177,7 @@ pub fn main() -> horizon_client::Result<()> {
     reg.timelines = strings(&r["timelines"]);
     reg.dimensions = strings(&r["dimensions"]);
     reg.players = strings(&r["players"]);
+    reg.selected_entities = strings(&r["selected_entities"]);
     reg.teams = strings(&r["teams"]);
     reg.objectives = strings(&r["objectives"]);
     reg.tracked = strings(&r["tracked"]);

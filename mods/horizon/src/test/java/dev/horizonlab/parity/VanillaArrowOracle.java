@@ -5,16 +5,18 @@ import java.lang.reflect.*;
 import java.nio.file.*;
 import java.util.*;
 import net.minecraft.core.*;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.sounds.*;
 import net.minecraft.world.entity.*;
-import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
-import net.minecraft.world.entity.projectile.arrow.Arrow;
+import net.minecraft.world.entity.projectile.AbstractArrow;
+import net.minecraft.world.entity.projectile.Arrow;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.*;
@@ -60,23 +62,24 @@ public final class VanillaArrowOracle {
         boolean takes;List<String> events;
         Target(){super(null,null);}
         @Override protected void defineSynchedData(net.minecraft.network.syncher.SynchedEntityData.Builder entityData){}
-        @Override protected void readAdditionalSaveData(net.minecraft.world.level.storage.ValueInput input){}
-        @Override protected void addAdditionalSaveData(net.minecraft.world.level.storage.ValueOutput output){}
+        @Override protected void readAdditionalSaveData(net.minecraft.nbt.CompoundTag input){}
+        @Override protected void addAdditionalSaveData(net.minecraft.nbt.CompoundTag output){}
         @Override public boolean hurtServer(net.minecraft.server.level.ServerLevel level,net.minecraft.world.damagesource.DamageSource source,float damage){
             events.add(String.format("hurt %08x",Float.floatToIntBits(damage)));return takes;
         }
         @Override public boolean isPickable(){return true;}
         // Untagged: neither DEFLECTS_PROJECTILES nor REDIRECTABLE_PROJECTILE.
-        @Override public boolean is(net.minecraft.tags.TagKey<EntityType<?>> tag){return false;}
+        @Override public EntityType<?> getType(){return EntityType.ARMOR_STAND;}
     }
     static final class Level extends net.minecraft.server.level.ServerLevel {
-        Map<Long,Chunk> chunks;WorldBorder border;net.minecraft.util.RandomSource rng;List<String> events;net.minecraft.server.MinecraftServer server;
-        static final net.minecraft.world.attribute.EnvironmentAttributeSystem ATTRIBUTES=net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().build();
-        Level(){super(null,null,null,null,null,null,false,0L,List.of(),false);}
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes(){return ATTRIBUTES;}
+        Map<Long,Chunk> chunks;WorldBorder border;net.minecraft.util.RandomSource rng;List<String> events;net.minecraft.server.MinecraftServer server;DimensionType overworldType;
+        Level(){super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);}
         @Override public boolean isClientSide(){return false;}
-        @Override public int getNextEntityId(){return 1;}
         @Override public int getMinY(){return -64;}
+        @Override public int getHeight(){return 384;}
+        @Override public DimensionType dimensionType(){return overworldType;}
+        @Override public net.minecraft.world.Difficulty getDifficulty(){return net.minecraft.world.Difficulty.NORMAL;}
+        @Override public boolean hasChunk(int x,int z){return chunks.containsKey(key(x,z));}
         @Override public BlockGetter getChunkForCollisions(int x,int z){return chunks.get(key(x,z));}
         @Override public net.minecraft.world.level.chunk.ChunkAccess getChunk(int x,int z,net.minecraft.world.level.chunk.status.ChunkStatus status,boolean load){return chunks.get(key(x,z));}
         @Override public BlockState getBlockState(BlockPos p){var c=chunks.get(key(p.getX()>>4,p.getZ()>>4));return c==null?Blocks.AIR.defaultBlockState():c.getBlockState(p);}
@@ -97,9 +100,9 @@ public final class VanillaArrowOracle {
         @Override public void gameEvent(Holder<GameEvent> event,BlockPos pos,GameEvent.Context context){
             if(event==GameEvent.PRIME_FUSE)events.add("prime-event");else if(event!=GameEvent.PROJECTILE_LAND)throw new AssertionError(event);
         }
-        net.minecraft.world.level.gamerules.GameRules rules;Sources sources;
+        net.minecraft.world.level.GameRules rules;Sources sources;
         @Override public net.minecraft.world.damagesource.DamageSources damageSources(){return sources;}
-        @Override public net.minecraft.world.level.gamerules.GameRules getGameRules(){return rules;}
+        @Override public net.minecraft.world.level.GameRules getGameRules(){return rules;}
         // onProjectileHit's block changes (campfires, candles, TNT's removal).
         @Override public boolean setBlock(BlockPos p,BlockState state,int flags){
             chunks.get(key(p.getX()>>4,p.getZ()>>4)).write(p,Block.getId(state));events.add("write "+p.getX()+","+p.getY()+","+p.getZ()+" "+Block.getId(state)+" "+flags);return true;
@@ -148,20 +151,20 @@ public final class VanillaArrowOracle {
             net.minecraft.tags.FluidTags.WATER,List.<Holder<net.minecraft.world.level.material.Fluid>>of(net.minecraft.world.level.material.Fluids.FLOWING_WATER.builtInRegistryHolder(),net.minecraft.world.level.material.Fluids.WATER.builtInRegistryHolder()),
             net.minecraft.tags.FluidTags.LAVA,List.<Holder<net.minecraft.world.level.material.Fluid>>of(net.minecraft.world.level.material.Fluids.FLOWING_LAVA.builtInRegistryHolder(),net.minecraft.world.level.material.Fluids.LAVA.builtInRegistryHolder())))).apply();
         // The arrow's pickup stack: an arrow item without data components.
-        Items.ARROW.builtInRegistryHolder().bindComponents(net.minecraft.core.component.DataComponentMap.EMPTY);
-        Items.STONE.builtInRegistryHolder().bindComponents(net.minecraft.core.component.DataComponentMap.EMPTY);
+        Compat1215.setItemComponents(Items.ARROW, net.minecraft.core.component.DataComponentMap.EMPTY);
+        Compat1215.setItemComponents(Items.STONE, net.minecraft.core.component.DataComponentMap.EMPTY);
         var u=Class.forName("sun.misc.Unsafe");var f=u.getDeclaredField("theUnsafe");f.setAccessible(true);var unsafe=f.get(null);var allocate=u.getMethod("allocateInstance",Class.class);
         var description=JsonParser.parseString(Files.readString(dir.resolve("scene.json"))).getAsJsonObject();
         var trace=new Trace();trace.out=new PrintWriter(OutputStream.nullOutputStream());trace.fail=-1;
         var level=(Level)allocate.invoke(unsafe,Level.class);level.chunks=VanillaSceneCollisionOracle.scene(description,trace);level.border=new Border();
         level.rng=net.minecraft.util.RandomSource.create(0);level.events=new ArrayList<>();
+        level.overworldType=new DimensionType(OptionalLong.empty(),true,false,false,true,1.0,true,false,-64,384,384,null,ResourceLocation.withDefaultNamespace("overworld"),0.0f,null);
         field(net.minecraft.world.level.Level.class,"random").set(level,level.rng);
-        level.rules=new net.minecraft.world.level.gamerules.GameRules(net.minecraft.world.flag.FeatureFlagSet.of());
+        level.rules=new net.minecraft.world.level.GameRules(net.minecraft.world.flag.FeatureFlagSet.of());
         level.sources=(Sources)allocate.invoke(unsafe,Sources.class);
         level.sources.any=new net.minecraft.world.damagesource.DamageSource(Holder.direct(new net.minecraft.world.damagesource.DamageType("generic",0.0F)));
         var server=(VanillaBlockLandingOracle.Server)allocate.invoke(unsafe,VanillaBlockLandingOracle.Server.class);
         server.d=new VanillaBlockLandingOracle.Data();server.d.out=new PrintWriter(OutputStream.nullOutputStream());server.d.f=JsonParser.parseString("{\"fail\":-1,\"protected\":false}").getAsJsonObject();level.server=server;
-        field(net.minecraft.server.MinecraftServer.class,"debugSubscribers").set(server,new net.minecraft.util.debug.ServerDebugSubscribers(server));
         var random=field(Entity.class,"random");var inGroundTime=field(AbstractArrow.class,"inGroundTime");var life=field(AbstractArrow.class,"life");var lastState=field(AbstractArrow.class,"lastState");
         var touching=field(Entity.class,"wasTouchingWater");var eyes=field(Entity.class,"wasEyeInWater");var first=field(Entity.class,"firstTick");
         var inGround=AbstractArrow.class.getDeclaredMethod("isInGround");inGround.setAccessible(true);
@@ -196,7 +199,7 @@ public final class VanillaArrowOracle {
                         case "owner"->{
                             Entity owner=switch(op.get("value").getAsString()){
                                 case "player"->toucher(unsafe,allocate,false,"empty");
-                                case "mob"->(Entity)allocate.invoke(unsafe,net.minecraft.world.entity.monster.zombie.Zombie.class);
+                                case "mob"->(Entity)allocate.invoke(unsafe,net.minecraft.world.entity.monster.Zombie.class);
                                 default->null;
                             };
                             a.setOwner(owner);a.setOwner((Entity)null);

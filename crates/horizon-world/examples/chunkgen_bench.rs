@@ -3,7 +3,7 @@
 //! chunkgen_bench <client resource dir> [--seed S] [--size N] [--threads T]
 //!     [--center CX CZ] [--verify <material-stage parity dir>] [--no-decorate]
 //!     [--dimension overworld|the_nether|the_end]
-//!     [--warmup] [--json] [--no-map] [--snapshot PATH]
+//!     [--warmup] [--json] [--no-map] [--snapshot PATH] [--dump-blocks PATH]
 use horizon_core::position::ChunkPos;
 use horizon_world::{
     DATA_VERSION,
@@ -276,6 +276,7 @@ fn main() -> Result<(), Error> {
     let (mut seed, mut size, mut threads, mut center) = (0i64, 16i32, 2usize, (0, 0));
     let mut parity = None;
     let mut snapshot_path = None;
+    let mut dump_path = None;
     let mut decorate = true;
     let (mut warmup, mut json, mut map) = (false, false, true);
     let mut dimension = String::from("minecraft:overworld");
@@ -289,6 +290,7 @@ fn main() -> Result<(), Error> {
             "--center" => center = (next().parse()?, next().parse()?),
             "--verify" => parity = Some(PathBuf::from(next())),
             "--snapshot" => snapshot_path = Some(PathBuf::from(next())),
+            "--dump-blocks" => dump_path = Some(PathBuf::from(next())),
             "--no-decorate" => decorate = false,
             "--warmup" => warmup = true,
             "--json" => json = true,
@@ -418,8 +420,12 @@ fn main() -> Result<(), Error> {
         let totals = Mutex::new(DecorateStats::default());
         let start = Instant::now();
         let mut decorated = 0;
-        // Disjoint 3×3 regions per phase can be decorated concurrently.
+        // Disjoint 3×3 regions per phase can be decorated concurrently. Vanilla decorates in
+        // load order, which decides overlapping writes across chunk borders:
+        // HORIZON_REVERSE_PHASES=1 runs the phases backwards to show that dependence.
+        let reverse = std::env::var_os("HORIZON_REVERSE_PHASES").is_some();
         for phase in 0..9 {
+            let phase = if reverse { 8 - phase } else { phase };
             let mut regions = Vec::new();
             for z in 1..size - 1 {
                 for x in 1..size - 1 {
@@ -456,6 +462,9 @@ fn main() -> Result<(), Error> {
                                 totals.unsupported += stats.unsupported;
                                 totals.failed += stats.failed;
                                 totals.skipped.extend(stats.skipped);
+                                for (name, error) in stats.errors {
+                                    totals.errors.entry(name).or_insert(error);
+                                }
                                 drop(totals);
                                 done.lock().unwrap().push((at, region));
                             }
@@ -491,6 +500,9 @@ fn main() -> Result<(), Error> {
             for (name, error) in generator.unsupported_features() {
                 println!("unsupported {name}: {error}");
             }
+            for (name, error) in &totals.errors {
+                println!("failed {name}: {error}");
+            }
         }
         if !totals.skipped.is_empty() {
             println!(
@@ -501,6 +513,9 @@ fn main() -> Result<(), Error> {
     }
     if let Some(path) = &snapshot_path {
         snapshot(&chunks, path, "decorated")?;
+    }
+    if let Some(path) = &dump_path {
+        dump_blocks(&chunks, registry, path)?;
     }
     let mut structures = BTreeMap::<(String, i32, i32), [[i32; 3]; 2]>::new();
     for chunk in chunks.iter().flatten() {
@@ -580,6 +595,51 @@ fn main() -> Result<(), Error> {
 }
 
 // Diagnostic only: full ordered chunk state, outside performance measurements.
+/// The decorated chunks' block names, for comparing with a vanilla world (tools: cmpworlds):
+/// per chunk `chunk CX CZ MIN_Y HEIGHT`, `palette NAME|NAME|..`, then the palette index of every
+/// block, y-major then z then x, space separated.
+fn dump_blocks(
+    chunks: &[Option<ProtoChunk>],
+    registry: &BlockRegistry,
+    path: &Path,
+) -> Result<(), Error> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(fs::File::create(path)?);
+    for chunk in chunks.iter().flatten().filter(|c| c.is_decorated()) {
+        let terrain = &chunk.terrain;
+        let position = chunk.position();
+        writeln!(
+            out,
+            "chunk {} {} {} {}",
+            position.x,
+            position.z,
+            terrain.min_y(),
+            terrain.height()
+        )?;
+        let mut palette = Vec::<String>::new();
+        let mut indices = Vec::with_capacity(terrain.height() as usize * 256);
+        for y in terrain.min_y()..terrain.min_y() + terrain.height() {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let name = registry
+                        .state(terrain.block(x, y, z))
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    let index = palette.iter().position(|n| *n == name).unwrap_or_else(|| {
+                        palette.push(name);
+                        palette.len() - 1
+                    });
+                    indices.push(index.to_string());
+                }
+            }
+        }
+        writeln!(out, "palette {}", palette.join("|"))?;
+        writeln!(out, "{}", indices.join(" "))?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 fn snapshot(chunks: &[Option<ProtoChunk>], path: &Path, phase: &str) -> Result<(), Error> {
     use std::io::Write;
     let mut out =

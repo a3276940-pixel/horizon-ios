@@ -25,7 +25,7 @@ def corpus(facts):
                 yield dict(state=state, position=position, entity='none', fail=-1, tags=tags)
             # Predicate short circuits must suppress failure-producing providers.
             yield dict(state=state, position=positions[1], entity='none', fail=0, tags=tags)
-            if value['id'].endswith('shulker_box'):
+            if value.get('Name', value.get('id', '')).endswith('shulker_box'):
                 for position in positions:
                     for entity in ['none', 'other', 'closed', 'opening', 'opened', 'closing']:
                         for fail in [-1, 0, 1]:
@@ -63,14 +63,14 @@ def main():
              'dev.horizonlab.parity.VanillaSuffocationOracle', mode, build], side+'-'+mode)
     java('server', 'export')
     facts = json.loads((build/'facts.json').read_text())
-    if len(facts['states']) != 35723:raise AssertionError('Incomplete pinned registry')
+    if len(facts['states']) != 27914:raise AssertionError('Incomplete pinned registry')
     definitions = json.loads((build/'definitions.json').read_text())
     count = 0
     with (build/'inputs.txt').open('w') as output:
         for fixture in corpus(facts):
             output.write(json.dumps(fixture, separators=(',', ':'))+'\n');count += 1
     fixture_paths = [build/name for name in ['inputs.txt', 'facts.json', 'definitions.json',
-                                            'block-registry.nbt', 'cached-collision.nbt', 'tags.json']]
+                                            'blocks_motion.json', 'block-registry.nbt', 'cached-collision.nbt', 'tags.json']]
     fixtures = base.source_hashes(fixture_paths)
     run(['cargo', 'build', '--locked', '--release', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
@@ -90,7 +90,7 @@ def main():
               'definition_counts':dict(collections.Counter(definitions.values())),
               'tag_variants':3, 'positions':4, 'fixtures':count, 'sources_sha256':tested, 'fixtures_sha256':fixtures,
               'rust_output_sha256':lab.digest(build/'rust.txt', 'sha256'), 'references':references,
-              'scope':'Actual BlockState.isSuffocating, hasLargeCollisionShape and moving-piston identity for every registered state, natural/empty/all-block causes_suffocation tags and four positions including integer extremes. Native predicate identity and constant overrides are independently classified. Rust computes cached fullness, dynamic collision fullness, piston extension and lazy shulker state queries. Every shulker state covers absent/wrong block entities, all animation states and injected query failures; all other states test provider short circuits. This does not establish live chunk/provider integration, entity movement, damage or full gameplay parity.'}
+              'scope':'Actual 1.21.5 BlockState.isSuffocating, hasLargeCollisionShape and moving-piston identity for every registered state, four positions including integer extremes. 1.21.5 has no causes_suffocation block tag: its default predicate is full collision shape, so the natural/empty/all-block tag bindings are regression checks that the default ignores synthetic tag membership. Native predicate identity and constant overrides are independently classified. Rust computes cached fullness, dynamic collision fullness, piston extension and lazy shulker state queries. Every shulker state covers absent/wrong block entities, all animation states and injected query failures; all other states test provider short circuits. This does not establish live chunk/provider integration, entity movement, damage or full gameplay parity.'}
     lab.write_json(report_path, report);print(f'Scoped suffocation parity passed: {report_path}', flush=True)
 
 

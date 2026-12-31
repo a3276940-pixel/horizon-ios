@@ -27,15 +27,10 @@ pub fn hurt(m: &mut Mob) {
 /// `levelEvent(1025)`: the take-off flutter, unless silent.
 fn take_off(m: &Mob, p: [i32; 3], events: &mut Vec<MobEvent>) {
     if !m.silent {
-        events.push(MobEvent::LevelEventSound {
-            sound: "entity.bat.takeoff",
-            at: [
-                f64::from(p[0]) + 0.5,
-                f64::from(p[1]) + 0.5,
-                f64::from(p[2]) + 0.5,
-            ],
-            volume: 0.05,
-            spread: 0.2,
+        events.push(MobEvent::LevelEvent {
+            id: 1025,
+            pos: p,
+            data: 0,
         });
     }
 }
@@ -66,7 +61,7 @@ pub fn server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         return;
     }
     if let Some(&t) = m.extra.positions.first()
-        && (!w.facts.is_air(w.world.block(t[0], t[1], t[2])) || t[1] <= crate::chunk::MIN_Y)
+        && (!w.facts.is_air(w.world.block(t[0], t[1], t[2])) || t[1] <= w.world.bottom_y())
     {
         m.extra.positions.clear();
     }

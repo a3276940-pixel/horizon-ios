@@ -103,6 +103,10 @@ pub struct Heightmap {
 }
 
 impl Heightmap {
+    /// The heap bytes of its packed heights.
+    pub fn heap_bytes(&self) -> usize {
+        self.data.heap_bytes()
+    }
     /// Bounded to the vanilla codec's positive, aligned vertical ranges.
     pub fn new(kind: HeightmapType, min_y: i32, height: i32) -> Result<Self, HeightmapError> {
         if !(-2032..=2031).contains(&min_y)
@@ -133,8 +137,35 @@ impl Heightmap {
         x.wrapping_add(z.wrapping_mul(16)) as usize
     }
 
+    /// Whether `update` at (`x`, `y`, `z`) returns at once, whatever the
+    /// state: the block is two or more below the first available one. `x`
+    /// and `z` are within 0..16. Most generation writes are (the surface
+    /// rule turns every stone under y 8 to deepslate), and this skips the
+    /// checks `update` does first.
+    #[inline]
+    pub fn below_update(&self, chunk: &impl HeightmapChunk, x: i32, y: i32, z: i32) -> bool {
+        debug_assert!((0..16).contains(&x) && (0..16).contains(&z));
+        let first = (self.data.read(Self::index(x, z)) as i32).wrapping_add(self.min_y);
+        y <= first.wrapping_sub(2) && self.check_chunk(chunk).is_ok()
+    }
+
     pub fn first_available(&self, x: i32, z: i32) -> Result<i32, HeightmapError> {
         Ok((self.data.get(Self::index(x, z))? as i32).wrapping_add(self.min_y))
+    }
+
+    /// Whether any column of the local square `x0..=x1` by `z0..=z1` (each
+    /// within 0..16) has its first available y at or above `y`.
+    pub fn any_first_available_at_least(
+        &self,
+        [x0, x1]: [i32; 2],
+        [z0, z1]: [i32; 2],
+        y: i32,
+    ) -> bool {
+        debug_assert!(0 <= x0 && x1 < 16 && 0 <= z0 && z1 < 16);
+        (z0..=z1).any(|z| {
+            (x0..=x1)
+                .any(|x| (self.data.read(Self::index(x, z)) as i32).wrapping_add(self.min_y) >= y)
+        })
     }
 
     pub fn highest_taken(&self, x: i32, z: i32) -> Result<i32, HeightmapError> {
@@ -206,6 +237,13 @@ impl Heightmap {
 
     /// Preserves caller map order and scans X, then Z, then descending Y.
     /// An unfound column retains its previous value, including during re-priming.
+    ///
+    /// 1.21.5 `Heightmap.primeHeightmaps` keeps one accumulated list and one
+    /// iterator across all 256 columns and never clears entries a column left
+    /// unmatched. A column with no opaque block leaves its heightmaps in the
+    /// list, so later columns test the accumulated entries and can overwrite
+    /// their height at lower blocks as entries are removed. This reproduces
+    /// that exact iteration order and list state.
     pub fn prime(
         chunk: &impl HeightmapChunk,
         maps: &mut [&mut Self],
@@ -217,27 +255,36 @@ impl Heightmap {
             map.check_chunk(chunk)?;
         }
         let upper = chunk.highest_section_y().wrapping_add(16);
-        let mut remaining = Vec::with_capacity(maps.len());
+        let count = maps.len();
+        let mut list: Vec<usize> = Vec::new();
+        let mut pos: usize = 0;
         for x in 0..16 {
             for z in 0..16 {
-                remaining.clear();
-                remaining.extend(0..maps.len());
+                list.extend(0..count);
                 let mut y = upper.wrapping_sub(1);
                 while y >= chunk.min_y() {
                     let state = chunk.block_state(x, y, z);
                     if !state.is_air_block() {
-                        let mut i = 0;
-                        while i < remaining.len() {
-                            let map = &mut maps[remaining[i]];
-                            if map.kind.is_opaque(state) {
-                                map.set_height(x, z, y.wrapping_add(1))?;
-                                remaining.remove(i);
-                            } else {
-                                i += 1;
+                        while pos < list.len() {
+                            let index = list[pos];
+                            pos += 1;
+                            let last = pos - 1;
+                            if maps[index].kind.is_opaque(state) {
+                                maps[index].set_height(x, z, y.wrapping_add(1))?;
+                                list.remove(last);
+                                if last < pos {
+                                    pos -= 1;
+                                }
                             }
                         }
-                        if remaining.is_empty() {
+                        if list.is_empty() {
                             break;
+                        }
+                        // fastutil ObjectListIterator.back(count)
+                        if count < pos {
+                            pos -= count;
+                        } else {
+                            pos = 0;
                         }
                     }
                     y -= 1;

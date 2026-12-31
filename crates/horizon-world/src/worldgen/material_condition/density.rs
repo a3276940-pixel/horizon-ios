@@ -2,8 +2,8 @@
 use super::{MaterialRuleError, MaterialSurfaceQueries};
 use crate::{registry::BlockStateId, worldgen::DecodeError};
 use horizon_core::{
-    density::{DensitySampler, SamplerContext},
-    noise::{DensityVolume, Noise},
+    density::{DensitySampler, NoiseSource, SamplerContext},
+    noise::DensityVolume,
     position::BlockPos,
 };
 use std::{collections::BTreeSet, sync::Arc};
@@ -16,12 +16,12 @@ pub struct MaterialDensitySources<S: MaterialSurfaceQueries> {
     expected: DensityVolume,
     densities: Vec<BoundDensity>,
     /// Eagerly sampled volumes, shared by bindings of the same density root.
-    buffers: Vec<Vec<f32>>,
+    buffers: Vec<Vec<f64>>,
     retained_samples: usize,
     plane: DensityVolume,
     sampler: Arc<dyn DensitySampler>,
     context: SamplerContext,
-    buffer: Option<Vec<f32>>,
+    buffer: Option<Vec<f64>>,
 }
 struct BoundDensity {
     sampler: Arc<dyn DensitySampler>,
@@ -30,6 +30,36 @@ struct BoundDensity {
 impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
     pub fn sampler_context_mut(&mut self) -> &mut SamplerContext {
         &mut self.context
+    }
+    /// Re-target the per-cell bindings to one block. A carver reuses one worker
+    /// across every restored dirt block, so the 1×1×1 volumes the bindings and
+    /// the preliminary plane sample must follow the cell; the compiled rule is
+    /// kept.
+    pub fn retarget(&mut self, position: [i32; 3]) -> Result<(), DecodeError> {
+        let volume = DensityVolume::new([1; 3], position, [1; 3])
+            .map_err(|_| DecodeError::Field("material density volume"))?;
+        let plane = DensityVolume::new([1; 3], [position[0], 0, position[2]], [1; 3])
+            .map_err(|_| DecodeError::Field("material preliminary plane"))?;
+        self.expected = volume;
+        self.plane = plane;
+        // The plane is sampled lazily at the new x/z.
+        self.buffer = None;
+        let mut sampled = vec![false; self.buffers.len()];
+        let mut pending = Vec::new();
+        for bound in &self.densities {
+            let Some(buffer) = bound.buffer else { continue };
+            if sampled.get(buffer).copied().unwrap_or(true) {
+                continue;
+            }
+            sampled[buffer] = true;
+            pending.push((bound.sampler.clone(), buffer));
+        }
+        for (sampler, buffer) in pending {
+            let out = &mut self.buffers[buffer];
+            out.resize(volume.size(), 0.0);
+            sampler.sample_volume(&mut self.context, out, volume)?;
+        }
+        Ok(())
     }
     pub fn into_parts(self) -> (S, SamplerContext) {
         (self.surface, self.context)
@@ -96,7 +126,7 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
         self.densities.push(BoundDensity { sampler, buffer });
         Ok(index)
     }
-    fn density(&mut self, index: usize, position: BlockPos) -> Result<f32, MaterialRuleError> {
+    fn density(&mut self, index: usize, position: BlockPos) -> Result<f64, MaterialRuleError> {
         let source = self
             .densities
             .get(index)
@@ -109,7 +139,7 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
         }
         Ok(source.sampler.sample_value(&mut self.context, position)?)
     }
-    fn preliminary_surface(&mut self, position: BlockPos) -> Result<f32, MaterialRuleError> {
+    fn preliminary_surface(&mut self, position: BlockPos) -> Result<f64, MaterialRuleError> {
         let position = [position.x, 0, position.z];
         if let Some(index) = self.plane.index_of_block(position) {
             if self.buffer.is_none() {
@@ -129,6 +159,12 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
     fn biome(&mut self, position: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
         self.surface.biome(position)
     }
+    fn biome_id(&mut self, position: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
+        self.surface.biome_id(position)
+    }
+    fn biome_index(&self, name: &str) -> Option<Option<u32>> {
+        self.surface.biome_index(name)
+    }
     fn melts_frozen_ocean(
         &mut self,
         biome: &str,
@@ -145,7 +181,7 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
     ) -> Result<bool, MaterialRuleError> {
         self.surface.cold_enough_to_snow(biome, position, sea_level)
     }
-    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn Noise>, DecodeError> {
+    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn NoiseSource>, DecodeError> {
         self.surface.bind_noise(name)
     }
     fn surface_depth(&mut self, x: i32, z: i32) -> i32 {
@@ -193,13 +229,13 @@ mod tests {
     #[derive(Debug, Default)]
     struct Counted(AtomicUsize);
     impl DensitySampler for Counted {
-        fn sample_value(&self, _: &mut SamplerContext, p: [i32; 3]) -> Result<f32, SampleError> {
-            Ok((p[0] * 10_000 + p[1] * 100 + p[2]) as f32)
+        fn sample_value(&self, _: &mut SamplerContext, p: [i32; 3]) -> Result<f64, SampleError> {
+            Ok(f64::from(p[0] * 10_000 + p[1] * 100 + p[2]))
         }
         fn sample_volume(
             &self,
             context: &mut SamplerContext,
-            buffer: &mut [f32],
+            buffer: &mut [f64],
             volume: DensityVolume,
         ) -> Result<(), SampleError> {
             self.0.fetch_add(1, Ordering::Relaxed);
@@ -240,7 +276,7 @@ mod tests {
         assert_eq!([a, lazy, b, c], [0, 1, 2, 3]);
         for p in [[32, -64, -16], [47, -41, -1], [40, -50, -9], [48, 0, 0]] {
             let position = BlockPos::new(p[0], p[1], p[2]);
-            let expected = (p[0] * 10_000 + p[1] * 100 + p[2]) as f32;
+            let expected = f64::from(p[0] * 10_000 + p[1] * 100 + p[2]);
             for index in [a, lazy, b, c] {
                 assert_eq!(sources.density(index, position).unwrap(), expected);
             }

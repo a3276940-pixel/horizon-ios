@@ -56,7 +56,12 @@ impl SimpleBlockFeature {
         if !std::ptr::eq(providers.registry(), placement.registry()) {
             return Err(DecodeError::Field("simple block registry identity"));
         }
-        let object: Object = serde_json::from_str(json)?;
+        // Accept raw 1.21.5 provider/state shapes (and the prepared forms the
+        // game's bundles carry) by normalizing to the prepared field names.
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        super::features_1215::normalize_tree_value(&mut value)?;
+        let normalized = serde_json::to_string(&value)?;
+        let object: Object = serde_json::from_str(&normalized)?;
         let provider = catalog.provider_with_budget(
             required(&object, "to_place")?.get(),
             providers,

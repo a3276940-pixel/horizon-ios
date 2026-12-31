@@ -1,5 +1,7 @@
 //! `PistonMovingBlockEntity.moveCollidedEntities` and `moveStuckEntities` for
-//! the entities the game moves itself: the players and the mobs.
+//! the entities the game moves itself: the players and the mobs. The shulker
+//! box lid's push (`ShulkerBoxBlockEntity.moveCollidedEntities`) rides along,
+//! with `Entity.move(MoverType.SHULKER_BOX, …)` taking the same path.
 //!
 //! The geometry is in [`horizon_world::piston_push`]; this file supplies the
 //! bodies and applies the movement the way `Entity.move(MoverType.PISTON, …)`
@@ -7,18 +9,28 @@
 //! then run through the block collision scan, so a pushed entity stops at a
 //! wall instead of passing through it.
 //!
-use super::Game;
+use super::{
+    Game,
+    entity::{Entity, EntityHandle, with_entity, with_entity_mut},
+};
 use horizon_client::collisions::{EntityCollisions, SceneCollisions, with_piston_noclip};
-use horizon_core::geometry::{Aabb, Direction, Vec3, border::BorderGeometry};
+use horizon_client::motion::MotionWorld;
+use horizon_core::geometry::{Aabb, Axis, Direction, ShapeOp, Vec3, border::BorderGeometry};
 use horizon_core::position::BlockPos;
 use horizon_world::{
-    block_collision_scan::BlockCollisionWorld, level::pistons::MovingPiston,
-    piston_movement::PistonMovement, piston_push, world_movement::EntityMovementWorld,
+    block_collision_scan::BlockCollisionWorld, level::data::PushReaction::IgnoreEntity,
+    level::pistons::MovingPiston, piston_movement::PistonMovement, piston_push,
+    world_movement::EntityMovementWorld,
 };
 
 /// What one piston asks for this tick: where it is, its state, and the progress
 /// `moveCollidedEntities` runs at (before the tick stores it).
 pub(super) type Push = (BlockPos, MovingPiston, f32);
+
+/// What one shulker box asks for this tick (`moveCollidedEntities`): where it
+/// is, its facing as a 3D data value, and the lid box it swept
+/// (`Shulker.getProgressDeltaAabb`).
+pub(super) type ShulkerPush = ([i32; 3], u8, [f64; 6]);
 
 /// Which entity was pushed, so its storage can be reached after the world
 /// borrow ends.
@@ -26,11 +38,7 @@ pub(super) type Push = (BlockPos, MovingPiston, f32);
 enum Target {
     Player,
     Guest(u32),
-    Mob(usize),
-    Item(usize),
-    Boat(usize),
-    Cart(usize),
-    ArmorStand(usize),
+    Entity(EntityHandle),
 }
 
 /// `Entity.getStepHeight` of each body, read before the push.
@@ -50,13 +58,123 @@ struct Body {
     supported: bool,
 }
 
+/// How far this tick's pistons have moved each entity on each axis
+/// (`Entity.limitPistonMovement`), across the runs of one tick.
+#[derive(Default)]
+pub(super) struct PistonDeltas(std::collections::HashMap<Target, PistonMovement>);
+
 impl Game<'_> {
-    /// Push whatever this tick's moving pistons ran into, in the order the
-    /// pistons ticked: vanilla pushes from each block entity's own tick.
+    /// [`Self::push_piston_entities_in`] for a client that ticks all its pistons at once.
     pub(super) fn push_piston_entities(&mut self, pushes: Vec<Push>) {
-        let mut accumulators = std::collections::HashMap::new();
+        self.push_piston_entities_in(pushes, &mut PistonDeltas::default());
+    }
+    /// Push whatever the moving pistons that just ticked ran into, in the
+    /// order they ticked: vanilla pushes from each block entity's own tick.
+    /// `deltas` carries what the earlier pistons of the tick moved.
+    pub(super) fn push_piston_entities_in(&mut self, pushes: Vec<Push>, deltas: &mut PistonDeltas) {
         for push in pushes {
-            self.push_for_piston(push, &mut accumulators);
+            self.push_for_piston(push, &mut deltas.0);
+        }
+    }
+
+    /// `ShulkerBoxBlockEntity.moveCollidedEntities` for the bodies this game
+    /// moves itself: every entity the sweeping lid box meets moves out along
+    /// the box's facing by the box's own size plus 0.01
+    /// (`Entity.move(MoverType.SHULKER_BOX, …)`).
+    pub(super) fn push_shulker_entities(&mut self, pushes: Vec<ShulkerPush>) {
+        let steps = self.push_step_heights();
+        for (pos, facing, lid) in pushes {
+            self.push_for_shulker(pos, facing, lid, &steps);
+        }
+    }
+
+    /// One box's push, a body at a time. The move resolves as a piston's does
+    /// (`Entity.move` stops at the blocks and the world border), without a
+    /// piston's per-tick travel limit or its noclip. The local player takes the
+    /// client's own move instead (`shulker_push_player`).
+    fn push_for_shulker(&mut self, pos: [i32; 3], facing: u8, lid: [f64; 6], steps: &StepHeights) {
+        let (movement, area) = shulker_lid(facing, lid);
+        let at = BlockPos::new(pos[0], pos[1], pos[2]);
+        self.push_targets().for_each(|target| {
+            let Some(body) = self.push_body(target, at, steps) else {
+                return;
+            };
+            if !body.bounds.intersects(area) {
+                return;
+            }
+            if target == Target::Player {
+                self.shulker_push_player(movement);
+                return;
+            }
+            // `Entity.move(MoverType.SHULKER_BOX, …)` -> `Shulker.move`: the
+            // shell teleports instead of taking the lid's push.
+            if let Target::Entity(EntityHandle::Mob(i)) = target
+                && self.mobs[i].species() == horizon_client::mobs::Species::Shulker
+            {
+                horizon_client::mobs::shulker::on_shulker_box_move(&mut self.mobs[i]);
+                return;
+            }
+            let Ok(moved) = pushed_movement(
+                SceneCollisions {
+                    world: &self.world,
+                    binding: self.collision,
+                    subject: None,
+                },
+                self.border.geometry(),
+                [body.position.x, body.position.z],
+                body.bounds,
+                movement,
+                // `Entity.move(MoverType.SHULKER_BOX, ...)`: steps and reads the ground flag,
+                body.step_height,
+                body.on_ground,
+            ) else {
+                return;
+            };
+            if moved.length_squared() > 0.0 {
+                self.apply_push(target, moved);
+            }
+        });
+        // `ShulkerBoxBlockEntity.moveCollidedEntities` calls
+        // `Entity.move(MoverType.SHULKER_BOX, …)` on every entity in the
+        // lid's box, so attached decorations in it break too.
+        self.break_attached_where(|bounds, fixed| !fixed && area.intersects(bounds));
+    }
+
+    /// `ShulkerBoxBlockEntity.moveCollidedEntities` for the player this game
+    /// moves itself: the lid's pushes, applied to its own body. A client owns
+    /// its player's position (the server thread's guest included), so the push
+    /// is the client's own `Entity.move(MoverType.SHULKER_BOX, …)`.
+    pub(super) fn push_shulker_local(&mut self, pushes: Vec<ShulkerPush>) {
+        for (_, facing, lid) in pushes {
+            let (movement, area) = shulker_lid(facing, lid);
+            let Some(player) = self.player.as_ref() else {
+                return;
+            };
+            if player.spectator || !player.bounds().intersects(area) {
+                continue;
+            }
+            self.shulker_push_player(movement);
+        }
+    }
+
+    /// `Entity.move(MoverType.SHULKER_BOX, …)` for the local player: an
+    /// ordinary move, so the collision scan steps it and its end writes the
+    /// ground state (`Entity.setOnGroundWithMovement`). A lid lifting the body
+    /// off the ground leaves it airborne, and the next tick's gravity lands it
+    /// on the lid instead of a stale ground flag holding it in place.
+    fn shulker_push_player(&mut self, movement: Vec3) {
+        let entities = self.player_entity_collisions();
+        if let Some(player) = self.player.as_mut() {
+            let _ = MotionWorld {
+                entities: &entities,
+                player,
+                scene: &mut self.world,
+                assets: &self.pack.assets,
+                collision_binding: self.collision,
+                resources: self.motion,
+                health: &self.health_resources,
+            }
+            .shulker_box_push(movement);
         }
     }
 
@@ -118,10 +236,11 @@ impl Game<'_> {
                 delta_progress,
             )
         });
-        let targets = self.push_targets();
-        for &target in &targets {
+        // `for_each`: a chain folds list by list, where `next` would re-check every
+        // link for each entity.
+        self.push_targets().for_each(|target| {
             let Some(body) = self.push_body(target, pos, &steps) else {
-                continue;
+                return;
             };
             let amount = piston_push::collided_amount(
                 &boxes,
@@ -172,11 +291,11 @@ impl Game<'_> {
                     );
                 }
             }
-        }
+        });
         // Vanilla selects honey passengers after all collided entities have moved.
         if honey && movement.normal()[1] == 0 {
             let area = piston_push::sticky_area(pos, piston.shape_state(), sticky_top);
-            for target in targets {
+            for target in self.push_targets() {
                 let Some(body) = self.push_body(target, pos, &steps) else {
                     continue;
                 };
@@ -200,6 +319,117 @@ impl Game<'_> {
                     );
                 }
             }
+        }
+        // `BlockAttachedEntity.move(MoverType.PISTON, …)` breaks the attached
+        // decorations the moved block runs into. After the body pushes, so
+        // their dropped items are not moved by this same piston tick.
+        self.break_attached_by_piston(pos, piston, &boxes, new_progress);
+    }
+
+    /// `BlockAttachedEntity.move`: a moving piston that reaches a painting,
+    /// cushion or item frame breaks and drops it (`kill` + `dropItem`). A
+    /// fixed item frame ignores the move (`ItemFrame.move`).
+    fn break_attached_by_piston(
+        &mut self,
+        pos: BlockPos,
+        piston: MovingPiston,
+        boxes: &[Aabb],
+        new_progress: f32,
+    ) {
+        let movement = piston.movement_direction();
+        self.break_attached_where(|bounds, fixed| {
+            attached_broken_by_move(boxes, pos, piston, new_progress, movement, bounds, fixed)
+        });
+    }
+
+    /// Breaks the attached paintings, cushions and item frames the predicate
+    /// reaches, dropping each one. Paintings and frames may cancel the break
+    /// (`native_hanging_break`), and a cancelled one stays at its index.
+    /// `BlockAttachedEntity.move` only breaks on a server level, so client
+    /// piston and shulker prediction leaves them alone.
+    fn break_attached_where(&mut self, mut hit: impl FnMut(Aabb, bool) -> bool) {
+        if self.remote.is_some() || self.options.execution_role.is_client() {
+            return;
+        }
+        let box_of = |lo: [f64; 3], hi: [f64; 3]| {
+            Aabb::new(
+                Vec3::new(lo[0], lo[1], lo[2]),
+                Vec3::new(hi[0], hi[1], hi[2]),
+            )
+        };
+        let mut i = 0;
+        while i < self.paintings.len() {
+            let (lo, hi) = self.paintings[i].bounds();
+            if hit(box_of(lo, hi), false) && self.break_painting(i, false) {
+                continue;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < self.cushions.len() {
+            let (lo, hi) = self.cushions[i].bounds();
+            if hit(box_of(lo, hi), false) {
+                self.break_cushion(i, false);
+                continue;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < self.item_frames.len() {
+            let (lo, hi) = self.item_frames[i].bounds();
+            if hit(box_of(lo, hi), self.item_frames[i].fixed) && self.break_frame_by_shove(i) {
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    /// `Block.pushEntitiesUp(old, new, level, pos)` for the block now at `pos`
+    /// (`FarmlandBlock.turnToBaseBlock`, `PathBlock.turnToBaseBlock`): every body
+    /// touching the collision that the new state adds over `old` is lifted
+    /// onto it with `teleportRelative`, no collision scan.
+    pub(super) fn push_entities_up(
+        &mut self,
+        pos: BlockPos,
+        old: horizon_world::registry::BlockStateId,
+    ) {
+        let new = self.world.block(pos.x, pos.y, pos.z);
+        if new == old {
+            return;
+        }
+        let at = [pos.x, pos.y, pos.z];
+        let shape = |state| {
+            let mut scene = SceneCollisions {
+                world: &self.world,
+                binding: self.collision,
+                subject: None,
+            };
+            self.collision.collision_shape(&mut scene, state, at).ok()
+        };
+        let (Some(old_shape), Some(new_shape)) = (shape(old), shape(new)) else {
+            return;
+        };
+        let Ok(added) = old_shape.join_unoptimized(&new_shape, ShapeOp::ONLY_SECOND) else {
+            return;
+        };
+        let added = added.moved(Vec3::new(
+            f64::from(pos.x),
+            f64::from(pos.y),
+            f64::from(pos.z),
+        ));
+        let Some(bounds) = added.bounds() else {
+            return;
+        };
+        let steps = self.push_step_heights();
+        for target in self.push_targets() {
+            let Some(body) = self.push_body(target, pos, &steps) else {
+                continue;
+            };
+            if !body.bounds.intersects(bounds) {
+                continue;
+            }
+            let dy = added.collide(Axis::Y, body.bounds.move_by(Vec3::new(0.0, 1.0, 0.0)), -1.0);
+            self.apply_push(target, Vec3::new(0.0, 1.0 + dy, 0.0));
         }
     }
 
@@ -227,32 +457,26 @@ impl Game<'_> {
 
     /// The entities a moving block can run into: the window's player, the LAN
     /// guests in the level, then the mobs.
-    fn push_targets(&self) -> Vec<Target> {
-        let mut targets = Vec::new();
-        if self.player.is_some() {
-            targets.push(Target::Player);
-        }
-        if let Some(host) = self.lan.as_ref() {
-            targets.extend(
-                host.hub
-                    .guests
-                    .iter()
-                    .filter(|g| host.hub.here(g) && g.loaded && !g.dead)
-                    .map(|g| Target::Guest(g.conn)),
-            );
-        }
-        targets.extend((0..self.mobs.len()).map(Target::Mob));
-        targets.extend((0..self.dropped.len()).map(Target::Item));
-        targets.extend((0..self.boats.len()).map(Target::Boat));
-        targets.extend((0..self.carts.len()).map(Target::Cart));
-        targets.extend((0..self.armor_stands.len()).map(Target::ArmorStand));
-        targets
+    fn push_targets(&self) -> impl Iterator<Item = Target> + use<> {
+        let player = self.player.is_some().then_some(Target::Player);
+        // Empty, and so unallocated, unless guests are here.
+        let guests: Vec<Target> = self.lan.as_ref().map_or_else(Vec::new, |host| {
+            host.hub
+                .guests
+                .iter()
+                .filter(|g| host.hub.here(g) && g.loaded && !g.dead)
+                .map(|g| Target::Guest(g.conn))
+                .collect()
+        });
+        player
+            .into_iter()
+            .chain(guests)
+            .chain(self.entity_handles().map(Target::Entity))
     }
 
     /// What the push needs from one entity, or `None` when it is not pushed:
     /// removed, dead, a spectator, or an armor-stand marker.
     fn push_body(&self, target: Target, pos: BlockPos, steps: &StepHeights) -> Option<Body> {
-        let at = [pos.x, pos.y, pos.z];
         match target {
             Target::Player => {
                 let p = self.player.as_ref()?;
@@ -288,62 +512,18 @@ impl Game<'_> {
                         .is_some_and(|m| m.ground.supporting_block == Some(pos)),
                 })
             }
-            Target::Mob(i) => {
-                let m = &self.mobs[i];
-                if m.removed || !m.alive() {
+            Target::Entity(handle) => with_entity!(self, handle, entity => {
+                if !entity.is_alive() || entity.get_piston_push_reaction() == IgnoreEntity {
                     return None;
                 }
                 Some(Body {
-                    bounds: m.bounds(),
-                    position: m.position,
-                    on_ground: m.on_ground,
-                    step_height: m.kind.step_height as f32,
-                    supported: m.supporting == Some(at),
+                    bounds: Entity::bounds(entity),
+                    position: entity.position(),
+                    on_ground: entity.on_ground(),
+                    step_height: entity.get_step_height(),
+                    supported: entity.is_supported_by(pos),
                 })
-            }
-            Target::Item(i) => {
-                let entity = &self.dropped[i];
-                Some(Body {
-                    bounds: entity.bounds(),
-                    position: entity.position,
-                    on_ground: entity.on_ground,
-                    step_height: 0.0,
-                    supported: false,
-                })
-            }
-            Target::Boat(i) => {
-                let entity = &self.boats[i];
-                Some(Body {
-                    bounds: entity.bounds(),
-                    position: entity.position,
-                    on_ground: entity.on_ground,
-                    step_height: 0.0,
-                    supported: false,
-                })
-            }
-            Target::Cart(i) => {
-                let entity = &self.carts[i];
-                Some(Body {
-                    bounds: entity.bounds(),
-                    position: entity.position,
-                    on_ground: entity.on_ground,
-                    step_height: 0.0,
-                    supported: false,
-                })
-            }
-            Target::ArmorStand(i) => {
-                let entity = &self.armor_stands[i];
-                if entity.marker {
-                    return None;
-                }
-                Some(Body {
-                    bounds: entity.bounds(),
-                    position: entity.position,
-                    on_ground: entity.on_ground,
-                    step_height: 0.0,
-                    supported: false,
-                })
-            }
+            }),
         }
     }
 
@@ -383,6 +563,12 @@ impl Game<'_> {
             )
             .unwrap_or(Vec3::ZERO)
         });
+        // Entity.move updates an authoritative living entity's ground flag
+        // even for a horizontal piston push. Keeping the old support flag
+        // would run Frost Walker while the stand is moving over open water.
+        if let Target::Entity(EntityHandle::ArmorStand(i)) = target {
+            self.armor_stands[i].on_ground = limited.y < 0.0 && limited.y != resolved.y;
+        }
         if resolved.length_squared() <= 1.0e-7
             && limited.length_squared() - resolved.length_squared() >= 1.0e-7
         {
@@ -411,7 +597,7 @@ impl Game<'_> {
                 let g = host.hub.guests.iter_mut().find(|g| g.conn == conn)?;
                 limit(&mut g.motion.as_deref_mut()?.piston)
             }
-            Target::Mob(i) => limit(&mut self.mobs[i].piston),
+            Target::Entity(EntityHandle::Mob(i)) => limit(&mut self.mobs[i].piston),
             _ => limit(accumulators.entry(target).or_default()),
         }
     }
@@ -437,17 +623,8 @@ impl Game<'_> {
                     }
                 }
             }
-            Target::Mob(i) => {
-                let m = &mut self.mobs[i];
-                m.position = m.position.add_vector(movement);
-            }
-            Target::Item(i) => {
-                self.dropped[i].position = self.dropped[i].position.add_vector(movement)
-            }
-            Target::Boat(i) => self.boats[i].position = self.boats[i].position.add_vector(movement),
-            Target::Cart(i) => self.carts[i].position = self.carts[i].position.add_vector(movement),
-            Target::ArmorStand(i) => {
-                self.armor_stands[i].position = self.armor_stands[i].position.add_vector(movement)
+            Target::Entity(handle) => {
+                with_entity_mut!(self, handle, entity => entity.move_by_piston(movement))
             }
         }
     }
@@ -460,10 +637,6 @@ impl Game<'_> {
                     p.velocity = piston_push::bounce_velocity(movement, p.velocity);
                 }
             }
-            Target::Mob(i) => {
-                let m = &mut self.mobs[i];
-                m.velocity = piston_push::bounce_velocity(movement, m.velocity);
-            }
             Target::Guest(conn) => {
                 if let Some(host) = self.lan.as_mut()
                     && let Some(guest) = host.hub.guests.iter_mut().find(|g| g.conn == conn)
@@ -472,24 +645,53 @@ impl Game<'_> {
                     motion.velocity = piston_push::bounce_velocity(movement, motion.velocity);
                 }
             }
-            Target::Item(i) => {
-                self.dropped[i].velocity =
-                    piston_push::bounce_velocity(movement, self.dropped[i].velocity)
-            }
-            Target::Boat(i) => {
-                self.boats[i].velocity =
-                    piston_push::bounce_velocity(movement, self.boats[i].velocity)
-            }
-            Target::Cart(i) => {
-                self.carts[i].velocity =
-                    piston_push::bounce_velocity(movement, self.carts[i].velocity)
-            }
-            Target::ArmorStand(i) => {
-                self.armor_stands[i].velocity =
-                    piston_push::bounce_velocity(movement, self.armor_stands[i].velocity)
+            Target::Entity(handle) => {
+                with_entity_mut!(self, handle, entity => Entity::piston_slime_bounce(entity, movement))
             }
         }
     }
+}
+
+/// The lid's push: the swept box in world space (`Shulker.
+/// getProgressDeltaAabb`) and the movement out along the facing, the box's own
+/// size plus 0.01 (`ShulkerBoxBlockEntity.moveCollidedEntities`).
+fn shulker_lid(facing: u8, lid: [f64; 6]) -> (Vec3, Aabb) {
+    let direction = Direction::ALL[usize::from(facing) % Direction::ALL.len()];
+    let [x, y, z] = direction.normal();
+    (
+        Vec3::new(
+            (lid[3] - lid[0] + 0.01) * f64::from(x),
+            (lid[4] - lid[1] + 0.01) * f64::from(y),
+            (lid[5] - lid[2] + 0.01) * f64::from(z),
+        ),
+        Aabb::new(
+            Vec3::new(lid[0], lid[1], lid[2]),
+            Vec3::new(lid[3], lid[4], lid[5]),
+        ),
+    )
+}
+
+/// `BlockAttachedEntity.move` from `PistonMovingBlockEntity.moveCollidedEntities`:
+/// whether the decoration's box is in the moved block's swept path (a nonzero
+/// push) and it is not a fixed item frame (`ItemFrame.move` ignores those).
+fn attached_broken_by_move(
+    boxes: &[Aabb],
+    pos: BlockPos,
+    piston: MovingPiston,
+    new_progress: f32,
+    movement: Direction,
+    bounds: Aabb,
+    fixed: bool,
+) -> bool {
+    !fixed
+        && piston_push::collided_amount(
+            boxes,
+            pos,
+            piston.shape_state(),
+            new_progress,
+            movement,
+            bounds,
+        ) > 0.0
 }
 
 /// `Entity.move(MoverType.PISTON, movement)` for a pushed body: the movement
@@ -524,6 +726,56 @@ mod tests {
     /// A border 10 wide around the origin: its wall's inner face is at x = 5.
     fn border() -> BorderGeometry {
         BorderGeometry::new([0.0, 0.0], 10.0, 29_999_984).expect("a border")
+    }
+
+    /// `BlockAttachedEntity.move`: a piston extending east one tick from
+    /// progress 0 to 0.5 runs its moved block's box [-1, 0] across [0, 0.5],
+    /// breaking a decoration in that sweep but not one further east, and a
+    /// fixed frame ignores the move.
+    #[test]
+    fn a_piston_breaks_attached_decorations_in_its_swept_path() {
+        let pos = BlockPos::new(0, 0, 0);
+        let boxes = [Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0))];
+        let piston = MovingPiston {
+            moved_state: horizon_world::registry::BlockStateId(0),
+            direction: Direction::East,
+            extending: true,
+            source: false,
+            progress: 0.0,
+            progress_o: 0.0,
+            last_ticked: 0,
+            death_ticks: 0,
+            id: 0,
+        };
+        let inside = Aabb::new(Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.3, 1.0, 0.5));
+        let outside = Aabb::new(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.2, 1.0, 0.5));
+        assert!(attached_broken_by_move(
+            &boxes,
+            pos,
+            piston,
+            0.5,
+            Direction::East,
+            inside,
+            false
+        ));
+        assert!(!attached_broken_by_move(
+            &boxes,
+            pos,
+            piston,
+            0.5,
+            Direction::East,
+            outside,
+            false
+        ));
+        assert!(!attached_broken_by_move(
+            &boxes,
+            pos,
+            piston,
+            0.5,
+            Direction::East,
+            inside,
+            true
+        ));
     }
 
     /// `Entity.collectCollidersIgnoringWorldBorder`: the border's walls stop a

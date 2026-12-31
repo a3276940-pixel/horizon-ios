@@ -13,13 +13,7 @@ use crate::{
 };
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    fs::{self, File},
-    io,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
 #[path = "data/cache.rs"]
 mod cache;
 pub(super) use cache::set_dir as set_cache_dir;
@@ -116,8 +110,9 @@ pub(crate) fn analyse_shape(shape: &VoxelShape) -> io::Result<ShapeInfo> {
     let err = |e: horizon_core::geometry::ShapeError| invalid(e.to_string());
     let mut info = ShapeInfo::default();
     let block = VoxelShape::block();
+    // The faces are not kept on the shape: only these facts are.
     for direction in Direction::ALL {
-        let face = shape.face_shape(direction).map_err(err)?;
+        let face = shape.face_shape_transient(direction).map_err(err)?;
         if !block.join_is_not_empty(&face, ShapeOp::XOR).map_err(err)? {
             info.full_faces |= 1 << direction as u8;
         }
@@ -125,7 +120,7 @@ pub(crate) fn analyse_shape(shape: &VoxelShape) -> io::Result<ShapeInfo> {
             info.nonempty_faces |= 1 << direction as u8;
         }
     }
-    let above = shape.face_shape(Direction::Down).map_err(err)?;
+    let above = shape.face_shape_transient(Direction::Down).map_err(err)?;
     let px = |v: f64| v / 16.0;
     let tests = [
         (7.0, 7.0, 9.0, 9.0),
@@ -201,8 +196,8 @@ pub struct BlockData {
     pub link: Option<BlockId>,
     /// Second block link: attached stem (stems) or stem (attached stems).
     pub link2: Option<BlockId>,
+    /// A content mod's connecting block's `connects_to` tag (a `PipeBlock` alone in its chain).
     pub support_tag: Option<Arc<BlockSet>>,
-    pub support_tag2: Option<Arc<BlockSet>>,
     pub feature: Option<Arc<str>>,
     pub grow_probability: f64,
     pub growth_direction: Direction,
@@ -268,6 +263,8 @@ named_blocks! {
     stone = "stone",
     cobblestone = "cobblestone",
     obsidian = "obsidian",
+    crying_obsidian = "crying_obsidian",
+    reinforced_deepslate = "reinforced_deepslate",
     basalt = "basalt",
     soul_soil = "soul_soil",
     blue_ice = "blue_ice",
@@ -341,7 +338,9 @@ named_blocks! {
     big_dripleaf = "big_dripleaf",
     big_dripleaf_stem = "big_dripleaf_stem",
     pointed_dripstone = "pointed_dripstone",
+    dripstone_block = "dripstone_block",
     ladder = "ladder",
+    cobweb = "cobweb",
     sweet_berry_bush = "sweet_berry_bush",
     torchflower = "torchflower",
     pitcher_plant = "pitcher_plant",
@@ -371,6 +370,9 @@ named_blocks! {
     composter = "composter",
     respawn_anchor = "respawn_anchor",
     end_portal_frame = "end_portal_frame",
+    end_portal = "end_portal",
+    end_gateway = "end_gateway",
+    structure_void = "structure_void",
     crafter = "crafter",
     copper_bulb = "copper_bulb",
     glow_lichen = "glow_lichen",
@@ -412,6 +414,7 @@ tags! {
     stairs = "stairs",
     slabs = "slabs",
     doors = "doors",
+    signs = "signs",
     trapdoors = "trapdoors",
     rails = "rails",
     beds = "beds",
@@ -425,15 +428,12 @@ tags! {
     infiniburn_nether = "infiniburn_nether",
     infiniburn_end = "infiniburn_end",
     soul_fire_base_blocks = "soul_fire_base_blocks",
-    washed_away_by_fluids = "washed_away_by_fluids",
-    blocks_fluid_flow = "blocks_fluid_flow",
     blocks_motion = "blocks_motion",
     unstable_bottom_center = "unstable_bottom_center",
     cannot_support_snow_layer = "cannot_support_snow_layer",
     support_override_snow_layer = "support_override_snow_layer",
     maintains_farmland = "maintains_farmland",
     supports_vegetation = "supports_vegetation",
-    supports_crops = "supports_crops",
     supports_cactus = "supports_cactus",
     supports_sugar_cane = "supports_sugar_cane",
     supports_sugar_cane_adjacently = "supports_sugar_cane_adjacently",
@@ -461,7 +461,6 @@ tags! {
     shulker_boxes = "shulker_boxes",
     pale_oak_logs = "pale_oak_logs",
     convertible_to_mud = "convertible_to_mud",
-    grows_crops = "grows_crops",
     candles = "candles",
     candle_cakes = "candle_cakes",
     campfires = "campfires",
@@ -567,6 +566,7 @@ props! {
     creaking_heart_state = "creaking_heart_state",
     cracked = "cracked",
     has_book = "has_book",
+    has_record = "has_record",
     signal_fire = "signal_fire",
     orientation = "orientation",
     crafting = "crafting",
@@ -621,9 +621,21 @@ fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetT
 }
 
 /// Build the block-state registry from the resources' `facts.json` (the
-/// same source the native client uses), streamed.
+/// same source the native client uses): the cache folder's snapshot when it
+/// matches the file and this build, the streamed JSON otherwise.
 pub fn load_registry(root: &Path) -> io::Result<BlockRegistry> {
-    BlockRegistry::from_facts_json(File::open(root.join("facts.json"))?)
+    Ok(load_registry_with_flags(root)?.0)
+}
+
+/// [`load_registry`] with each state's `(air, fluid)` columns.
+pub fn load_registry_with_flags(root: &Path) -> io::Result<(BlockRegistry, Vec<(bool, bool)>)> {
+    if let Some(cached) = cache::load_registry(root) {
+        return Ok(cached);
+    }
+    // Read whole, then parsed from the slice: see `BlockRegistry::from_facts_json_bytes`.
+    let loaded = BlockRegistry::from_facts_json_bytes(&fs::read(root.join("facts.json"))?)?;
+    cache::store_registry(root, &loaded.0, &loaded.1);
+    Ok(loaded)
 }
 
 pub(super) fn load(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
@@ -863,10 +875,10 @@ fn build_with_gameplay<G: GameplayStateSource>(
             dampening: game.unsigned("dampening") as u8,
             hardness: game.number("hardness") as f32,
             push: match game.text("push") {
-                "PUSH" => PushReaction::Push,
-                "POPPED" => PushReaction::Popped,
-                "IMMOVEABLE" => PushReaction::Immoveable,
-                "IGNORE_ENTITY" => PushReaction::IgnoreEntity,
+                "PUSH" | "PUSH_ONLY" => PushReaction::Push,
+                "POPPED" | "DESTROY" => PushReaction::Popped,
+                "IMMOVEABLE" | "BLOCK" => PushReaction::Immoveable,
+                "IGNORE_ENTITY" | "IGNORE" => PushReaction::IgnoreEntity,
                 _ => PushReaction::PushPull,
             },
             instrument: instrument_index(row.get(8).and_then(Value::as_str).unwrap_or("HARP")),
@@ -954,11 +966,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             (state < table.state_count() as u64).then(|| table.block(BlockStateId(state as u32)))
         });
         let link2 = ["attachedStem", "stem"].into_iter().find_map(block_field);
-        let support_tag = ["stemSupportBlocks", "supportBlocks"]
-            .into_iter()
-            .find_map(|k| field(k).and_then(Value::as_str))
-            .and_then(tag);
-        let support_tag2 = field("fruitSupportBlocks")
+        let support_tag = field("connectsTo")
             .and_then(Value::as_str)
             .and_then(tag);
         let feature = field("feature")
@@ -999,7 +1007,6 @@ fn build_with_gameplay<G: GameplayStateSource>(
             link,
             link2,
             support_tag,
-            support_tag2,
             feature,
             grow_probability: field("growPerTickProbability")
                 .and_then(Value::as_f64)
@@ -1087,6 +1094,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         );
     }
 
+    let potted_by_content = potted_by_content(&blocks, &table);
     let liquid_blocks = FluidBlockBindings::new(registry)?;
     let mut dynamic = HashMap::new();
     for (id, fact) in facts.iter().enumerate() {
@@ -1111,11 +1119,29 @@ fn build_with_gameplay<G: GameplayStateSource>(
         fluid_tags,
         blocks,
         items,
+        potted_by_content,
         liquid_blocks,
         dynamic,
         occlusion_cache: Default::default(),
         growth: Default::default(),
     })
+}
+
+pub(super) fn potted_by_content(
+    blocks: &[BlockData],
+    table: &StateTable,
+) -> HashMap<BlockId, BlockId> {
+    let air = table.block_by_name("minecraft:air");
+    let mut map = HashMap::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if block.is(Class::FlowerPot)
+            && let Some(potted) = block.link
+            && Some(potted) != air
+        {
+            map.insert(potted, BlockId(index as u16));
+        }
+    }
+    map
 }
 
 /// `NoteBlockInstrument` serialized names in declaration order.

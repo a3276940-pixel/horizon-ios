@@ -185,7 +185,11 @@ impl PatrolLevel for PatrolCx<'_, '_, '_> {
         self.level.game.ui.rules.bool("spawn_patrols")
     }
     fn bright_outside(&self) -> bool {
-        self.level.game.dim == Dim::Overworld && self.level.game.sky_darken() < 4
+        // 1.21.5's PatrolSpawner.tick: `getDayTime() / 24000 >= 5` first, then
+        // `isBrightOutside`, both before its random draw.
+        self.level.game.world.day_time / 24000 >= 5
+            && self.level.game.dim == Dim::Overworld
+            && self.level.game.sky_darken() < 4
     }
     /// `PatrolSpawner.tick` picks from `level.players()`: the local player
     /// and every guest in the level.
@@ -226,10 +230,10 @@ impl Game<'_> {
     /// highest non-air one.
     pub(super) fn surface_height(&self, x: i32, z: i32) -> i32 {
         let top = if self.dim == Dim::Nether { 127 } else { 319 };
-        (horizon_client::chunk::MIN_Y..=top)
+        (self.world.bottom_y()..=top)
             .rev()
             .find(|&y| !self.res.facts().is_air(self.world.block(x, y, z)))
-            .map_or(horizon_client::chunk::MIN_Y, |y| y + 1)
+            .map_or(self.world.bottom_y(), |y| y + 1)
     }
     /// Every claimed village point of interest (job sites, beds, bells).
     fn village_pois(&self) -> Vec<[i32; 3]> {
@@ -261,11 +265,13 @@ impl Game<'_> {
     fn player_block(&self) -> Option<[i32; 3]> {
         self.player.as_ref().map(|p| block_of(p.position))
     }
-    /// `dimensions/<dimension>/data/minecraft/raids.dat`: each dimension
-    /// keeps its own raids.
+    /// `<dimension>/data/raids.dat` (`raids_end.dat` in the End): each
+    /// dimension keeps its own raids.
     fn raids_path(&self, dim: Dim) -> std::path::PathBuf {
-        horizon_client::save::dimension_dir(&self.world_root, dim.id())
-            .join("data/minecraft/raids.dat")
+        horizon_client::save::saved_file(
+            &self.world_root,
+            horizon_client::save::SavedFile::Raids(dim.id()),
+        )
     }
     /// The raids of the player's dimension (the previous one saved first).
     fn load_raids(&mut self) {
@@ -434,8 +440,9 @@ impl Game<'_> {
             .raids
             .create_or_extend(center, difficulty, amplifier, seed);
         if triggered {
-            self.stats.custom("raid_trigger", 1);
+            self.award_custom_stat("raid_trigger", 1);
             self.trigger_player("minecraft:voluntary_exile");
+            self.native_raid_state_change(id, center, "triggered");
         }
         Some(id)
     }
@@ -461,6 +468,8 @@ impl Game<'_> {
     pub(super) fn raid_command_stop(&mut self, id: i32) {
         if let Some(r) = self.raiding.raids.get_mut(id) {
             r.stop();
+            let center = r.center;
+            self.native_raid_state_change(id, center, "stopped");
         }
     }
     pub(super) fn raid_set_omen(&mut self, id: i32, level: i32) -> i32 {
@@ -597,6 +606,18 @@ impl Game<'_> {
         }
         let centers = self.village_centers();
         let infos = self.raider_infos();
+        let old_states: HashMap<_, _> = self
+            .raiding
+            .raids
+            .ids()
+            .into_iter()
+            .filter_map(|id| {
+                self.raiding
+                    .raids
+                    .get(id)
+                    .map(|r| (id, (r.status, r.center)))
+            })
+            .collect();
         let mut raids = std::mem::take(&mut self.raiding.raids);
         let actions = {
             let lvl = Lvl {
@@ -608,17 +629,39 @@ impl Game<'_> {
             raids.tick(&lvl, self.ui.rules.bool("raids"), &members)
         };
         self.raiding.raids = raids;
+        for (id, (old, _)) in old_states {
+            if let Some(r) = self.raiding.raids.get(id)
+                && r.status != old
+            {
+                self.native_raid_state_change(id, r.center, r.status.name());
+            }
+        }
         for (id, action) in actions {
             self.apply_raid_action(id, action);
         }
         self.sync_raiders(&centers);
         let infos = self.raider_infos();
         self.sync_villager_raids(&infos);
+        if horizon_client::lan::debug_relay_active() {
+            let centers: Vec<[i32; 3]> = self
+                .raiding
+                .raids
+                .ids()
+                .into_iter()
+                .filter_map(|id| self.raiding.raids.get(id).map(|raid| raid.center))
+                .collect();
+            let data = horizon_server_mods::servux::debug::raids_payload(&centers);
+            horizon_client::lan::push_debug_relay_event(
+                self.dim.id(),
+                horizon_server_mods::servux::debug::VANILLA_DEBUG_RAIDS,
+                data,
+            );
+        }
     }
     fn apply_raid_action(&mut self, id: i32, action: Action) {
         match action {
             Action::Spawn { pos, wave, spawns } => self.spawn_wave(id, pos, wave, &spawns),
-            Action::Horn { pos, .. } => self.raid_horn(id, pos),
+            Action::Horn { pos, seed } => self.raid_horn(id, pos, seed),
             Action::Remove { id: mob } => {
                 if let Some(m) = self.mobs.iter_mut().find(|m| m.id == mob) {
                     let s = raider::state_mut(m);
@@ -638,26 +681,67 @@ impl Game<'_> {
                         EffectInstance::new("hero_of_the_village", raid::HERO_DURATION, amplifier);
                     effect.visible = false;
                     g.potions.effects.add(effect);
-                    g.stats.custom("raid_win", 1);
+                    g.award_custom_stat("raid_win", 1);
                     g.trigger_player("minecraft:hero_of_the_village");
                 }
             }),
         }
     }
-    /// `Raid.playSound`: the horn, 13 blocks away from the player toward the
-    /// wave, for players within 64 blocks or in the raid.
-    fn raid_horn(&mut self, id: i32, pos: [i32; 3]) {
-        let Some(p) = self.level_players().first().map(|p| p.position) else {
-            return;
-        };
+    /// `Raid.playSound`: the horn, 13 blocks from each player toward the wave,
+    /// for everyone within 64 blocks or in the raid. One seed for every packet
+    /// (`SoundSource.NEUTRAL`, volume 64, pitch 1).
+    fn raid_horn(&mut self, id: i32, pos: [i32; 3], seed: i64) {
         let in_raid = self.raiding.raids.get(id).is_some_and(|r| r.bar.player);
         let (rx, rz) = (f64::from(pos[0]) + 0.5, f64::from(pos[2]) + 0.5);
-        let distance = ((rx - p.x).powi(2) + (rz - p.z).powi(2)).sqrt();
-        if distance <= 64.0 || in_raid {
-            let k = 13.0 / distance;
-            let at = [p.x + k * (rx - p.x), p.y, p.z + k * (rz - p.z)];
+        // The raid tracks one participant (`bar.player`): the first player in
+        // the level. Everyone else is heard by distance alone.
+        let local_first = self.player.is_some();
+        if let Some(p) = self.player.as_ref()
+            && let Some(at) = raid::horn_at(
+                [p.position.x, p.position.y, p.position.z],
+                rx,
+                rz,
+                in_raid && local_first,
+            )
+        {
+            // This window only. A positioned `play` would be broadcast to
+            // every guest on top of the packet each of them is sent.
+            let capture = self.audio.capture.take();
+            let neutral = horizon_client::settings::SOUND_SOURCES
+                .iter()
+                .position(|s| *s == "neutral")
+                .unwrap_or(0);
             self.audio
-                .play("minecraft:event.raid.horn", Some(at), 64.0, 1.0);
+                .play_on(neutral, "minecraft:event.raid.horn", Some(at), 64.0, 1.0);
+            self.audio.capture = capture;
+        }
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let dim = host.hub.config.dimension.clone();
+        let spotted: Vec<(u32, [f64; 3], bool)> = host
+            .hub
+            .guests
+            .iter()
+            .map(|g| (g.conn, g.position, g.placed && g.dimension == dim))
+            .collect();
+        let neutral = horizon_client::settings::SOUND_SOURCES
+            .iter()
+            .position(|s| *s == "neutral")
+            .unwrap_or(0) as i32;
+        let mut first_guest = !local_first;
+        for (conn, position, here) in spotted {
+            if !here {
+                continue;
+            }
+            let participating = std::mem::replace(&mut first_guest, false) && in_raid;
+            let Some(at) = raid::horn_at(position, rx, rz, participating) else {
+                continue;
+            };
+            let packet =
+                host.hub
+                    .sound_packet("minecraft:event.raid.horn", at, 64.0, 1.0, neutral, seed);
+            host.hub.send_to(conn, &packet);
         }
     }
     /// `Raid.spawnGroup`: a wave of raiders at `pos`, the leader wearing the
@@ -683,6 +767,7 @@ impl Game<'_> {
                 self.mount_mob(rider, id);
             }
         }
+        self.native_raid_spawn_wave(raid_id, pos, wave, spawns.len());
     }
     /// `Raid.joinRaid` for a new raider: placed at the block's centre one
     /// above, finalized for an event, its raid buffs applied.
@@ -725,7 +810,12 @@ impl Game<'_> {
     ) -> Option<u32> {
         let t = self.res.mob_types().get(kind).cloned()?;
         self.next_entity += 1;
-        let mut mob = Mob::new(self.next_entity, t, Vec3::new(at[0], at[1], at[2]), 0.0);
+        let mut mob = Mob::new(
+            self.next_entity.get(),
+            t,
+            Vec3::new(at[0], at[1], at[2]),
+            0.0,
+        );
         if leader {
             raider::set_patrol_leader(&mut mob, true);
             if reason == raider::Reason::Patrol {
@@ -740,11 +830,25 @@ impl Game<'_> {
             at[2].floor() as i32,
         );
         let difficulty = self.local_difficulty(at);
-        spawning::finalize(&mut mob, &facts, &difficulty);
-        raider::finalize(&mut mob, reason);
+        let spawn_reason = match reason {
+            raider::Reason::Patrol => horizon_client::mobs::finalize::Reason::Patrol,
+            raider::Reason::Event => horizon_client::mobs::finalize::Reason::Event,
+            _ => horizon_client::mobs::finalize::Reason::Natural,
+        };
+        let _ = spawning::finalize_with_randoms(
+            &mut mob,
+            &facts,
+            &difficulty,
+            &mut self.world.random,
+            spawn_reason,
+            None,
+        );
+        raider::finalize_with(&mut mob, reason, &mut self.world.random);
         let id = mob.id;
         self.mobs.push(mob);
+        self.native_mobs_joined(self.mobs.len() - 1, false);
         self.enchant_spawn_equipment(id);
+        self.halloween_spawn_head(id);
         Some(id)
     }
 
@@ -788,7 +892,7 @@ impl Game<'_> {
             .map(|(i, e)| (i, e.id, e.position))
             .collect();
         let mut taken: Vec<usize> = Vec::new();
-        let mut collectors: Vec<(usize, u32)> = Vec::new();
+        let mut collectors: Vec<(usize, u32, String)> = Vec::new();
         let mut recruit: Vec<(i32, Vec3)> = Vec::new();
         let mut joins: Vec<(u32, i32, f32)> = Vec::new();
         let mut new_leaders: Vec<(i32, i32, u32)> = Vec::new();
@@ -835,6 +939,7 @@ impl Game<'_> {
             if !alive {
                 continue;
             }
+            let mob_kind = m.kind.id.clone();
             // Raider.aiStep: a raider fighting a player or golem in a raid is
             // never idle. The per-tick growth (+1 serverAiStep, +2
             // Raider.updateNoActionTime) is added by the mob's own step.
@@ -897,27 +1002,42 @@ impl Game<'_> {
                     if p.distance_squared(position) < 1.414 * 1.414 {
                         // pickUpItem: the banner becomes the wave's leader.
                         taken.push(*i);
-                        collectors.push((*i, m.id));
+                        collectors.push((*i, m.id, mob_kind.clone()));
                         leaders.insert((id, s.wave));
                         new_leaders.push((id, s.wave, m.id));
                         s.banner_at = None;
                         s.patrol_leader = true;
                         s.patrolling = true;
-                        m.extra.head = Some(raider::BANNER.into());
+                        // wear_banner: head id + ominous stack for SetEquipment (#4567).
+                        raider::wear_banner(m);
                     }
                 }
             }
         }
-        for (i, mob) in collectors {
-            let item = self.dropped[i].clone();
+        for (i, mob, _) in &collectors {
+            let item = self.dropped[*i].clone();
             self.add_pickup(
                 super::pickups::Taken::Item(Box::new(item)),
-                super::pickups::Collector::Mob(mob),
+                super::pickups::Collector::Mob(*mob),
             );
         }
         taken.sort_unstable();
         for i in taken.into_iter().rev() {
-            self.dropped.remove(i);
+            let kind = collectors
+                .iter()
+                .find(|(index, _, _)| *index == i)
+                .map(|(_, _, kind)| kind.clone());
+            match kind {
+                Some(kind) => {
+                    self.remove_dropped_reason(
+                        i,
+                        horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(kind),
+                    );
+                }
+                None => {
+                    self.remove_dropped(i);
+                }
+            }
         }
         for (id, wave, mob) in new_leaders {
             if let Some(r) = self.raiding.raids.get_mut(id) {
@@ -1027,7 +1147,7 @@ impl Game<'_> {
     /// `Raider.die`: the wave loses its leader, the killing player becomes
     /// a hero of the village, and the raider leaves the raid (its health
     /// stays in the bar's total).
-    pub(super) fn raider_died(&mut self, m: &Mob, by_player: bool) {
+    pub(super) fn raider_died(&mut self, m: &Mob, by_player: bool, killer: Option<u32>) {
         let Some(s) = raider::state(m) else {
             return;
         };
@@ -1037,7 +1157,7 @@ impl Game<'_> {
         let (leader, wave) = (s.patrol_leader, s.wave);
         self.flush_raid_bar(id);
         let living = self.raid_living_health(id, Some(m.id));
-        let uuid = self.level.player_uuid;
+        let uuid = self.player_uuid_of(killer);
         if let Some(r) = self.raiding.raids.get_mut(id) {
             if leader {
                 r.remove_leader(wave);
@@ -1294,11 +1414,25 @@ impl Game<'_> {
             for _ in 0..10 {
                 let angle = self.world.random.next_float() * std::f32::consts::TAU;
                 let spot = [
-                    center[0] + (angle.cos() * 32.0).floor() as i32,
+                    center[0]
+                        + (horizon_core::geometry::trig::cos(f64::from(angle)) * 32.0).floor()
+                            as i32,
                     center[1],
-                    center[2] + (angle.sin() * 32.0).floor() as i32,
+                    center[2]
+                        + (horizon_core::geometry::trig::sin(f64::from(angle)) * 32.0).floor()
+                            as i32,
                 ];
-                if self.find_siege_spawn_pos(&centers, spot).is_some() {
+                if let Some(attempted_pos) = self.find_siege_spawn_pos(&centers, spot) {
+                    let mut canceled = false;
+                    self.native_village_siege(
+                        self.dim.id(),
+                        player.uuid,
+                        attempted_pos,
+                        &mut canceled,
+                    );
+                    if canceled {
+                        return false;
+                    }
                     self.raiding.siege.spot = spot;
                     self.raiding.siege.next_spawn_time = 0;
                     self.raiding.siege.zombies_to_spawn = 20;

@@ -1,21 +1,80 @@
 use super::*;
 use crate::{
-    noise::SimplexNoise,
+    noise::v1215::SimplexNoise,
     random::{LegacyRandom, RandomSource},
 };
 
-/// Java Edition 26.3's outer End island density. The center island is supplied
-/// by the surrounding terrain graph, rather than by this sampler.
+/// 1.21.5 `DensityFunctions.EndIslandDensityFunction` includes the central
+/// island term as part of the same function, while the prepared 26.3
+/// `end_outer_islands` node supplies that term from the surrounding graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndIslandMode {
+    Full,
+    OuterOnly,
+}
+
+/// Java Edition 1.21.5's End island density.
 #[derive(Clone, Debug)]
 pub struct EndIslandSampler {
     noise: SimplexNoise,
+    mode: EndIslandMode,
 }
 impl EndIslandSampler {
-    pub fn new(world_seed: i64) -> Self {
+    pub fn new(world_seed: i64, mode: EndIslandMode) -> Self {
         let mut random = LegacyRandom::new(world_seed);
         random.consume_count(17_292);
         Self {
-            noise: SimplexNoise::with_skipped_offsets(&mut random, true),
+            noise: SimplexNoise::new(&mut random),
+            mode,
+        }
+    }
+    fn island_threshold() -> f64 {
+        // Java compares the double noise with the float literal -0.9F promoted
+        // to double.
+        f64::from(-0.9_f32)
+    }
+    fn sqrt(value: f32) -> f32 {
+        // 1.21.5 `Mth.sqrt(float)` widens to double, takes `Math.sqrt`, then
+        // narrows back to float.
+        f64::from(value).sqrt() as f32
+    }
+    fn min(a: f32, b: f32) -> f32 {
+        if a.is_nan() || b.is_nan() {
+            f32::NAN
+        } else if a == 0.0 && b == 0.0 {
+            f32::from_bits(a.to_bits() | b.to_bits())
+        } else if a <= b {
+            a
+        } else {
+            b
+        }
+    }
+    fn max(a: f32, b: f32) -> f32 {
+        if a.is_nan() || b.is_nan() {
+            f32::NAN
+        } else if a == 0.0 && b == 0.0 {
+            f32::from_bits(a.to_bits() & b.to_bits())
+        } else if a >= b {
+            a
+        } else {
+            b
+        }
+    }
+    fn clamp(value: f32, low: f32, high: f32) -> f32 {
+        // 1.21.5 `Mth.clamp(float, float, float)` keeps NaN via Math.min.
+        if value < low {
+            low
+        } else {
+            Self::min(value, high)
+        }
+    }
+    fn initial_height(&self, x: i32, z: i32) -> f32 {
+        if self.mode == EndIslandMode::Full {
+            let distance = x.wrapping_mul(x).wrapping_add(z.wrapping_mul(z)) as f32;
+            let value = 100.0_f32 - Self::sqrt(distance) * 8.0_f32;
+            Self::clamp(value, -100.0, 80.0)
+        } else {
+            -100.0_f32
         }
     }
     fn height(&self, x: i32, z: i32) -> f32 {
@@ -25,13 +84,14 @@ impl EndIslandSampler {
         let center_z = z / 2;
         let local_x = x % 2;
         let local_z = z % 2;
-        let mut height = -100.0;
+        let mut height = self.initial_height(x, z);
+        let threshold = Self::island_threshold();
         for offset_x in -12_i32..=12 {
             for offset_z in -12_i32..=12 {
                 let island_x = i64::from(center_x.wrapping_add(offset_x));
                 let island_z = i64::from(center_z.wrapping_add(offset_z));
                 if island_x * island_x + island_z * island_z <= 4096
-                    || self.noise.get2(island_x as f64, island_z as f64) >= -0.9
+                    || !(self.noise.get_value_2d(island_x as f64, island_z as f64) < threshold)
                 {
                     continue;
                 }
@@ -40,12 +100,9 @@ impl EndIslandSampler {
                     + 9.0;
                 let dx = (local_x - offset_x * 2) as f32;
                 let dz = (local_z - offset_z * 2) as f32;
-                let candidate = 100.0 - ((dx * dx + dz * dz) as f64).sqrt() as f32 * scale;
-                let candidate = super::arithmetic::java_min(
-                    super::arithmetic::java_max(candidate, -100.0),
-                    80.0,
-                );
-                height = super::arithmetic::java_max(height, candidate);
+                let candidate = 100.0 - Self::sqrt(dx * dx + dz * dz) * scale;
+                let candidate = Self::clamp(candidate, -100.0, 80.0);
+                height = Self::max(height, candidate);
             }
         }
         height
@@ -74,10 +131,11 @@ impl EndIslandSampler {
             return None;
         }
         let mut islands = Vec::new();
+        let threshold = Self::island_threshold();
         for x in first_x..=last_x {
             for z in first_z..=last_z {
                 if i64::from(x) * i64::from(x) + i64::from(z) * i64::from(z) <= 4096
-                    || self.noise.get2(f64::from(x), f64::from(z)) >= -0.9
+                    || !(self.noise.get_value_2d(f64::from(x), f64::from(z)) < threshold)
                 {
                     continue;
                 }
@@ -87,12 +145,12 @@ impl EndIslandSampler {
         }
         Some(islands)
     }
-    fn density_from_islands(x: i32, z: i32, islands: &[(i32, i32, f32)]) -> f32 {
+    fn density_from_islands(&self, x: i32, z: i32, islands: &[(i32, i32, f32)]) -> f64 {
         let x = x / 8;
         let z = z / 8;
         let center_x = x / 2;
         let center_z = z / 2;
-        let mut height = -100.0;
+        let mut height = self.initial_height(x, z);
         for &(island_x, island_z, scale) in islands {
             let offset_x = island_x - center_x;
             let offset_z = island_z - center_z;
@@ -101,25 +159,24 @@ impl EndIslandSampler {
             }
             let dx = (x % 2 - offset_x * 2) as f32;
             let dz = (z % 2 - offset_z * 2) as f32;
-            let candidate = 100.0 - ((dx * dx + dz * dz) as f64).sqrt() as f32 * scale;
-            let candidate =
-                super::arithmetic::java_min(super::arithmetic::java_max(candidate, -100.0), 80.0);
-            height = super::arithmetic::java_max(height, candidate);
+            let candidate = 100.0 - Self::sqrt(dx * dx + dz * dz) * scale;
+            let candidate = Self::clamp(candidate, -100.0, 80.0);
+            height = Self::max(height, candidate);
         }
-        (height - 8.0) / 128.0
+        (f64::from(height) - 8.0) / 128.0
     }
-    fn density(&self, x: i32, z: i32) -> f32 {
-        (self.height(x / 8, z / 8) - 8.0) / 128.0
+    fn density(&self, x: i32, z: i32) -> f64 {
+        (f64::from(self.height(x / 8, z / 8)) - 8.0) / 128.0
     }
 }
 impl DensitySampler for EndIslandSampler {
-    fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
+    fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f64, SampleError> {
         Ok(self.density(position[0], position[2]))
     }
     fn sample_volume(
         &self,
         _: &mut SamplerContext,
-        buffer: &mut [f32],
+        buffer: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         check_buffer(buffer, volume)?;
@@ -130,7 +187,7 @@ impl DensitySampler for EndIslandSampler {
             for x in 0..sx {
                 let block_x = volume.block(Axis::X, x).unwrap();
                 let value = match &islands {
-                    Some(islands) => Self::density_from_islands(block_x, block_z, islands),
+                    Some(islands) => self.density_from_islands(block_x, block_z, islands),
                     None => self.density(block_x, block_z),
                 };
                 let start = (x + z * sx) * sy;
@@ -162,10 +219,10 @@ mod tests {
             ([1, 4, 1], [-15, 0, -17], [1, 1, 1]),
         ];
         for seed in [0, 12345, -1, i64::MIN, i64::MAX] {
-            let sampler = EndIslandSampler::new(seed);
+            let sampler = EndIslandSampler::new(seed, EndIslandMode::Full);
             let mut context = SamplerContext::default();
             let mut compare = |volume: DensityVolume| {
-                let sentinel = 123.0_f32;
+                let sentinel = 123.0_f64;
                 let mut output = vec![sentinel; volume.size() + 1];
                 sampler
                     .sample_volume(&mut context, &mut output, volume)
@@ -200,7 +257,7 @@ mod tests {
                 );
             }
         }
-        let sampler = EndIslandSampler::new(12345);
+        let sampler = EndIslandSampler::new(12345, EndIslandMode::Full);
         assert!(
             sampler
                 .volume_islands(DensityVolume::new([5, 2, 5], [-2049, 0, 3071], [4, 8, 4]).unwrap())

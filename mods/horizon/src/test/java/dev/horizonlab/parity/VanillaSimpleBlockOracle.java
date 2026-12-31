@@ -28,22 +28,18 @@ public final class VanillaSimpleBlockOracle {
  private static Biome trackBiome(Biome biome)throws ReflectiveOperationException{
   var field=Biome.class.getDeclaredField("temperatureCache");field.setAccessible(true);fixtureCaches.add((ThreadLocal<?>)field.get(biome));return biome;
  }
- private static Optional<Feature> decode(RegistryOps<JsonElement> ops,JsonObject f) {
+ /** 1.21.5: a ConfiguredFeature (26.3's Feature) or anything else that places at a position. */
+ interface Placer{boolean place(WorldGenLevel world,ChunkGenerator generator,RandomSource random,BlockPos p);}
+ private static Optional<Placer> decode(RegistryOps<JsonElement> ops,JsonObject f) {
   var json=JsonParser.parseString(f.get("definition").getAsString());
   String mode=f.has("mode")?f.get("mode").getAsString():"map";
   if(mode.equals("weather")){
    final Biome biome=makeBiome(f);
-   return Optional.of(new Feature(){
-    public com.mojang.serialization.MapCodec<? extends Feature> codec(){return com.mojang.serialization.MapCodec.unit(this);}
-    public boolean place(WorldGenLevel world,ChunkGenerator generator,RandomSource random,BlockPos p){return f.get("operation").getAsString().equals("snow")?biome.shouldSnow(world,p):biome.shouldFreeze(world,p,f.get("edge").getAsBoolean());}
-   });
+   return Optional.of((world,generator,random,p)->f.get("operation").getAsString().equals("snow")?biome.shouldSnow(world,p):biome.shouldFreeze(world,p,f.get("edge").getAsBoolean()));
   }
-  if(mode.equals("map"))return SimpleBlockFeature.CODEC.codec().parse(ops,json).result().map(value->value);
-  if(mode.equals("feature"))return Feature.CODEC.parse(ops,json).result().map(Holder::value);
-  return PlacedFeature.CODEC.parse(ops,json).result().map(holder->new Feature(){
-   public com.mojang.serialization.MapCodec<? extends Feature> codec(){return com.mojang.serialization.MapCodec.unit(this);}
-   public boolean place(WorldGenLevel world,ChunkGenerator generator,RandomSource random,BlockPos p){return holder.value().place(world,generator,random,p);}
-  });
+  if(mode.equals("map"))return net.minecraft.world.level.levelgen.feature.configurations.SimpleBlockConfiguration.CODEC.parse(ops,json).result().map(config->(world,generator,random,p)->net.minecraft.world.level.levelgen.feature.Feature.SIMPLE_BLOCK.place(config,world,generator,random,p));
+  if(mode.equals("feature"))return net.minecraft.world.level.levelgen.feature.ConfiguredFeature.CODEC.parse(ops,json).result().map(holder->(world,generator,random,p)->holder.value().place(world,generator,random,p));
+  return PlacedFeature.CODEC.parse(ops,json).result().map(holder->(world,generator,random,p)->holder.value().place(world,generator,random,p));
  }
  private static Biome makeBiome(JsonObject f){
    try{
@@ -56,11 +52,11 @@ public final class VanillaSimpleBlockOracle {
  private static BlockPos pos(JsonArray a){return new BlockPos(a.get(0).getAsInt(),a.get(1).getAsInt(),a.get(2).getAsInt());}
  private static String xyz(BlockPos p){return p.getX()+" "+p.getY()+" "+p.getZ();}
  private static final class Chunks {
-  static final PalettedContainerFactory FACTORY;
+  static final net.minecraft.core.Registry<Biome> FACTORY;
   static {
    Holder<Biome> biome=Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},Biomes.PLAINS);
    var ids=new IdMapper<Holder<Biome>>();ids.add(biome);
-   FACTORY=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,Strategy.createForBiomes(ids),biome,null);
+   FACTORY=Compat1215.plainsOnly();
   }
  }
  private static final class World implements InvocationHandler {
@@ -73,7 +69,6 @@ public final class VanillaSimpleBlockOracle {
   ProtoChunk chunk(BlockPos p) {
    event("chunk "+xyz(p));var key=new ChunkPos(p.getX()>>4,p.getZ()>>4);
    return chunks.computeIfAbsent(key,cp->new ProtoChunk(cp,UpgradeData.EMPTY,LevelHeightAccessor.create(-64,384),Chunks.FACTORY,null){
-    @Override public void markPosForPostProcessing(BlockPos position){event("post "+xyz(position));super.markPosForPostProcessing(position);}
    });
   }
   void event(String text){out.println(text);if(calls++==f.get("fail").getAsInt())throw new Stop();}
@@ -130,24 +125,17 @@ public final class VanillaSimpleBlockOracle {
   }
   VanillaHeightmapOracle.bindTags(JsonParser.parseString(Files.readString(dir.resolve("tags.json"))).getAsJsonObject());
   var bind=VanillaBlockSurvivalOracle.class.getDeclaredMethod("bindFluidTags",JsonObject.class);bind.setAccessible(true);bind.invoke(null,JsonParser.parseString(Files.readString(dir.resolve("fluid-tags.json"))).getAsJsonObject());
-  var providers=new MappedRegistry<BlockStateProvider>(Registries.BLOCK_STATE_PROVIDER,com.mojang.serialization.Lifecycle.stable());
-  var features=new MappedRegistry<Feature>(Registries.FEATURE,com.mojang.serialization.Lifecycle.stable());
+  var features=new MappedRegistry<net.minecraft.world.level.levelgen.feature.ConfiguredFeature<?,?>>(Registries.CONFIGURED_FEATURE,com.mojang.serialization.Lifecycle.stable());
   var placed=new MappedRegistry<PlacedFeature>(Registries.PLACED_FEATURE,com.mojang.serialization.Lifecycle.stable());
-  var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
-   if(key.equals(Registries.FEATURE))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(features);
-   if(key.equals(Registries.PLACED_FEATURE))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(placed);
-   if(key.equals(Registries.BLOCK_STATE_PROVIDER))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(providers);
-   if(key.equals(Registries.FLUID))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(BuiltInRegistries.FLUID);
-   return key.equals(Registries.BLOCK)?(Optional<HolderGetter<T>>)(Optional<?>)Optional.of(BuiltInRegistries.BLOCK):Optional.empty();
+  var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){@SuppressWarnings("unchecked") public <T> Optional<RegistryOps.RegistryInfo<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
+   Registry<?> registry=key.equals(Registries.CONFIGURED_FEATURE)?features:key.equals(Registries.PLACED_FEATURE)?placed:key.equals(Registries.FLUID)?BuiltInRegistries.FLUID:key.equals(Registries.BLOCK)?BuiltInRegistries.BLOCK:null;
+   return registry==null?Optional.empty():Optional.of(RegistryOps.RegistryInfo.fromRegistryLookup((HolderLookup.RegistryLookup<T>)(Object)registry));
   }});
-  for(var entry:JsonParser.parseString(Files.readString(dir.resolve("catalog.json"))).getAsJsonObject().entrySet()) {
-   var provider=BlockStateProvider.DIRECT_CODEC.parse(ops,JsonParser.parseString(entry.getValue().getAsString())).getOrThrow();
-   providers.register(ResourceKey.create(Registries.BLOCK_STATE_PROVIDER,Identifier.parse(entry.getKey())),provider,RegistrationInfo.BUILT_IN);
-  }providers.freeze();
+  // 1.21.5 has no block state provider registry: providers are inline (catalog.json is not read).
   var bundle=JsonParser.parseString(Files.readString(dir.resolve("feature-catalog.json"))).getAsJsonObject();
-  for(var entry:bundle.getAsJsonObject("features").entrySet())features.register(ResourceKey.create(Registries.FEATURE,Identifier.parse(entry.getKey())),Feature.DIRECT_CODEC.parse(ops,JsonParser.parseString(entry.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
+  for(var entry:bundle.getAsJsonObject("features").entrySet())features.register(ResourceKey.create(Registries.CONFIGURED_FEATURE,ResourceLocation.parse(entry.getKey())),net.minecraft.world.level.levelgen.feature.ConfiguredFeature.DIRECT_CODEC.parse(ops,JsonParser.parseString(entry.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
   features.freeze();
-  for(var entry:bundle.getAsJsonObject("placed").entrySet())placed.register(ResourceKey.create(Registries.PLACED_FEATURE,Identifier.parse(entry.getKey())),PlacedFeature.DIRECT_CODEC.parse(ops,JsonParser.parseString(entry.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
+  for(var entry:bundle.getAsJsonObject("placed").entrySet())placed.register(ResourceKey.create(Registries.PLACED_FEATURE,ResourceLocation.parse(entry.getKey())),PlacedFeature.DIRECT_CODEC.parse(ops,JsonParser.parseString(entry.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
   placed.freeze();
   var contextMethod=VanillaPlacementOracle.class.getDeclaredMethod("context",JsonObject.class);contextMethod.setAccessible(true);
   var bounds=new JsonObject();bounds.add("context",JsonParser.parseString("[-64,384,63]"));
@@ -155,7 +143,7 @@ public final class VanillaSimpleBlockOracle {
   try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt")));var inputs=Files.lines(dir.resolve("inputs.txt"))) {
    for(var line:(Iterable<String>)inputs::iterator){var f=JsonParser.parseString(line).getAsJsonObject();long seed=f.get("seed").getAsLong(),worldSeed=f.get("world_seed").getAsLong();boolean legacy=f.get("legacy").getAsBoolean();
     RandomSource random=legacy?new LegacyRandomSource(seed):new XoroshiroRandomSource(seed),worldRandom=legacy?new LegacyRandomSource(worldSeed):new XoroshiroRandomSource(worldSeed);
-    Optional<Feature> decoded;
+    Optional<Placer> decoded;
     try{decoded=decode(ops,f);}catch(IllegalArgumentException|IllegalStateException error){decoded=Optional.empty();}
     if(decoded.isEmpty())out.println("decode error");else {
      out.println("decode ok");var handler=new World(f,out,worldRandom);var world=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class<?>[]{WorldGenLevel.class},handler);var origin=pos(f.getAsJsonArray("origin"));
@@ -163,7 +151,7 @@ public final class VanillaSimpleBlockOracle {
       handler.calls=0;try{out.println("place "+decoded.get().place(world,generator,random,origin));}catch(Stop|IllegalArgumentException error){out.println("place error");}
       out.println("next "+random.nextLong()+" "+worldRandom.nextLong());out.println("calls "+handler.calls);
       for(var entry:handler.states.entrySet())out.println("stored "+xyz(entry.getKey())+" "+Block.getId(entry.getValue()));
-      for(var entry:handler.lootContainers.entrySet())if(entry.getValue().getLootTable()!=null)out.println("loot "+xyz(entry.getKey())+" "+entry.getValue().getLootTable().identifier()+" "+entry.getValue().getLootTableSeed());
+      for(var entry:handler.lootContainers.entrySet())if(entry.getValue().getLootTable()!=null)out.println("loot "+xyz(entry.getKey())+" "+entry.getValue().getLootTable().location()+" "+entry.getValue().getLootTableSeed());
       for(var entry:handler.gateways.entrySet()) {
        var exit=TheEndGatewayBlockEntity.class.getDeclaredField("exitPortal");exit.setAccessible(true);var exact=TheEndGatewayBlockEntity.class.getDeclaredField("exactTeleport");exact.setAccessible(true);
        out.println("gateway "+xyz(entry.getKey())+" "+xyz((BlockPos)exit.get(entry.getValue()))+" "+exact.getBoolean(entry.getValue()));

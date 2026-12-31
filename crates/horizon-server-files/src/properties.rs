@@ -8,6 +8,7 @@ use super::{
 };
 use horizon_core::random::java_string_hash;
 use horizon_protocol::crypto::md5;
+use horizon_world::compression::Compression;
 
 /// MinecraftServer.ServerResourcePackInfo.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +29,6 @@ pub struct ServerProperties {
     pub server_ip: String,
     pub allow_flight: bool,
     pub motd: String,
-    pub code_of_conduct: bool,
     pub bug_report_link: String,
     pub force_game_mode: bool,
     pub enforce_whitelist: bool,
@@ -79,6 +79,12 @@ pub struct ServerProperties {
     pub text_filtering_version: i32,
     pub player_idle_timeout: i32,
     pub status_heartbeat_interval: i32,
+    /// 1.21.5's `allow-nether`, `pvp`, `spawn-monsters` and `enable-command-block` (game
+    /// rules in 26.x).
+    pub allow_nether: bool,
+    pub pvp: bool,
+    pub spawn_monsters: bool,
+    pub enable_command_block: bool,
     pub white_list: bool,
     pub enforce_secure_profile: bool,
     pub log_ips: bool,
@@ -183,6 +189,22 @@ fn java_bool(s: &str) -> bool {
     s.eq_ignore_ascii_case("true")
 }
 
+/// Keys 1.21.5's server.properties doesn't have (26.x's and Horizon's): read, and written back
+/// only when the file already has them.
+const NOT_1_21_5: [&str; 11] = [
+    "management-server-enabled",
+    "management-server-host",
+    "management-server-port",
+    "management-server-secret",
+    "management-server-tls-enabled",
+    "management-server-tls-keystore",
+    "management-server-tls-keystore-password",
+    "management-server-allowed-origins",
+    "command-spam-threshold-seconds",
+    "chat-spam-threshold-seconds",
+    "status-heartbeat-interval",
+];
+
 struct Reader {
     p: Properties,
 }
@@ -221,17 +243,20 @@ impl Reader {
     fn legacy(&mut self, key: &str) -> Option<String> {
         self.p.remove(key)
     }
+    /// `get(key, int)`: vanilla clamps neither permission level when it parses them (the levels are
+    /// bounded where they are used: a permission check, the entity event for the level).
     fn permission(&mut self, key: &str, default: i32) -> i32 {
-        self.get(
-            key,
-            |s| s.parse::<i32>().ok().map(|v| v.clamp(0, 4)),
-            i32::to_string,
-            default,
-        )
+        self.get(key, |s| s.parse::<i32>().ok(), i32::to_string, default)
     }
 }
 
 impl ServerProperties {
+    /// `RegionFileVersion.configure`: the codec `region-file-compression`
+    /// selects. An unknown value logs vanilla's error and keeps deflate.
+    pub fn region_compression(&self) -> Compression {
+        Compression::configure(&self.region_file_compression, Compression::Zlib)
+    }
+
     /// DedicatedServerProperties.fromFile; a file that cannot be read is an
     /// empty set (Settings.loadFromFile logs and continues).
     pub fn from_file(path: &std::path::Path, entropy: &mut dyn Entropy) -> Result<Self, String> {
@@ -246,12 +271,16 @@ impl ServerProperties {
     pub fn new(properties: Properties, entropy: &mut dyn Entropy) -> Result<Self, String> {
         let mut r = Reader { p: properties };
         let mut warnings = Vec::new();
+        let unset: Vec<&str> = NOT_1_21_5
+            .iter()
+            .copied()
+            .filter(|key| r.p.get(key).is_none())
+            .collect();
         let online_mode = r.boolean("online-mode", true);
         let prevent_proxy_connections = r.boolean("prevent-proxy-connections", false);
         let server_ip = r.string("server-ip", "");
         let allow_flight = r.boolean("allow-flight", false);
         let motd = r.string("motd", "A Minecraft Server");
-        let code_of_conduct = r.boolean("enable-code-of-conduct", false);
         let bug_report_link = r.string("bug-report-link", "");
         let force_game_mode = r.boolean("force-gamemode", false);
         let enforce_whitelist = r.boolean("enforce-whitelist", false);
@@ -320,22 +349,22 @@ impl ServerProperties {
         let enable_jmx_monitoring = r.boolean("enable-jmx-monitoring", false);
         let enable_status = r.boolean("enable-status", true);
         let hide_online_players = r.boolean("hide-online-players", false);
-        // Its deserializer is not wrapped: a non-number throws out of the constructor.
-        let entity_broadcast_range_percentage = match r.raw("entity-broadcast-range-percentage") {
-            Some(s) => s.parse::<i32>().map(|v| v.clamp(10, 1000)).map_err(|_| {
-                format!("java.lang.NumberFormatException: For input string: \"{s}\"")
-            })?,
-            None => 100,
-        };
-        r.p.put(
+        // Settings.get(key, UnaryOperator, int): a non-number is the default, as for every int.
+        let entity_broadcast_range_percentage = r.get(
             "entity-broadcast-range-percentage",
-            entity_broadcast_range_percentage.to_string(),
+            |s| s.parse::<i32>().ok().map(|v| v.clamp(10, 1000)),
+            i32::to_string,
+            100,
         );
         let text_filtering_config = r.string("text-filtering-config", "");
         let text_filtering_version = r.int("text-filtering-version", 0);
         let player_idle_timeout = r.int("player-idle-timeout", 0);
         let status_heartbeat_interval = r.int("status-heartbeat-interval", 0);
-        let white_list = r.boolean("white-list", true);
+        let white_list = r.boolean("white-list", false);
+        let allow_nether = r.boolean("allow-nether", true);
+        let pvp = r.boolean("pvp", true);
+        let spawn_monsters = r.boolean("spawn-monsters", true);
+        let enable_command_block = r.boolean("enable-command-block", false);
         let enforce_secure_profile = r.boolean("enforce-secure-profile", true);
         let log_ips = r.boolean("log-ips", true);
         let pause_when_empty_seconds = r.int("pause-when-empty-seconds", 60);
@@ -387,13 +416,15 @@ impl ServerProperties {
                 .map(|p| p.trim().to_owned())
                 .collect::<Vec<_>>()
         };
+        for key in unset {
+            r.p.remove(key);
+        }
         Ok(Self {
             online_mode,
             prevent_proxy_connections,
             server_ip,
             allow_flight,
             motd,
-            code_of_conduct,
             bug_report_link,
             force_game_mode,
             enforce_whitelist,
@@ -443,6 +474,10 @@ impl ServerProperties {
             player_idle_timeout,
             status_heartbeat_interval,
             white_list,
+            allow_nether,
+            pvp,
+            spawn_monsters,
+            enable_command_block,
             enforce_secure_profile,
             log_ips,
             pause_when_empty_seconds,
@@ -592,6 +627,7 @@ fn is_component(v: &Json) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::java_properties::line_separator;
     struct Fixed;
     impl Entropy for Fixed {
         fn next_long(&mut self) -> i64 {
@@ -604,17 +640,76 @@ mod tests {
     #[test]
     fn defaults_match_vanilla_init_settings() {
         let p = ServerProperties::new(Properties::default(), &mut Fixed).unwrap();
-        let stored = p.stored(0);
-        assert!(stored.starts_with(
-            "#Minecraft server properties\n#Thu Jan 01 00:00:00 UTC 1970\naccepts-transfers=false\n"
-        ));
-        assert!(stored.contains("\nlevel-type=minecraft\\:normal\n"));
-        assert!(
-            stored
-                .contains("\nmanagement-server-secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+        // Lines end in System.lineSeparator() (java_properties checks that): read them as "\n".
+        let stored = p.stored(0).replace(line_separator(), "\n");
+        // A vanilla 1.21.5 server's first server.properties, past its two comment lines.
+        let vanilla = concat!(
+            "accepts-transfers=false\n",
+            "allow-flight=false\n",
+            "allow-nether=true\n",
+            "broadcast-console-to-ops=true\n",
+            "broadcast-rcon-to-ops=true\n",
+            "bug-report-link=\n",
+            "difficulty=easy\n",
+            "enable-command-block=false\n",
+            "enable-jmx-monitoring=false\n",
+            "enable-query=false\n",
+            "enable-rcon=false\n",
+            "enable-status=true\n",
+            "enforce-secure-profile=true\n",
+            "enforce-whitelist=false\n",
+            "entity-broadcast-range-percentage=100\n",
+            "force-gamemode=false\n",
+            "function-permission-level=2\n",
+            "gamemode=survival\n",
+            "generate-structures=true\n",
+            "generator-settings={}\n",
+            "hardcore=false\n",
+            "hide-online-players=false\n",
+            "initial-disabled-packs=\n",
+            "initial-enabled-packs=vanilla\n",
+            "level-name=world\n",
+            "level-seed=\n",
+            "level-type=minecraft\\:normal\n",
+            "log-ips=true\n",
+            "max-chained-neighbor-updates=1000000\n",
+            "max-players=20\n",
+            "max-tick-time=60000\n",
+            "max-world-size=29999984\n",
+            "motd=A Minecraft Server\n",
+            "network-compression-threshold=256\n",
+            "online-mode=true\n",
+            "op-permission-level=4\n",
+            "pause-when-empty-seconds=60\n",
+            "player-idle-timeout=0\n",
+            "prevent-proxy-connections=false\n",
+            "pvp=true\n",
+            "query.port=25565\n",
+            "rate-limit=0\n",
+            "rcon.password=\n",
+            "rcon.port=25575\n",
+            "region-file-compression=deflate\n",
+            "require-resource-pack=false\n",
+            "resource-pack=\n",
+            "resource-pack-id=\n",
+            "resource-pack-prompt=\n",
+            "resource-pack-sha1=\n",
+            "server-ip=\n",
+            "server-port=25565\n",
+            "simulation-distance=10\n",
+            "spawn-monsters=true\n",
+            "spawn-protection=16\n",
+            "sync-chunk-writes=true\n",
+            "text-filtering-config=\n",
+            "text-filtering-version=0\n",
+            "use-native-transport=true\n",
+            "view-distance=10\n",
+            "white-list=false\n",
         );
-        assert!(stored.ends_with("\nview-distance=10\nwhite-list=true\n"));
-        assert_eq!(stored.lines().count(), 71);
+        assert_eq!(
+            stored,
+            format!("#Minecraft server properties\n#Thu Jan 01 00:00:00 UTC 1970\n{vanilla}")
+        );
         assert!(p.random_seed);
         assert_eq!(p.seed, 7);
     }
@@ -630,7 +725,7 @@ mod tests {
         let p = ServerProperties::new(raw, &mut Fixed).unwrap();
         assert_eq!(
             (p.difficulty, p.game_mode, p.op_permission_level),
-            (3, 0, 4)
+            (3, 0, 9)
         );
         assert_eq!(p.seed, 99_162_322);
         assert_eq!(p.level_type, "flat");
@@ -640,5 +735,25 @@ mod tests {
             parse_uuid("1-2-3-4-5"),
             Some(0x0000_0001_0002_0003_0004_0000_0000_0005)
         );
+    }
+    #[test]
+    fn region_file_compression_property_selects_the_region_codec() {
+        let codec = |value: &str| {
+            let mut raw = Properties::default();
+            raw.put("region-file-compression", value.into());
+            ServerProperties::new(raw, &mut Fixed)
+                .unwrap()
+                .region_compression()
+        };
+        assert_eq!(codec("deflate"), Compression::Zlib);
+        assert_eq!(codec("gzip"), Compression::Gzip);
+        assert_eq!(codec("lz4"), Compression::Lz4);
+        assert_eq!(codec("none"), Compression::None);
+        // An unknown value logs vanilla's error and keeps the default, deflate.
+        assert_eq!(codec("zlib"), Compression::Zlib);
+        assert_eq!(codec("brotli"), Compression::Zlib);
+        // A missing property defaults to deflate.
+        let default = ServerProperties::new(Properties::default(), &mut Fixed).unwrap();
+        assert_eq!(default.region_compression(), Compression::Zlib);
     }
 }

@@ -7,13 +7,12 @@ import java.nio.file.*;
 import java.util.*;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.*;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.*;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.*;
-import net.minecraft.world.level.gamerules.*;
 import net.minecraft.world.level.material.*;
 import net.minecraft.world.phys.*;
 import net.minecraft.world.phys.shapes.*;
@@ -34,28 +33,28 @@ public final class VanillaRegistryFallRayOracle {
     }
     static final class Rules extends GameRules {
         Data d;Rules(){super(net.minecraft.world.flag.FeatureFlagSet.of());}
-        @SuppressWarnings("unchecked") @Override public <T>T get(GameRule<T> rule){if(rule!=GameRules.PLAYERS_NETHER_PORTAL_DEFAULT_DELAY)throw new AssertionError();d.query("portal-delay");return (T)Integer.valueOf(d.f.get("delay").getAsInt());}
+        @Override public int getInt(GameRules.Key<GameRules.IntegerValue> rule){if(rule!=GameRules.RULE_PLAYERS_NETHER_PORTAL_DEFAULT_DELAY)throw new AssertionError();d.query("portal-delay");return d.f.get("delay").getAsInt();}
     }
     static final class ServerWorld extends net.minecraft.server.level.ServerLevel {
-        Data d;ServerWorld(){super(null,null,null,null,null,null,false,0L,List.of(),false);}
+        Data d;ServerWorld(){super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);}
         @Override public BlockState getBlockState(BlockPos p){return d.block(p);}
         @Override public FluidState getFluidState(BlockPos p){return d.fluid(p);}
         @Override public GameRules getGameRules(){d.query("rules");return d.rules;}
     }
     static final class Actor extends Marker {
         Data d;Actor(){super(null,null);}
-        @Override public boolean is(EntityType<?> type){if(type!=EntityTypes.PLAYER)throw new AssertionError();d.query("player");return d.f.get("player").getAsBoolean();}
+        public boolean is(EntityType<?> type){if(type!=EntityType.PLAYER)throw new AssertionError();d.query("player");return d.f.get("player").getAsBoolean();}
         @Override public boolean isDescending(){return false;}
     }
     private static void bindFluidTags(JsonObject resources) {
         var registry=BuiltInRegistries.FLUID;
         var loader=new TagLoader<Holder<Fluid>>((id,required)->registry.get(id).map(value->(Holder<Fluid>)value),"tags/fluid");
-        var definitions=new HashMap<Identifier,List<TagLoader.EntryWithSource>>();
+        var definitions=new HashMap<ResourceLocation,List<TagLoader.EntryWithSource>>();
         for(var item:resources.entrySet()) {
             var file=TagFile.CODEC.parse(JsonOps.INSTANCE,JsonParser.parseString(item.getValue().getAsString())).getOrThrow();
             var entries=new ArrayList<TagLoader.EntryWithSource>();
             for(var entry:file.entries())entries.add(new TagLoader.EntryWithSource(entry,"vanilla"));
-            definitions.put(Identifier.parse(item.getKey()),entries);
+            definitions.put(ResourceLocation.parse(item.getKey()),entries);
         }
         var tags=new HashMap<TagKey<Fluid>,List<Holder<Fluid>>>();
         loader.build(definitions).forEach((id,values)->tags.put(TagKey.create(Registries.FLUID,id),List.copyOf(values)));

@@ -35,46 +35,70 @@ fn item_stacks_of_1_20_take_components() {
 }
 
 #[test]
-fn level_data_of_1_20_moves_to_the_new_fields() {
+fn level_data_of_1_20_keeps_1215_fields() {
     let mut level = snbt(
         "{DataVersion: 3465, Difficulty: 3b, DifficultyLocked: 1b, hardcore: 0b, SpawnX: 1, SpawnY: 64, SpawnZ: -3, \
-         SpawnAngle: 90.0f, GameRules: {doFireTick: \"false\", keepInventory: \"true\", randomTickSpeed: \"5\"}}",
+         SpawnAngle: 90.0f, GameRules: {doFireTick: \"false\", keepInventory: \"true\", randomTickSpeed: \"5\"}, \
+         enabled_features: [\"minecraft:update_1_21\", \"minecraft:vanilla\"]}",
     );
     update(Ty::Level, &mut level, 3465, CURRENT);
-    let settings = level
-        .get("difficulty_settings")
-        .expect("difficulty settings");
+    // 1.21.5 keeps these fields as they were; difficulty_settings/game_rules/
+    // spawn are later 26.x fixes.
+    assert_eq!(level.get("Difficulty"), Some(&Tag::Byte(3)));
+    assert_eq!(level.get("DifficultyLocked"), Some(&Tag::Byte(1)));
+    assert_eq!(level.get("hardcore"), Some(&Tag::Byte(0)));
+    assert_eq!(level.get("SpawnX"), Some(&Tag::Int(1)));
+    assert_eq!(level.get("SpawnY"), Some(&Tag::Int(64)));
+    assert_eq!(level.get("SpawnZ"), Some(&Tag::Int(-3)));
     assert_eq!(
-        dynamic::as_str(settings.get("difficulty")).as_deref(),
-        Some("hard")
+        level.get("SpawnAngle"),
+        Some(&Tag::Float(90.0f32.to_bits()))
     );
-    assert_eq!(settings.get("locked"), Some(&Tag::Byte(1)));
-    let rules = level.get("game_rules").expect("game rules");
-    assert_eq!(rules.get("minecraft:keep_inventory"), Some(&Tag::Byte(1)));
-    assert_eq!(rules.get("minecraft:random_tick_speed"), Some(&Tag::Int(5)));
+    let rules = level.get("GameRules").expect("game rules");
+    assert_eq!(rules.get("keepInventory"), Some(&dynamic::string("true")));
+    assert_eq!(rules.get("randomTickSpeed"), Some(&dynamic::string("5")));
+    // 3939 removes update_1_21 from the enabled feature flags.
     assert_eq!(
-        rules.get("minecraft:fire_spread_radius_around_player"),
-        Some(&Tag::Int(0))
+        level.get("removed_features"),
+        Some(&Tag::List(vec![dynamic::string("minecraft:update_1_21")]))
     );
     assert_eq!(
-        level.get("spawn").and_then(|s| s.get("pos")),
-        Some(&Tag::IntArray(vec![1, 64, -3]))
+        level.get("enabled_features"),
+        Some(&Tag::List(vec![dynamic::string("minecraft:vanilla")]))
     );
+    assert!(level.get("difficulty_settings").is_none());
+    assert!(level.get("game_rules").is_none());
+    assert!(level.get("spawn").is_none());
 }
 
 #[test]
-fn block_states_take_their_new_field_names() {
+fn block_states_keep_1215_field_names() {
     let mut chunk = snbt(
-        "{DataVersion: 4903, Status: \"minecraft:full\", sections: [{Y: 0b, block_states: \
-         {palette: [{Name: \"minecraft:chain\", Properties: {axis: \"y\"}}]}}]}",
+        "{DataVersion: 3465, Status: \"minecraft:full\", sections: [{Y: 0b, block_states: \
+         {palette: [{Name: \"minecraft:grass\", Properties: {snowy: \"false\"}}, \
+                     {Name: \"minecraft:chain\", Properties: {axis: \"y\"}}]}}]}",
     );
     update_chunk(&mut chunk, "minecraft:the_nether", Some("minecraft:noise"));
     let section = &dynamic::stream(chunk.get("sections"))[0];
-    let state = &dynamic::stream(section.get("block_states").and_then(|b| b.get("palette")))[0];
+    let palette = dynamic::stream(section.get("block_states").and_then(|b| b.get("palette")));
+    let grass = &palette[0];
     assert_eq!(
-        dynamic::as_str(state.get("id")).as_deref(),
+        dynamic::as_str(grass.get("Name")).as_deref(),
+        Some("minecraft:short_grass")
+    );
+    assert_eq!(
+        grass
+            .get("Properties")
+            .and_then(|p| dynamic::as_str(p.get("snowy")))
+            .as_deref(),
+        Some("false")
+    );
+    assert!(grass.get("id").is_none());
+    assert!(grass.get("properties").is_none());
+    // 26.x renames chain to iron_chain; 1.21.5 leaves it alone.
+    assert_eq!(
+        dynamic::as_str(palette[1].get("Name")).as_deref(),
         Some("minecraft:chain")
     );
-    assert!(state.get("properties").is_some());
     assert_eq!(chunk.get("DataVersion"), Some(&Tag::Int(CURRENT)));
 }

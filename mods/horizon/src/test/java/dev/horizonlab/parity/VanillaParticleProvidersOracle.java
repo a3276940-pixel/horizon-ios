@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no 26.3 BlockStateModelSet, resources.model.sprite/Material packages, ItemOwner, ItemStackTemplate, jspecify annotations or SpellParticleOption/GeyserParticleOptions; 1.21.5 has older ParticleEngine/ParticleProvider/SpriteSet.
+ * 1.21.5 replacement plan: Retire; if particle-provider parity is required, write a 1.21.5 oracle over the particle types that exist in 1.21.5 using ParticleEngine/ParticleProvider/SpriteSet and update particle_providers_probe.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
@@ -23,7 +28,7 @@ import net.minecraft.client.resources.model.sprite.Material;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.*;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
@@ -104,11 +109,11 @@ public final class VanillaParticleProvidersOracle {
     static String f(float v) { return String.format("%08x", Float.floatToRawIntBits(v)); }
 
     static final class Sprite extends TextureAtlasSprite {
-        Sprite(Identifier atlas, Identifier name) { super(atlas, new SpriteContents(name, new FrameSize(16, 16), new NativeImage(16, 16, true)), 16, 16, 0, 0, 0); }
+        Sprite(ResourceLocation atlas, ResourceLocation name) { super(atlas, new SpriteContents(name, new FrameSize(16, 16), new NativeImage(16, 16, true)), 16, 16, 0, 0, 0); }
     }
     static final Map<String, TextureAtlasSprite> SPRITES = new HashMap<>();
-    static TextureAtlasSprite sprite(Identifier atlas, String name) {
-        return SPRITES.computeIfAbsent(name, n -> new Sprite(atlas, Identifier.withDefaultNamespace(n)));
+    static TextureAtlasSprite sprite(ResourceLocation atlas, String name) {
+        return SPRITES.computeIfAbsent(name, n -> new Sprite(atlas, ResourceLocation.withDefaultNamespace(n)));
     }
     static final class Models extends BlockStateModelSet {
         Models() { super(Map.of(), null); }
@@ -126,7 +131,7 @@ public final class VanillaParticleProvidersOracle {
     }
 
     static ParticleOptions options(JsonObject c) {
-        var id = Identifier.withDefaultNamespace(c.get("type").getAsString());
+        var id = ResourceLocation.withDefaultNamespace(c.get("type").getAsString());
         ParticleType<?> type = BuiltInRegistries.PARTICLE_TYPE.getValue(id);
         if (type == null) throw new AssertionError("unknown particle " + id);
         var o = c.has("options") ? c.getAsJsonObject("options") : new JsonObject();
@@ -140,9 +145,14 @@ public final class VanillaParticleProvidersOracle {
             return SpellParticleOption.create(castSpell(type), color, scale);
         if (type == ParticleTypes.DRAGON_BREATH) return PowerParticleOption.create(ParticleTypes.DRAGON_BREATH, scale);
         if (type == ParticleTypes.SCULK_CHARGE) return new SculkChargeParticleOptions(scale);
+        if (type == ParticleTypes.GEYSER || type == ParticleTypes.GEYSER_PLUME)
+            return new GeyserParticleOptions(geyser(type), o.get("water_blocks").getAsInt());
+        if (type == ParticleTypes.GEYSER_BASE || type == ParticleTypes.GEYSER_POOF)
+            return new GeyserBaseParticleOptions(geyserBase(type), o.get("water_blocks").getAsInt(),
+                                                 o.get("burst_impulse_base").getAsFloat());
         if (type == ParticleTypes.SHRIEK) return new ShriekParticleOption((int) scale);
         if (type == ParticleTypes.ITEM)
-            return new ItemParticleOption(ParticleTypes.ITEM, new ItemStackTemplate(BuiltInRegistries.ITEM.getValue(Identifier.parse(o.get("item").getAsString()))));
+            return new ItemParticleOption(ParticleTypes.ITEM, new ItemStackTemplate(BuiltInRegistries.ITEM.getValue(ResourceLocation.parse(o.get("item").getAsString()))));
         if (type == ParticleTypes.TRAIL) {
             var t = o.getAsJsonArray("target");
             return new TrailParticleOption(new Vec3(t.get(0).getAsDouble(), t.get(1).getAsDouble(), t.get(2).getAsDouble()), color, o.get("duration").getAsInt());
@@ -156,6 +166,8 @@ public final class VanillaParticleProvidersOracle {
         throw new AssertionError("no options for " + id);
     }
     @SuppressWarnings("unchecked") static ParticleType<SpellParticleOption> castSpell(ParticleType<?> t) { return (ParticleType<SpellParticleOption>) t; }
+    @SuppressWarnings("unchecked") static ParticleType<GeyserParticleOptions> geyser(ParticleType<?> t) { return (ParticleType<GeyserParticleOptions>) t; }
+    @SuppressWarnings("unchecked") static ParticleType<GeyserBaseParticleOptions> geyserBase(ParticleType<?> t) { return (ParticleType<GeyserBaseParticleOptions>) t; }
     @SuppressWarnings("unchecked") static ParticleType<BlockParticleOption> castBlock(ParticleType<?> t) { return (ParticleType<BlockParticleOption>) t; }
     @SuppressWarnings("unchecked") static ParticleType<ColorParticleOption> castColor(ParticleType<?> t) { return (ParticleType<ColorParticleOption>) t; }
 
@@ -235,14 +247,14 @@ public final class VanillaParticleProvidersOracle {
 
         // The real providers, their sprite sets bound to one stand-in sprite per listed texture.
         var resources = new ParticleResources();
-        @SuppressWarnings("unchecked") var sets = (Map<Identifier, Object>) field(ParticleResources.class, "spriteSets").get(resources);
+        @SuppressWarnings("unchecked") var sets = (Map<ResourceLocation, Object>) field(ParticleResources.class, "spriteSets").get(resources);
         for (var e : sets.entrySet()) {
             var stream = Minecraft.class.getResourceAsStream("/assets/minecraft/particles/" + e.getKey().getPath() + ".json");
             var sprites = new ArrayList<TextureAtlasSprite>();
             if (stream != null) {
                 try (var reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
                     for (var t : JsonParser.parseReader(reader).getAsJsonObject().getAsJsonArray("textures"))
-                        sprites.add(sprite(TextureAtlas.LOCATION_PARTICLES, Identifier.parse(t.getAsString()).getPath()));
+                        sprites.add(sprite(TextureAtlas.LOCATION_PARTICLES, ResourceLocation.parse(t.getAsString()).getPath()));
                 }
             }
             if (sprites.isEmpty()) sprites.add(sprite(TextureAtlas.LOCATION_PARTICLES, "missingno"));

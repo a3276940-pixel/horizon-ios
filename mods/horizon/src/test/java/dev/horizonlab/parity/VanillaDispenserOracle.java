@@ -9,7 +9,7 @@ import java.util.*;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.*;
@@ -23,7 +23,7 @@ import net.minecraft.world.level.block.CrafterBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.CrafterBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 
 /**
@@ -199,13 +199,12 @@ public final class VanillaDispenserOracle {
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "abilities", new net.minecraft.world.entity.player.Abilities());
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "foodData", new net.minecraft.world.food.FoodData());
         var advancements = (net.minecraft.server.PlayerAdvancements) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, net.minecraft.server.PlayerAdvancements.class);
-        VanillaBlockUpdateOracle.set(net.minecraft.server.PlayerAdvancements.class, advancements, "activeTriggers", new HashMap<>());
         VanillaBlockUpdateOracle.set(net.minecraft.server.level.ServerPlayer.class, player, "advancements", advancements);
         var at = net.minecraft.world.phys.Vec3.atBottomCenterOf(pos).add(0, 1, 3);
         VanillaBlockUpdateOracle.set(Entity.class, player, "position", at);
         VanillaBlockUpdateOracle.set(Entity.class, player, "blockPosition", BlockPos.containing(at));
         // PiglinAi.angerNearbyPiglins looks around the player's box (gold, chests, barrels...).
-        player.setBoundingBox(EntityTypes.PLAYER.getDimensions().makeBoundingBox(at));
+        player.setBoundingBox(EntityType.PLAYER.getDimensions().makeBoundingBox(at));
         var gameMode = new net.minecraft.server.level.ServerPlayerGameMode(player);
         VanillaBlockUpdateOracle.set(net.minecraft.server.level.ServerPlayerGameMode.class, gameMode, "gameModeForPlayer",
             net.minecraft.world.level.GameType.SURVIVAL);
@@ -227,8 +226,7 @@ public final class VanillaDispenserOracle {
         @Override public boolean hasInfiniteMaterials() { return false; }
         @Override public boolean isCreative() { return false; }
         @Override public boolean isSpectator() { return false; }
-        @Override public EntityType<?> getType() { return EntityTypes.PLAYER; }
-        @Override public net.minecraft.core.Holder<EntityType<?>> typeHolder() { return EntityTypes.PLAYER.builtInRegistryHolder(); }
+        @Override public EntityType<?> getType() { return EntityType.PLAYER; }
         @Override public ItemStack getItemBySlot(EquipmentSlot slot) {
             return slot == EquipmentSlot.MAINHAND ? hand : slot == EquipmentSlot.OFFHAND ? offhand : ItemStack.EMPTY;
         }
@@ -245,7 +243,6 @@ public final class VanillaDispenserOracle {
         @Override public void awardStat(net.minecraft.stats.Stat<?> stat, int count) {
             stats.add("stat " + User.key(stat) + " " + BuiltInRegistries.STAT_TYPE.getKey(stat.getType()) + " " + count);
         }
-        @Override public net.minecraft.server.players.NameAndId nameAndId() { return new net.minecraft.server.players.NameAndId(new UUID(0L, 0L), "Player"); }
     }
 
     static boolean hasList(Object be) {
@@ -270,21 +267,21 @@ public final class VanillaDispenserOracle {
     }
 
     static Entity target(VanillaBlockUpdateOracle.World w, JsonObject e) throws Exception {
-        EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(e.get("type").getAsString()));
+        EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(ResourceLocation.parse(e.get("type").getAsString()));
         Entity ent = type.create(w, EntitySpawnReason.COMMAND);
         var p = e.getAsJsonArray("pos");
         ent.snapTo(p.get(0).getAsDouble(), p.get(1).getAsDouble(), p.get(2).getAsDouble(), e.has("yaw") ? e.get("yaw").getAsFloat() : 0f, 0f);
         if (e.has("baby") && ent instanceof AgeableMob ageable) ageable.setAge(-24000);
         if (e.has("tame")) {
-            if (ent instanceof net.minecraft.world.entity.animal.equine.AbstractHorse horse) horse.setTamed(true);
+            if (ent instanceof net.minecraft.world.entity.animal.horse.AbstractHorse horse) horse.setTamed(true);
             if (ent instanceof TamableAnimal tamable) tamable.setTame(true, false);
         }
         if (e.has("sheared")) {
             if (ent instanceof net.minecraft.world.entity.animal.sheep.Sheep sheep) sheep.setSheared(true);
-            if (ent instanceof net.minecraft.world.entity.monster.skeleton.Bogged bogged) bogged.setSheared(true);
-            if (ent instanceof net.minecraft.world.entity.animal.golem.SnowGolem golem) golem.setPumpkin(false);
+            if (ent instanceof net.minecraft.world.entity.monster.Bogged bogged) bogged.setSheared(true);
+            if (ent instanceof net.minecraft.world.entity.animal.SnowGolem golem) golem.setPumpkin(false);
         }
-        if (e.has("chest") && ent instanceof net.minecraft.world.entity.animal.equine.AbstractChestedHorse chested) chested.setChest(true);
+        if (e.has("chest") && ent instanceof net.minecraft.world.entity.animal.horse.AbstractChestedHorse chested) chested.setChest(true);
         if (e.has("loot") && ent instanceof Mob mob) mob.setCanPickUpLoot(true);
         if (e.has("ground")) ent.setOnGround(true);
         if (e.has("health") && ent instanceof LivingEntity living) {
@@ -299,10 +296,14 @@ public final class VanillaDispenserOracle {
             marker.setAccessible(true);
             marker.invoke(stand, true);
         }
-        if (e.has("brown") && ent instanceof net.minecraft.world.entity.animal.cow.MushroomCow cow) {
-            Method variant = net.minecraft.world.entity.animal.cow.MushroomCow.class.getDeclaredMethod("setVariant", net.minecraft.world.entity.animal.cow.MushroomCow.Variant.class);
+        // ArmorStand.lastHit: the game tick of the stand's previous punch.
+        if (e.has("last_hit") && ent instanceof net.minecraft.world.entity.decoration.ArmorStand stand) {
+            stand.lastHit = e.get("last_hit").getAsLong();
+        }
+        if (e.has("brown") && ent instanceof net.minecraft.world.entity.animal.MushroomCow cow) {
+            Method variant = net.minecraft.world.entity.animal.MushroomCow.class.getDeclaredMethod("setVariant", net.minecraft.world.entity.animal.MushroomCow.Variant.class);
             variant.setAccessible(true);
-            variant.invoke(cow, net.minecraft.world.entity.animal.cow.MushroomCow.Variant.BROWN);
+            variant.invoke(cow, net.minecraft.world.entity.animal.MushroomCow.Variant.BROWN);
         }
         // A target has lived in the level for a while: past its first tick, so
         // equipping it plays the equip sound.
@@ -312,12 +313,10 @@ public final class VanillaDispenserOracle {
                 living.setItemSlot(EquipmentSlot.byName(slot.getKey()), stack(slot.getValue().getAsString()));
             }
             // A target that has ticked since it was equipped has run
-            // collectEquipmentChanges (a sulfur cube takes its archetype then).
-            Map<EquipmentSlot, ItemStack> last = new EnumMap<>(EquipmentSlot.class);
-            for (EquipmentSlot slot : EquipmentSlot.values()) last.put(slot, ItemStack.EMPTY);
-            Method collect = LivingEntity.class.getDeclaredMethod("collectEquipmentChanges", Map.class);
+            // collectEquipmentChanges: equipment attribute modifiers are active.
+            Method collect = LivingEntity.class.getDeclaredMethod("collectEquipmentChanges");
             collect.setAccessible(true);
-            collect.invoke(ent, last);
+            collect.invoke(ent);
         }
         return ent;
     }
@@ -329,23 +328,20 @@ public final class VanillaDispenserOracle {
         w.server.loot.delegate = ParityData.loot;
         VanillaBlockUpdateOracle.set(Level.class, w, "damageSources", new net.minecraft.world.damagesource.DamageSources(ParityData.access));
         if (f.has("dim") && f.get("dim").getAsString().equals("nether")) {
-            // The Nether's dimension type and attributes (respawn anchors work, beds explode).
+            // The Nether's dimension type (respawn anchors work, beds explode).
             if (NETHER == null) NETHER = VanillaBlockUpdateOracle.loadDimensionType(net.minecraft.world.level.dimension.BuiltinDimensionTypes.NETHER);
             w.type = NETHER;
             w.dimensionKey = Level.NETHER;
-            w.attributes = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().addConstantLayer(NETHER.attributes()).build();
         } else if (f.has("dim") && f.get("dim").getAsString().equals("end")) {
             // The End's (beds explode, anchors do too).
             if (END == null) END = VanillaBlockUpdateOracle.loadDimensionType(net.minecraft.world.level.dimension.BuiltinDimensionTypes.END);
             w.type = END;
             w.dimensionKey = Level.END;
-            w.attributes = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().addConstantLayer(END.attributes()).build();
         }
         if (f.has("rules")) {
             for (var rule : f.getAsJsonObject("rules").entrySet()) {
-                if (rule.getKey().equals("tnt_explodes")) w.rules.set(GameRules.TNT_EXPLODES, rule.getValue().getAsBoolean(), null);
-                if (rule.getKey().equals("spawner_blocks_work")) w.rules.set(GameRules.SPAWNER_BLOCKS_WORK, rule.getValue().getAsBoolean(), null);
-                if (rule.getKey().equals("block_explosion_drop_decay")) w.rules.set(GameRules.BLOCK_EXPLOSION_DROP_DECAY, rule.getValue().getAsBoolean(), null);
+                if (rule.getKey().equals("tnt_explodes")) w.rules.getRule(GameRules.RULE_TNT_EXPLODES).set(rule.getValue().getAsBoolean(), null);
+                if (rule.getKey().equals("block_explosion_drop_decay")) w.rules.getRule(GameRules.RULE_BLOCK_EXPLOSION_DROP_DECAY).set(rule.getValue().getAsBoolean(), null);
             }
         }
         if (f.has("items")) {
@@ -437,9 +433,7 @@ public final class VanillaDispenserOracle {
         for (BlockPos at : containers) {
             // A spawner's next spawn data, potentials and delay (BaseSpawner.save).
             if (w.blockEntities.get(at) instanceof net.minecraft.world.level.block.entity.SpawnerBlockEntity spawner) {
-                var out = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, ParityData.access);
-                spawner.getSpawner().save(out);
-                var saved = out.buildResult();
+                var saved = spawner.getSpawner().save(new net.minecraft.nbt.CompoundTag());
                 var entity = saved.getCompound("SpawnData").flatMap(d -> d.getCompound("entity"));
                 String next = entity.map(e -> e.getString("id").orElse("?") + "/" + e.size()).orElse("-");
                 result.add("spawner " + VanillaBlockUpdateOracle.pos(at) + " next=" + next + " potentials=" + saved.getListOrEmpty("SpawnPotentials").size()
@@ -495,8 +489,7 @@ public final class VanillaDispenserOracle {
         @Override public boolean hasInfiniteMaterials() { return creative; }
         @Override public boolean isCreative() { return creative; }
         @Override public boolean isSpectator() { return false; }
-        @Override public EntityType<?> getType() { return EntityTypes.PLAYER; }
-        @Override public net.minecraft.core.Holder<EntityType<?>> typeHolder() { return EntityTypes.PLAYER.builtInRegistryHolder(); }
+        @Override public EntityType<?> getType() { return EntityType.PLAYER; }
         @Override public ItemStack getItemInHand(net.minecraft.world.InteractionHand h) {
             return h == net.minecraft.world.InteractionHand.MAIN_HAND ? hand : ItemStack.EMPTY;
         }
@@ -553,8 +546,7 @@ public final class VanillaDispenserOracle {
         @Override public boolean isSecondaryUseActive() { return sneaking; }
         @Override public boolean isShiftKeyDown() { return sneaking; }
         @Override public boolean isDescending() { return sneaking; }
-        @Override public EntityType<?> getType() { return EntityTypes.PLAYER; }
-        @Override public net.minecraft.core.Holder<EntityType<?>> typeHolder() { return EntityTypes.PLAYER.builtInRegistryHolder(); }
+        @Override public EntityType<?> getType() { return EntityType.PLAYER; }
         @Override public ItemStack getItemBySlot(EquipmentSlot slot) {
             return slot == EquipmentSlot.MAINHAND ? hand : slot == EquipmentSlot.OFFHAND ? offhand : ItemStack.EMPTY;
         }
@@ -571,7 +563,6 @@ public final class VanillaDispenserOracle {
         @Override public void awardStat(net.minecraft.stats.Stat<?> stat, int count) {
             stats.add("stat " + User.key(stat) + " " + BuiltInRegistries.STAT_TYPE.getKey(stat.getType()) + " " + count);
         }
-        @Override public net.minecraft.server.players.NameAndId nameAndId() { return new net.minecraft.server.players.NameAndId(new UUID(0L, 0L), "Player"); }
         @Override public void sendSystemMessage(net.minecraft.network.chat.Component message) {
             stats.add("msg " + (message.getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents t ? t.getKey() : message.getString()));
         }
@@ -579,8 +570,8 @@ public final class VanillaDispenserOracle {
 
     /** The single player's list: the player is an operator (cheats are on). */
     static final class Ops extends net.minecraft.server.players.PlayerList {
-        Ops() { super(null, null, null, null); }
-        @Override public boolean isOp(net.minecraft.server.players.NameAndId nameAndId) { return true; }
+        Ops() { super(null, null, null, 4); }
+        @Override public boolean isOp(com.mojang.authlib.GameProfile profile) { return true; }
     }
 
     /**
@@ -611,7 +602,6 @@ public final class VanillaDispenserOracle {
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "foodData", food);
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "cooldowns", new net.minecraft.world.item.ItemCooldowns());
         var advancements = (net.minecraft.server.PlayerAdvancements) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, net.minecraft.server.PlayerAdvancements.class);
-        VanillaBlockUpdateOracle.set(net.minecraft.server.PlayerAdvancements.class, advancements, "activeTriggers", new HashMap<>());
         VanillaBlockUpdateOracle.set(net.minecraft.server.level.ServerPlayer.class, player, "advancements", advancements);
         // Standing three blocks (or `distance`) south of the clicked block, looking down at it.
         double distance = use.has("distance") ? use.get("distance").getAsDouble() : 3;
@@ -619,8 +609,7 @@ public final class VanillaDispenserOracle {
         if (use.has("respawn")) {
             var r = use.getAsJsonArray("respawn");
             BlockPos point = new BlockPos(r.get(0).getAsInt(), r.get(1).getAsInt(), r.get(2).getAsInt());
-            player.setRespawnPosition(new net.minecraft.server.level.ServerPlayer.RespawnConfig(
-                net.minecraft.world.level.storage.LevelData.RespawnData.of(w.dimension(), point, 0.0F, 0.0F), false), false);
+            player.setRespawnPosition(new net.minecraft.server.level.ServerPlayer.RespawnConfig(w.dimension(), point, 0.0F, false), false);
         }
         VanillaBlockUpdateOracle.set(Entity.class, player, "position", at);
         VanillaBlockUpdateOracle.set(Entity.class, player, "blockPosition", BlockPos.containing(at));
@@ -646,7 +635,7 @@ public final class VanillaDispenserOracle {
         out.add("held " + ParityData.canon(player.hand) + " offhand " + ParityData.canon(player.offhand)
             + " using " + (player.using == null ? "-" : player.using));
         var respawn = player.getRespawnConfig();
-        out.add("respawn " + (respawn == null ? "-" : respawn.respawnData().dimension().identifier() + " " + VanillaBlockUpdateOracle.pos(respawn.respawnData().pos())));
+        out.add("respawn " + (respawn == null ? "-" : respawn.dimension().location() + " " + VanillaBlockUpdateOracle.pos(respawn.pos())));
         return out;
     }
 
@@ -656,9 +645,8 @@ public final class VanillaDispenserOracle {
      * looks at the block, and the charge used (a block change).
      */
     static List<String> respawnAt(VanillaBlockUpdateOracle.World w, BlockPos pos, JsonObject op) throws Exception {
-        var config = new net.minecraft.server.level.ServerPlayer.RespawnConfig(
-            net.minecraft.world.level.storage.LevelData.RespawnData.of(w.dimension(), pos,
-                op.has("yaw") ? op.get("yaw").getAsFloat() : 0.0F, 0.0F), op.get("forced").getAsBoolean());
+        var config = new net.minecraft.server.level.ServerPlayer.RespawnConfig(w.dimension(), pos,
+            op.has("yaw") ? op.get("yaw").getAsFloat() : 0.0F, op.get("forced").getAsBoolean());
         Method find = net.minecraft.server.level.ServerPlayer.class.getDeclaredMethod("findRespawnAndUseSpawnBlock",
             ServerLevel.class, net.minecraft.server.level.ServerPlayer.RespawnConfig.class, boolean.class);
         find.setAccessible(true);
@@ -691,8 +679,7 @@ public final class VanillaDispenserOracle {
         @Override public boolean isSpectator() { return false; }
         @Override public boolean isFallFlying() { return fallFlying; }
         @Override public net.minecraft.world.phys.Vec3 getKnownMovement() { return getDeltaMovement(); }
-        @Override public EntityType<?> getType() { return EntityTypes.PLAYER; }
-        @Override public net.minecraft.core.Holder<EntityType<?>> typeHolder() { return EntityTypes.PLAYER.builtInRegistryHolder(); }
+        @Override public EntityType<?> getType() { return EntityType.PLAYER; }
         @Override public ItemStack getItemBySlot(EquipmentSlot slot) { return slot == EquipmentSlot.MAINHAND ? hand : ItemStack.EMPTY; }
         @Override public ItemStack getItemInHand(net.minecraft.world.InteractionHand h) {
             return h == net.minecraft.world.InteractionHand.MAIN_HAND ? hand : ItemStack.EMPTY;
@@ -755,11 +742,12 @@ public final class VanillaDispenserOracle {
         abilities.flying = op.get("flying").getAsBoolean();
         VanillaBlockUpdateOracle.set(net.minecraft.world.entity.player.Player.class, player, "abilities", abilities);
         var advancements = (net.minecraft.server.PlayerAdvancements) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, net.minecraft.server.PlayerAdvancements.class);
-        VanillaBlockUpdateOracle.set(net.minecraft.server.PlayerAdvancements.class, advancements, "activeTriggers", new HashMap<>());
         VanillaBlockUpdateOracle.set(net.minecraft.server.level.ServerPlayer.class, player, "advancements", advancements);
         player.connection = (Silent) VanillaBlockUpdateOracle.allocate.invoke(VanillaBlockUpdateOracle.unsafe, Silent.class);
         defineData(player);
-        player.setId(w.getNextEntityId());
+        int nextId = 1;
+        for (Entity other : w.entities) nextId = Math.max(nextId, other.getId() + 1);
+        player.setId(nextId);
         VanillaBlockUpdateOracle.set(LivingEntity.class, player, "attributes",
             new net.minecraft.world.entity.ai.attributes.AttributeMap(net.minecraft.world.entity.player.Player.createAttributes().build()));
         player.setUUID(new UUID(0L, 1L));
@@ -769,7 +757,7 @@ public final class VanillaDispenserOracle {
         var at = new net.minecraft.world.phys.Vec3(p.get(0).getAsDouble(), p.get(1).getAsDouble(), p.get(2).getAsDouble());
         VanillaBlockUpdateOracle.set(Entity.class, player, "position", at);
         VanillaBlockUpdateOracle.set(Entity.class, player, "blockPosition", BlockPos.containing(at));
-        var standing = EntityTypes.PLAYER.getDimensions();
+        var standing = EntityType.PLAYER.getDimensions();
         VanillaBlockUpdateOracle.set(Entity.class, player, "dimensions", standing);
         VanillaBlockUpdateOracle.set(Entity.class, player, "eyeHeight", standing.eyeHeight());
         player.setBoundingBox(standing.makeBoundingBox(at));
@@ -784,7 +772,7 @@ public final class VanillaDispenserOracle {
         w.entities.add(player);
         LivingEntity target = (LivingEntity) targets.get(0);
         ItemStack weapon = player.hand;
-        var source = weapon.getDamageSource(player);
+        var source = weapon.getItem().getDamageSource(player);
         float base = op.get("base").getAsFloat();
         float bonus = weapon.getItem().getAttackDamageBonus(target, base, source);
         boolean hurt = target.hurtServer(w, source, base + bonus);
@@ -800,11 +788,16 @@ public final class VanillaDispenserOracle {
             Entity e = targets.get(i);
             var v = e.getDeltaMovement();
             String health = e instanceof LivingEntity living && !(e instanceof net.minecraft.world.entity.decoration.ArmorStand) ? num(living.getHealth()) : "-";
+            // A stand the hit broke has left the level.
+            if (e.isRemoved()) {
+                out.add("V " + i + " gone");
+                continue;
+            }
             out.add("V " + i + " " + health + " " + num(v.x) + " " + num(v.y) + " " + num(v.z));
         }
         var v = player.getDeltaMovement();
         var impact = player.currentImpulseImpactPos;
-        Field grace = LivingEntity.class.getDeclaredField("currentImpulseContextResetGraceTime");
+        Field grace = net.minecraft.world.entity.player.Player.class.getDeclaredField("currentImpulseContextResetGraceTime");
         grace.setAccessible(true);
         Field extra = net.minecraft.server.level.ServerPlayer.class.getDeclaredField("spawnExtraParticlesOnFall");
         extra.setAccessible(true);
@@ -842,11 +835,10 @@ public final class VanillaDispenserOracle {
                 if (!s.isEmpty()) line.append(' ').append(slot.getName()).append('=').append(BuiltInRegistries.ITEM.getKey(s.getItem())).append('x').append(s.getCount());
             }
         }
-        boolean listed = e instanceof net.minecraft.world.entity.animal.sheep.Sheep || e instanceof net.minecraft.world.entity.animal.cow.MushroomCow
-            || e instanceof net.minecraft.world.entity.monster.skeleton.Bogged || e instanceof net.minecraft.world.entity.animal.golem.SnowGolem
-            || e instanceof net.minecraft.world.entity.animal.golem.CopperGolem;
+        boolean listed = e instanceof net.minecraft.world.entity.animal.sheep.Sheep || e instanceof net.minecraft.world.entity.animal.MushroomCow
+            || e instanceof net.minecraft.world.entity.monster.Bogged || e instanceof net.minecraft.world.entity.animal.SnowGolem;
         if (listed && e instanceof Shearable shearable) line.append(shearable.readyForShearing() ? " ready" : " unready");
-        if (e instanceof net.minecraft.world.entity.animal.equine.AbstractChestedHorse chested && chested.hasChest()) line.append(" chest");
+        if (e instanceof net.minecraft.world.entity.animal.horse.AbstractChestedHorse chested && chested.hasChest()) line.append(" chest");
         if (e instanceof Leashable leashable && leashable.isLeashed()) line.append(" leashed");
         return line.toString();
     }

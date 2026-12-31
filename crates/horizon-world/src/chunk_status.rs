@@ -50,7 +50,9 @@ impl ChunkStatus {
             Self::StructureStarts => "minecraft:structure_starts",
             Self::StructureReferences => "minecraft:structure_references",
             Self::Biomes => "minecraft:biomes",
-            Self::Terrain => "minecraft:terrain",
+            // 1.21.5's noise, surface and carvers are one step here (26.x's terrain);
+            // done, they are 1.21.5's carvers.
+            Self::Terrain => "minecraft:carvers",
             Self::Features => "minecraft:features",
             Self::InitializeLight => "minecraft:initialize_light",
             Self::Light => "minecraft:light",
@@ -65,6 +67,13 @@ impl ChunkStatus {
             None => name,
             _ => return Err(invalid("unknown chunk status namespace")),
         };
+        // A chunk between 1.21.5's noise and carvers goes back to biomes, as
+        // 26.x's MergeTerrainChunkStatusFix (5013) does; 26.x's own name too.
+        match path {
+            "noise" | "surface" => return Ok(Self::Biomes),
+            "terrain" => return Ok(Self::Terrain),
+            _ => {}
+        }
         Self::ALL
             .into_iter()
             .find(|status| status.name().strip_prefix("minecraft:") == Some(path))

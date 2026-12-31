@@ -72,7 +72,7 @@ public final class VanillaPackSelectionOracle {
                 List<String> initial = new ArrayList<>();
                 for (var s : c.getAsJsonArray("selected")) initial.add(s.getAsString());
                 repository.setSelected(initial);
-                var model = new PackSelectionModel(e -> { }, p -> null, repository, r -> { });
+                var model = new PackSelectionModel(() -> { }, p -> null, repository, r -> { });
                 var steps = new JsonArray();
                 steps.add(lists(model));
                 for (var step : c.getAsJsonArray("ops")) {

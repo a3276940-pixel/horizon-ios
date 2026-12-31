@@ -14,8 +14,8 @@ pub const WASM: &str = "mod.wasm";
 /// built for any 0.1.x SDK.
 pub const API: &str = "0.1";
 /// The manifest `api` lines this build loads. 0.2 is 0.1 plus content:
-/// `assets/` and `data/` in the `.hmod`, with blocks and items declared in
-/// `data/<id>/horizon/` (docs/modpacks.md). Code still links API 0.1.
+/// `assets/` and `data/` in the `.hmod`, with blocks, items, creative tabs, mob effects,
+/// entity types and menu types declared in `data/<id>/horizon/` (docs/mods.md). Code still links API 0.1.
 /// 0.3 is a server mod (experimental): the `horizon-server-mod` world.
 pub const APIS: [&str; 3] = [API, "0.2", SERVER_API];
 /// The line of server mods, experimental: `side = "server"`.
@@ -58,6 +58,11 @@ pub struct Manifest {
     /// accepted here, so the manifest keeps loading once it is promoted.
     #[serde(default)]
     pub experimental: Vec<Capability>,
+    /// The web hosts capability `skins` fetches from (`auth.tlauncher.org`):
+    /// the game asks no other, and the player sees them before turning the
+    /// mod on.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -83,7 +88,7 @@ pub enum Capability {
     Storage,
     /// Runs vanilla commands as the player, with the player's permissions.
     Command,
-    /// New blocks and items from the mod's `data/` (API 0.2): no WIT
+    /// New blocks, items and mob effects from the mod's `data/` (API 0.2): no WIT
     /// interface, the game reads them before the world loads.
     Registries,
     /// A screen the mod owns and a settings page in Options > Mods, drawn
@@ -103,9 +108,12 @@ pub enum Capability {
     /// The recipes and items the game knows, for recipe viewers
     /// (interface `recipes`).
     Recipes,
+    /// Player skins from the skin sites on the manifest's `hosts`, which the
+    /// game fetches (interface `skins`).
+    Skins,
 }
 impl Capability {
-    pub const ALL: [Capability; 12] = [
+    pub const ALL: [Capability; 13] = [
         Capability::GameRead,
         Capability::Chat,
         Capability::Hud,
@@ -118,6 +126,7 @@ impl Capability {
         Capability::Players,
         Capability::World,
         Capability::Recipes,
+        Capability::Skins,
     ];
     /// Whether a server mod may have it: the others act on a local player.
     pub fn on_server(self) -> bool {
@@ -141,6 +150,7 @@ impl Capability {
             Capability::Players => "players",
             Capability::World => "world",
             Capability::Recipes => "recipes",
+            Capability::Skins => "skins",
         }
     }
     /// May change in any release: a mod uses it only with
@@ -148,7 +158,11 @@ impl Capability {
     pub fn is_experimental(self) -> bool {
         matches!(
             self,
-            Capability::Ui | Capability::Render | Capability::Input | Capability::Recipes
+            Capability::Ui
+                | Capability::Render
+                | Capability::Input
+                | Capability::Recipes
+                | Capability::Skins
         )
     }
     /// What the player reads before turning the mod on: "May <this>".
@@ -159,7 +173,9 @@ impl Capability {
             Capability::Hud => "draw text on your screen",
             Capability::Storage => "save its own settings to disk",
             Capability::Command => "run commands as you, with your permissions",
-            Capability::Registries => "add blocks and items to your worlds",
+            Capability::Registries => {
+                "add blocks, items, mob effects and entity types to your worlds"
+            }
             Capability::Ui => "show its own screens and a settings page",
             Capability::Render => "draw on your screen, shake and zoom the camera",
             Capability::Input => {
@@ -170,6 +186,9 @@ impl Capability {
             Capability::Recipes => {
                 "read the game's recipes and items and which recipes you know, place recipes in your crafting grid and, in creative mode, give you items"
             }
+            Capability::Skins => {
+                "send the names of the players you meet to its skin sites (its hosts) and show you the skins they give"
+            }
         }
     }
     /// The capability a component import needs, `Ok(None)` for one every
@@ -178,7 +197,14 @@ impl Capability {
         let unknown = || format!("imports {name}, which Horizon does not offer");
         let rest = name.strip_prefix("horizon:mods/").ok_or_else(unknown)?;
         let (interface, version) = rest.split_once('@').ok_or_else(unknown)?;
-        if !version.starts_with("0.1.") {
+        // WIT package versions are semantic versions. A prefix check also
+        // accepted malformed values such as `0.1.not-a-version`, which can
+        // make an invalid component import pass this permission check before
+        // the component linker rejects it. Build metadata and prereleases are
+        // valid SemVer and remain compatible with the 0.1 API line.
+        let compatible_version = semver::Version::parse(version)
+            .is_ok_and(|version| version.major == 0 && version.minor == 1);
+        if !compatible_version {
             return Err(format!("needs API {version}; this Horizon runs {API}"));
         }
         if interface == "log" {
@@ -211,6 +237,7 @@ impl fmt::Display for Capability {
             Capability::Players => "players",
             Capability::World => "world",
             Capability::Recipes => "recipes",
+            Capability::Skins => "skins",
         };
         f.write_str(name)
     }
@@ -265,6 +292,17 @@ impl Manifest {
                  add experimental = [\"{c}\"] to use it"
             ));
         }
+        let skins = m.capabilities.contains(&Capability::Skins);
+        if skins == m.hosts.is_empty() {
+            return Err(format!(
+                "{MANIFEST}: hosts are the skin sites of capability skins, which needs at least one"
+            ));
+        }
+        if let Some(host) = m.hosts.iter().find(|h| !valid_host(h)) {
+            return Err(format!(
+                "{MANIFEST}: host {host:?} is not a lowercase domain name"
+            ));
+        }
         if !m.namespaces.is_empty() && !m.capabilities.contains(&Capability::Registries) {
             return Err(format!(
                 "{MANIFEST}: namespaces are for content, which needs capability registries"
@@ -310,6 +348,21 @@ impl Manifest {
         }
         Ok(())
     }
+}
+
+/// A domain name for `hosts`: lowercase labels of letters, digits and inner
+/// hyphens, at least two of them.
+fn valid_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    host.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// A mod as found on disk: its manifest and component bytes.
@@ -360,6 +413,17 @@ impl Package {
         }
         Ok(Package { manifest, wasm })
     }
+    /// Whether the mod at `path` (a `.hmod` or a folder) has a [`MANIFEST`]: content, or a legacy
+    /// WebAssembly mod. A `.hmod` holding only native code has none.
+    pub fn has_manifest(path: &Path) -> bool {
+        if path.is_dir() {
+            return path.join(MANIFEST).is_file();
+        }
+        std::fs::File::open(path)
+            .ok()
+            .and_then(|f| zip::ZipArchive::new(f).ok())
+            .is_some_and(|mut zip| zip.by_name(MANIFEST).is_ok())
+    }
     /// The `.hmod` bytes for `manifest_text` and a component.
     pub fn write(manifest_text: &str, wasm: &[u8]) -> Result<Vec<u8>, String> {
         Self::write_files(manifest_text, Some(wasm), &[])
@@ -406,37 +470,6 @@ pub fn find(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Turns a `wasm32-unknown-unknown` cdylib built with the SDK into the
-/// component the game loads.
-#[cfg(feature = "pack")]
-pub fn componentize(core: &[u8]) -> Result<Vec<u8>, String> {
-    wit_component::ComponentEncoder::default()
-        .module(core)
-        .and_then(|e| e.validate(true).encode())
-        .map_err(|e| format!("{e:#}"))
-}
-
-/// The names a component imports: `horizon:mods/game@0.1.0`, ...
-#[cfg(feature = "pack")]
-pub fn component_imports(component: &[u8]) -> Result<Vec<String>, String> {
-    use wit_parser::{WorldItem, WorldKey};
-    let wit_component::DecodedWasm::Component(resolve, world) =
-        wit_component::decode(component).map_err(|e| format!("{e:#}"))?
-    else {
-        return Err("a WIT package, not a component".into());
-    };
-    let names = resolve.worlds[world]
-        .imports
-        .iter()
-        .map(|(key, item)| match (key, item) {
-            (WorldKey::Interface(id), _) | (_, WorldItem::Interface { id, .. }) => resolve
-                .id_of(*id)
-                .unwrap_or_else(|| resolve.name_world_key(key)),
-            _ => resolve.name_world_key(key),
-        });
-    Ok(names.collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +500,15 @@ capabilities = ["game-read", "hud"]
         );
         assert!(m.check_imports(["wasi:filesystem/types@0.2.0"]).is_err());
         assert!(m.check_imports(["horizon:mods/game@0.2.0"]).is_err());
+        for malformed in ["0.1.", "0.1.x", "0.1.0@other"] {
+            let import = format!("horizon:mods/game@{malformed}");
+            assert!(
+                m.check_imports([import.as_str()]).is_err(),
+                "accepted malformed WIT package version {malformed}"
+            );
+        }
+        assert!(m.check_imports(["horizon:mods/game@0.1.0+build"]).is_ok());
+        assert!(m.check_imports(["horizon:mods/game@0.1.0-rc.1"]).is_ok());
         let storage = m.check_imports(["horizon:mods/storage@0.1.0"]);
         assert_eq!(
             storage,
@@ -540,6 +582,48 @@ capabilities = ["game-read", "hud"]
         assert_eq!(p.manifest.id, "coords_hud");
         assert_eq!(p.wasm.as_deref(), Some(&b"\0asm"[..]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skins_name_their_hosts() {
+        let base = "id = \"s\"
+name = \"S\"
+version = \"1\"
+api = \"0.1\"
+";
+        let skins = "capabilities = [\"skins\"]
+experimental = [\"skins\"]
+";
+        let m = Manifest::parse(&format!(
+            "{base}{skins}hosts = [\"auth.tlauncher.org\"]
+"
+        ))
+        .unwrap();
+        assert_eq!(m.hosts, ["auth.tlauncher.org"]);
+        assert_eq!(m.check_imports(["horizon:mods/skins@0.1.0"]), Ok(()));
+        let none = Manifest::parse(&format!("{base}{skins}")).unwrap_err();
+        assert!(none.contains("needs at least one"), "{none}");
+        let unused = Manifest::parse(&format!(
+            "{base}hosts = [\"ely.by\"]
+"
+        ))
+        .unwrap_err();
+        assert!(unused.contains("capability skins"), "{unused}");
+        for bad in [
+            "localhost",
+            "Ely.by",
+            "ely.by/x",
+            "-a.by",
+            "a..by",
+            "http://ely.by",
+        ] {
+            let e = Manifest::parse(&format!(
+                "{base}{skins}hosts = [\"{bad}\"]
+"
+            ))
+            .unwrap_err();
+            assert!(e.contains("lowercase domain"), "{bad}: {e}");
+        }
     }
 
     #[test]

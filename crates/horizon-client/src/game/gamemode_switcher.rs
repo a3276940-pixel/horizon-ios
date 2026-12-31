@@ -3,7 +3,6 @@ use super::{Game, ItemStack, Screen};
 use horizon_client::{
     game_mode_switcher::{GameModeSwitcher, ICONS, MODES, slot_origin},
     hud::HudBatch,
-    keybinds,
     text::Text,
 };
 
@@ -37,6 +36,11 @@ impl Game<'_> {
         let Some(switcher) = &mut self.gamemode_switcher else {
             return;
         };
+        // GameModeSwitcherScreen: `GameNarrator.NO_TITLE`; its slots are no
+        // widgets, so it says how to navigate.
+        horizon_client::widgets::begin_screen(|| {
+            horizon_client::widgets::ScreenInfo::new("gamemode_switcher", "")
+        });
         switcher.hover(w, h, (self.cursor.0 as i32, self.cursor.1 as i32));
         let selected = switcher.selected;
         let atlas = &self.gui.atlas;
@@ -50,10 +54,7 @@ impl Game<'_> {
         let title = Text::translate(&format!("gameMode.{}", selected.name()), &[]);
         let help = Text::translate(
             "debug.gamemodes.select_next",
-            &[
-                keybinds::display_name(self.settings.keys.get("key.debug.switchGameMode"))
-                    .with_color(0x55FFFF),
-            ],
+            &[Text::translate("debug.gamemodes.press_f4", &[]).with_color(0x55FFFF)],
         );
         for (text, y) in [(title, h / 2 - 51), (help, h / 2 + 5)] {
             let x = w / 2 - (HudBatch::text_width(atlas, &text.plain()) / 2.0) as i32;

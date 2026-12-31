@@ -22,7 +22,7 @@ except ImportError:
     import test_rust_parity as base
 
 BUILD = lab.ROOT / 'target/paletted-container-parity'
-LIMITS = {'blocks': (4096, 35723), 'biomes': (64, 67)}
+LIMITS = {'blocks': (4096, 27914), 'biomes': (64, 67)}
 
 
 def corpus():

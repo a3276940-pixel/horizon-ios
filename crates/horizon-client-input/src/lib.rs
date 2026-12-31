@@ -6,11 +6,16 @@
 pub mod clipboard;
 pub mod events;
 pub mod gamepad;
+pub mod held;
 pub mod input;
 pub mod interaction_input;
 pub mod key_names;
 pub mod keybinds;
 pub mod keymapping;
+pub mod mod_config;
+pub mod mod_hotkeys;
+pub mod modifiers;
 pub mod mouse;
+pub mod snap;
 pub mod touch;
 pub mod window;

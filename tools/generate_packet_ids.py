@@ -17,6 +17,22 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 STATES = ["handshake", "status", "login", "configuration", "play"]
+
+# Packets Horizon models (from 26.3) under another name in the pinned version, with the same
+# payload: their constant is the pinned packet's id.
+ALIASES = {
+    ("play", "clientbound", "minecraft:mount_screen_open"): "minecraft:horse_screen_open",
+    # 26.x's punch is 1.21.5's swing (packets/play.rs Swing).
+    ("play", "serverbound", "minecraft:punch"): "minecraft:swing",
+}
+# Packets Horizon models that the pinned version does not have. Each gets its own negative id:
+# no packet on the wire decodes as one, and the connection drops them instead of sending them.
+ABSENT = {
+    ("configuration", "clientbound"): ["clear_dialog", "code_of_conduct", "post_effects", "show_dialog"],
+    ("configuration", "serverbound"): ["accept_code_of_conduct", "custom_click_action"],
+    ("play", "clientbound"): ["clear_dialog", "game_rule_values", "post_effects", "show_dialog", "swing_animation", "waypoint", "low_disk_space_warning", "game_test_highlight_pos", "add_transient_block"],
+    ("play", "serverbound"): ["attack", "change_game_mode", "custom_click_action", "set_game_rule", "spectator_action"],
+}
 DIRECTIONS = ["clientbound", "serverbound"]
 
 
@@ -51,6 +67,14 @@ def main():
             lines.append(f"    pub mod {direction} {{")
             for name, entry in ordered:
                 lines.append(f"        pub const {const_name(name)}: i32 = {entry['protocol_id']};")
+            for (s, d, old), new in ALIASES.items():
+                if (s, d) == (state, direction) and new in packets and old not in packets:
+                    lines.append(f"        /// `{old.split(':', 1)[1]}`: the same packet under its {info['name']} name.")
+                    lines.append(f"        pub const {const_name(old)}: i32 = {const_name(new)};")
+            for i, name in enumerate(ABSENT.get((state, direction), [])):
+                if f"minecraft:{name}" not in packets:
+                    lines.append(f"        /// Not in {info['name']}: never received, dropped when sent.")
+                    lines.append(f"        pub const {const_name('minecraft:' + name)}: i32 = -{i + 1};")
             lines.append("        /// Packet names indexed by id.")
             names = ", ".join(f'"{name.split(":", 1)[1]}"' for name, _ in ordered)
             lines.append(f"        pub const NAMES: &[&str] = &[{names}];")

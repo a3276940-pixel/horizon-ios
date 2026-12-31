@@ -1,1095 +1,560 @@
-//! Original line transport for differential tests of density evaluation.
-use horizon_core::density::graph::{
-    DensityCompiler, DensityGraph, FunctionId, GraphBinary, GraphNode, GraphUnary, NoiseId,
-};
+//! 1.21.5 density differential transport over the f64 density core.
 use horizon_core::{
     density::{
-        BinaryOp, BinarySampler, BlendDensitySampler, BlendedNoise, CachingDensitySampler,
-        ConstantSampler, ContextBoundSampler, CubicSpline, DensitySampler, DensityValue,
-        DistanceMetric, DistanceToPointSampler, EmptyBlender, FindTopSurfaceSampler,
-        GradientSampler, InterpolatedSampler, Interval, IntervalError, IntervalSelectSampler,
-        LerpSampler, NoiseSampler, PowerSampler, RangeChoiceSampler, RoundMode, RoundSampler,
-        SamplerContext, ShiftNoiseKind, ShiftedNoiseSampler, SliceAxes, SliceSampler, SplinePoint,
-        SplineSampler, TilingMode, UnaryOp, UnarySampler, WorldField, WorldFields,
-        compile_shift_noise, compile_surface_search, create_blended_fbm,
+        Beardifier, BlendedNoise, CubicSpline, DensitySampler, EmptyBlender, EndIslandMode,
+        JigsawJunction, NoiseSampler, RigidPiece, SamplerContext, SpaghettiRarity, SplinePoint,
+        StructureBounds, TerrainAdjustment, TilingMode, WorldField, WorldFields,
+        graph::{
+            DensityCompiler, DensityGraph, FunctionId, GraphBinary, GraphNode, GraphUnary,
+            MarkerKind, NoiseId,
+        },
     },
     geometry::Axis,
     noise::{
-        DensityVolume, Noise, NormalNoise, Normalization, PerlinNoise, SimplexNoise,
-        SmearedPerlinNoise,
+        DensityVolume,
+        v1215::{NoiseParameters, NormalNoise},
     },
     random::{LegacyRandom, RandomSource, XoroshiroRandom},
 };
+use std::error::Error;
 use std::{
     io::{self, BufRead, BufWriter, Write},
     sync::Arc,
 };
-#[derive(Debug)]
-struct CountedSampler {
-    input: Arc<dyn DensitySampler>,
-    calls: Arc<[std::sync::atomic::AtomicUsize; 2]>,
-}
-impl DensitySampler for CountedSampler {
-    fn sample_value(
-        &self,
-        context: &mut SamplerContext,
-        position: [i32; 3],
-    ) -> Result<f32, horizon_core::density::SampleError> {
-        self.calls[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.input.sample_value(context, position)
-    }
-    fn sample_volume(
-        &self,
-        context: &mut SamplerContext,
-        buffer: &mut [f32],
-        volume: DensityVolume,
-    ) -> Result<(), horizon_core::density::SampleError> {
-        self.calls[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.input.sample_volume(context, buffer, volume)
-    }
-}
-fn read<T: std::str::FromStr>(
-    args: &mut std::str::SplitWhitespace<'_>,
-) -> Result<T, Box<dyn std::error::Error>> {
+
+type DynError = Box<dyn Error>;
+
+fn read<T: std::str::FromStr>(args: &mut std::str::SplitWhitespace<'_>) -> Result<T, DynError> {
     args.next()
         .ok_or("missing argument")?
         .parse()
         .map_err(|_| "invalid argument".into())
 }
-fn float(args: &mut std::str::SplitWhitespace<'_>) -> Result<f32, Box<dyn std::error::Error>> {
+
+fn float32(args: &mut std::str::SplitWhitespace<'_>) -> Result<f32, DynError> {
     Ok(f32::from_bits(u32::from_str_radix(
         args.next().ok_or("missing float")?,
         16,
     )?))
 }
-fn double(args: &mut std::str::SplitWhitespace<'_>) -> Result<f64, Box<dyn std::error::Error>> {
+
+fn double(args: &mut std::str::SplitWhitespace<'_>) -> Result<f64, DynError> {
     Ok(f64::from_bits(u64::from_str_radix(
         args.next().ok_or("missing double")?,
         16,
     )?))
 }
-fn bits(v: f32) -> u32 {
-    if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() }
+
+fn bits(value: f64) -> u64 {
+    if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        value.to_bits()
+    }
 }
-fn noise(kind: &str, mut random: impl RandomSource, scale: f64) -> Arc<dyn Noise> {
-    match kind {
-        "normal" => {
-            let mut definition = NormalNoise::builder();
-            definition.set_base_octave(-7);
-            definition.set_octave_count(4).unwrap();
-            Arc::new(definition.build().unwrap().create(&mut random).unwrap())
+
+enum Node {
+    Graph {
+        id: FunctionId,
+    },
+    Direct {
+        sampler: Arc<dyn DensitySampler>,
+        info: Option<(f64, f64)>,
+    },
+}
+
+enum Target {
+    Graph(FunctionId),
+    Direct(Arc<dyn DensitySampler>),
+}
+
+struct State {
+    compiler: DensityCompiler,
+    nodes: Vec<Node>,
+    splines: Vec<CubicSpline<FunctionId>>,
+    noise_ids: Vec<NoiseId>,
+    context: SamplerContext,
+}
+
+impl State {
+    fn new(seed: i64, legacy: bool) -> Self {
+        Self {
+            compiler: DensityCompiler::new_seeded(DensityGraph::new(), seed, legacy),
+            nodes: Vec::new(),
+            splines: Vec::new(),
+            noise_ids: Vec::new(),
+            context: SamplerContext::default(),
         }
-        "perlin" => Arc::new(PerlinNoise::new(&mut random)),
-        "simplex" => Arc::new(SimplexNoise::new(&mut random)),
-        "smeared" => Arc::new(SmearedPerlinNoise::new(&mut random, scale)),
-        _ => panic!("unknown noise kind"),
     }
-}
-fn interval_output(
-    out: &mut impl Write,
-    name: &str,
-    result: Result<Interval, IntervalError>,
-) -> io::Result<()> {
-    match result {
-        Ok(range) => writeln!(
-            out,
-            "bounds {name} {} {} {} {}",
-            bits(range.min()),
-            bits(range.max()),
-            u8::from(range.is_nai()),
-            range.java_hash_code()
-        ),
-        Err(_) => writeln!(out, "bounds {name} error"),
-    }
-}
-fn blended_probe(
-    random: &mut impl RandomSource,
-    definition: BlendedNoise,
-    out: &mut impl Write,
-) -> Result<Option<Arc<dyn DensitySampler>>, Box<dyn std::error::Error>> {
-    interval_output(out, "blended", definition.range())?;
-    let result = definition.compile(random);
-    writeln!(
-        out,
-        "blended {} {}",
-        if result.is_ok() { "ok" } else { "error" },
-        random.next_long()
-    )?;
-    Ok(result
-        .ok()
-        .map(|value| Arc::new(value) as Arc<dyn DensitySampler>))
-}
-fn fbm_probe(
-    random: &mut impl RandomSource,
-    octave: i32,
-    smear: f64,
-    amplitude: f64,
-    out: &mut impl Write,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let result = create_blended_fbm(random, octave, smear, amplitude);
-    match result {
-        Ok(stack) => {
-            let range = stack.range()?;
-            writeln!(
-                out,
-                "fbm {} {} {}",
-                stack.layers().len(),
-                bits(range[0]),
-                bits(range[1])
-            )?;
-            for layer in stack.layers() {
-                writeln!(
-                    out,
-                    "fbm-layer {} {} {}",
-                    layer.frequency.to_bits(),
-                    bits(layer.amplitude),
-                    bits(layer.noise.get3(-17.25, 64.125, 32.5))
-                )?;
-            }
-            for point in [
-                [0.0; 3],
-                [-17.25, 64.125, 32.5],
-                [3e7, -64.0, -3e7],
-                [f64::INFINITY; 3],
-            ] {
-                writeln!(
-                    out,
-                    "fbm-query {} {}",
-                    bits(stack.get2(point[0], point[2])),
-                    bits(stack.get3(point[0], point[1], point[2]))
-                )?;
-            }
-            let volume = DensityVolume::new([2, 5, 2], [-17, -64, 32], [4, 1, 4])?;
-            let mut buffer = vec![0.0; volume.size() + 2];
-            for (i, v) in buffer.iter_mut().enumerate() {
-                *v = (i as f32 - 10.0) * 0.125;
-            }
-            stack.add_to_volume(&mut buffer, volume, 0.125, 0.25, -0.5)?;
-            for value in buffer {
-                writeln!(out, "fbm-cell {}", bits(value))?;
-            }
+
+    fn graph_id(&self, index: usize) -> Result<FunctionId, DynError> {
+        match self.nodes.get(index) {
+            Some(Node::Graph { id }) => Ok(*id),
+            Some(Node::Direct { .. }) => Err("direct node has no graph id".into()),
+            None => Err("unknown node id".into()),
         }
-        Err(_) => writeln!(out, "fbm error")?,
     }
-    writeln!(out, "fbm-parent {}", random.next_long())?;
-    Ok(())
+
+    fn push_graph(&mut self, node: GraphNode) -> Result<usize, DynError> {
+        let id = self.compiler.graph_mut().insert(node)?;
+        self.nodes.push(Node::Graph { id });
+        Ok(self.nodes.len() - 1)
+    }
+
+    fn push_direct(&mut self, sampler: Arc<dyn DensitySampler>, info: Option<(f64, f64)>) -> usize {
+        self.nodes.push(Node::Direct { sampler, info });
+        self.nodes.len() - 1
+    }
+
+    fn zero_const(&mut self) -> Result<FunctionId, DynError> {
+        Ok(self.compiler.graph_mut().insert(GraphNode::Constant(0.0))?)
+    }
+
+    fn target(&self, index: usize) -> Result<Target, DynError> {
+        match self.nodes.get(index) {
+            Some(Node::Graph { id }) => Ok(Target::Graph(*id)),
+            Some(Node::Direct { sampler, .. }) => Ok(Target::Direct(sampler.clone())),
+            None => Err("unknown node id".into()),
+        }
+    }
 }
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut samplers: Vec<Arc<dyn DensitySampler>> = Vec::new();
-    let mut graph_compiler = DensityCompiler::new(DensityGraph::new());
-    let mut functions: Vec<FunctionId> = Vec::new();
-    let mut graph_splines: Vec<CubicSpline<FunctionId>> = Vec::new();
-    let mut graph_noises: Vec<NoiseId> = Vec::new();
-    let mut noises = Vec::new();
-    let mut splines: Vec<CubicSpline> = Vec::new();
-    let mut counters: Vec<Arc<[std::sync::atomic::AtomicUsize; 2]>> = Vec::new();
-    let mut context = SamplerContext::default();
+
+fn main() -> Result<(), DynError> {
+    let mut state = State::new(0, false);
     let mut out = BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         let line = line?;
         let mut args = line.split_whitespace();
-        match args.next().ok_or("empty command")? {
-            "constant" => {
-                samplers.push(Arc::new(ConstantSampler(float(&mut args)?)));
-                writeln!(out, "create {}", samplers.len() - 1)?;
+        let command = args.next().ok_or("empty command")?;
+        match command {
+            "reset" => {
+                let seed = read::<i64>(&mut args)?;
+                let legacy = read::<u8>(&mut args)? != 0;
+                state = State::new(seed, legacy);
+                writeln!(out, "reset")?;
             }
-            "gradient" => {
-                let axis = Axis::ALL[read::<usize>(&mut args)?];
-                let tiling = [
-                    TilingMode::ClampToEdge,
-                    TilingMode::Repeat,
-                    TilingMode::MirroredRepeat,
-                ][read::<usize>(&mut args)?];
-                let from = read(&mut args)?;
-                let to = read(&mut args)?;
-                let low = float(&mut args)?;
-                let high = float(&mut args)?;
-                samplers.push(Arc::new(GradientSampler::new(
-                    axis, tiling, from, to, low, high,
-                )));
-                writeln!(out, "create {}", samplers.len() - 1)?;
+            "noise_reg" => {
+                let name = args.next().ok_or("missing noise name")?.to_owned();
+                let first = read::<i32>(&mut args)?;
+                let count = read::<usize>(&mut args)?;
+                let mut amplitudes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    amplitudes.push(double(&mut args)?);
+                }
+                let id = state
+                    .compiler
+                    .graph_mut()
+                    .register_noise(name, NoiseParameters::new(first, amplitudes))?;
+                state.noise_ids.push(id);
+                writeln!(out, "noise-reg {}", state.noise_ids.len() - 1)?;
             }
-            "noise" => {
-                let kind = args.next().ok_or("missing noise kind")?;
-                let stream = args.next().ok_or("missing stream")?;
-                let seed = read(&mut args)?;
-                let scale = double(&mut args)?;
-                let source = if stream == "legacy" {
-                    noise(kind, LegacyRandom::new(seed), scale)
-                } else {
-                    noise(kind, XoroshiroRandom::new(seed), scale)
+            "const" => {
+                let value = double(&mut args)?;
+                let id = state.push_graph(GraphNode::Constant(value))?;
+                writeln!(out, "create {id}")?;
+            }
+            "ygrad" => {
+                let from = read::<i32>(&mut args)?;
+                let to = read::<i32>(&mut args)?;
+                let low = double(&mut args)?;
+                let high = double(&mut args)?;
+                let id = state.push_graph(GraphNode::Gradient {
+                    axis: Axis::Y,
+                    tiling: TilingMode::ClampToEdge,
+                    from,
+                    to,
+                    low,
+                    high,
+                })?;
+                writeln!(out, "create {id}")?;
+            }
+            "mapped" => {
+                let kind = args.next().ok_or("missing mapped kind")?;
+                let input = state.graph_id(read::<usize>(&mut args)?)?;
+                let kind = match kind {
+                    "abs" => GraphUnary::Abs,
+                    "square" => GraphUnary::Square,
+                    "cube" => GraphUnary::Cube,
+                    "half_negative" => GraphUnary::HalfNegative,
+                    "quarter_negative" => GraphUnary::QuarterNegative,
+                    "squeeze" => GraphUnary::Squeeze,
+                    _ => return Err("unknown mapped kind".into()),
                 };
-                let sampler = NoiseSampler {
-                    noise: source,
-                    xz_scale: double(&mut args)?,
-                    y_scale: double(&mut args)?,
-                };
-                noises.push(sampler.clone());
-                samplers.push(Arc::new(sampler));
-                writeln!(out, "noise {} {}", noises.len() - 1, samplers.len() - 1)?;
+                let id = state.push_graph(GraphNode::Unary { kind, input })?;
+                writeln!(out, "create {id}")?;
             }
-            "shift" => {
-                let source = noises[read::<usize>(&mut args)?].clone();
-                let x = read::<usize>(&mut args)?;
-                let y = read::<i32>(&mut args)?;
-                let z = read::<usize>(&mut args)?;
-                samplers.push(Arc::new(ShiftedNoiseSampler {
-                    source,
-                    shift_x: samplers[x].clone(),
-                    shift_y: if y < 0 {
-                        None
-                    } else {
-                        Some(samplers[y as usize].clone())
-                    },
-                    shift_z: samplers[z].clone(),
-                }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "unary" => {
-                let kind = args.next().ok_or("missing unary kind")?;
-                let input = samplers[read::<usize>(&mut args)?].clone();
-                let a = float(&mut args)?;
-                let b = float(&mut args)?;
-                let operation = match kind {
-                    "abs" => UnaryOp::Abs,
-                    "negate" => UnaryOp::Negate,
-                    "square" => UnaryOp::Square,
-                    "cube" => UnaryOp::Cube,
-                    "sqrt" => UnaryOp::Sqrt,
-                    "log" => UnaryOp::Log,
-                    "reciprocal" => UnaryOp::Reciprocal,
-                    "sign" => UnaryOp::Sign,
-                    "squeeze" => UnaryOp::Squeeze,
-                    "leaky" => UnaryOp::LeakyRelu(a),
-                    "add" => UnaryOp::Add(a),
-                    "sub" => UnaryOp::SubtractFrom(a),
-                    "mul" => UnaryOp::Multiply(a),
-                    "div" => UnaryOp::DivideInto(a),
-                    "min" => UnaryOp::Minimum(a),
-                    "max" => UnaryOp::Maximum(a),
-                    "clamp" => UnaryOp::Clamp { min: a, max: b },
-                    _ => return Err("unknown unary kind".into()),
-                };
-                samplers.push(Arc::new(UnarySampler { input, operation }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "power" => {
-                let mode = read::<u8>(&mut args)?;
-                let sampler: Arc<dyn DensitySampler> = match mode {
-                    0 => Arc::new(PowerSampler {
-                        base: samplers[read::<usize>(&mut args)?].clone(),
-                        exponent: samplers[read::<usize>(&mut args)?].clone(),
-                    }),
-                    1 => {
-                        let base = double(&mut args)?;
-                        Arc::new(UnarySampler {
-                            input: samplers[read::<usize>(&mut args)?].clone(),
-                            operation: UnaryOp::PowerBase(base),
-                        })
-                    }
-                    2 => {
-                        let base = samplers[read::<usize>(&mut args)?].clone();
-                        Arc::new(UnarySampler {
-                            input: base,
-                            operation: UnaryOp::PowerExponent(double(&mut args)?),
-                        })
-                    }
-                    _ => return Err("unknown power mode".into()),
-                };
-                samplers.push(sampler);
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "round" => {
-                let mode = [
-                    RoundMode::Floor,
-                    RoundMode::Round,
-                    RoundMode::Ceil,
-                    RoundMode::Truncate,
-                ][read::<usize>(&mut args)?];
-                let input = samplers[read::<usize>(&mut args)?].clone();
-                let multiple = read::<i32>(&mut args)?;
-                let multiple = if multiple < 0 {
-                    None
-                } else {
-                    Some(samplers[multiple as usize].clone())
-                };
-                samplers.push(Arc::new(RoundSampler {
-                    mode,
-                    input,
-                    multiple,
-                }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
+            "clamp" => {
+                let input = state.graph_id(read::<usize>(&mut args)?)?;
+                let min = double(&mut args)?;
+                let max = double(&mut args)?;
+                let id = state.push_graph(GraphNode::Clamp { input, min, max })?;
+                writeln!(out, "create {id}")?;
             }
             "binary" => {
                 let kind = args.next().ok_or("missing binary kind")?;
-                let left = samplers[read::<usize>(&mut args)?].clone();
-                let right = samplers[read::<usize>(&mut args)?].clone();
-                let bound = float(&mut args)?;
-                let operation = match kind {
-                    "add" => BinaryOp::Add,
-                    "sub" => BinaryOp::Subtract,
-                    "mul" => BinaryOp::Multiply,
-                    "div" => BinaryOp::Divide,
-                    "min" => BinaryOp::Minimum { right_min: bound },
-                    "max" => BinaryOp::Maximum { right_max: bound },
+                let left = state.graph_id(read::<usize>(&mut args)?)?;
+                let right = state.graph_id(read::<usize>(&mut args)?)?;
+                let kind = match kind {
+                    "add" => GraphBinary::Add,
+                    "mul" => GraphBinary::Multiply,
+                    "min" => GraphBinary::Minimum,
+                    "max" => GraphBinary::Maximum,
                     _ => return Err("unknown binary kind".into()),
                 };
-                samplers.push(Arc::new(BinarySampler {
-                    left,
-                    right,
-                    operation,
-                }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
+                let id = state.push_graph(GraphNode::Binary { kind, left, right })?;
+                writeln!(out, "create {id}")?;
             }
             "choice" => {
-                let mode = read::<u8>(&mut args)?;
-                let input = samplers[read::<usize>(&mut args)?].clone();
-                let min_inclusive = float(&mut args)?;
-                let max_exclusive = float(&mut args)?;
-                let sampler: Arc<dyn DensitySampler> = if mode == 1 {
-                    let inside = float(&mut args)?;
-                    let outside = float(&mut args)?;
-                    Arc::new(UnarySampler {
-                        input,
-                        operation: UnaryOp::ConstantRangeChoice {
-                            min_inclusive,
-                            max_exclusive,
-                            inside,
-                            outside,
-                        },
-                    })
-                } else {
-                    let when_in_range = samplers[read::<usize>(&mut args)?].clone();
-                    let when_out_of_range = samplers[read::<usize>(&mut args)?].clone();
-                    Arc::new(RangeChoiceSampler {
-                        input,
-                        min_inclusive,
-                        max_exclusive,
-                        when_in_range,
-                        when_out_of_range,
-                    })
-                };
-                samplers.push(sampler);
-                writeln!(out, "create {}", samplers.len() - 1)?;
+                let input = state.graph_id(read::<usize>(&mut args)?)?;
+                let min = double(&mut args)?;
+                let max = double(&mut args)?;
+                let inside = state.graph_id(read::<usize>(&mut args)?)?;
+                let outside = state.graph_id(read::<usize>(&mut args)?)?;
+                let id = state.push_graph(GraphNode::Choice {
+                    input,
+                    min,
+                    max,
+                    inside,
+                    outside,
+                })?;
+                writeln!(out, "create {id}")?;
             }
-            "lerp" => {
-                let mode = read::<u8>(&mut args)?;
-                let alpha = samplers[read::<usize>(&mut args)?].clone();
-                let first = if mode == 1 {
-                    DensityValue::Constant(float(&mut args)?)
-                } else {
-                    DensityValue::Sampler(samplers[read::<usize>(&mut args)?].clone())
-                };
-                let second = if mode == 2 {
-                    DensityValue::Constant(float(&mut args)?)
-                } else {
-                    DensityValue::Sampler(samplers[read::<usize>(&mut args)?].clone())
-                };
-                samplers.push(Arc::new(LerpSampler {
-                    alpha,
-                    first,
-                    second,
-                }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
+            "spline_const" => {
+                let value = float32(&mut args)?;
+                state.splines.push(CubicSpline::Constant(value));
+                writeln!(out, "spline {}", state.splines.len() - 1)?;
             }
-            "interval" => {
-                let _specialization = read::<u8>(&mut args)?;
-                let input = samplers[read::<usize>(&mut args)?].clone();
+            "spline_multi" => {
+                let coord_index = read::<usize>(&mut args)?;
                 let count = read::<usize>(&mut args)?;
-                let thresholds = (0..count)
-                    .map(|_| float(&mut args))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let branches = (0..=count)
-                    .map(|_| read::<usize>(&mut args).map(|id| samplers[id].clone()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                samplers.push(Arc::new(IntervalSelectSampler::new(
-                    input, thresholds, branches,
-                )?));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "bounds" => {
-                let mode = read::<u8>(&mut args)?;
-                let a = float(&mut args)?;
-                let b = float(&mut args)?;
-                let c = float(&mut args)?;
-                let d = float(&mut args)?;
-                let e = float(&mut args)?;
-                let f = float(&mut args)?;
-                let result = match mode {
-                    0 => Interval::new(a, b),
-                    1 => Interval::symmetric(a),
-                    2 => Interval::exact(a),
-                    3 => Ok(Interval::encapsulating_values(a, b)),
-                    4 => Ok(Interval::NAI),
-                    5 => Ok(Interval::INFINITE),
-                    _ => return Err("unknown interval constructor".into()),
-                };
-                interval_output(&mut out, "create", result)?;
-                if let Ok(left) = result {
-                    let right = Interval::encapsulating_values(c, d);
-                    let third = Interval::encapsulating_values(e, f);
-                    interval_output(&mut out, "right", Ok(right))?;
-                    for (name, value) in [
-                        ("add", left.add_range(right)),
-                        ("sub", left.subtract_range(right)),
-                        ("mul", left.multiply_range(right)),
-                        ("div", left.divide_range(right)),
-                        ("min", left.minimum(right)),
-                        ("max", left.maximum(right)),
-                        ("reciprocal", left.reciprocal()),
-                        ("abs", left.abs()),
-                        ("square", left.square()),
-                        ("sign", left.sign()),
-                        ("power", left.power(right)),
-                    ] {
-                        interval_output(&mut out, name, Ok(value))?;
-                    }
-                    interval_output(&mut out, "clamp", left.clamp(c, d))?;
-                    interval_output(&mut out, "log", left.log())?;
-                    interval_output(&mut out, "lerp-values", Ok(left.lerp_values(c, d)))?;
-                    interval_output(&mut out, "lerp-ranges", Ok(left.lerp_ranges(right, third)))?;
-                    interval_output(&mut out, "map-negate", left.map_monotonic(|v| -v))?;
-                    interval_output(&mut out, "map-cube", left.map_monotonic(|v| v * v * v))?;
-                    interval_output(
-                        &mut out,
-                        "map-sqrt",
-                        left.map_monotonic(|v| (v as f64).sqrt() as f32),
-                    )?;
-                    interval_output(&mut out, "map-reciprocal", left.map_monotonic(|v| 1.0 / v))?;
-                    interval_output(
-                        &mut out,
-                        "hull",
-                        Interval::encapsulating(&[left, right, third]),
-                    )?;
-                    interval_output(&mut out, "empty", Interval::encapsulating(&[]))?;
-                    writeln!(
-                        out,
-                        "bounds query {} {} {} {}",
-                        u8::from(left.contains(e)),
-                        u8::from(left.intersects(right)),
-                        u8::from(left == right),
-                        u8::from(left == result.unwrap())
-                    )?;
-                }
-            }
-            "offset" => {
-                let kind = [
-                    ShiftNoiseKind::Shift,
-                    ShiftNoiseKind::ShiftA,
-                    ShiftNoiseKind::ShiftB,
-                ][read::<usize>(&mut args)?];
-                let noise = noises[read::<usize>(&mut args)?].noise.clone();
-                samplers.push(compile_shift_noise(noise, kind));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "blended" | "blendfail" => {
-                let stream = args.next().ok_or("missing stream")?;
-                let seed = read(&mut args)?;
-                let definition = BlendedNoise {
-                    xz_scale: double(&mut args)?,
-                    y_scale: double(&mut args)?,
-                    xz_factor: double(&mut args)?,
-                    y_factor: double(&mut args)?,
-                    smear_scale_multiplier: double(&mut args)?,
-                };
-                let result = if stream == "legacy" {
-                    blended_probe(&mut LegacyRandom::new(seed), definition, &mut out)?
-                } else {
-                    blended_probe(&mut XoroshiroRandom::new(seed), definition, &mut out)?
-                };
-                if let Some(sampler) = result {
-                    samplers.push(sampler);
-                    writeln!(out, "create {}", samplers.len() - 1)?;
-                }
-            }
-            "blendfbm" => {
-                let stream = args.next().ok_or("missing stream")?;
-                let seed = read(&mut args)?;
-                let octave = read(&mut args)?;
-                let smear = double(&mut args)?;
-                let amplitude = double(&mut args)?;
-                if stream == "legacy" {
-                    fbm_probe(
-                        &mut LegacyRandom::new(seed),
-                        octave,
-                        smear,
-                        amplitude,
-                        &mut out,
-                    )?;
-                } else {
-                    fbm_probe(
-                        &mut XoroshiroRandom::new(seed),
-                        octave,
-                        smear,
-                        amplitude,
-                        &mut out,
-                    )?;
-                }
-            }
-            "distance" => {
-                let metric = [
-                    DistanceMetric::Euclidean,
-                    DistanceMetric::EuclideanSquared,
-                    DistanceMetric::Manhattan,
-                    DistanceMetric::Chebyshev,
-                ][read::<usize>(&mut args)?];
-                let point = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                samplers.push(Arc::new(DistanceToPointSampler { point, metric }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "metric" => {
-                let x = float(&mut args)?;
-                let y = float(&mut args)?;
-                let z = float(&mut args)?;
-                for metric in [
-                    DistanceMetric::Euclidean,
-                    DistanceMetric::EuclideanSquared,
-                    DistanceMetric::Manhattan,
-                    DistanceMetric::Chebyshev,
-                ] {
-                    writeln!(
-                        out,
-                        "metric {} {}",
-                        bits(metric.compute2(x, y)),
-                        bits(metric.compute3(x, y, z))
-                    )?;
-                }
-            }
-            "wcontext" => {
-                let cached = read::<u8>(&mut args)? != 0;
-                let mut fields = WorldFields::default();
-                for field in [
-                    WorldField::BlendAlpha,
-                    WorldField::BlendOffset,
-                    WorldField::Beardifier,
-                ] {
-                    let binding = read::<isize>(&mut args)?;
-                    if binding >= 0 {
-                        fields = fields.with_field(field, samplers[binding as usize].clone());
-                    }
-                }
-                if read::<u8>(&mut args)? != 0 {
-                    fields = fields.with_blender(Arc::new(EmptyBlender));
-                }
-                context = (if cached {
-                    SamplerContext::cached()
-                } else {
-                    SamplerContext::default()
-                })
-                .with_world_fields(fields);
-                writeln!(out, "context")?;
-            }
-            "wfield" => {
-                let field = [
-                    WorldField::BlendAlpha,
-                    WorldField::BlendOffset,
-                    WorldField::Beardifier,
-                ][read::<usize>(&mut args)?];
-                let fallback = read::<isize>(&mut args)?;
-                samplers.push(Arc::new(if fallback < 0 {
-                    ContextBoundSampler::new(field)
-                } else {
-                    ContextBoundSampler::with_fallback(field, samplers[fallback as usize].clone())
-                }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "blenddensity" => {
-                let input = samplers[read::<usize>(&mut args)?].clone();
-                samplers.push(Arc::new(BlendDensitySampler { input }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "context" => {
-                context = if read::<u8>(&mut args)? == 0 {
-                    SamplerContext::default()
-                } else {
-                    SamplerContext::cached()
-                };
-                writeln!(out, "context")?;
-            }
-            "counted" => {
-                let input = samplers[read::<usize>(&mut args)?].clone();
-                let calls = Arc::new(std::array::from_fn(|_| {
-                    std::sync::atomic::AtomicUsize::new(0)
-                }));
-                counters.push(calls.clone());
-                samplers.push(Arc::new(CountedSampler { input, calls }));
-                writeln!(out, "counted {} {}", counters.len() - 1, samplers.len() - 1)?;
-            }
-            "counts" => {
-                let calls = &counters[read::<usize>(&mut args)?];
-                writeln!(
-                    out,
-                    "counts {} {}",
-                    calls[0].load(std::sync::atomic::Ordering::Relaxed),
-                    calls[1].load(std::sync::atomic::Ordering::Relaxed)
-                )?;
-            }
-            "greset" => {
-                graph_compiler = DensityCompiler::new(DensityGraph::new());
-                functions.clear();
-                graph_splines.clear();
-                graph_noises.clear();
-                context = SamplerContext::default();
-                writeln!(out, "graph-reset")?;
-            }
-            "gseed" => {
-                let seed = read::<i64>(&mut args)?;
-                let legacy = read::<u8>(&mut args)? != 0;
-                graph_compiler = DensityCompiler::new_seeded(DensityGraph::new(), seed, legacy);
-                functions.clear();
-                graph_splines.clear();
-                graph_noises.clear();
-                context = SamplerContext::default();
-                writeln!(out, "graph-seed")?;
-            }
-            "gready" => writeln!(out, "graph-ready")?,
-            "gend" => {
-                functions.push(graph_compiler.graph_mut().insert(GraphNode::EndIslands)?);
-                writeln!(out, "graph-create {}", functions.len() - 1)?;
-            }
-            "gregister" => {
-                let name = args.next().ok_or("missing noise identifier")?.to_owned();
-                let mut builder = NormalNoise::builder();
-                builder
-                    .set_base_octave(read(&mut args)?)
-                    .set_base_amplitude(double(&mut args)?);
-                builder.set_octave_count(read(&mut args)?)?;
-                builder.set_normalization(
-                    [
-                        Normalization::Disabled,
-                        Normalization::Enabled,
-                        Normalization::Legacy,
-                    ][read::<usize>(&mut args)?],
-                );
-                let modifiers = read::<usize>(&mut args)?;
-                for index in 0..modifiers {
-                    builder.set_amplitude_modifier(index as i32, double(&mut args)?)?;
-                }
-                graph_noises.push(
-                    graph_compiler
-                        .graph_mut()
-                        .register_noise(name, builder.build()?)?,
-                );
-                writeln!(out, "graph-noise {}", graph_noises.len() - 1)?;
-            }
-            "ginstance" => {
-                let id = graph_noises[read::<usize>(&mut args)?];
-                let a = graph_compiler.get_noise_sampler(id)?;
-                let b = graph_compiler.get_noise_sampler(id)?;
-                writeln!(out, "graph-instance {}", u8::from(Arc::ptr_eq(&a, &b)))?;
-            }
-            "gbind" => {
-                let sampler = samplers[read::<usize>(&mut args)?].clone();
-                let range = Interval::encapsulating_values(float(&mut args)?, float(&mut args)?);
-                let axes = read(&mut args)?;
-                functions.push(graph_compiler.graph_mut().bind(sampler, range, axes)?);
-                writeln!(out, "graph-create {}", functions.len() - 1)?;
-            }
-            "gsconstant" => {
-                graph_splines.push(CubicSpline::Constant(float(&mut args)?));
-                writeln!(out, "graph-spline {}", graph_splines.len() - 1)?;
-            }
-            "gspoints" => {
-                let coordinate = functions[read::<usize>(&mut args)?];
-                let count = read::<usize>(&mut args)?;
+                let coordinate = state.graph_id(coord_index)?;
                 let mut points = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let location = float(&mut args)?;
-                    let derivative = float(&mut args)?;
-                    let value = graph_splines[read::<usize>(&mut args)?].clone();
+                    let location = float32(&mut args)?;
+                    let derivative = float32(&mut args)?;
+                    let value_index = read::<usize>(&mut args)?;
+                    let value = state
+                        .splines
+                        .get(value_index)
+                        .ok_or("unknown spline id")?
+                        .clone();
                     points.push(SplinePoint {
                         location,
                         derivative,
                         value,
                     });
                 }
-                graph_splines.push(CubicSpline::multipoint(coordinate, points)?);
-                writeln!(out, "graph-spline {}", graph_splines.len() - 1)?;
-            }
-            "gref" => {
-                let input = functions[read::<usize>(&mut args)?];
-                functions.push(graph_compiler.graph_mut().insert(GraphNode::Reference {
-                    input,
-                    holder: None,
-                })?);
-                writeln!(out, "graph-create {}", functions.len() - 1)?;
-            }
-            "gnamed" => {
-                let name = read::<String>(&mut args)?;
-                let input = functions[read::<usize>(&mut args)?];
-                functions.push(graph_compiler.graph_mut().register_function(name, input)?);
-                writeln!(out, "graph-create {}", functions.len() - 1)?;
-            }
-            "glookup" => {
-                let name = read::<String>(&mut args)?;
-                functions.push(
-                    graph_compiler
-                        .graph()
-                        .function(&name)
-                        .ok_or("unknown density name")?,
-                );
-                writeln!(out, "graph-create {}", functions.len() - 1)?;
-            }
-            "gspline" => {
-                let spline = graph_splines[read::<usize>(&mut args)?].clone();
-                functions.push(
-                    graph_compiler
-                        .graph_mut()
-                        .insert(GraphNode::Spline(spline))?,
-                );
-                writeln!(out, "graph-create {}", functions.len() - 1)?;
-            }
-            command @ ("gconst" | "ggradient" | "gunary" | "gbinary" | "gclamp" | "gchoice"
-            | "glerp" | "gslice" | "gcache" | "ginterp" | "gsurface" | "ginterval"
-            | "gdistance" | "gnoise" | "goffset" | "gblended" | "ground" | "gpow"
-            | "gwfield" | "gblenddensity") => {
-                let reference = |args: &mut std::str::SplitWhitespace<'_>| -> Result<FunctionId,Box<dyn std::error::Error>> { Ok(functions[read::<usize>(args)?]) };
-                let node = match command {
-                    "gconst" => GraphNode::Constant(float(&mut args)?),
-                    "gwfield" => GraphNode::WorldField(
-                        [
-                            WorldField::BlendAlpha,
-                            WorldField::BlendOffset,
-                            WorldField::Beardifier,
-                        ][read::<usize>(&mut args)?],
-                    ),
-                    "gblenddensity" => GraphNode::BlendDensity(reference(&mut args)?),
-                    "gpow" => GraphNode::Power {
-                        base: reference(&mut args)?,
-                        exponent: reference(&mut args)?,
-                    },
-                    "ground" => GraphNode::Round {
-                        mode: [
-                            RoundMode::Floor,
-                            RoundMode::Round,
-                            RoundMode::Ceil,
-                            RoundMode::Truncate,
-                        ][read::<usize>(&mut args)?],
-                        input: reference(&mut args)?,
-                        multiple: reference(&mut args)?,
-                    },
-                    "gnoise" => GraphNode::Noise {
-                        noise: graph_noises[read::<usize>(&mut args)?],
-                        xz_scale: double(&mut args)?,
-                        y_scale: double(&mut args)?,
-                        shift_x: reference(&mut args)?,
-                        shift_y: reference(&mut args)?,
-                        shift_z: reference(&mut args)?,
-                    },
-                    "goffset" => GraphNode::OffsetNoise {
-                        noise: graph_noises[read::<usize>(&mut args)?],
-                        kind: [
-                            ShiftNoiseKind::Shift,
-                            ShiftNoiseKind::ShiftA,
-                            ShiftNoiseKind::ShiftB,
-                        ][read::<usize>(&mut args)?],
-                    },
-                    "gblended" => GraphNode::BlendedNoise(BlendedNoise {
-                        xz_scale: double(&mut args)?,
-                        y_scale: double(&mut args)?,
-                        xz_factor: double(&mut args)?,
-                        y_factor: double(&mut args)?,
-                        smear_scale_multiplier: double(&mut args)?,
-                    }),
-                    "gdistance" => GraphNode::DistanceToPoint {
-                        point: [read(&mut args)?, read(&mut args)?, read(&mut args)?],
-                        metric: [
-                            DistanceMetric::Euclidean,
-                            DistanceMetric::EuclideanSquared,
-                            DistanceMetric::Manhattan,
-                            DistanceMetric::Chebyshev,
-                        ][read::<usize>(&mut args)?],
-                    },
-                    "ginterval" => {
-                        let input = reference(&mut args)?;
-                        let count: usize = read(&mut args)?;
-                        let thresholds = (0..count)
-                            .map(|_| float(&mut args))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let branches =
-                            (0..=count)
-                                .map(|_| reference(&mut args))
-                                .collect::<Result<Vec<_>, _>>()?;
-                        GraphNode::IntervalSelect {
-                            input,
-                            thresholds: thresholds.into(),
-                            branches,
-                        }
+                match CubicSpline::multipoint(coordinate, points) {
+                    Ok(spline) => {
+                        state.splines.push(spline);
+                        writeln!(out, "spline {}", state.splines.len() - 1)?;
                     }
-                    "ggradient" => {
-                        let axis = [Axis::X, Axis::Y, Axis::Z][read::<usize>(&mut args)?];
-                        let tiling = [
-                            TilingMode::ClampToEdge,
-                            TilingMode::Repeat,
-                            TilingMode::MirroredRepeat,
-                        ][read::<usize>(&mut args)?];
-                        GraphNode::Gradient {
-                            axis,
-                            tiling,
-                            from: read(&mut args)?,
-                            to: read(&mut args)?,
-                            low: float(&mut args)?,
-                            high: float(&mut args)?,
-                        }
-                    }
-                    "gunary" => {
-                        let kind = [
-                            GraphUnary::Abs,
-                            GraphUnary::Square,
-                            GraphUnary::Cube,
-                            GraphUnary::HalfNegative,
-                            GraphUnary::QuarterNegative,
-                            GraphUnary::Reciprocal,
-                            GraphUnary::Negate,
-                            GraphUnary::Squeeze,
-                            GraphUnary::Sign,
-                            GraphUnary::Log,
-                            GraphUnary::Sqrt,
-                        ][read::<usize>(&mut args)?];
-                        GraphNode::Unary {
-                            kind,
-                            input: reference(&mut args)?,
-                        }
-                    }
-                    "gbinary" => {
-                        let kind = [
-                            GraphBinary::Add,
-                            GraphBinary::Subtract,
-                            GraphBinary::Multiply,
-                            GraphBinary::Divide,
-                            GraphBinary::Minimum,
-                            GraphBinary::Maximum,
-                        ][read::<usize>(&mut args)?];
-                        GraphNode::Binary {
-                            kind,
-                            left: reference(&mut args)?,
-                            right: reference(&mut args)?,
-                        }
-                    }
-                    "gclamp" => GraphNode::Clamp {
-                        input: reference(&mut args)?,
-                        min: float(&mut args)?,
-                        max: float(&mut args)?,
-                    },
-                    "gchoice" => GraphNode::Choice {
-                        input: reference(&mut args)?,
-                        min: float(&mut args)?,
-                        max: float(&mut args)?,
-                        inside: reference(&mut args)?,
-                        outside: reference(&mut args)?,
-                    },
-                    "glerp" => GraphNode::Lerp {
-                        alpha: reference(&mut args)?,
-                        first: reference(&mut args)?,
-                        second: reference(&mut args)?,
-                    },
-                    "gslice" => GraphNode::Slice {
-                        axis: [Axis::X, Axis::Y, Axis::Z][read::<usize>(&mut args)?],
-                        coordinate: read(&mut args)?,
-                        input: reference(&mut args)?,
-                    },
-                    "gcache" => GraphNode::Cache(reference(&mut args)?),
-                    "ginterp" => GraphNode::Interpolated {
-                        input: reference(&mut args)?,
-                        xz: read(&mut args)?,
-                        y: read(&mut args)?,
-                    },
-                    "gsurface" => GraphNode::Surface {
-                        density: reference(&mut args)?,
-                        upper: reference(&mut args)?,
-                        lower: read(&mut args)?,
-                        height: read(&mut args)?,
-                    },
-                    _ => unreachable!(),
-                };
-                functions.push(graph_compiler.graph_mut().insert(node)?);
-                writeln!(out, "graph-create {}", functions.len() - 1)?;
-            }
-            "ginfo" => {
-                let id = functions[read::<usize>(&mut args)?];
-                let range = graph_compiler
-                    .graph()
-                    .range(id)
-                    .map_err(|_| IntervalError::NanBound);
-                interval_output(&mut out, "graph", range)?;
-                writeln!(
-                    out,
-                    "graph-axes {}",
-                    graph_compiler.graph().domain_axes(id)?
-                )?;
-            }
-            "gsame" => {
-                let a = functions[read::<usize>(&mut args)?];
-                let b = functions[read::<usize>(&mut args)?];
-                writeln!(
-                    out,
-                    "graph-same {}",
-                    u8::from(graph_compiler.graph().java_equals(a, b)?)
-                )?;
-            }
-            command @ ("gcompile" | "gtry") => {
-                let mode = read::<u8>(&mut args)?;
-                let id = functions[read::<usize>(&mut args)?];
-                let result = if mode == 0 {
-                    graph_compiler.compile_raw(id)
-                } else {
-                    graph_compiler.get_sampler(id)
-                };
-                if command == "gtry" {
-                    writeln!(
-                        out,
-                        "graph-try {} {}",
-                        if result.is_ok() { "ok" } else { "error" },
-                        graph_compiler.cache_count()
-                    )?;
-                } else {
-                    let sampler = result?;
-                    let same = if mode == 0 {
-                        -1
-                    } else {
-                        i32::from(Arc::ptr_eq(&sampler, &graph_compiler.get_sampler(id)?))
-                    };
-                    samplers.push(sampler);
-                    writeln!(
-                        out,
-                        "graph-compile {} {} {}",
-                        samplers.len() - 1,
-                        graph_compiler.cache_count(),
-                        same
-                    )?;
+                    Err(_) => writeln!(out, "spline error")?,
                 }
             }
-            "spconstant" => {
-                splines.push(CubicSpline::Constant(float(&mut args)?));
-                writeln!(out, "spline {}", splines.len() - 1)?;
+            "spline_node" => {
+                let spline = state
+                    .splines
+                    .get(read::<usize>(&mut args)?)
+                    .ok_or("unknown spline id")?
+                    .clone();
+                let id = state.push_graph(GraphNode::Spline(spline))?;
+                writeln!(out, "create {id}")?;
             }
-            "sppoints" => {
-                let coordinate = read(&mut args)?;
+            "noise" => {
+                let noise_index = read::<usize>(&mut args)?;
+                let noise = *state.noise_ids.get(noise_index).ok_or("unknown noise id")?;
+                let xz = double(&mut args)?;
+                let y = double(&mut args)?;
+                let zero = state.zero_const()?;
+                let id = state.push_graph(GraphNode::Noise {
+                    noise,
+                    xz_scale: xz,
+                    y_scale: y,
+                    shift_x: zero,
+                    shift_y: zero,
+                    shift_z: zero,
+                })?;
+                writeln!(out, "create {id}")?;
+            }
+            "noise_direct" => {
+                let stream = args.next().ok_or("missing stream")?;
+                let seed = read::<i64>(&mut args)?;
+                let first = read::<i32>(&mut args)?;
                 let count = read::<usize>(&mut args)?;
-                let mut points = Vec::new();
+                let mut amplitudes = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let location = float(&mut args)?;
-                    let derivative = float(&mut args)?;
-                    let value = splines[read::<usize>(&mut args)?].clone();
-                    points.push(SplinePoint {
-                        location,
-                        derivative,
-                        value,
+                    amplitudes.push(double(&mut args)?);
+                }
+                let xz = double(&mut args)?;
+                let y = double(&mut args)?;
+                let parameters = NoiseParameters::new(first, amplitudes);
+                let noise = if stream == "legacy" {
+                    NormalNoise::create(&mut LegacyRandom::new(seed), parameters)
+                } else {
+                    NormalNoise::create(&mut XoroshiroRandom::new(seed), parameters)
+                };
+                let max = noise.max_value();
+                let sampler = Arc::new(NoiseSampler {
+                    noise: Arc::new(noise),
+                    xz_scale: xz,
+                    y_scale: y,
+                });
+                let id = state.push_direct(sampler, Some((-max, max)));
+                writeln!(out, "create {id}")?;
+            }
+            "shift" | "shifta" | "shiftb" => {
+                let noise_index = read::<usize>(&mut args)?;
+                let noise = *state.noise_ids.get(noise_index).ok_or("unknown noise id")?;
+                let kind = match command {
+                    "shift" => horizon_core::density::ShiftNoiseKind::Shift,
+                    "shifta" => horizon_core::density::ShiftNoiseKind::ShiftA,
+                    _ => horizon_core::density::ShiftNoiseKind::ShiftB,
+                };
+                let id = state.push_graph(GraphNode::OffsetNoise { noise, kind })?;
+                writeln!(out, "create {id}")?;
+            }
+            "shifted" => {
+                let shift_x = state.graph_id(read::<usize>(&mut args)?)?;
+                let shift_z = state.graph_id(read::<usize>(&mut args)?)?;
+                let xz = double(&mut args)?;
+                let noise_index = read::<usize>(&mut args)?;
+                let noise = *state.noise_ids.get(noise_index).ok_or("unknown noise id")?;
+                let zero = state.zero_const()?;
+                let id = state.push_graph(GraphNode::Noise {
+                    noise,
+                    xz_scale: xz,
+                    y_scale: 0.0,
+                    shift_x,
+                    shift_y: zero,
+                    shift_z,
+                })?;
+                writeln!(out, "create {id}")?;
+            }
+            "shifted3" => {
+                let shift_x = state.graph_id(read::<usize>(&mut args)?)?;
+                let shift_y = state.graph_id(read::<usize>(&mut args)?)?;
+                let shift_z = state.graph_id(read::<usize>(&mut args)?)?;
+                let xz = double(&mut args)?;
+                let y = double(&mut args)?;
+                let noise_index = read::<usize>(&mut args)?;
+                let noise = *state.noise_ids.get(noise_index).ok_or("unknown noise id")?;
+                let id = state.push_graph(GraphNode::Noise {
+                    noise,
+                    xz_scale: xz,
+                    y_scale: y,
+                    shift_x,
+                    shift_y,
+                    shift_z,
+                })?;
+                writeln!(out, "create {id}")?;
+            }
+            "weird_scaled_sampler" => {
+                let input = state.graph_id(read::<usize>(&mut args)?)?;
+                let noise_index = read::<usize>(&mut args)?;
+                let mapper = args.next().ok_or("missing rarity mapper")?;
+                let mapper = SpaghettiRarity::parse(mapper).ok_or("unknown rarity mapper")?;
+                let noise = *state.noise_ids.get(noise_index).ok_or("unknown noise id")?;
+                let id = state.push_graph(GraphNode::WeirdScaledSampler {
+                    input,
+                    noise,
+                    mapper,
+                })?;
+                writeln!(out, "create {id}")?;
+            }
+            "end_islands" => {
+                let id = state.push_graph(GraphNode::EndIslands(EndIslandMode::Full))?;
+                writeln!(out, "create {id}")?;
+            }
+            "blended" | "blended_unseeded" => {
+                let xz_scale = double(&mut args)?;
+                let y_scale = double(&mut args)?;
+                let xz_factor = double(&mut args)?;
+                let y_factor = double(&mut args)?;
+                let smear = double(&mut args)?;
+                let definition = BlendedNoise {
+                    xz_scale,
+                    y_scale,
+                    xz_factor,
+                    y_factor,
+                    smear_scale_multiplier: smear,
+                };
+                if command == "blended" {
+                    let id = state.push_graph(GraphNode::BlendedNoise(definition))?;
+                    writeln!(out, "create {id}")?;
+                } else {
+                    let mut random = XoroshiroRandom::new(0);
+                    let sampler = definition.compile(&mut random)?;
+                    let max = definition.max_value();
+                    let id = state.push_direct(sampler, Some((-max, max)));
+                    writeln!(out, "create {id}")?;
+                }
+            }
+            "blend_alpha" => {
+                let id = state.push_graph(GraphNode::WorldField(WorldField::BlendAlpha))?;
+                writeln!(out, "create {id}")?;
+            }
+            "blend_offset" => {
+                let id = state.push_graph(GraphNode::WorldField(WorldField::BlendOffset))?;
+                writeln!(out, "create {id}")?;
+            }
+            "beard_marker" => {
+                let id = state.push_graph(GraphNode::WorldField(WorldField::Beardifier))?;
+                writeln!(out, "create {id}")?;
+            }
+            "blend_density" => {
+                let input = state.graph_id(read::<usize>(&mut args)?)?;
+                let id = state.push_graph(GraphNode::BlendDensity(input))?;
+                writeln!(out, "create {id}")?;
+            }
+            "beardifier" => {
+                let piece_count = read::<usize>(&mut args)?;
+                let mut pieces = Vec::with_capacity(piece_count);
+                for _ in 0..piece_count {
+                    let min = [
+                        read::<i32>(&mut args)?,
+                        read::<i32>(&mut args)?,
+                        read::<i32>(&mut args)?,
+                    ];
+                    let max = [
+                        read::<i32>(&mut args)?,
+                        read::<i32>(&mut args)?,
+                        read::<i32>(&mut args)?,
+                    ];
+                    let adjustment = match read::<usize>(&mut args)? {
+                        0 => TerrainAdjustment::None,
+                        1 => TerrainAdjustment::Bury,
+                        2 => TerrainAdjustment::BeardThin,
+                        3 => TerrainAdjustment::BeardBox,
+                        4 => TerrainAdjustment::Encapsulate,
+                        _ => return Err("invalid terrain adjustment".into()),
+                    };
+                    let ground_level_delta = read::<i32>(&mut args)?;
+                    pieces.push(RigidPiece {
+                        bounds: StructureBounds::new(min, max).ok_or("invalid bounds")?,
+                        adjustment,
+                        ground_level_delta,
                     });
                 }
-                splines.push(CubicSpline::multipoint(coordinate, points)?);
-                writeln!(out, "spline {}", splines.len() - 1)?;
-            }
-            "spfail" => {
-                let spline = &splines[read::<usize>(&mut args)?];
-                writeln!(
-                    out,
-                    "spline-compile {}",
-                    if SplineSampler::new(spline, &samplers).is_err() {
-                        "error"
-                    } else {
-                        "ok"
-                    }
-                )?;
-            }
-            "sprange" => {
-                let spline = &splines[read::<usize>(&mut args)?];
-                let mut ranges = [Interval::NAI; 3];
-                for range in &mut ranges {
-                    *range = Interval::encapsulating_values(float(&mut args)?, float(&mut args)?);
+                let junction_count = read::<usize>(&mut args)?;
+                let mut junctions = Vec::with_capacity(junction_count);
+                for _ in 0..junction_count {
+                    junctions.push(JigsawJunction {
+                        source_x: read::<i32>(&mut args)?,
+                        source_ground_y: read::<i32>(&mut args)?,
+                        source_z: read::<i32>(&mut args)?,
+                    });
                 }
-                interval_output(&mut out, "spline", spline.range(&mut |id| ranges[id % 3]))?;
+                // 1.21.5's Beardifier constructor has no affected-bounds box;
+                // None matches vanilla and evaluates all supplied components.
+                let beardifier = Beardifier::new(pieces, junctions, None);
+                let id = state.push_direct(
+                    Arc::new(beardifier),
+                    Some((f64::NEG_INFINITY, f64::INFINITY)),
+                );
+                writeln!(out, "create {id}")?;
             }
-            "spsampler" => {
-                let spline = &splines[read::<usize>(&mut args)?];
-                samplers.push(Arc::new(SplineSampler::new(spline, &samplers)?));
-                writeln!(out, "create {}", samplers.len() - 1)?;
+            "cache_once" | "cache_2d" | "flat_cache" | "cache_all_in_cell" => {
+                let input = state.graph_id(read::<usize>(&mut args)?)?;
+                let kind = match command {
+                    "cache_once" => MarkerKind::CacheOnce,
+                    "cache_2d" => MarkerKind::Cache2D,
+                    "flat_cache" => MarkerKind::FlatCache,
+                    _ => MarkerKind::CacheAllInCell,
+                };
+                let id = state.push_graph(GraphNode::Marker { kind, input })?;
+                writeln!(out, "create {id}")?;
             }
-            "surface" => {
-                let mode = read::<u8>(&mut args)?;
-                let density = samplers[read::<usize>(&mut args)?].clone();
-                let upper = samplers[read::<usize>(&mut args)?].clone();
-                let lower = read(&mut args)?;
-                let height = read(&mut args)?;
-                let sampler: Arc<dyn DensitySampler> = if mode == 0 {
-                    Arc::new(FindTopSurfaceSampler::new(density, upper, lower, height)?)
+            "interpolated" => {
+                let input = state.graph_id(read::<usize>(&mut args)?)?;
+                let xz = read::<i32>(&mut args)?;
+                let y = read::<i32>(&mut args)?;
+                let id = state.push_graph(GraphNode::Interpolated { input, xz, y })?;
+                writeln!(out, "create {id}")?;
+            }
+            "blender_empty" => {
+                let empty = read::<u8>(&mut args)? != 0;
+                state.context = if empty {
+                    SamplerContext::default().with_world_fields(
+                        WorldFields::default().with_blender(Arc::new(EmptyBlender)),
+                    )
                 } else {
-                    Arc::new(compile_surface_search(density, upper, lower, height)?)
+                    SamplerContext::default()
                 };
-                samplers.push(sampler);
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "interpolate" => {
-                let input = samplers[read::<usize>(&mut args)?].clone();
-                let xz = read(&mut args)?;
-                let y = read(&mut args)?;
-                samplers.push(Arc::new(InterpolatedSampler::new(input, xz, y)?));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "slice" => {
-                let mode = read::<u8>(&mut args)?;
-                let input = samplers[read::<usize>(&mut args)?].clone();
-                let a = read(&mut args)?;
-                let b = read(&mut args)?;
-                let axes = match mode {
-                    0 => SliceAxes::X(a),
-                    1 => SliceAxes::Y(a),
-                    2 => SliceAxes::Z(a),
-                    3 => SliceAxes::Xz { x: a, z: b },
-                    _ => return Err("invalid slice mode".into()),
-                };
-                samplers.push(Arc::new(SliceSampler { input, axes }));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "cache" => {
-                let id = read::<usize>(&mut args)?;
-                let input = samplers[read::<usize>(&mut args)?].clone();
-                samplers.push(Arc::new(CachingDensitySampler::new(id, input)?));
-                writeln!(out, "create {}", samplers.len() - 1)?;
-            }
-            "lookup" => {
-                let sizes = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                let minimum = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                let steps = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                let position = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                let volume = DensityVolume::new(sizes, minimum, steps)?;
-                writeln!(
-                    out,
-                    "lookup {}",
-                    volume.index_of_block(position).map_or(-1, |v| v as i32)
-                )?;
+                writeln!(out, "blender")?;
             }
             "query" => {
-                let sampler = &samplers[read::<usize>(&mut args)?];
-                let position = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                match sampler.sample_value(&mut context, position) {
+                let index = read::<usize>(&mut args)?;
+                let position = [
+                    read::<i32>(&mut args)?,
+                    read::<i32>(&mut args)?,
+                    read::<i32>(&mut args)?,
+                ];
+                let result: Result<f64, ()> = match state.target(index)? {
+                    Target::Graph(id) => match state.compiler.get_sampler(id) {
+                        Ok(sampler) => sampler
+                            .sample_value(&mut state.context, position)
+                            .map_err(|_| ()),
+                        Err(_) => Err(()),
+                    },
+                    Target::Direct(sampler) => sampler
+                        .sample_value(&mut state.context, position)
+                        .map_err(|_| ()),
+                };
+                match result {
                     Ok(value) => writeln!(out, "query {}", bits(value))?,
-                    Err(_) => writeln!(out, "query error")?,
+                    Err(()) => writeln!(out, "query error")?,
+                }
+            }
+            "info" => {
+                let index = read::<usize>(&mut args)?;
+                let info = match state.nodes.get(index) {
+                    Some(Node::Graph { id }) => state.compiler.declared_range(*id).ok(),
+                    Some(Node::Direct { info, .. }) => *info,
+                    None => None,
+                };
+                match info {
+                    Some((min, max)) => writeln!(out, "info {} {}", bits(min), bits(max))?,
+                    None => writeln!(out, "info error")?,
                 }
             }
             "volume" => {
-                let sampler = &samplers[read::<usize>(&mut args)?];
-                let sizes = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                let minimum = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                let steps = [read(&mut args)?, read(&mut args)?, read(&mut args)?];
-                let tail = read::<usize>(&mut args)?;
-                let seed = read(&mut args)?;
-                let repeats = read::<usize>(&mut args)?;
+                let index = read::<usize>(&mut args)?;
+                let sizes = [
+                    read::<i32>(&mut args)?,
+                    read::<i32>(&mut args)?,
+                    read::<i32>(&mut args)?,
+                ];
+                let minimum = [
+                    read::<i32>(&mut args)?,
+                    read::<i32>(&mut args)?,
+                    read::<i32>(&mut args)?,
+                ];
+                let steps = [
+                    read::<i32>(&mut args)?,
+                    read::<i32>(&mut args)?,
+                    read::<i32>(&mut args)?,
+                ];
+                let seed = read::<i64>(&mut args)?;
                 let volume = DensityVolume::new(sizes, minimum, steps)?;
                 let mut random = LegacyRandom::new(seed);
-                let mut buffer: Vec<_> = (0..volume.size() + tail)
-                    .map(|_| f32::from_bits(random.next_int() as u32))
+                let mut buffer: Vec<f64> = (0..volume.size())
+                    .map(|_| f64::from(f32::from_bits(random.next_int() as u32)))
                     .collect();
-                for pass in 0..repeats {
-                    let result = sampler.sample_volume(&mut context, &mut buffer, volume);
-                    writeln!(
-                        out,
-                        "volume {pass} {}",
-                        if result.is_ok() { "ok" } else { "error" }
-                    )?;
-                    for (i, value) in buffer.iter().enumerate() {
-                        writeln!(out, "cell {i} {}", bits(*value))?;
-                    }
+                let ok = match state.target(index)? {
+                    Target::Graph(id) => match state.compiler.get_sampler(id) {
+                        Ok(sampler) => sampler
+                            .sample_volume(&mut state.context, &mut buffer, volume)
+                            .is_ok(),
+                        Err(_) => false,
+                    },
+                    Target::Direct(sampler) => sampler
+                        .sample_volume(&mut state.context, &mut buffer, volume)
+                        .is_ok(),
+                };
+                writeln!(out, "volume {}", if ok { "ok" } else { "error" })?;
+                for (i, value) in buffer.iter().enumerate() {
+                    writeln!(out, "cell {i} {}", bits(*value))?;
                 }
             }
             _ => return Err("unknown command".into()),

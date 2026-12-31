@@ -1,14 +1,19 @@
 //! Vanilla's DataFixers (`net.minecraft.util.datafix`, DataVersion 99 on):
-//! the data of worlds saved by 1.8 to 26.2 brought to the 26.3 format exactly
-//! as 26.3 does when it reads them, and the file fixes it runs when it opens
-//! such a world (`net.minecraft.util.filefix`).
+//! the data of worlds saved by 1.8 to 1.21.4 brought to the 1.21.5 format
+//! exactly as 1.21.5 does when it reads them. Every server-data fix is ported
+//! ([`OLDEST_SUPPORTED`]); the `HOTBAR` fixes of creative toolbars
+//! (`hotbar.nbt`) are ported here too ([`update_hotbar`], including
+//! `EmptyItemInHotbarFix` at 3818.0). The `OPTIONS` fixes live in
+//! `crates/horizon-client-render/src/options_fixes.rs`. 1.21.5 has no
+//! debug-profile data-fix type or file (26.x only) and no `FileFixerUpper`
+//! (`files.rs` works in the 1.21.5 world layout). An item stack is never a
+//! bare string: 1.21.5's `V3818_5` schema has no `UNPACK_PLAIN_ID` hook and
+//! `ItemStack.CODEC` has no string form.
 //!
 //! DataFixerUpper reads the data once with the schema of its version (running
 //! the schema's read hooks), applies every fix with a key above that version
 //! in order, and writes it with the current schema. Each fix finds its values
-//! with the schema just below its own key ([`schema`]). Every
-//! fix of the server data is ported ([`OLDEST_SUPPORTED`]). The fixes of client
-//! files (options, hotbars, debug profiles) are not ported either.
+//! with the schema just below its own key ([`schema`]).
 mod block_state_data;
 mod chunk_flatten;
 mod chunk_leaves;
@@ -25,8 +30,11 @@ mod fixes_old;
 mod flat_tables;
 mod items;
 pub mod json;
+pub mod level_parts;
+pub mod progress;
 pub mod schema;
 mod text;
+pub mod world_upgrader;
 
 use crate::nbt::Tag;
 use dynamic::{as_str, string};
@@ -248,9 +256,6 @@ fn read_hooks(root: Ty, data: &mut Tag, k: Key) {
     walk(root, data, k, Ty::ItemStack, &mut |stack| {
         if k < key(3818, 5) {
             items::add_names_at(stack, k);
-        } else if let Tag::String(_) = stack {
-            // V3818_5 UNPACK_PLAIN_ID: a bare item id is a stack of one.
-            *stack = Tag::compound([("id", stack.clone()), ("count", Tag::Int(1))]);
         }
     });
     if k >= key(1451, 6) {
@@ -366,7 +371,7 @@ pub fn saved_data_type(relative: &str) -> Option<Ty> {
         "minecraft/scheduled_events" => Ty::SavedScheduledEvents,
         "minecraft/world_gen_settings" => Ty::SavedWorldGenSettings,
         "minecraft/random_sequences" => Ty::SavedRandomSequences,
-        "minecraft/stopwatches" => Ty::SavedStopwatches,
+        "minecraft:stopwatches" => Ty::SavedStopwatches,
         "minecraft/raids" => Ty::SavedRaids,
         "minecraft/world_clocks" => Ty::SavedWorldClocks,
         _ => return None,

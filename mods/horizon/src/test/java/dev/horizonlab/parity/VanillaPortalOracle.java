@@ -7,7 +7,7 @@ import java.util.*;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.ai.village.poi.PoiManager;
@@ -107,7 +107,7 @@ public final class VanillaPortalOracle {
         target.poi = poi;
         VanillaBlockUpdateOracle.set(net.minecraft.server.level.ServerLevel.class, target, "portalForcer", new net.minecraft.world.level.portal.PortalForcer(target));
         var e = f.getAsJsonObject("entity");
-        Entity entity = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(e.get("type").getAsString())).create(source, EntitySpawnReason.LOAD);
+        Entity entity = BuiltInRegistries.ENTITY_TYPE.getValue(ResourceLocation.parse(e.get("type").getAsString())).create(source, EntitySpawnReason.LOAD);
         // Exact doubles, as bits.
         var at = e.getAsJsonArray("bits");
         java.util.function.IntToDoubleFunction bit = i -> Double.longBitsToDouble(Long.parseUnsignedLong(at.get(i).getAsString(), 16));
@@ -121,7 +121,7 @@ public final class VanillaPortalOracle {
         BlockState entryState = source.getBlockState(entry);
         if (entryState.hasProperty(NetherPortalBlock.AXIS)) {
             var axis = entryState.getValue(NetherPortalBlock.AXIS);
-            var area = net.minecraft.util.BlockUtil.getLargestRectangleAround(entry, axis, 21, net.minecraft.core.Direction.Axis.Y, 21, q -> source.getBlockState(q) == entryState);
+            var area = net.minecraft.BlockUtil.getLargestRectangleAround(entry, axis, 21, net.minecraft.core.Direction.Axis.Y, 21, q -> source.getBlockState(q) == entryState);
             out.add("entry " + VanillaBlockUpdateOracle.pos(area.minCorner) + " " + area.axis1Size + "x" + area.axis2Size);
             var offset = entity.getRelativePortalPosition(axis, area);
             out.add(String.format("offset %016x %016x %016x", Double.doubleToLongBits(offset.x), Double.doubleToLongBits(offset.y), Double.doubleToLongBits(offset.z)));

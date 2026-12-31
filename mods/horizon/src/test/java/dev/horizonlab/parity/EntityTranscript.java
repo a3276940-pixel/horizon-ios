@@ -20,7 +20,7 @@ import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
 import net.minecraft.network.protocol.game.VecDeltaCodec;
-import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -58,11 +58,11 @@ final class EntityTranscript {
             codec.setBase(at);
             name = type + " " + (int) Math.floor(at.x) + "," + (int) Math.floor(at.y) + "," + (int) Math.floor(at.z);
             add = "at " + at + " rot " + p.getXRot() + "," + p.getYRot() + " head " + p.getYHeadRot() + " data " + p.getData()
-                + " motion " + p.getMovement();
+                + " motion " + new Vec3(p.getXa(), p.getYa(), p.getZa());
             yRot = p.getYRot();
             xRot = p.getXRot();
             headRot = p.getYHeadRot();
-            motion = String.valueOf(p.getMovement());
+            motion = String.valueOf(new Vec3(p.getXa(), p.getYa(), p.getZa()));
         }
     }
 
@@ -88,14 +88,14 @@ final class EntityTranscript {
     /** Applies one packet; false when it isn't about a tracked entity. */
     boolean accept(Packet<?> packet) {
         if (packet instanceof ClientboundAddEntityPacket p) {
-            if (p.getType() == EntityTypes.PLAYER) return true;
+            if (p.getType() == EntityType.PLAYER) return true;
             Tracked t = new Tracked(p);
             byId.put(p.getId(), t);
             all.add(t);
             return true;
         }
         if (packet instanceof ClientboundRemoveEntitiesPacket p) {
-            p.entityIds().forEach(id -> {
+            p.getEntityIds().forEach(id -> {
                 Tracked t = byId.remove(id);
                 if (t != null) t.removed = true;
             });
@@ -107,7 +107,7 @@ final class EntityTranscript {
             case ClientboundUpdateAttributesPacket p -> byId.get(p.getEntityId());
             case ClientboundSetPassengersPacket p -> byId.get(p.getVehicle());
             case ClientboundEntityPositionSyncPacket p -> byId.get(p.id());
-            case ClientboundSetEntityMotionPacket p -> byId.get(p.id());
+            case ClientboundSetEntityMotionPacket p -> byId.get(p.getId());
             case ClientboundTeleportEntityPacket p -> byId.get(p.id());
             case ClientboundProjectilePowerPacket p -> byId.get(p.getId());
             case ClientboundMoveEntityPacket p -> byId.get(VanillaProtocolClient.moveEntityId(p));
@@ -131,20 +131,20 @@ final class EntityTranscript {
                 a.base() + " " + a.modifiers()));
             case ClientboundSetPassengersPacket p -> t.passengers = p.getPassengers();
             case ClientboundEntityPositionSyncPacket p -> {
-                t.codec.setBase(p.position().endPosition());
-                t.yRot = p.yRot();
-                t.xRot = p.xRot();
+                t.codec.setBase(p.values().position());
+                t.yRot = p.values().yRot();
+                t.xRot = p.values().xRot();
                 t.onGround = p.onGround();
             }
             case ClientboundMoveEntityPacket p -> {
-                if (p.hasPosition()) t.codec.setBase(p.getPositionDelta().decode(t.codec).endPosition());
+                if (p.hasPosition()) t.codec.setBase(t.codec.decode(p.getXa(), p.getYa(), p.getZa()));
                 if (p.hasRotation()) {
                     t.yRot = p.getYRot();
                     t.xRot = p.getXRot();
                 }
                 t.onGround = p.isOnGround();
             }
-            case ClientboundSetEntityMotionPacket p -> t.motion = String.valueOf(p.movement());
+            case ClientboundSetEntityMotionPacket p -> t.motion = String.valueOf(new Vec3(p.getXa(), p.getYa(), p.getZa()));
             case ClientboundTeleportEntityPacket p -> {
                 t.codec.setBase(p.change().position());
                 t.onGround = p.onGround();

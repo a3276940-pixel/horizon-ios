@@ -22,8 +22,10 @@ pub fn main() -> Result<()> {
         } else {
             OptionsFile::parse(&String::from_utf8_lossy(&fs::read(&path)?))
         };
-        // Horizon extends the slider to 64; vanilla rejects 33..64 to its default.
-        // Compare that deliberate extension as vanilla would serialize it.
+        // Horizon extends the slider to 128; 1.21.5 vanilla's IntRange is
+        // 2..32 (codec 2..=33), so values above 32 are normalized to the
+        // default 12. Compare that deliberate extension as vanilla would
+        // serialize it.
         if file.int("renderDistance") > 32 {
             file.set("renderDistance", V::Int(12));
         }

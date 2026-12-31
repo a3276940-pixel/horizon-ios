@@ -67,7 +67,7 @@ public final class VanillaGameLoopOracle {
 
     static final class StubStack extends CommandSourceStack {
         StubStack() {
-            super(null, null, null, null, null, (Component) null, null);
+            super(null, null, null, null, 0, null, (Component) null, null, null);
         }
 
         @Override
@@ -79,7 +79,7 @@ public final class VanillaGameLoopOracle {
 
     static final class StubPlayers extends PlayerList {
         StubPlayers() {
-            super(null, null, null, (net.minecraft.server.notifications.NotificationService) null);
+            super(null, null, null, 0);
         }
 
         @Override
@@ -92,28 +92,27 @@ public final class VanillaGameLoopOracle {
 
     static final class StubServer extends MinecraftServer {
         StubServer() {
-            super(null, null, null, null, null, null, null, null, null, false, null);
+            super(null, null, null, null, null, null, null, null);
         }
 
         @Override public PlayerList getPlayerList() { return stubPlayers; }
         @Override public CommandSourceStack createCommandSourceStack() { return stubStack; }
         @Override public void onTickRateChanged() { }
         @Override protected boolean initServer() { return false; }
-        @Override public net.minecraft.server.permissions.LevelBasedPermissionSet operatorUserPermissions() { return null; }
-        @Override public net.minecraft.server.permissions.PermissionSet getFunctionCompilationPermissions() { return null; }
+        @Override public int getOperatorUserPermissionLevel() { return 0; }
+        @Override public int getFunctionCompilationLevel() { return 0; }
         @Override public boolean shouldRconBroadcast() { return false; }
         @Override protected net.minecraft.util.debugchart.SampleLogger getTickTimeLogger() { return null; }
         @Override public boolean isTickTimeLoggingEnabled() { return false; }
         @Override public net.minecraft.SystemReport fillServerSystemReport(net.minecraft.SystemReport r) { return r; }
         @Override public boolean isDedicatedServer() { return false; }
         @Override public int getRateLimitPacketsPerSecond() { return 0; }
-        @Override public int getCommandSpamThresholdSeconds() { return 0; }
-        @Override public int getChatSpamThresholdSeconds() { return 0; }
-        @Override public boolean useNativeTransport() { return false; }
+        @Override public boolean isEpollEnabled() { return false; }
+        @Override public boolean isCommandBlockEnabled() { return false; }
         @Override public boolean isPublished() { return false; }
         @Override public int getMaxPlayers() { return 0; }
         @Override public boolean shouldInformAdmins() { return false; }
-        @Override public boolean isSingleplayerOwner(net.minecraft.server.players.NameAndId id) { return false; }
+        @Override public boolean isSingleplayerOwner(com.mojang.authlib.GameProfile id) { return false; }
     }
 
     static final class StubPlayer extends LocalPlayer {
@@ -121,7 +120,7 @@ public final class VanillaGameLoopOracle {
         boolean spectator;
 
         StubPlayer() {
-            super(null, null, null, null, null, Input.EMPTY, false, null, null);
+            super(null, null, null, null, null, false, false);
         }
 
         @Override public boolean isScoping() { return scoping; }
@@ -130,6 +129,7 @@ public final class VanillaGameLoopOracle {
 
     static Minecraft shell;
     static Options options;
+    static Method timerGame, timerReal;
 
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
@@ -137,6 +137,8 @@ public final class VanillaGameLoopOracle {
         var u = Class.forName("sun.misc.Unsafe");
         unsafe = field(u, "theUnsafe").get(null);
         allocate = u.getMethod("allocateInstance", Class.class);
+        timerGame = DeltaTracker.Timer.class.getDeclaredMethod("advanceGameTime", long.class); timerGame.setAccessible(true);
+        timerReal = DeltaTracker.Timer.class.getDeclaredMethod("advanceRealTime", long.class); timerReal.setAccessible(true);
         shell = make(Minecraft.class);
         field(Minecraft.class, "fixerUpper").set(shell, net.minecraft.util.datafix.DataFixers.getDataFixer());
         field(Minecraft.class, "instance").set(null, shell);
@@ -162,6 +164,10 @@ public final class VanillaGameLoopOracle {
         System.exit(0);
     }
 
+    static Object invokeTimer(Method m, Object timer, long now) {
+        try { return m.invoke(timer, now); } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    }
+
     static void timer(JsonObject c, PrintWriter out) {
         float[] mspt = {0};
         var timer = new DeltaTracker.Timer(f(c.get("tps")), c.get("start").getAsLong(),
@@ -174,9 +180,9 @@ public final class VanillaGameLoopOracle {
             switch (name) {
                 case "adv" -> {
                     mspt[0] = op.get(2).isJsonNull() ? 0 : f(op.get(2));
-                    result = " " + timer.advanceGameTime(op.get(1).getAsLong());
+                    result = " " + invokeTimer(timerGame, timer, op.get(1).getAsLong());
                 }
-                case "real" -> timer.advanceRealTime(op.get(1).getAsLong());
+                case "real" -> invokeTimer(timerReal, timer, op.get(1).getAsLong());
                 case "pause" -> timer.updatePauseState(op.get(1).getAsBoolean());
                 case "frozen" -> timer.updateFrozenState(op.get(1).getAsBoolean());
                 default -> throw new IllegalArgumentException(name);
@@ -250,18 +256,17 @@ public final class VanillaGameLoopOracle {
     static void limit(JsonObject c, PrintWriter out) throws Exception {
         Window window = window(1, 1, 1, 1);
         field(Window.class, "iconified").setBoolean(window, c.get("iconified").getAsBoolean());
-        field(Window.class, "focused").setBoolean(window, c.get("focused").getAsBoolean());
         Minecraft mc = make(Minecraft.class);
         field(Minecraft.class, "window").set(mc, window);
         Gui gui = make(Gui.class);
-        field(Gui.class, "screen").set(gui, c.get("screen").getAsBoolean() ? make(net.minecraft.client.gui.screens.PauseScreen.class) : null);
-        field(Gui.class, "overlay").set(gui, c.get("overlay").getAsBoolean() ? make(net.minecraft.client.gui.screens.LoadingOverlay.class) : null);
+        field(Minecraft.class, "screen").set(mc, c.get("screen").getAsBoolean() ? make(net.minecraft.client.gui.screens.PauseScreen.class) : null);
+        field(Minecraft.class, "overlay").set(mc, c.get("overlay").getAsBoolean() ? make(net.minecraft.client.gui.screens.LoadingOverlay.class) : null);
         field(Minecraft.class, "gui").set(mc, gui);
         field(Minecraft.class, "level").set(mc, c.get("level").getAsBoolean() ? make(net.minecraft.client.multiplayer.ClientLevel.class) : null);
         options.framerateLimit().set(c.get("opt").getAsInt());
         options.inactivityFpsLimit().set(c.get("afk").getAsBoolean() ? InactivityFpsLimit.AFK : InactivityFpsLimit.MINIMIZED);
         var tracker = new FramerateLimitTracker(options, mc);
-        field(FramerateLimitTracker.class, "latestInputTime").setLong(tracker, net.minecraft.util.Util.getMillis() - c.get("ago").getAsLong());
+        field(FramerateLimitTracker.class, "latestInputTime").setLong(tracker, net.minecraft.Util.getMillis() - c.get("ago").getAsLong());
         out.println("limit " + tracker.getThrottleReason() + " " + tracker.getFramerateLimit() + " " + tracker.isHeavilyThrottled());
     }
 
@@ -272,10 +277,13 @@ public final class VanillaGameLoopOracle {
 
     static void mouse(JsonObject c, PrintWriter out) throws Exception {
         Window window = window(1, 1, 1, 1);
-        field(Window.class, "handle").setLong(window, 1L);
-        field(Window.class, "focused").setBoolean(window, c.get("active").getAsBoolean());
+        field(Window.class, "window").setLong(window, 1L);
+        boolean active = c.get("active").getAsBoolean();
         Minecraft mc = make(Minecraft.class);
         field(Minecraft.class, "window").set(mc, window);
+        field(Minecraft.class, "instance").set(null, mc);
+        // 1.21.5 tracks window focus on Minecraft.windowActive, not Window.focused.
+        field(Minecraft.class, "windowActive").setBoolean(mc, active);
         field(Minecraft.class, "options").set(mc, options);
         field(Minecraft.class, "framerateLimitTracker").set(mc, make(FramerateLimitTracker.class));
         field(Minecraft.class, "tutorial").set(mc, make(Tutorial.class));
@@ -284,20 +292,29 @@ public final class VanillaGameLoopOracle {
         mc.player = player;
         options.sensitivity().set(d(c.get("sens")));
         options.smoothCamera = c.get("smooth").getAsBoolean();
-        options.invertMouseX().set(c.get("ix").getAsBoolean());
-        options.invertMouseY().set(c.get("iy").getAsBoolean());
+        options.invertYMouse().set(c.get("iy").getAsBoolean());
         MouseHandler h = handler(mc);
         field(MouseHandler.class, "mouseGrabbed").setBoolean(h, c.get("grabbed").getAsBoolean());
         var turn = MouseHandler.class.getDeclaredMethod("turnPlayer", double.class);
         turn.setAccessible(true);
         var dx = field(MouseHandler.class, "accumulatedDX");
         var dy = field(MouseHandler.class, "accumulatedDY");
+        var xpos = field(MouseHandler.class, "xpos");
+        var ypos = field(MouseHandler.class, "ypos");
+        var move = MouseHandler.class.getDeclaredMethod("onMove", long.class, double.class, double.class);
+        move.setAccessible(true);
         double last = Double.MIN_VALUE;
         out.println("mouse");
         for (var e : c.getAsJsonArray("ops")) {
             var op = e.getAsJsonArray();
             switch (op.get(0).getAsString()) {
-                case "move" -> h.onMove(1L, d(op.get(1)), d(op.get(2)), d(op.get(3)), d(op.get(4)));
+                case "move" -> {
+                    double x = d(op.get(1)), y = d(op.get(2)), relx = d(op.get(3)), rely = d(op.get(4));
+                    // 1.21.5 derives the motion from the previous cursor position; seed it with 26.3's relative delta.
+                    xpos.setDouble(h, x - relx);
+                    ypos.setDouble(h, y - rely);
+                    try { move.invoke(h, 1L, x, y); } catch (ReflectiveOperationException ex) { throw new AssertionError(ex); }
+                }
                 case "ignore" -> h.setIgnoreFirstMove();
                 case "frame" -> {
                     double time = d(op.get(1));
@@ -319,9 +336,11 @@ public final class VanillaGameLoopOracle {
 
     static void scroll(JsonObject c, PrintWriter out) throws Exception {
         Window window = window(1, 1, 1, 1);
-        field(Window.class, "handle").setLong(window, 1L);
+        field(Window.class, "window").setLong(window, 1L);
         Minecraft mc = make(Minecraft.class);
         field(Minecraft.class, "window").set(mc, window);
+        field(Minecraft.class, "instance").set(null, mc);
+        field(Minecraft.class, "windowActive").setBoolean(mc, true);
         field(Minecraft.class, "options").set(mc, options);
         field(Minecraft.class, "framerateLimitTracker").set(mc, make(FramerateLimitTracker.class));
         field(Minecraft.class, "gui").set(mc, make(Gui.class));
@@ -330,19 +349,18 @@ public final class VanillaGameLoopOracle {
         inventory.setSelectedSlot(c.get("slot").getAsInt());
         player.spectator = c.has("spectator") && c.get("spectator").getAsBoolean();
         field(net.minecraft.world.entity.player.Player.class, "abilities").set(player, new net.minecraft.world.entity.player.Abilities());
-        var hud = make(net.minecraft.client.gui.Hud.class);
-        field(net.minecraft.client.gui.Hud.class, "spectatorGui").set(hud,
-            make(net.minecraft.client.gui.components.spectator.SpectatorGui.class));
-        field(Gui.class, "hud").set(mc.gui, hud);
+        field(Gui.class, "spectatorGui").set(mc.gui, make(net.minecraft.client.gui.components.spectator.SpectatorGui.class));
         field(net.minecraft.world.entity.player.Player.class, "inventory").set(player, inventory);
         mc.player = player;
         options.discreteMouseScroll().set(c.get("discrete").getAsBoolean());
         options.mouseWheelSensitivity().set(d(c.get("sens")));
         MouseHandler h = handler(mc);
+        var scroll = MouseHandler.class.getDeclaredMethod("onScroll", long.class, double.class, double.class);
+        scroll.setAccessible(true);
         out.println("scroll");
         for (var e : c.getAsJsonArray("ops")) {
             var op = e.getAsJsonArray();
-            h.onScroll(1L, d(op.get(0)), d(op.get(1)));
+            try { scroll.invoke(h, 1L, d(op.get(0)), d(op.get(1))); } catch (ReflectiveOperationException ex) { throw new AssertionError(ex); }
             out.println(inventory.getSelectedSlot() + (player.spectator ? " " + fb(player.getAbilities().getFlyingSpeed()) : ""));
         }
     }
@@ -353,13 +371,12 @@ public final class VanillaGameLoopOracle {
         AtomicBoolean option = new AtomicBoolean();
         int value = 10000 + keys++;
         KeyMapping mapping = c.get("toggle").getAsBoolean()
-            ? new ToggleKeyMapping("key.test" + value, c.get("keyboard").getAsBoolean() ? InputConstants.Type.KEYBOARD : InputConstants.Type.MOUSE,
-                value, KeyMapping.Category.MISC, option::get, c.get("restore").getAsBoolean())
-            : new KeyMapping("key.test" + value, InputConstants.Type.KEYBOARD, value, KeyMapping.Category.MISC);
+            ? new ToggleKeyMapping("key.test" + value, value, "key.categories.misc", option::get)
+            : new KeyMapping("key.test" + value, InputConstants.Type.KEYSYM, value, "key.categories.misc");
         var release = KeyMapping.class.getDeclaredMethod("release");
         release.setAccessible(true);
         var key = c.get("toggle").getAsBoolean() && !c.get("keyboard").getAsBoolean()
-            ? InputConstants.Type.MOUSE.getOrCreate(value) : InputConstants.Type.KEYBOARD.getOrCreate(value);
+            ? InputConstants.Type.MOUSE.getOrCreate(value) : InputConstants.Type.KEYSYM.getOrCreate(value);
         out.println("key");
         for (var e : c.getAsJsonArray("ops")) {
             var op = e.getAsJsonArray();
@@ -368,14 +385,10 @@ public final class VanillaGameLoopOracle {
                 case "option" -> option.set(op.get(1).getAsBoolean());
                 case "down" -> mapping.setDown(op.get(1).getAsBoolean());
                 case "release" -> release.invoke(mapping);
-                case "restore" -> result = mapping instanceof ToggleKeyMapping t ? " " + t.shouldRestoreStateOnScreenClosed() : " false";
+                case "restore" -> result = " false";
                 case "click" -> KeyMapping.click(key);
                 case "consume" -> result = " " + mapping.consumeClick();
-                case "ingame" -> {
-                    var m = KeyMapping.class.getDeclaredMethod("shouldSetOnIngameFocus");
-                    m.setAccessible(true);
-                    result = " " + m.invoke(mapping);
-                }
+                case "ingame" -> result = " false";
                 default -> throw new IllegalArgumentException(op.toString());
             }
             out.println(op.get(0).getAsString() + result + " " + mapping.isDown());

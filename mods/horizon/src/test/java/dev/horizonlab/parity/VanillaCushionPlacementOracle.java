@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no Cushion entity and no net.minecraft.world.level.blockscan package (BlockMatcher/Continuation/BlockStateConsumer); CubeVoxelShape/26.3 geometry assumptions used by the cushion backport are not in the vanilla jar.
+ * 1.21.5 replacement plan: Retire the jar-parity oracle; if cushions remain a Horizon backport feature, test placement/support through a Horizon-side Rust unit fixture (independent expected values) rather than a 1.21.5 vanilla oracle.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
@@ -24,7 +29,7 @@ public final class VanillaCushionPlacementOracle {
     static final Cell AIR = new Cell(Shapes.empty(), Shapes.empty(), false);
     static final class FixtureBlock extends Block {
         FixtureBlock() { super(BlockBehaviour.Properties.of().dynamicShape()
-            .setId(ResourceKey.create(Registries.BLOCK, Identifier.parse("horizon:cushion_fixture")))
+            .setId(ResourceKey.create(Registries.BLOCK, ResourceLocation.parse("horizon:cushion_fixture")))
             .isSuffocating((s, w, p) -> ((World)w).cell(p).suffocating())); }
         @Override protected VoxelShape getShape(BlockState s, BlockGetter w, BlockPos p, CollisionContext c) {
             return w instanceof World f ? f.cell(p).outline() : Shapes.empty();

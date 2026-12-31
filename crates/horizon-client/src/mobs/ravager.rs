@@ -7,7 +7,7 @@ use super::{
     goals::{Float, HurtByTarget, LookAtPlayer, MeleeAttack, NearestTarget, Stroll},
     path::PathType,
 };
-use horizon_core::geometry::trig::Mth;
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::random::RandomSource;
 use std::f32::consts::PI;
 
@@ -49,6 +49,10 @@ pub fn register(m: &mut Mob) {
 pub fn immobile(m: &Mob) -> bool {
     m.extra.counter > 0 || m.extra.counter2 > 0 || m.extra.anim_ticks > 0
 }
+/// `Ravager.hasLineOfSight`: a stunned or roaring ravager sees no target.
+pub fn has_line_of_sight(m: &Mob) -> bool {
+    m.extra.counter2 <= 0 && m.extra.anim_ticks <= 0
+}
 /// `Ravager.doHurtTarget`: the bite animation (entity event 4 for clients).
 pub fn on_attack(m: &mut Mob, events: &mut Vec<MobEvent>) {
     m.extra.counter = 10;
@@ -89,7 +93,7 @@ pub fn blocked(m: &mut Mob, events: &mut Vec<MobEvent>) -> bool {
         false
     }
 }
-/// `Ravager.aiStep`: speed toward 0.35 while hunting, leaf trampling, and
+/// `Ravager.aiStep`: speed toward 0.35 while hunting, leaf and crop trampling, and
 /// the bite, stun and roar clocks.
 pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if !m.alive() {
@@ -131,6 +135,35 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             m.ai.jumping = true;
         }
     }
+    // Entity.checkInsideBlocks -> CropBlock.entityInside: a ravager walking
+    // through a crop destroys it, drops and all, with mobGriefing; a pitcher
+    // crop (PitcherCropBlock.entityInside) goes the same way, both halves.
+    if w.mob_griefing {
+        let b = m
+            .bounds()
+            .deflate(horizon_core::geometry::Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
+        let (lo, hi) = (b.min_position(), b.max_position());
+        for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
+            for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
+                for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+                    if matches!(
+                        w.block_name(x, y, z),
+                        "minecraft:wheat"
+                            | "minecraft:carrots"
+                            | "minecraft:potatoes"
+                            | "minecraft:beetroots"
+                            | "minecraft:torchflower_crop"
+                            | "minecraft:pitcher_crop"
+                    ) {
+                        events.push(MobEvent::BreakBlock {
+                            pos: [x, y, z],
+                            drop: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
     if m.extra.anim_ticks > 0 {
         m.extra.anim_ticks -= 1;
         if m.extra.anim_ticks == 10 {
@@ -143,15 +176,18 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if m.extra.counter2 > 0 {
         m.extra.counter2 -= 1;
         if m.random.next_int_bound(6).unwrap_or(1) == 0 {
-            let yaw = m.body_yaw.to_radians();
+            // `stunEffect`: `Math.sin`/`Math.cos` of the float `yBodyRot * 0.017453292F`, and one
+            // `nextDouble() * 0.6 - 0.3` each for x then z.
+            let yaw = f64::from(m.body_yaw * trig::DEG_TO_RAD);
             let width = f64::from(m.width());
+            let x = m.position.x - width * horizon_core::jmath::sin(yaw)
+                + (m.random.next_double() * 0.6 - 0.3);
+            let z = m.position.z
+                + width * horizon_core::jmath::cos(yaw)
+                + (m.random.next_double() * 0.6 - 0.3);
             events.push(MobEvent::Particles {
                 kind: "entity_effect",
-                at: [
-                    m.position.x - width * f64::from(yaw.msin()),
-                    m.position.y + f64::from(m.height()) - 0.3,
-                    m.position.z + width * f64::from(yaw.mcos()),
-                ],
+                at: [x, m.position.y + f64::from(m.height()) - 0.3, z],
                 count: 0,
             });
         }

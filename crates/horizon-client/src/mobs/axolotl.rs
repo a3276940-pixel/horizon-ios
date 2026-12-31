@@ -1,6 +1,6 @@
 //! Axolotl-specific damage, animation and prey rules; activities live in animal_brain.
 use super::{Mob, MobEvent, MobWorld, Species, Who, animal_brain, keyframes::AnimationState};
-use horizon_core::random::RandomSource;
+use horizon_core::random::{LegacyRandom, RandomSource};
 pub const PLAY_DEAD_TICKS: i32 = 200;
 pub const HUNTING_COOLDOWN: i64 = 2400;
 /// `Axolotl.getMaxAirSupply`.
@@ -36,21 +36,46 @@ fn roll_play_dead(
         && entity_source
         && !already
 }
-pub fn before_damage(m: &mut Mob, damage: f32, source: &super::Damage) {
+pub fn before_damage(
+    m: &mut Mob,
+    damage: f32,
+    source: &super::Damage,
+    level_random: Option<&mut LegacyRandom>,
+) {
     if m.species() != Species::Axolotl {
         return;
     }
-    let playing = m.extra.axolotl.playing_dead;
-    if roll_play_dead(
-        &mut m.random,
+    let (playing, no_ai, health, max_health, water, entity_source) = (
+        m.extra.axolotl.playing_dead,
         m.no_ai,
         m.health,
         m.attrs.max_health,
-        damage,
         m.fluids.in_water,
         source.attacker.is_some() || source.is_projectile(),
-        playing,
-    ) {
+    );
+    let play = match level_random {
+        Some(random) => roll_play_dead(
+            random,
+            no_ai,
+            health,
+            max_health,
+            damage,
+            water,
+            entity_source,
+            playing,
+        ),
+        None => roll_play_dead(
+            &mut m.random,
+            no_ai,
+            health,
+            max_health,
+            damage,
+            water,
+            entity_source,
+            playing,
+        ),
+    };
+    if play {
         animal_brain::set_play_dead(m);
     }
 }

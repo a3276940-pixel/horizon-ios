@@ -395,8 +395,8 @@ impl View<'_> {
             return f64::INFINITY;
         }
         // Math.tan of the float products, in double.
-        let rad = std::f32::consts::PI / 180.0;
-        f64::from(self.pitch * rad).tan() / f64::from(self.fov / 2.0 * rad).tan()
+        horizon_core::jmath::tan(f64::from(self.pitch * trig::DEG_TO_RAD))
+            / horizon_core::jmath::tan(f64::from(self.fov / 2.0 * trig::DEG_TO_RAD))
     }
     fn pitch_direction(&self, w: &TrackedWaypoint) -> Pitch {
         let by = |y: f64| {

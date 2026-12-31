@@ -43,18 +43,78 @@ TYPES = ['desert', 'jungle', 'plains', 'savanna', 'snow', 'swamp', 'taiga']
 GOSSIP = ['major_negative', 'minor_negative', 'minor_positive', 'major_positive', 'trading']
 
 
+def _legacy_wants(listing):
+    """The item ids a 1.21.5 VillagerTrades.ItemListing asks the player for."""
+    if not isinstance(listing, dict):
+        return []
+    kind = listing.get('type')
+    items = []
+
+    def add(v):
+        if isinstance(v, str):
+            items.append(v)
+        elif isinstance(v, dict) and 'item' in v and 'potion' not in v:
+            items.append(v['item'])
+
+    if kind == 'EmeraldForItems':
+        add(listing.get('itemStack'))
+    elif kind == 'ItemsForEmeralds':
+        add('minecraft:emerald')
+    elif kind == 'ItemsAndEmeraldsToItems':
+        add('minecraft:emerald')
+        add(listing.get('fromItem'))
+    elif kind in ('SuspiciousStewForEmerald', 'SuspiciousStewForEmeralds'):
+        add('minecraft:emerald')
+    elif kind == 'TippedArrowForItemsAndEmeralds':
+        add('minecraft:emerald')
+        add(listing.get('fromItem'))
+    elif kind == 'EmeraldsForVillagerTypeItem':
+        for v in (listing.get('trades') or {}).values():
+            add(v)
+    elif kind == 'TypeSpecificTrade':
+        for v in (listing.get('trades') or {}).values():
+            if isinstance(v, dict):
+                items.extend(_legacy_wants(v))
+    elif kind == 'EnchantBookForEmeralds':
+        add('minecraft:emerald')
+        add('minecraft:book')
+    elif kind in ('EnchantedItemForEmeralds', 'DyedArmorForEmeralds'):
+        add('minecraft:emerald')
+    elif kind == 'TreasureMapForEmeralds':
+        add('minecraft:emerald')
+        add('minecraft:compass')
+    return items
+
+
 def wanted(resources):
     """Items each profession's trades ask for (any level), and the wandering trader's."""
     root = resources / 'data/minecraft/villager_trade'
     out = {}
-    for d in sorted(root.iterdir()):
+    entries = sorted(root.iterdir()) if root.is_dir() else []
+    if entries:
+        for d in entries:
+            items = set()
+            for f in d.rglob('*.json'):
+                t = json.loads(f.read_text())
+                for k in ('wants', 'additional_wants'):
+                    if k in t and 'components' not in t[k]:
+                        items.add(t[k]['id'])
+            out[d.name] = sorted(items)
+        return out
+    # 1.21.5 keeps its trades in code: merchant_1215.json is VanillaTradesDump's
+    # dump of VillagerTrades.TRADES and WANDERING_TRADER_TRADES.
+    dump = json.loads((lab.ROOT / 'crates/horizon-client/src/merchant_1215.json').read_text())
+    for prof, levels in sorted(dump.get('professions', {}).items()):
         items = set()
-        for f in d.rglob('*.json'):
-            t = json.loads(f.read_text())
-            for k in ('wants', 'additional_wants'):
-                if k in t and 'components' not in t[k]:
-                    items.add(t[k]['id'])
-        out[d.name] = sorted(items)
+        for listings in levels.values():
+            for listing in listings or []:
+                items.update(_legacy_wants(listing))
+        out[prof] = sorted(items)
+    items = set()
+    for group in dump.get('wandering', []):
+        for listing in group.get('listings') or []:
+            items.update(_legacy_wants(listing))
+    out['wandering_trader'] = sorted(items)
     return out
 
 
@@ -169,6 +229,20 @@ def corpus(wants):
                 kv.append(f'lastrestock={rng.randrange(0, 10**6)}')
                 kv.append(f'restocks={rng.randrange(3)}')
         cases.append(f'nbt n{k} ' + ' '.join(kv))
+    # The restock gaps exactly: the second restock of a day needs more than
+    # 2400 ticks since the last one and a third never happens, while a new day
+    # needs more than 12000; and the cheapest offers under a major-positive
+    # reputation with Hero of the Village, where the discount cannot take a
+    # price below one item.
+    cases.append('restock b0 seed=3 v=farmer:plains:1 lastrestock=100 restocks=0 '
+                 'steps=use:0:4,check:2400:0,check:2401:0,use:0:1,check:2500:0,use:0:1,check:2520:0')
+    cases.append('restock b1 seed=3 v=farmer:plains:1 lastrestock=100 restocks=2 '
+                 'steps=use:0:4,check:3000:0,use:0:1,check:12100:0,check:12101:0')
+    cases.append('restock b2 seed=3 v=librarian:plains:3 lastrestock=0 restocks=2 '
+                 'steps=use:1:6,check:12000:1,check:12001:1,use:1:1,check:12600:1,check:24001:2')
+    cases.append('price b3 seed=5 v=fisherman:plains:1 gossip=major_positive:100 hero=4')
+    cases.append('price b4 seed=5 v=shepherd:plains:1 gossip=major_positive:100 gossip=major_positive:100 '
+                 'hero=1 uses=0:3 uses=1:3')
     return cases
 
 
@@ -219,7 +293,7 @@ def main():
     if args.java_only:
         print(f'{len(vanilla)} oracle lines')
         return
-    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--example', 'client_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
     binary = lab.cargo_target() / 'fast/examples/client_probe'
     run([binary, 'trading_fixture', resources, inputs, build / 'server.txt', build / 'rust.txt'], 'rust')
     rust = (build / 'rust.txt').read_text().splitlines()

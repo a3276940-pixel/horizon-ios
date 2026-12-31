@@ -43,6 +43,7 @@ pub enum SurvivalRule {
     BigDripleaf,
     BigDripleafStem,
     Farmland,
+    FarmlandBelow,
     Cocoa,
     Crop,
     DoublePlant,
@@ -111,6 +112,7 @@ enum Rule {
     BigDripleaf,
     BigDripleafStem,
     Farmland,
+    FarmlandBelow,
     Cocoa(Direction),
     Crop,
     DoublePlant(bool),
@@ -176,9 +178,7 @@ pub struct BlockSurvivalRegistry<'r> {
     no_seagrass: BTreeSet<BlockStateId>,
     vegetation: BTreeSet<BlockStateId>,
     dripleaf: BTreeSet<BlockStateId>,
-    maintains_farmland: BTreeSet<BlockStateId>,
     cocoa: BTreeSet<BlockStateId>,
-    crops: BTreeSet<BlockStateId>,
     no_snow: BTreeSet<BlockStateId>,
     snow_override: BTreeSet<BlockStateId>,
     mangrove: BTreeSet<BlockStateId>,
@@ -187,13 +187,16 @@ pub struct BlockSurvivalRegistry<'r> {
     chorus_plant: BTreeSet<BlockStateId>,
     chorus_flower: BTreeSet<BlockStateId>,
     lily_pad: BTreeSet<BlockStateId>,
-    frogspawn: BTreeSet<BlockStateId>,
     small_dripleaf: BTreeSet<BlockStateId>,
     sugar_cane: BTreeSet<BlockStateId>,
     sugar_cane_adjacent: BTreeSet<BlockStateId>,
     fluid_tags: [u8; 5],
     bubble_up: BTreeSet<BlockStateId>,
     bubble_down: BTreeSet<BlockStateId>,
+    /// Source (`level=0`) water and lava states. `getBlockSupportShape` on a
+    /// `LiquidBlock` reaches `getCollisionShape` with an empty context, which
+    /// queries the fluid above the block before returning its empty shape.
+    liquid_sources: BTreeSet<BlockStateId>,
 }
 impl<'r> BlockSurvivalRegistry<'r> {
     pub fn new(
@@ -371,6 +374,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 SurvivalRule::BigDripleaf => Rule::BigDripleaf,
                 SurvivalRule::BigDripleafStem => Rule::BigDripleafStem,
                 SurvivalRule::Farmland => Rule::Farmland,
+                SurvivalRule::FarmlandBelow => Rule::FarmlandBelow,
                 SurvivalRule::Cocoa => Rule::Cocoa(facing()?),
                 SurvivalRule::Crop => Rule::Crop,
                 SurvivalRule::DoublePlant => Rule::DoublePlant(upper_half()?),
@@ -428,6 +432,12 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 SurvivalRule::SupportsBamboo => Rule::SupportsBamboo,
             }));
         }
+        let block_states = |name: &str| -> BTreeSet<BlockStateId> {
+            (0..registry.len())
+                .map(|i| BlockStateId(i as u32))
+                .filter(|id| registry.state(*id).is_some_and(|s| s.name == name))
+                .collect()
+        };
         let tag_states = |name: &str| -> io::Result<BTreeSet<BlockStateId>> {
             let names = tags
                 .get(name)
@@ -489,7 +499,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
             mushroom_light_override: tag_states("minecraft:overrides_mushroom_light_requirement")?,
             rules,
             unstable_bottom_center: tag_states("minecraft:unstable_bottom_center")?,
-            supports_bamboo: tag_states("minecraft:supports_bamboo")?,
+            supports_bamboo: tag_states("minecraft:bamboo_plantable_on")?,
             bound_tags: tag_names
                 .iter()
                 .map(|name| tag_states(name))
@@ -498,9 +508,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
             no_seagrass: tag_states("minecraft:cannot_support_seagrass")?,
             vegetation: tag_states("minecraft:supports_vegetation")?,
             dripleaf: tag_states("minecraft:supports_big_dripleaf")?,
-            maintains_farmland: tag_states("minecraft:maintains_farmland")?,
             cocoa: tag_states("minecraft:supports_cocoa")?,
-            crops: tag_states("minecraft:supports_crops")?,
             no_snow: tag_states("minecraft:cannot_support_snow_layer")?,
             snow_override: tag_states("minecraft:support_override_snow_layer")?,
             mangrove: tag_states("minecraft:supports_mangrove_propagule")?,
@@ -509,7 +517,6 @@ impl<'r> BlockSurvivalRegistry<'r> {
             chorus_plant: tag_states("minecraft:supports_chorus_plant")?,
             chorus_flower: tag_states("minecraft:supports_chorus_flower")?,
             lily_pad: tag_states("minecraft:supports_lily_pad")?,
-            frogspawn: tag_states("minecraft:supports_frogspawn")?,
             small_dripleaf: tag_states("minecraft:supports_small_dripleaf")?,
             sugar_cane: tag_states("minecraft:supports_sugar_cane")?,
             sugar_cane_adjacent: tag_states("minecraft:supports_sugar_cane_adjacently")?,
@@ -520,8 +527,17 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 fluid_tag("minecraft:supports_sugar_cane_adjacently")?,
                 fluid_tag("minecraft:lava")?,
             ],
-            bubble_up: tag_states("minecraft:enables_bubble_column_push_up")?,
-            bubble_down: tag_states("minecraft:enables_bubble_column_drag_down")?,
+            // 1.21.5 `BubbleColumnBlock.canSurvive`: soul sand and magma blocks (no tags yet).
+            bubble_up: block_states("minecraft:soul_sand"),
+            bubble_down: block_states("minecraft:magma_block"),
+            liquid_sources: (0..registry.len())
+                .map(|i| BlockStateId(i as u32))
+                .filter(|id| {
+                    let state = registry.state(*id).unwrap();
+                    matches!(state.name.as_str(), "minecraft:water" | "minecraft:lava")
+                        && state.properties.get("level").is_some_and(|value| value == "0")
+                })
+                .collect(),
         })
     }
     fn read<W: SurvivalWorld>(
@@ -591,6 +607,19 @@ impl<'r> BlockSurvivalRegistry<'r> {
         direction: Direction,
     ) -> Result<bool, SurvivalError<W::Error>> {
         let face = direction.opposite();
+        // `MultifaceBlock.canAttachTo` first asks for
+        // `state.getBlockSupportShape(level, pos)`. Ordinary cached states
+        // answer that from the support cache; a source `LiquidBlock`
+        // evaluates `LiquidBlock.getCollisionShape` with the empty context,
+        // whose `isAbove` is true and `canStandOnFluid` is always false: the
+        // shape is empty, but `level.getFluidState(pos.above())` is queried
+        // before the false result. The second `getCollisionShape` term is
+        // the cached empty shape.
+        if self.liquid_sources.contains(&neighbor) {
+            let above = relative(at, Direction::Up);
+            world.fluid_state(above).map_err(SurvivalError::World)?;
+            return Ok(false);
+        }
         if self
             .support
             .is_face_sturdy(world, neighbor, at, face, SupportType::Full)
@@ -608,6 +637,9 @@ impl<'r> BlockSurvivalRegistry<'r> {
     }
     fn is_named(&self, state: BlockStateId, name: &str) -> bool {
         self.registry.state(state).unwrap().name == name
+    }
+    fn is_farmland(&self, state: BlockStateId) -> bool {
+        self.is_named(state, "minecraft:farmland")
     }
     fn same_block(&self, first: BlockStateId, second: BlockStateId) -> bool {
         self.registry.state(first).unwrap().name == self.registry.state(second).unwrap().name
@@ -983,7 +1015,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 Ok(if upper {
                     self.is_lower_half(below, state)
                 } else {
-                    self.crops.contains(&below)
+                    self.is_farmland(below)
                 })
             }
             Rule::SugarCane => {
@@ -1006,7 +1038,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
                     let at = relative(below, direction);
                     let adjacent = self.read(world, at)?;
                     let fluid = world.fluid_state(at).map_err(SurvivalError::World)?;
-                    if self.fluid_matches(3, fluid) || self.sugar_cane_adjacent.contains(&adjacent)
+                    if self.fluid_matches(0, fluid) || self.sugar_cane_adjacent.contains(&adjacent)
                     {
                         return Ok(true);
                     }
@@ -1018,17 +1050,21 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 let neighbor = self.read(world, below)?;
                 let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
                 let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
+                // `WaterlilyBlock.mayPlaceOn`: source water (not flowing water) or
+                // an `IceBlock`, with empty fluid at the lily pad itself.
                 Ok(
-                    (self.fluid_matches(1, fluid_below) || self.lily_pad.contains(&neighbor))
+                    (fluid_below.kind() == FluidKind::Water || self.lily_pad.contains(&neighbor))
                         && fluid_here.kind() == FluidKind::Empty,
                 )
             }
             Rule::Frogspawn => {
+                // 1.21.5 `FrogspawnBlock.mayPlaceOn`: the fluid below is source
+                // water (`Fluids.WATER`, not flowing water) and the fluid at the
+                // candidate is empty; no block state read.
                 let below = relative(position, Direction::Down);
                 let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
                 let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
-                Ok((self.fluid_matches(2, fluid_below)
-                    || self.frogspawn.contains(&self.read(world, below)?))
+                Ok(fluid_below.kind() == FluidKind::Water
                     && fluid_here.kind() == FluidKind::Empty)
             }
             Rule::SporeBlossom => Ok(self.support(
@@ -1090,9 +1126,16 @@ impl<'r> BlockSurvivalRegistry<'r> {
             }
             Rule::Farmland => {
                 let above = relative(position, Direction::Up);
-                Ok(!self.solid.contains(self.read(world, above)?)
-                    || self.maintains_farmland.contains(&self.read(world, above)?))
+                let id = self.read(world, above)?;
+                let name = self.registry.state(id).unwrap().name.as_str();
+                // 1.21.5 `FarmBlock.canSurvive`.
+                Ok(!self.solid.contains(id)
+                    || name.ends_with("_fence_gate")
+                    || name == "minecraft:moving_piston")
             }
+            Rule::FarmlandBelow => Ok(self.is_farmland(
+                self.read(world, relative(position, Direction::Down))?,
+            )),
             Rule::Cocoa(direction) => Ok(self
                 .cocoa
                 .contains(&self.read(world, relative(position, direction))?)),
@@ -1100,9 +1143,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 .raw_brightness(position, 0)
                 .map_err(SurvivalError::World)?
                 >= 8
-                && self
-                    .crops
-                    .contains(&self.read(world, relative(position, Direction::Down))?)),
+                && self.is_farmland(self.read(world, relative(position, Direction::Down))?)),
             Rule::DoublePlant(upper) => {
                 let below = self.read(world, relative(position, Direction::Down))?;
                 if !upper {

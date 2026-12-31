@@ -5,7 +5,7 @@ use super::{
     Dispatcher,
     args::{ArgType, Resource, integer},
 };
-use horizon_client_core::gamerules::{RULES, Value};
+use horizon_client_core::gamerules::{MINECART_IMPROVEMENTS, rules_1215};
 
 /// Permission levels (Commands.LEVEL_*).
 pub const ALL: u8 = 0;
@@ -36,14 +36,46 @@ pub fn build() -> Dispatcher {
 /// The tree Commands registers; `dev` adds the commands vanilla only
 /// registers in development builds (raid, warden_spawn_tracker).
 pub fn build_with(dev: bool) -> Dispatcher {
-    let mut d = registered(dev);
+    build_for(dev, false)
+}
+/// [`build_with`] for a server of the given kind (Commands.CommandSelection):
+/// an integrated server's tree, or with `dedicated` a dedicated server's.
+pub fn build_for(dev: bool, dedicated: bool) -> Dispatcher {
+    build_for_features(dev, dedicated, false)
+}
+fn build_for_features(dev: bool, dedicated: bool, minecart_improvements: bool) -> Dispatcher {
+    let mut d = registered_with_features(dev, minecart_improvements);
+    if dedicated {
+        dedicated_selection(&mut d);
+    }
     apply_vanilla_order(&mut d);
     d
+}
+/// Commands(CommandSelection.DEDICATED) where it differs from INTEGRATED:
+/// `seed` and `version` check permissions (SeedCommand.register and
+/// VersionCommand.register get `selection != INTEGRATED`), `publish` and
+/// `unpublish` are not registered (`includeIntegrated`), and the dedicated
+/// commands are (`includeDedicated`: `/op`, `/ban`, `/whitelist`...).
+fn dedicated_selection(d: &mut Dispatcher) {
+    if let Some(n) = d.find("seed") {
+        d.requires(n, GAMEMASTERS);
+    }
+    let kept: Vec<usize> = d.nodes[0]
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| d.nodes[c].name() != "publish")
+        .collect();
+    d.nodes[0].children = kept;
+    super::tree_extra::register_dedicated(d, 0);
 }
 /// The tree in the order Horizon's code registers it, before
 /// [`vanilla_order`](super::vanilla_order) puts children in vanilla's order
 /// (tools/generate_command_order.py compares the two).
 pub fn registered(dev: bool) -> Dispatcher {
+    registered_with_features(dev, false)
+}
+fn registered_with_features(dev: bool, minecart_improvements: bool) -> Dispatcher {
     let mut d = Dispatcher::new();
     let root = 0;
 
@@ -103,16 +135,33 @@ pub fn registered(dev: bool) -> Dispatcher {
     d.requires(alias, GAMEMASTERS);
     d.redirect(alias, tp);
 
-    // time: clock nodes for the dimension's default clock, plus `of <clock>`.
+    // time set (day|noon|night|midnight|<time>) | add <time> | query (daytime|gametime|day)
     let time = d.literal(root, "time");
     d.requires(time, GAMEMASTERS);
-    clock_nodes(&mut d, time);
+    let set = d.literal(time, "set");
+    for (word, id) in [
+        ("day", "time.set.day"),
+        ("noon", "time.set.noon"),
+        ("night", "time.set.night"),
+        ("midnight", "time.set.midnight"),
+    ] {
+        let l = d.literal(set, word);
+        d.executes(l, id);
+    }
+    let t = d.argument(set, "time", ArgType::Time { min: 0 });
+    d.executes(t, "time.set");
+    let add = d.literal(time, "add");
+    let t = d.argument(add, "time", ArgType::Time { min: 0 });
+    d.executes(t, "time.add");
     let query = d.literal(time, "query");
-    let gt = d.literal(query, "gametime");
-    d.executes(gt, "time.query.gametime");
-    let of = d.literal(time, "of");
-    let clock = d.argument(of, "clock", ArgType::Resource(Resource::Clock));
-    clock_nodes(&mut d, clock);
+    for (word, id) in [
+        ("daytime", "time.query.daytime"),
+        ("gametime", "time.query.gametime"),
+        ("day", "time.query.day"),
+    ] {
+        let l = d.literal(query, word);
+        d.executes(l, id);
+    }
 
     // weather (clear|rain|thunder) [<duration>]
     let weather = d.literal(root, "weather");
@@ -261,23 +310,22 @@ pub fn registered(dev: bool) -> Dispatcher {
     d.requires(alias, GAMEMASTERS);
     d.redirect(alias, xp);
 
-    // gamerule <rule> [<value>] (short and namespaced names)
+    // gamerule <rule> [<value>] (GameRuleCommand 1.21.5: the camelCase ids)
     let gr = d.literal(root, "gamerule");
     d.requires(gr, GAMEMASTERS);
-    for rule in RULES {
-        for name in [rule.name.to_owned(), format!("minecraft:{}", rule.name)] {
-            let r = d.literal(gr, &name);
-            d.executes(r, "gamerule");
-            let ty = match rule.default {
-                Value::Bool(_) => ArgType::Bool,
-                Value::Int(_) => ArgType::Integer {
-                    min: rule.min,
-                    max: rule.max,
-                },
-            };
-            let v = d.argument(r, "value", ty);
-            d.executes(v, "gamerule");
-        }
+    for rule in rules_1215(minecart_improvements) {
+        let r = d.literal(gr, rule.name);
+        d.executes(r, "gamerule");
+        let ty = if rule.bool {
+            ArgType::Bool
+        } else {
+            ArgType::Integer {
+                min: rule.min,
+                max: rule.max,
+            }
+        };
+        let v = d.argument(r, "value", ty);
+        d.executes(v, "gamerule");
     }
 
     // difficulty [<difficulty>]
@@ -289,13 +337,12 @@ pub fn registered(dev: bool) -> Dispatcher {
         d.executes(l, "difficulty");
     }
 
-    // seed and version: everyone in the integrated server.
+    // seed: everyone in the integrated server, game masters on a dedicated one
+    // (`dedicated_selection`).
     let seed = d.literal(root, "seed");
     d.executes(seed, "seed");
-    let version = d.literal(root, "version");
-    d.executes(version, "version");
 
-    // spawnpoint [<targets>] [<pos>] [<rotation>]
+    // spawnpoint [<targets>] [<pos>] [<angle>]
     let sp = d.literal(root, "spawnpoint");
     d.requires(sp, GAMEMASTERS);
     d.executes(sp, "spawnpoint");
@@ -303,17 +350,17 @@ pub fn registered(dev: bool) -> Dispatcher {
     d.executes(t, "spawnpoint");
     let pos = d.argument(t, "pos", ArgType::BlockPos);
     d.executes(pos, "spawnpoint");
-    let rot = d.argument(pos, "rotation", ArgType::Rotation);
-    d.executes(rot, "spawnpoint");
+    let angle = d.argument(pos, "angle", ArgType::Angle);
+    d.executes(angle, "spawnpoint");
 
-    // setworldspawn [<pos>] [<rotation>]
+    // setworldspawn [<pos>] [<angle>]
     let ws = d.literal(root, "setworldspawn");
     d.requires(ws, GAMEMASTERS);
     d.executes(ws, "setworldspawn");
     let pos = d.argument(ws, "pos", ArgType::BlockPos);
     d.executes(pos, "setworldspawn");
-    let rot = d.argument(pos, "rotation", ArgType::Rotation);
-    d.executes(rot, "setworldspawn");
+    let angle = d.argument(pos, "angle", ArgType::Angle);
+    d.executes(angle, "setworldspawn");
 
     // clear [<targets>] [<item>] [<maxCount>]
     let clear = d.literal(root, "clear");
@@ -437,39 +484,6 @@ fn advancement(d: &mut Dispatcher, root: usize) {
     }
 }
 
-/// TimeCommand.addClockNodes.
-fn clock_nodes(d: &mut Dispatcher, node: usize) {
-    let set = d.literal(node, "set");
-    let t = d.argument(set, "time", ArgType::Time { min: 0 });
-    d.executes(t, "time.set");
-    let marker = d.argument(set, "timemarker", ArgType::Id("time_markers"));
-    d.suggests(marker, super::Suggests::TimeMarkers);
-    d.executes(marker, "time.set.marker");
-    let add = d.literal(node, "add");
-    let t = d.argument(add, "time", ArgType::Time { min: i32::MIN });
-    d.executes(t, "time.add");
-    let pause = d.literal(node, "pause");
-    d.executes(pause, "time.pause");
-    let resume = d.literal(node, "resume");
-    d.executes(resume, "time.resume");
-    let rate = d.literal(node, "rate");
-    let r = d.argument(
-        rate,
-        "rate",
-        ArgType::Float {
-            min: 1.0e-5,
-            max: 1000.0,
-        },
-    );
-    d.executes(r, "time.rate");
-    let query = d.literal(node, "query");
-    let time = d.literal(query, "time");
-    d.executes(time, "time.query.time");
-    let tl = d.argument(query, "timeline", ArgType::Resource(Resource::Timeline));
-    d.executes(tl, "time.query.timeline");
-    let rep = d.literal(tl, "repetition");
-    d.executes(rep, "time.query.repetition");
-}
 /// FillCommand.wrapWithMode.
 fn fill_modes(d: &mut Dispatcher, node: usize) {
     d.executes(node, "fill");
@@ -544,7 +558,38 @@ pub fn game_dispatcher() -> &'static Dispatcher {
     game_tree(
         std::env::var_os("HORIZON_DEV_COMMANDS").is_some(),
         HORIZON_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
+        DEDICATED_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+/// The server's tree for this world's enabled features. Cache entries are
+/// separate from vanilla-only worlds and from each server/command selection.
+pub fn game_dispatcher_with_features(features: &[String]) -> &'static Dispatcher {
+    if !features.iter().any(|f| f == MINECART_IMPROVEMENTS) {
+        return game_dispatcher();
+    }
+    static TREES: [std::sync::OnceLock<Dispatcher>; 8] = [const { std::sync::OnceLock::new() }; 8];
+    let dev = std::env::var_os("HORIZON_DEV_COMMANDS").is_some();
+    let horizon = HORIZON_COMMANDS.load(std::sync::atomic::Ordering::Relaxed);
+    let dedicated = DEDICATED_COMMANDS.load(std::sync::atomic::Ordering::Relaxed);
+    TREES[usize::from(dev) | usize::from(horizon) << 1 | usize::from(dedicated) << 2].get_or_init(
+        || {
+            let mut d = build_for_features(dev, dedicated, true);
+            if horizon {
+                horizon_commands(&mut d, 0);
+            }
+            d
+        },
+    )
+}
+/// Whether this process is a dedicated server, whose tree has the dedicated
+/// commands (`/op`, `/ban`, `/whitelist`...). Single player's server thread
+/// and a LAN world are integrated servers: vanilla registers none of them.
+static DEDICATED_COMMANDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// A dedicated server turns its commands on, for the trees `game_dispatcher`
+/// returns from now on.
+pub fn set_dedicated_commands(on: bool) {
+    DEDICATED_COMMANDS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 /// Whether this process's server has Horizon's own commands (`/pregen`). Off
 /// by default, so `/help` and the command tree are vanilla's; a dedicated
@@ -559,17 +604,19 @@ pub fn set_horizon_commands(on: bool) {
 /// The server.properties key that turns `/pregen` on (Horizon's own; vanilla
 /// ignores keys it doesn't know).
 pub const PREGEN_PROPERTY: &str = "horizon-pregen";
-pub(crate) fn game_tree(dev: bool, horizon: bool) -> &'static Dispatcher {
-    static HORIZON: [std::sync::OnceLock<Dispatcher>; 2] =
-        [const { std::sync::OnceLock::new() }; 2];
-    match (dev, horizon) {
-        (true, false) => dispatcher(),
-        (false, false) => release_dispatcher(),
-        (dev, true) => HORIZON[usize::from(dev)].get_or_init(|| {
-            let mut d = build_with(dev);
-            horizon_commands(&mut d, 0);
-            d
-        }),
+pub(crate) fn game_tree(dev: bool, horizon: bool, dedicated: bool) -> &'static Dispatcher {
+    static TREES: [std::sync::OnceLock<Dispatcher>; 8] = [const { std::sync::OnceLock::new() }; 8];
+    match (dev, horizon, dedicated) {
+        (true, false, false) => dispatcher(),
+        (false, false, false) => release_dispatcher(),
+        _ => TREES[usize::from(dev) | usize::from(horizon) << 1 | usize::from(dedicated) << 2]
+            .get_or_init(|| {
+                let mut d = build_for(dev, dedicated);
+                if horizon {
+                    horizon_commands(&mut d, 0);
+                }
+                d
+            }),
     }
 }
 /// Commands vanilla doesn't have, after its own: `/pregen`

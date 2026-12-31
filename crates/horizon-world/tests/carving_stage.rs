@@ -160,13 +160,16 @@ fn filters_and_uncarvable_blocks_precede_aquifers_and_failures_keep_surface_rest
         );
         assert_eq!(chunk.block(0, 8, 0), BlockStateId(4));
         assert_eq!(chunk.block(0, 7, 0), BlockStateId(0));
+        // 1.21.5 carveBlock marks foundSurface on grass/mycelium before its
+        // replaceable check, so scenario 2 (uncarvable grass) also restores the
+        // dirt under the carved cell.
         assert_eq!(
             chunk.block(0, 6, 0),
-            BlockStateId(if scenario == 0 { 3 } else { 6 })
+            BlockStateId(if scenario == 1 { 6 } else { 3 })
         );
         assert_eq!(
             chunk.postprocessing()[0],
-            if scenario == 0 { vec![6 << 4] } else { vec![] }
+            if scenario == 1 { vec![] } else { vec![6 << 4] }
         );
     }
 }

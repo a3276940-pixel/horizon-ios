@@ -67,7 +67,6 @@ pub enum Ty {
     SavedCommandStorage,
     SavedStopwatches,
     Options,
-    DebugProfile,
 }
 
 /// A schema key: `version * 10 + sub`.

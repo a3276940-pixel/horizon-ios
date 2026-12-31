@@ -1,7 +1,8 @@
 //! Original comparison transport for material conditions and cache behavior.
 use horizon_core::{
-    density::{ConstantSampler, DensitySampler, SampleError, SamplerContext},
-    noise::{DensityVolume, NanRange, Noise},
+    density::{DensitySampler, SampleError, SamplerContext},
+    density::NoiseSource,
+    noise::{v1215::NormalNoise, DensityVolume},
     position::BlockPos,
     random::{LegacyRandom, PositionalRandom, RandomSource, XoroshiroRandom},
 };
@@ -11,7 +12,7 @@ use horizon_world::worldgen::{
     decode_noise,
     density::DensityRegistry,
     material_condition::{
-        MaterialCondition, MaterialConditionRegistry, MaterialConditions, MaterialDensitySources,
+        MaterialCondition, MaterialConditionRegistry, MaterialConditions,
         MaterialNoiseSources, MaterialRule, MaterialRuleError, MaterialRuleLibrary,
         MaterialSurfaceQueries,
     },
@@ -100,7 +101,7 @@ fn condition(v: &Value, registry: &MaterialConditionRegistry) -> MaterialConditi
             noise: v[1].as_str().unwrap().to_owned(),
             min: f64::from_bits(u64::from_str_radix(v[2].as_str().unwrap(), 16).unwrap()),
             max: f64::from_bits(u64::from_str_radix(v[3].as_str().unwrap(), 16).unwrap()),
-            is_3d: v[4].as_bool().unwrap(),
+            is_3d: v.get(4).and_then(Value::as_bool).unwrap_or(false),
         },
         "temperature" => MaterialCondition::Temperature,
         "above" => MaterialCondition::AbovePreliminarySurface,
@@ -141,12 +142,12 @@ fn condition(v: &Value, registry: &MaterialConditionRegistry) -> MaterialConditi
 #[derive(Default, Debug)]
 struct Inputs {
     depth: i32,
-    secondary: f32,
+    secondary: f64,
     queries: Vec<String>,
     biome: Option<String>,
-    density: f32,
+    density: f64,
     density_remaining: i32,
-    ore_values: [f32; 3],
+    ore_values: [f64; 3],
     ore_remaining: [i32; 3],
 }
 #[derive(Debug)]
@@ -162,7 +163,7 @@ impl TracedDensity {
     }
 }
 impl DensitySampler for TracedDensity {
-    fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
+    fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f64, SampleError> {
         let [x, y, z] = position;
         let mut inputs = self.inputs.lock().unwrap();
         inputs
@@ -186,7 +187,7 @@ impl DensitySampler for TracedDensity {
     fn sample_volume(
         &self,
         context: &mut SamplerContext,
-        buffer: &mut [f32],
+        buffer: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         let [sx, sy, sz] = volume.sizes();
@@ -225,25 +226,41 @@ struct TracedNoise {
     name: String,
     inputs: Arc<Mutex<Inputs>>,
 }
-impl Noise for TracedNoise {
-    fn range(&self) -> Result<[f32; 2], NanRange> {
-        Ok([f32::NEG_INFINITY, f32::INFINITY])
-    }
-    fn get2(&self, _: f64, _: f64) -> f32 {
-        panic!("unexpected 2D noise call")
-    }
-    fn get3(&self, x: f64, y: f64, z: f64) -> f32 {
+impl NoiseSource for TracedNoise {
+    fn get_value(&self, x: f64, y: f64, z: f64) -> f64 {
         let mut inputs = self.inputs.lock().unwrap();
         inputs.queries.push(format!(
             "noise query {} {} {} {}",
             self.name, x as i32, y as i32, z as i32
         ));
-        inputs.secondary
+        // The oracle replaces the noise with a NormalNoise whose first Perlin
+        // returns this input and whose second returns 0.0: 1.21.5 combines them
+        // as (first + second) * valueFactor, turning -0.0 into +0.0.
+        inputs.secondary + 0.0
+    }
+    fn max_value(&self) -> f64 {
+        f64::INFINITY
     }
 }
 impl<P: PositionalRandom> MaterialSurfaceQueries for Surface<P> {
     fn possible_biomes(&self) -> Option<BTreeSet<String>> {
         self.possible.clone()
+    }
+    fn preliminary_surface(&mut self, position: BlockPos) -> Result<f64, MaterialRuleError> {
+        // 1.21.5 NoiseChunk.preliminarySurfaceLevel stub from the oracle:
+        // one traced density query per 16-block cell corner.
+        let mut inputs = self.inputs.lock().unwrap();
+        inputs.queries.push(format!(
+            "density query {} 0 {}",
+            position.x, position.z
+        ));
+        if inputs.density_remaining == 0 {
+            return Err(MaterialRuleError::MissingDensityProvider);
+        }
+        if inputs.density_remaining > 0 {
+            inputs.density_remaining -= 1;
+        }
+        Ok(inputs.density)
     }
     fn biome(&mut self, p: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
         let mut inputs = self.inputs.lock().unwrap();
@@ -272,7 +289,7 @@ impl<P: PositionalRandom> MaterialSurfaceQueries for Surface<P> {
     fn bind_noise(
         &mut self,
         name: &str,
-    ) -> Result<Arc<dyn Noise>, horizon_world::worldgen::DecodeError> {
+    ) -> Result<Arc<dyn NoiseSource>, horizon_world::worldgen::DecodeError> {
         let real = self.noises.bind_noise(name)?;
         if self.real_noise {
             Ok(real)
@@ -292,7 +309,8 @@ impl<P: PositionalRandom> MaterialSurfaceQueries for Surface<P> {
     fn surface_secondary(&mut self, x: i32, z: i32) -> f64 {
         let mut i = self.inputs.lock().unwrap();
         i.queries.push(format!("secondary query {x} {z}"));
-        f64::from(i.secondary)
+        // SurfaceSystem wraps the replaced noise in NormalNoise: (value + 0.0).
+        i.secondary + 0.0
     }
 }
 fn rule(
@@ -322,6 +340,7 @@ fn rule(
                 inputs: inputs.clone(),
                 channel: Some(2),
             }),
+            positive_y: [i32::MIN, i32::MAX],
         },
         "if" => MaterialRule::Condition {
             if_true: condition(&v[1], registry),
@@ -407,7 +426,9 @@ where
             .get("ore_values")
             .map(|v| {
                 std::array::from_fn(|i| {
-                    f32::from_bits(u32::from_str_radix(v[i].as_str().unwrap(), 16).unwrap())
+                    f64::from(f32::from_bits(
+                        u32::from_str_radix(v[i].as_str().unwrap(), 16).unwrap(),
+                    ))
                 })
             })
             .unwrap_or([1.0, 1.0, -1.0]),
@@ -415,12 +436,13 @@ where
         ..Inputs::default()
     }));
     let root = random.fork_positional();
-    let mut samplers: Vec<Arc<dyn Noise>> = Vec::new();
+    let mut samplers: Vec<Arc<dyn NoiseSource>> = Vec::new();
     for name in ["clay_bands_offset", "surface", "surface_secondary"] {
         let id = format!("minecraft:{name}");
-        samplers.push(Arc::new(
-            decode_noise(&noises[&id])?.create(&mut root.from_hash_of(&id))?,
-        ));
+        samplers.push(Arc::new(NormalNoise::create(
+            &mut root.from_hash_of(&id),
+            decode_noise(&noises[&id])?,
+        )));
     }
     let mut library = rules_data
         .map(|data| data.library(f, registry, noises, None))
@@ -476,32 +498,6 @@ where
                 .collect()
         }),
     };
-    let dims: [i32; 9] = f
-        .get("volume")
-        .map(|v| std::array::from_fn(|i| v[i].as_i64().unwrap() as i32))
-        .unwrap_or([16, 1, 16, 0, 0, 0, 1, 1, 1]);
-    let expected = DensityVolume::new(
-        dims[..3].try_into().unwrap(),
-        dims[3..6].try_into().unwrap(),
-        dims[6..].try_into().unwrap(),
-    )?;
-    let surface = MaterialDensitySources::new(
-        surface,
-        expected,
-        if library.is_some() {
-            Arc::new(ConstantSampler(0.0))
-        } else {
-            Arc::new(TracedDensity {
-                inputs: inputs.clone(),
-                channel: None,
-            })
-        },
-        if library.is_some() {
-            SamplerContext::cached()
-        } else {
-            SamplerContext::default()
-        },
-    )?;
     let mut worker = MaterialConditions::<R, _>::new(generation, root, surface);
     let mut count = 0;
     for c in f["conditions"].as_array().unwrap() {
@@ -544,13 +540,18 @@ where
             "ore_input" => {
                 let mut i = inputs.lock().unwrap();
                 let channel = op[1].as_u64().unwrap() as usize;
-                i.ore_values[channel] =
-                    f32::from_bits(u32::from_str_radix(op[2].as_str().unwrap(), 16)?);
+                i.ore_values[channel] = f64::from(f32::from_bits(u32::from_str_radix(
+                    op[2].as_str().unwrap(),
+                    16,
+                )?));
                 i.ore_remaining[channel] = op[3].as_i64().unwrap() as i32;
             }
             "density" => {
                 let mut i = inputs.lock().unwrap();
-                i.density = f32::from_bits(u32::from_str_radix(op[1].as_str().unwrap(), 16)?);
+                i.density = f64::from(f32::from_bits(u32::from_str_radix(
+                    op[1].as_str().unwrap(),
+                    16,
+                )?));
                 i.density_remaining = op[2].as_i64().unwrap() as i32;
             }
             "minimum" => {
@@ -592,7 +593,10 @@ where
             "input" => {
                 let mut i = inputs.lock().unwrap();
                 i.depth = op[1].as_i64().unwrap() as i32;
-                i.secondary = f32::from_bits(u32::from_str_radix(op[2].as_str().unwrap(), 16)?);
+                i.secondary = f64::from(f32::from_bits(u32::from_str_radix(
+                    op[2].as_str().unwrap(),
+                    16,
+                )?));
             }
             "xz" => worker.update_xz(
                 op[1].as_i64().unwrap() as i32,

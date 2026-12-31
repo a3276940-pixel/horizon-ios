@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare entity model geometry and setupAnim poses with the vanilla 26.3 client.
+"""Compare entity model geometry and setupAnim poses with the vanilla 1.21.5 client.
 
 The Java oracle bakes each vanilla model layer, builds the model's own render
 state class with the generated walk/age/head/attack inputs (plus per-species
@@ -40,40 +40,31 @@ CLIENT = lab.GAME / 'sources' / 'client' / 'net' / 'minecraft' / 'client'
 
 # Models that no renderer builds with a plain `new Model(context.bakeLayer(CONSTANT))`.
 EXTRAS = [
-    ('minecraft:zombie#main', 'ZombieModel'), ('minecraft:zombie_baby#main', 'BabyZombieModel'),
-    ('minecraft:husk#main', 'ZombieModel'), ('minecraft:husk_baby#main', 'BabyZombieModel'),
+    ('minecraft:zombie#main', 'ZombieModel'), ('minecraft:zombie_baby#main', 'ZombieModel'),
+    ('minecraft:husk#main', 'ZombieModel'), ('minecraft:husk_baby#main', 'ZombieModel'),
     ('minecraft:zombie_villager#main', 'ZombieVillagerModel'),
-    ('minecraft:zombie_villager_baby#main', 'BabyZombieVillagerModel'),
-    ('minecraft:zombified_piglin#main', 'AdultZombifiedPiglinModel'),
-    ('minecraft:zombified_piglin_baby#main', 'BabyZombifiedPiglinModel'),
+    ('minecraft:zombie_villager_baby#main', 'ZombieVillagerModel'),
+    ('minecraft:zombified_piglin#main', 'ZombifiedPiglinModel'),
+    ('minecraft:zombified_piglin_baby#main', 'ZombifiedPiglinModel'),
     ('minecraft:skeleton#main', 'SkeletonModel'), ('minecraft:stray#main', 'SkeletonModel'),
     ('minecraft:wither_skeleton#main', 'SkeletonModel'),
     ('minecraft:spider#main', 'SpiderModel'), ('minecraft:cave_spider#main', 'SpiderModel'),
     ('minecraft:enderman#main', 'EndermanModel'), ('minecraft:endermite#main', 'EndermiteModel'),
-    ('minecraft:piglin#main', 'AdultPiglinModel'), ('minecraft:piglin_brute#main', 'AdultPiglinModel'),
-    ('minecraft:piglin_baby#main', 'BabyPiglinModel'),
+    ('minecraft:piglin#main', 'PiglinModel'), ('minecraft:piglin_brute#main', 'PiglinModel'),
+    ('minecraft:piglin_baby#main', 'PiglinModel'),
     ('minecraft:hoglin#main', 'HoglinModel'), ('minecraft:zoglin#main', 'HoglinModel'),
-    ('minecraft:hoglin_baby#main', 'BabyHoglinModel'), ('minecraft:zoglin_baby#main', 'BabyHoglinModel'),
+    ('minecraft:hoglin_baby#main', 'HoglinModel'), ('minecraft:zoglin_baby#main', 'HoglinModel'),
     ('minecraft:guardian#main', 'GuardianModel'), ('minecraft:elder_guardian#main', 'GuardianModel'),
     ('minecraft:evoker#main', 'IllagerModel'), ('minecraft:illusioner#main', 'IllagerModel'),
     ('minecraft:pillager#main', 'IllagerModel'), ('minecraft:vindicator#main', 'IllagerModel'),
     ('minecraft:llama#main', 'LlamaModel'), ('minecraft:trader_llama#main', 'LlamaModel'),
-    ('minecraft:llama_baby#main', 'BabyLlamaModel'), ('minecraft:trader_llama_baby#main', 'BabyLlamaModel'),
+    ('minecraft:llama_baby#main', 'LlamaModel'), ('minecraft:trader_llama_baby#main', 'LlamaModel'),
     # LlamaDecorLayer: the carpet and the trader's blanket.
-    ('minecraft:llama#decor', 'LlamaModel'), ('minecraft:llama_baby#decor', 'BabyLlamaModel'),
+    ('minecraft:llama#decor', 'LlamaModel'), ('minecraft:llama_baby#decor', 'LlamaModel'),
     ('minecraft:donkey#main', 'DonkeyModel'), ('minecraft:mule#main', 'DonkeyModel'),
-    ('minecraft:donkey_baby#main', 'BabyDonkeyModel'), ('minecraft:mule_baby#main', 'BabyDonkeyModel'),
+    ('minecraft:donkey_baby#main', 'DonkeyModel'), ('minecraft:mule_baby#main', 'DonkeyModel'),
     ('minecraft:skeleton_horse#main', 'HorseModel'), ('minecraft:zombie_horse#main', 'HorseModel'),
-    ('minecraft:skeleton_horse_baby#main', 'BabyHorseModel'), ('minecraft:zombie_horse_baby#main', 'BabyHorseModel'),
-    ('minecraft:cave_spider#main', 'SpiderModel'),
-    ('minecraft:stray#main', 'SkeletonModel'),
-    # BreezeWindLayer and BreezeEyesLayer bake their own layers into a BreezeModel;
-    # the creaking's emissive eyes layer is a CreakingModel.
-    ('minecraft:breeze#wind', 'BreezeModel'), ('minecraft:breeze#eyes', 'BreezeModel'),
-    ('minecraft:creaking#eyes', 'CreakingModel'),
-    # The warden's emissive layers: its model over each layer's own parts.
-    ('minecraft:warden#tendrils', 'WardenModel'), ('minecraft:warden#heart', 'WardenModel'),
-    ('minecraft:warden#bioluminescent', 'WardenModel'), ('minecraft:warden#pulsating_spots', 'WardenModel'),
+    ('minecraft:skeleton_horse_baby#main', 'HorseModel'), ('minecraft:zombie_horse_baby#main', 'HorseModel'),
 ]
 # Layers a renderer reuses for another entity under a different constant.
 SKIP_LAYERS = re.compile(r'(banner|bell|book|skull|head|chest|shulker_box|boat|cushion|conduit|leash|arrow|trident|'
@@ -287,12 +278,12 @@ def species_cases(layer, base_cases):
             yield {**base_cases[index], **extra}
     if name == 'bat':
         # Entity clocks, rather than injected render clocks: flight, rest, transitions and
-        # unrelated flag bits. Exercise the in-frame tick and server-client visual update.
+        # unrelated flag bits. Exercise the server's tick and the client's visual update.
         for flags in ([0] * 4, [1] * 4, [0, 0, 1, 1, 0, 0], [1, 1, 0, 0, 1, 1], [2, 3, 2, 2]):
-            for in_frame in (False, True):
+            for server_tick in (False, True):
                 for partial in (0.0, 0.5):
                     yield {**base_cases[0], 'ageInTicks': len(flags) + partial,
-                           '@batTicks': flags, '@batInFrame': in_frame}
+                           '@batTicks': flags, '@batServerTick': server_tick}
 
 
 def compare_vertices(v, r, args, stats):
@@ -381,7 +372,7 @@ def main():
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-cp', dependencies, '-d', classes, oracle], 'compile-java')
     run(['java', '-Xmx1G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaEntityAnimOracle',
          inputs, build / 'vanilla.jsonl', jars['client']], 'vanilla')
-    run(['cargo', 'run', '--quiet', '--profile', 'fast', '-p', 'horizon-client', '--example', 'client_probe', '--',
+    run(['cargo', 'run', '--quiet', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe', '--',
          'entity_anim_fixture', resources, build / 'vanilla.jsonl', build / 'rust.jsonl'], 'rust')
     vanilla = [json.loads(l) for l in (build / 'vanilla.jsonl').read_text().splitlines()]
     rust = [json.loads(l) for l in (build / 'rust.jsonl').read_text().splitlines()]

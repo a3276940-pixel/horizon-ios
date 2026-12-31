@@ -41,9 +41,9 @@ BROADCAST = [
     ('alice-bob-not-op', [], ['cmd Alice time set 3000']),
     ('console-op', ['op Bob'], []),
     ('alice-bob-op', [], ['cmd Alice time set 4000']),
-    ('feedback-off', ['gamerule send_command_feedback false'], []),
+    ('feedback-off', ['gamerule sendCommandFeedback false'], []),
     ('console-feedback-off', ['time set 5000'], []),
-    ('feedback-on', ['gamerule send_command_feedback true'], []),
+    ('feedback-on', ['gamerule sendCommandFeedback true'], []),
     ('console-save', ['save-all'], []),
 ]
 QUIET = [
@@ -59,7 +59,7 @@ STEP_TICKS = 40
 NO_SYNC = {'feedback-off', 'console-feedback-off'}
 # Steps whose reply can take longer than a step: the next step waits for this console line first. A loaded machine
 # took 2 s to save vanilla's world, and the transcript ended before "Saved the game".
-WAIT_FOR = {'console-save': r'System chat: Saved the game'}
+WAIT_FOR = {'console-save': r'(?:System chat: )?Saved the game'}
 
 
 def run_side(label, case, server_command, client_command, build, world):
@@ -125,7 +125,7 @@ def main():
                                                   cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.LocatorBarClient']
 
     world = generate_world(vanilla_server, build)

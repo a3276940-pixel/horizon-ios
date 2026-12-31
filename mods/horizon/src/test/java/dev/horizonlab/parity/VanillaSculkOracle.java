@@ -31,15 +31,13 @@ import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.gametest.framework.GameTestServer;
-import net.minecraft.gizmos.GizmoCollector;
-import net.minecraft.gizmos.Gizmos;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.game.ClientboundLevelEventPacket;
 import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundSoundPacket;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
@@ -48,22 +46,16 @@ import net.minecraft.server.WorldLoader;
 import net.minecraft.server.WorldStem;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.level.progress.LoggingLevelLoadListener;
+import net.minecraft.server.level.progress.LoggerChunkProgressListener;
 import net.minecraft.server.network.CommonListenerCookie;
-import net.minecraft.server.notifications.EmptyNotificationService;
-import net.minecraft.server.notifications.NotificationManager;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.repository.ServerPacksSource;
-import net.minecraft.server.permissions.LevelBasedPermissionSet;
-import net.minecraft.server.permissions.PermissionSet;
-import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.PlayerList;
-import net.minecraft.util.Util;
+import net.minecraft.Util;
 import net.minecraft.util.datafix.DataFixers;
 import net.minecraft.util.debugchart.LocalSampleLogger;
 import net.minecraft.util.debugchart.SampleLogger;
 import net.minecraft.world.Difficulty;
-import net.minecraft.world.clock.WorldClocks;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
@@ -75,6 +67,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.level.DataPackConfig;
+import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelSettings;
@@ -90,13 +83,10 @@ import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.level.gameevent.vibrations.VibrationInfo;
 import net.minecraft.world.level.gameevent.vibrations.VibrationSelector;
 import net.minecraft.world.level.gameevent.vibrations.VibrationSystem;
-import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.WorldDimensions;
-import net.minecraft.world.level.levelgen.WorldGenSettings;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
-import net.minecraft.world.level.storage.LevelDataAndDimensions;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
 import net.minecraft.world.phys.Vec3;
@@ -278,13 +268,19 @@ public final class VanillaSculkOracle {
         @SuppressWarnings("unchecked")
         Map<Object, net.minecraft.world.entity.ai.sensing.Sensor<?>> sensors =
             (Map<Object, net.minecraft.world.entity.ai.sensing.Sensor<?>>) get(mob.getBrain(), "sensors");
-        for (var sensor : sensors.values()) sensor.randomlyDelayStart(mob.getRandom());
+        for (var sensor : sensors.values()) delaySensor(sensor, mob.getRandom());
         @SuppressWarnings("unchecked")
         Map<Integer, Map<?, Set<net.minecraft.world.entity.ai.behavior.BehaviorControl<?>>>> byPriority =
             (Map<Integer, Map<?, Set<net.minecraft.world.entity.ai.behavior.BehaviorControl<?>>>>) get(mob.getBrain(), "availableBehaviorsByPriority");
         for (var byActivity : byPriority.values())
             for (var behaviors : byActivity.values())
                 for (var behavior : behaviors) seedGate(behavior, seed);
+    }
+
+    /** Sensor.randomlyDelayStart (26.x): timeToTick drawn below the scan rate, with the mob's seeded random. */
+    static void delaySensor(net.minecraft.world.entity.ai.sensing.Sensor<?> sensor, net.minecraft.util.RandomSource random) throws Exception {
+        field(net.minecraft.world.entity.ai.sensing.Sensor.class, "timeToTick").setLong(sensor,
+            random.nextInt(field(net.minecraft.world.entity.ai.sensing.Sensor.class, "scanRate").getInt(sensor)));
     }
 
     static void seedGate(Object behavior, long seed) throws Exception {
@@ -319,32 +315,30 @@ public final class VanillaSculkOracle {
                 enabled.remove("vanilla");
                 enabled.addFirst("vanilla");
                 WorldDataConfiguration config = new WorldDataConfiguration(new DataPackConfig(enabled, List.of()), FEATURES);
-                LevelSettings settings = new LevelSettings("Sculk Level", GameType.SURVIVAL, LevelSettings.DifficultySettings.DEFAULT, true, config);
+                GameRules rules = new GameRules(FEATURES);
+                rules.getRule(GameRules.RULE_DOMOBSPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DO_PATROL_SPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DOINSOMNIA).set(false, null);
+                rules.getRule(GameRules.RULE_DO_TRADER_SPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DO_WARDEN_SPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DAYLIGHT).set(false, null);
+                rules.getRule(GameRules.RULE_WEATHER_CYCLE).set(false, null);
+                rules.getRule(GameRules.RULE_DISABLE_RAIDS).set(true, null);
+                rules.getRule(GameRules.RULE_RANDOMTICKING).set(0, null);
+                LevelSettings settings = new LevelSettings("Sculk Level", GameType.SURVIVAL, false, Difficulty.NORMAL, true, rules, config);
                 WorldLoader.PackConfig packConfig = new WorldLoader.PackConfig(packs, config, false, true);
-                WorldLoader.InitConfig init = new WorldLoader.InitConfig(packConfig, Commands.CommandSelection.DEDICATED, LevelBasedPermissionSet.OWNER);
+                WorldLoader.InitConfig init = new WorldLoader.InitConfig(packConfig, Commands.CommandSelection.DEDICATED, 4);
                 WorldStem stem = Util.<WorldStem>blockUntilDone(executor -> WorldLoader.load(init, context -> {
                     Registry<LevelStem> none = new MappedRegistry<>(Registries.LEVEL_STEM, Lifecycle.stable()).freeze();
-                    WorldDimensions dims = context.datapackWorldRegistries().lookupOrThrow(Registries.WORLD_PRESET)
+                    WorldDimensions dims = context.datapackWorldgen().lookupOrThrow(Registries.WORLD_PRESET)
                         .getOrThrow(WorldPresets.FLAT).value().createWorldDimensions();
                     WorldDimensions.Complete complete = dims.bake(none);
-                    PrimaryLevelData data = new PrimaryLevelData(settings, complete.specialWorldProperty(), complete.lifecycle());
-                    return new WorldLoader.DataLoadOutput<>(
-                        new LevelDataAndDimensions.WorldDataAndGenSettings(data, new WorldGenSettings(new WorldOptions(0L, false, false), dims)),
-                        complete.dimensionsRegistryAccess());
+                    PrimaryLevelData data = new PrimaryLevelData(settings, new WorldOptions(0L, false, false), complete.specialWorldProperty(), complete.lifecycle());
+                    return new WorldLoader.DataLoadOutput<>(data, complete.dimensionsRegistryAccess());
                 }, WorldStem::new, Util.backgroundExecutor(), executor)).get();
-                GameRules rules = new GameRules(FEATURES);
-                rules.set(GameRules.SPAWN_MOBS, false, null);
-                rules.set(GameRules.SPAWN_MONSTERS, false, null);
-                rules.set(GameRules.SPAWN_PATROLS, false, null);
-                rules.set(GameRules.SPAWN_PHANTOMS, false, null);
-                rules.set(GameRules.SPAWN_WANDERING_TRADERS, false, null);
-                rules.set(GameRules.ADVANCE_TIME, false, null);
-                rules.set(GameRules.ADVANCE_WEATHER, false, null);
-                rules.set(GameRules.RAIDS, false, null);
-                rules.set(GameRules.RANDOM_TICK_SPEED, 0, null);
                 Field nf = GameTestServer.class.getDeclaredField("NO_SERVICES");
                 nf.setAccessible(true);
-                return new Server(thread, access, packs, stem, rules, (Services) nf.get(null));
+                return new Server(thread, access, packs, stem, (Services) nf.get(null));
             } catch (Exception e) {
                 e.printStackTrace();
                 System.exit(2);
@@ -352,20 +346,18 @@ public final class VanillaSculkOracle {
             }
         }
 
-        Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, GameRules rules, Services services) {
-            super(thread, access, packs, stem, Optional.of(rules), Proxy.NO_PROXY, DataFixers.getDataFixer(), services,
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+        Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, Services services) {
+            super(thread, access, packs, stem, Proxy.NO_PROXY, DataFixers.getDataFixer(), services, LoggerChunkProgressListener::create);
         }
 
         @Override
         protected boolean initServer() {
-            this.setPlayerList(new PlayerList(this, this.registries(), this.playerDataStorage, new EmptyNotificationService()) {
+            this.setPlayerList(new PlayerList(this, this.registries(), this.playerDataStorage, this.getMaxPlayers()) {
                 @Override
                 public void broadcast(Player except, double x, double y, double z, double range, ResourceKey<Level> dim, Packet<?> packet) {
                     capture(packet);
                 }
             });
-            Gizmos.withCollector(GizmoCollector.NOOP);
             this.loadLevel();
             return true;
         }
@@ -391,7 +383,7 @@ public final class VanillaSculkOracle {
         }
 
         @Override
-        protected void tickServer(BooleanSupplier haveTime) {
+        public void tickServer(BooleanSupplier haveTime) {
             try {
                 step(haveTime);
             } catch (Throwable t) {
@@ -514,12 +506,11 @@ public final class VanillaSculkOracle {
         void run(Scenario s, ServerLevel level) throws Exception {
             out.println("== " + s.name);
             this.getWorldData().overworldData().setGameTime(1000L);
-            var clock = level.registryAccess().lookupOrThrow(Registries.WORLD_CLOCK).getOrThrow(WorldClocks.OVERWORLD);
-            this.clockManager().setTotalTicks(clock, 6000L);
+            level.setDayTime(6000L);
             level.setRainLevel(0.0F);
             level.setThunderLevel(0.0F);
             this.setDifficulty(s.difficulty, true);
-            level.getGameRules().set(GameRules.SPAWN_WARDENS, s.wardens, this);
+            level.getGameRules().getRule(GameRules.RULE_DO_WARDEN_SPAWNING).set(s.wardens, this);
             names.clear();
             if (player == null) {
                 CommonListenerCookie cookie = CommonListenerCookie.createInitial(new GameProfile(new UUID(0x1234L, 0x5678L), "horizon-sculk"), false);
@@ -530,7 +521,7 @@ public final class VanillaSculkOracle {
             }
             player.removeAllEffects();
             field(ServerPlayer.class, "wardenSpawnTracker").set(player, new WardenSpawnTracker());
-            if (s.warning >= 0) player.getWardenSpawnTracker().setWarningLevel(s.warning);
+            if (s.warning >= 0) player.getWardenSpawnTracker().orElseThrow().setWarningLevel(s.warning);
             double[] at = s.player != null ? s.player : new double[] {s.originX + 0.5, 100.0, s.originZ + 0.5};
             player.setGameMode(switch (s.mode) {
                 case "creative" -> GameType.CREATIVE;
@@ -544,7 +535,7 @@ public final class VanillaSculkOracle {
             List<Mob> mobs = new ArrayList<>();
             int id = 100000;
             for (MobSpec spec : s.mobs) {
-                EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(spec.type));
+                EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(ResourceLocation.parse(spec.type));
                 Mob mob = (Mob) type.create(level, EntitySpawnReason.COMMAND);
                 mob.setId(id++);
                 mob.snapTo(spec.x, spec.y, spec.z, spec.yaw, 0.0F);
@@ -572,6 +563,7 @@ public final class VanillaSculkOracle {
             Method tickBlock = method(ServerLevel.class, "tickBlock", BlockPos.class, net.minecraft.world.level.block.Block.class);
             Method tickFluid = method(ServerLevel.class, "tickFluid", BlockPos.class, net.minecraft.world.level.material.Fluid.class);
             Method runBlockEvents = method(ServerLevel.class, "runBlockEvents");
+            Method tickBlockEntities = method(Level.class, "tickBlockEntities");
             net.minecraft.world.level.entity.EntityTickList tickList = (net.minecraft.world.level.entity.EntityTickList) get(level, "entityTickList");
             Map<String, String> last = new HashMap<>();
             String lastPlayer = "";
@@ -579,7 +571,6 @@ public final class VanillaSculkOracle {
             LOG.clear();
             for (int t = 0; t <= s.ticks; t++) {
                 if (t > 0) {
-                    level.environmentAttributes().invalidateTickCache();
                     tickTime.invoke(level);
                     long time = level.getGameTime();
                     level.getBlockTicks().tick(time, 65536, (p, b) -> {
@@ -598,14 +589,14 @@ public final class VanillaSculkOracle {
                     for (int i = 0; i < born.size(); i++)
                         if (born.get(i) instanceof Mob mob && seeded.add(mob)) seedFresh(mob, 0x5eedL + names.size() + i + 1);
                     // The player first (it joined first): only its warden spawn tracker.
-                    player.getWardenSpawnTracker().tick();
+                    player.getWardenSpawnTracker().orElseThrow().tick();
                     tickList.forEach(e -> {
                         if (e instanceof ServerPlayer || e.isRemoved()) return;
                         e.checkDespawn();
                         if (e.isRemoved()) return;
                         level.tickNonPassenger(e);
                     });
-                    level.tickBlockEntities();
+                    tickBlockEntities.invoke(level);
                     managerTick.invoke(manager);
                 }
                 List<String> lines = new ArrayList<>();
@@ -630,7 +621,7 @@ public final class VanillaSculkOracle {
                                 if (t > 0 && !state.equals(before)) lines.add("set " + pos(p) + " " + state);
                             }
                 }
-                WardenSpawnTracker tracker = player.getWardenSpawnTracker();
+                WardenSpawnTracker tracker = player.getWardenSpawnTracker().orElseThrow();
                 MobEffectInstance dark = player.getEffect(MobEffects.DARKNESS);
                 String now = "warn " + tracker.getWarningLevel() + " "
                     + field(WardenSpawnTracker.class, "cooldownTicks").getInt(tracker) + " dark " + (dark == null ? "-" : String.valueOf(dark.getDuration()));
@@ -675,7 +666,7 @@ public final class VanillaSculkOracle {
         void act(ServerLevel level, String[] w, List<Mob> mobs) throws Exception {
             switch (w[0]) {
                 case "event" -> {
-                    Holder<GameEvent> event = BuiltInRegistries.GAME_EVENT.get(Identifier.parse(w[1])).orElseThrow();
+                    Holder<GameEvent> event = BuiltInRegistries.GAME_EVENT.get(ResourceLocation.parse(w[1])).orElseThrow();
                     Vec3 at = new Vec3(Double.parseDouble(w[2]), Double.parseDouble(w[3]), Double.parseDouble(w[4]));
                     Entity source = source(w[5], mobs);
                     BlockState state = w.length > 6 ? parseState(level, w[6]) : null;
@@ -732,8 +723,8 @@ public final class VanillaSculkOracle {
             if (current.isEmpty()) sb.append(" sel=-");
             else {
                 Object ev = current.get();
-                VibrationInfo chosen = (VibrationInfo) method(ev.getClass(), "event").invoke(ev);
-                long tick = (long) method(ev.getClass(), "tick").invoke(ev);
+                VibrationInfo chosen = (VibrationInfo) method(ev.getClass(), "getLeft").invoke(ev);
+                long tick = (long) method(ev.getClass(), "getRight").invoke(ev);
                 sb.append(" sel=").append(info(level, chosen)).append('@').append(tick);
             }
             return sb.toString();
@@ -744,7 +735,7 @@ public final class VanillaSculkOracle {
             Vec3 p = info.pos();
             Entity source = info.getEntity(level).orElse(null);
             Entity owner = info.getProjectileOwner(level).orElse(null);
-            return info.gameEvent().unwrapKey().orElseThrow().identifier().getPath() + "/" + f(info.distance()) + "/" + d(p.x) + "," + d(p.y) + "," + d(p.z)
+            return info.gameEvent().unwrapKey().orElseThrow().location().getPath() + "/" + f(info.distance()) + "/" + d(p.x) + "," + d(p.y) + "," + d(p.z)
                 + "/" + who(source) + "/" + who(owner);
         }
 
@@ -752,20 +743,19 @@ public final class VanillaSculkOracle {
         @Override public boolean isTickTimeLoggingEnabled() { return false; }
         @Override protected void waitUntilNextTick() { this.runAllTasks(); }
         @Override public SystemReport fillServerSystemReport(SystemReport report) { report.setDetail("Type", "Sculk oracle"); return report; }
-        @Override protected void onServerExit() { super.onServerExit(); System.exit(0); }
-        @Override protected void onServerCrash(net.minecraft.CrashReport report) { super.onServerCrash(report); System.exit(1); }
+        @Override public void onServerExit() { super.onServerExit(); System.exit(0); }
+        @Override public void onServerCrash(net.minecraft.CrashReport report) { super.onServerCrash(report); System.exit(1); }
         @Override public boolean isHardcore() { return false; }
-        @Override public LevelBasedPermissionSet operatorUserPermissions() { return LevelBasedPermissionSet.ALL; }
-        @Override public PermissionSet getFunctionCompilationPermissions() { return LevelBasedPermissionSet.OWNER; }
+        @Override public int getOperatorUserPermissionLevel() { return 4; }
+        @Override public int getFunctionCompilationLevel() { return 4; }
         @Override public boolean shouldRconBroadcast() { return false; }
         @Override public boolean isDedicatedServer() { return false; }
         @Override public int getRateLimitPacketsPerSecond() { return 0; }
-        @Override public int getCommandSpamThresholdSeconds() { return 0; }
-        @Override public int getChatSpamThresholdSeconds() { return 0; }
-        @Override public boolean useNativeTransport() { return false; }
+        @Override public boolean isEpollEnabled() { return false; }
+        @Override public boolean isCommandBlockEnabled() { return false; }
         @Override public boolean isPublished() { return false; }
         @Override public boolean shouldInformAdmins() { return false; }
-        @Override public boolean isSingleplayerOwner(NameAndId nameAndId) { return false; }
+        @Override public boolean isSingleplayerOwner(GameProfile profile) { return false; }
         @Override public int getMaxPlayers() { return 1; }
     }
 }

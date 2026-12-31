@@ -25,6 +25,10 @@ pub fn main() -> Result<()> {
         let width = f64::from(c["width"].as_f64().unwrap_or(0.0) as f32);
         let height = f64::from(c["height"].as_f64().unwrap_or(0.0) as f32);
         let entity = c["entity"].as_str().unwrap_or("");
+        // 1.21.5 has no nautilus entity (only the shell item); reject it as the oracle does.
+        if matches!(entity, "nautilus" | "zombie_nautilus") {
+            return Err(format!("entity {entity} does not exist in 1.21.5").into());
+        }
         if let Some((kind, burst)) =
             particles::entity_event_burst(entity, c["event"].as_u64().unwrap_or(0) as u8)
         {

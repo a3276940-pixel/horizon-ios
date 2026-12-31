@@ -1,5 +1,13 @@
-//! The `OPTIONS` data fixers of 26.3 (`DataFixTypes.OPTIONS`), applied to the
+//! The `OPTIONS` data fixers of 1.21.5 (`DataFixTypes.OPTIONS`), applied to the
 //! raw key/value strings of an `options.txt` older than the current version.
+//! The ten fixers, applied as `update` walks them when `version < V`:
+//! 505 (`useVbo` forced to `true`), 816 (language lower-cased), 1344 (GLFW key
+//! codes to key names), 1446 (key names gain the `key.keyboard.` prefix), 1936
+//! (`chatOpacity` to `textBackgroundOpacity`), 2558 (`swapHands` to
+//! `swapOffhand`), 3201 (`programer_art` to `programmer_art`), 3214 (`ao` to a
+//! boolean), 3319 (`onboardAccessibility` false), 3943
+//! (`menuBackgroundBlurriness` to whole tenths). 26.x's 2556, 4651, 4661 and
+//! 4892 fixers do not exist in 1.21.5.
 use std::collections::HashMap;
 
 /// A fixer threw an exception; vanilla abandons loading the file.
@@ -140,12 +148,16 @@ enum Number<'a> {
 
 fn java_number(text: &str) -> Option<Number<'_>> {
     let t = text.trim_matches(|c: char| c <= ' ');
-    let (negative, body) = match t.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    let (signed, negative, body) = match t.strip_prefix('-') {
+        Some(rest) => (true, true, rest),
+        None => match t.strip_prefix('+') {
+            Some(rest) => (true, false, rest),
+            None => (false, false, t),
+        },
     };
     match body {
-        "NaN" => return Some(Number::Special(f64::NAN)),
+        // FloatingDecimal rejects a sign on NaN (`-NaN` throws).
+        "NaN" if !signed => return Some(Number::Special(f64::NAN)),
         "Infinity" => {
             return Some(Number::Special(if negative {
                 f64::NEG_INFINITY
@@ -189,19 +201,70 @@ pub fn java_parse_float(text: &str) -> Option<f32> {
     }
 }
 
-fn rename(raw: &mut Raw, from: &str, to: &str, fix: impl FnOnce(&str) -> String) {
-    if let Some(old) = raw.remove(from) {
-        let value = fix(&old);
-        raw.insert(to.to_owned(), value);
+/// `String.toLowerCase(Locale.ROOT)`: the full lowercase mapping plus the
+/// JDK's contextual `Final_Sigma` rule for U+03A3 (a capital sigma preceded by
+/// a cased letter and not followed by one becomes the final sigma U+03C2).
+pub fn to_lowercase_root(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\u{3a3}' && is_final_sigma(&chars, i) {
+            out.push('\u{3c2}');
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+/// SpecialCasing's `Final_Sigma`: preceded by a cased letter and not followed
+/// by one, ignoring case-ignorable characters.
+fn is_final_sigma(chars: &[char], index: usize) -> bool {
+    let preceded = chars[..index]
+        .iter()
+        .rev()
+        .find(|&&c| !is_case_ignorable(c))
+        .is_some_and(|&c| is_cased(c));
+    if !preceded {
+        return false;
+    }
+    match chars[index + 1..]
+        .iter()
+        .find(|&&c| !is_case_ignorable(c))
+    {
+        Some(&c) => !is_cased(c),
+        None => true,
     }
 }
 
-/// `OPTIONS` fixers from `version` up to the current data version.
+/// `Character.isCased` (Unicode `Cased`: uppercase, lowercase and titlecase
+/// letters).
+fn is_cased(c: char) -> bool {
+    c.is_uppercase() || c.is_lowercase() || c.to_lowercase().next().is_some_and(|l| l != c)
+}
+
+/// Unicode `Case_Ignorable`, approximated: the ASCII mid-letter punctuation and
+/// non-ASCII combining marks, format characters and modifier symbols.
+fn is_case_ignorable(c: char) -> bool {
+    if c.is_ascii() {
+        return matches!(c, '\'' | ':' | '.');
+    }
+    matches!(
+        c,
+        '\u{00ad}' | '\u{2018}' | '\u{2019}' | '\u{2024}' | '\u{fe52}' | '\u{ff07}' | '\u{ff0e}'
+    ) || (!c.is_alphabetic() && !c.is_numeric() && !c.is_whitespace() && !c.is_control())
+}
+
+/// `OPTIONS` fixers of 1.21.5 from `version` up to the current data version:
+/// each fixer `V` applies when `version < V`.
 pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
+    if version < 505 {
+        raw.insert("useVbo".into(), "true".into());
+    }
     if version < 816
         && let Some(lang) = raw.get_mut("lang")
     {
-        *lang = lang.to_lowercase();
+        *lang = to_lowercase_root(lang);
     }
     if version < 1344 {
         let keys: Vec<String> = raw
@@ -212,11 +275,11 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
         for key in keys {
             let old = java_parse_int(&raw[&key]).ok_or(FixFailed)?;
             let name = if old < 0 {
-                match old + 100 {
+                match old.wrapping_add(100) {
                     0 => "key.mouse.left".to_owned(),
                     1 => "key.mouse.right".to_owned(),
                     2 => "key.mouse.middle".to_owned(),
-                    button => format!("key.mouse.{}", button + 1),
+                    button => format!("key.mouse.{}", button.wrapping_add(1)),
                 }
             } else {
                 LWJGL3
@@ -237,11 +300,12 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
         for key in keys {
             let old = raw[&key].clone();
             if !old.starts_with("key.mouse") && !old.starts_with("scancode.") {
-                // substring(4) on a shorter value throws.
-                let rest: String = old.chars().skip(4).collect();
-                if old.chars().count() < 4 {
+                // substring(4) on a shorter value throws (UTF-16 code units).
+                let units: Vec<u16> = old.encode_utf16().collect();
+                if units.len() < 4 {
                     return Err(FixFailed);
                 }
+                let rest = String::from_utf16_lossy(&units[4..]);
                 raw.insert(key, format!("key.keyboard.{rest}"));
             }
         }
@@ -254,11 +318,6 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
             "textBackgroundOpacity".into(),
             crate::java_text::double_to_string(background),
         );
-    }
-    if version < 2556 {
-        rename(raw, "fancyGraphics", "graphicsMode", |v| {
-            if v == "true" { "1" } else { "0" }.to_owned()
-        });
     }
     if version < 2558
         && let Some(v) = raw.remove("key_key.swapHands")
@@ -290,35 +349,260 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
         let value = java_parse_float(v).map_or(5, |d| ((d * 10.0) + 0.5).floor() as i32);
         *v = value.to_string();
     }
-    if version < 4651 {
-        let mode = raw.get("graphicsMode").cloned();
-        for (name, fast, fancy, fabulous) in [
-            ("cutoutLeaves", "false", "true", "true"),
-            ("weatherRadius", "5", "10", "10"),
-            ("vignette", "false", "true", "true"),
-            ("improvedTransparency", "false", "false", "true"),
-        ] {
-            let value = match mode.as_deref() {
-                Some("2") => fabulous,
-                Some("0") => fast,
-                _ => fancy,
-            };
-            raw.insert(name.into(), value.into());
-        }
-        raw.insert("graphicsPreset".into(), "custom".into());
-    }
-    if version < 4661 {
-        rename(raw, "showNowPlayingToast", "musicToast", |v| {
-            if v == "false" {
-                "never"
-            } else {
-                "pause_and_toast"
-            }
-            .to_owned()
-        });
-    }
-    if version < 4892 {
-        raw.insert("preferredGraphicsBackend".into(), "default".into());
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(pairs: &[(&str, &str)]) -> Raw {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn fixed(from: i32, pairs: &[(&str, &str)]) -> Raw {
+        let mut r = raw(pairs);
+        update(&mut r, from).expect("fixers succeed");
+        r
+    }
+
+    fn get<'a>(raw: &'a Raw, key: &str) -> Option<&'a str> {
+        raw.get(key).map(String::as_str)
+    }
+
+    #[test]
+    fn force_vbo_505_sets_use_vbo_before_505() {
+        let out = fixed(504, &[("useVbo", "false")]);
+        assert_eq!(get(&out, "useVbo"), Some("true"));
+        let out = fixed(504, &[]);
+        assert_eq!(get(&out, "useVbo"), Some("true"));
+        let out = fixed(505, &[("useVbo", "false")]);
+        assert_eq!(get(&out, "useVbo"), Some("false"));
+    }
+
+    #[test]
+    fn language_lowercase_816_runs_before_816_only() {
+        let out = fixed(815, &[("lang", "EN_US")]);
+        assert_eq!(get(&out, "lang"), Some("en_us"));
+        let out = fixed(816, &[("lang", "EN_US")]);
+        assert_eq!(get(&out, "lang"), Some("EN_US"));
+        let out = fixed(815, &[]);
+        assert_eq!(get(&out, "lang"), None);
+        // Only the 3319 fixer still adds a key at these versions.
+        assert_eq!(get(&out, "onboardAccessibility"), Some("false"));
+    }
+
+    #[test]
+    fn lowercase_root_matches_jdk_final_sigma() {
+        assert_eq!(to_lowercase_root("ΟΔΥΣΣΕΥΣ"), "οδυσσευς");
+        assert_eq!(to_lowercase_root("ΣΑ"), "σα");
+        assert_eq!(to_lowercase_root("Σ"), "σ");
+        assert_eq!(to_lowercase_root("ΑΣ."), "ας.");
+        assert_eq!(to_lowercase_root("ΑΣ'Α"), "ασ'α");
+        assert_eq!(to_lowercase_root("İ_TR"), "i\u{307}_tr");
+        assert_eq!(to_lowercase_root("ß_Ü"), "ß_ü");
+    }
+
+    #[test]
+    fn key_fixer_1344_maps_glfw_codes_mouse_buttons_and_rejects_bad_ints() {
+        let out = fixed(
+            1343,
+            &[
+                ("key_key.forward", "17"),
+                ("key_key.attack", "-100"),
+                ("key_key.use", "-99"),
+                ("key_key.pickItem", "-98"),
+                ("key_key.jump", "-95"),
+                ("key_key.left", "99999"),
+                ("other", "x"),
+            ],
+        );
+        assert_eq!(get(&out, "key_key.forward"), Some("key.keyboard.w"));
+        assert_eq!(get(&out, "key_key.attack"), Some("key.mouse.left"));
+        assert_eq!(get(&out, "key_key.use"), Some("key.mouse.right"));
+        assert_eq!(get(&out, "key_key.pickItem"), Some("key.mouse.middle"));
+        assert_eq!(get(&out, "key_key.jump"), Some("key.mouse.6"));
+        assert_eq!(get(&out, "key_key.left"), Some("key.keyboard.unknown"));
+        assert_eq!(get(&out, "other"), Some("x"));
+        let mut r = raw(&[("key_key.forward", "abc")]);
+        assert!(update(&mut r, 1343).is_err());
+    }
+
+    #[test]
+    fn key_translation_fixer_1446_uses_utf16_units() {
+        let out = fixed(
+            1445,
+            &[
+                ("key_key.forward", "key.w"),
+                ("key_key.attack", "key.mouse.left"),
+                ("key_key.use", "scancode.17"),
+            ],
+        );
+        assert_eq!(get(&out, "key_key.forward"), Some("key.keyboard.w"));
+        assert_eq!(get(&out, "key_key.attack"), Some("key.mouse.left"));
+        assert_eq!(get(&out, "key_key.use"), Some("scancode.17"));
+        let mut r = raw(&[("key_key.forward", "key")]);
+        assert!(update(&mut r, 1445).is_err());
+        let out = fixed(1445, &[("key_key.forward", "key.")]);
+        assert_eq!(get(&out, "key_key.forward"), Some("key.keyboard."));
+        // A surrogate pair counts as two UTF-16 units: "😀ab" is four units.
+        let out = fixed(1445, &[("key_key.forward", "\u{1F600}ab")]);
+        assert_eq!(get(&out, "key_key.forward"), Some("key.keyboard."));
+        let out = fixed(1446, &[("key_key.forward", "key.w")]);
+        assert_eq!(get(&out, "key_key.forward"), Some("key.w"));
+    }
+
+    #[test]
+    fn chat_opacity_1936_computes_text_background_opacity() {
+        for (opacity, expected) in [
+            ("abc", "0.5"),
+            ("0", "0.05"),
+            ("0.4", "0.23000000000000004"),
+        ] {
+            let out = fixed(1935, &[("chatOpacity", opacity)]);
+            assert_eq!(get(&out, "textBackgroundOpacity"), Some(expected), "{opacity}");
+            assert_eq!(get(&out, "chatOpacity"), Some(opacity));
+        }
+        let out = fixed(1936, &[("chatOpacity", "0.4")]);
+        assert_eq!(get(&out, "textBackgroundOpacity"), None);
+        assert_eq!(get(&out, "chatOpacity"), Some("0.4"));
+    }
+
+    #[test]
+    fn swap_hands_2558_renames_the_key_before_2558_only() {
+        let out = fixed(2557, &[("key_key.swapHands", "key.keyboard.f")]);
+        assert_eq!(get(&out, "key_key.swapOffhand"), Some("key.keyboard.f"));
+        assert_eq!(get(&out, "key_key.swapHands"), None);
+        let out = fixed(2558, &[("key_key.swapHands", "key.keyboard.f")]);
+        assert_eq!(get(&out, "key_key.swapHands"), Some("key.keyboard.f"));
+        assert_eq!(get(&out, "key_key.swapOffhand"), None);
+        let out = fixed(2557, &[("key_key.swapOffhand", "key.keyboard.g")]);
+        assert_eq!(get(&out, "key_key.swapOffhand"), Some("key.keyboard.g"));
+    }
+
+    #[test]
+    fn programmer_art_3201_renames_both_resource_pack_lists() {
+        let out = fixed(
+            3200,
+            &[
+                ("resourcePacks", "[\"programer_art\"]"),
+                ("incompatibleResourcePacks", "[\"programer_art\",\"x\"]"),
+            ],
+        );
+        assert_eq!(get(&out, "resourcePacks"), Some("[\"programmer_art\"]"));
+        assert_eq!(get(&out, "incompatibleResourcePacks"), Some("[\"programmer_art\",\"x\"]"));
+        let out = fixed(3201, &[("resourcePacks", "[\"programer_art\"]")]);
+        assert_eq!(get(&out, "resourcePacks"), Some("[\"programer_art\"]"));
+    }
+
+    #[test]
+    fn ao_3214_maps_zero_one_two_and_leaves_other_values() {
+        for (ao, expected) in [
+            ("0", Some("false")),
+            ("1", Some("true")),
+            ("2", Some("true")),
+            ("3", Some("3")),
+        ] {
+            let out = fixed(3213, &[("ao", ao)]);
+            assert_eq!(get(&out, "ao"), expected, "{ao}");
+        }
+        let out = fixed(3213, &[]);
+        assert_eq!(get(&out, "ao"), None);
+        let out = fixed(3214, &[("ao", "2")]);
+        assert_eq!(get(&out, "ao"), Some("2"));
+    }
+
+    #[test]
+    fn onboarding_3319_sets_onboard_accessibility_false() {
+        let out = fixed(3318, &[("onboardAccessibility", "true")]);
+        assert_eq!(out, raw(&[("onboardAccessibility", "false")]));
+        let out = fixed(3318, &[]);
+        assert_eq!(out, raw(&[("onboardAccessibility", "false")]));
+        let out = fixed(3319, &[("onboardAccessibility", "true")]);
+        assert_eq!(out, raw(&[("onboardAccessibility", "true")]));
+    }
+
+    #[test]
+    fn menu_background_blurriness_3943_rounds_float_times_ten() {
+        for (input, expected) in [
+            ("0.5", "5"),
+            ("0.35", "4"),
+            ("0.25", "3"),
+            ("abc", "5"),
+            ("NaN", "0"),
+            ("Infinity", "2147483647"),
+            ("-Infinity", "-2147483648"),
+        ] {
+            let out = fixed(3942, &[("menuBackgroundBlurriness", input)]);
+            assert_eq!(get(&out, "menuBackgroundBlurriness"), Some(expected), "{input}");
+        }
+        let out = fixed(3942, &[]);
+        assert_eq!(get(&out, "menuBackgroundBlurriness"), None);
+        let out = fixed(3943, &[("menuBackgroundBlurriness", "0.5")]);
+        assert_eq!(get(&out, "menuBackgroundBlurriness"), Some("0.5"));
+    }
+
+    #[test]
+    fn full_chain_from_zero_runs_only_the_1215_fixers() {
+        let mut out = raw(&[
+            ("useVbo", "false"),
+            ("lang", "EN_US"),
+            ("key_key.forward", "17"),
+            ("key_key.attack", "-100"),
+            ("chatOpacity", "abc"),
+            ("fancyGraphics", "true"),
+            ("key_key.swapHands", "33"),
+            ("resourcePacks", "[\"programer_art\"]"),
+            ("incompatibleResourcePacks", "[\"programer_art\",\"x\"]"),
+            ("ao", "2"),
+            ("onboardAccessibility", "true"),
+            ("menuBackgroundBlurriness", "0.25"),
+        ]);
+        update(&mut out, 0).unwrap();
+        let expected = raw(&[
+            ("useVbo", "true"),
+            ("lang", "en_us"),
+            ("key_key.forward", "key.keyboard.w"),
+            ("key_key.attack", "key.mouse.left"),
+            ("chatOpacity", "abc"),
+            ("textBackgroundOpacity", "0.5"),
+            ("fancyGraphics", "true"),
+            ("key_key.swapOffhand", "key.keyboard.f"),
+            ("resourcePacks", "[\"programmer_art\"]"),
+            ("incompatibleResourcePacks", "[\"programmer_art\",\"x\"]"),
+            ("ao", "true"),
+            ("onboardAccessibility", "false"),
+            ("menuBackgroundBlurriness", "3"),
+        ]);
+        assert_eq!(out, expected);
+        for gone in [
+            "graphicsMode",
+            "cutoutLeaves",
+            "weatherRadius",
+            "vignette",
+            "improvedTransparency",
+            "graphicsPreset",
+            "musicToast",
+            "preferredGraphicsBackend",
+        ] {
+            assert!(!out.contains_key(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn current_data_version_runs_no_fixer() {
+        let input = raw(&[
+            ("useVbo", "false"),
+            ("lang", "EN_US"),
+            ("key_key.forward", "17"),
+            ("key_key.swapHands", "33"),
+            ("menuBackgroundBlurriness", "0.25"),
+        ]);
+        let mut out = input.clone();
+        update(&mut out, 4325).unwrap();
+        assert_eq!(out, input);
+    }
 }

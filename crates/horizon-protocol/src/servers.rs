@@ -78,7 +78,169 @@ pub fn save(path: &Path, servers: &[ServerEntry]) -> std::io::Result<()> {
             Tag::List(servers.iter().map(ServerEntry::to_tag).collect()),
         )]),
     };
-    let bytes = nbt::write_named(&root, nbt::Limits::default()).map_err(std::io::Error::other)?;
+    write(path, &root)
+}
+/// Reads the top-level document of `servers.dat`.
+fn read_root(path: &Path) -> Option<NamedTag> {
+    let bytes = std::fs::read(path).ok()?;
+    nbt::read_named(&bytes, nbt::Limits::default())
+        .ok()
+        .map(|(root, _)| root)
+}
+
+fn is_hidden(tag: &Tag) -> bool {
+    matches!(tag.get("hidden"), Some(Tag::Byte(1)))
+}
+
+fn tag_ip(tag: &Tag) -> Option<String> {
+    match tag.get("ip") {
+        Some(Tag::String(s)) => Some(s.to_string_lossy()),
+        _ => None,
+    }
+}
+
+/// `ServerList.get`: the saved entry for `ip`, visible entries first and
+/// then hidden ones, matching the address exactly.
+pub fn get(path: &Path, ip: &str) -> Option<ServerEntry> {
+    let root = read_root(path)?;
+    let Some(Tag::List(list)) = root.tag.get("servers") else {
+        return None;
+    };
+    list.iter()
+        .filter(|t| !is_hidden(t))
+        .chain(list.iter().filter(|t| is_hidden(t)))
+        .find(|t| tag_ip(t).as_deref() == Some(ip))
+        .and_then(ServerEntry::from_tag)
+}
+
+/// `ServerList.unhide`: the hidden entry for `ip` becomes visible, moved to
+/// the end of the visible list and saved. Returns the entry when one matched.
+pub fn unhide(path: &Path, ip: &str) -> Option<ServerEntry> {
+    let mut root = read_root(path)?;
+    let list = match root.tag.get_mut("servers") {
+        Some(Tag::List(list)) => list,
+        _ => return None,
+    };
+    let index = list
+        .iter()
+        .position(|t| is_hidden(t) && tag_ip(t).as_deref() == Some(ip))?;
+    let mut tag = list.remove(index);
+    let entry = ServerEntry::from_tag(&tag)?;
+    if let Tag::Compound(map) = &mut tag {
+        map.insert(JavaString::from("hidden"), Tag::Byte(0));
+    }
+    // ServerList.save writes all visible entries before the hidden ones.
+    let at = list.iter().position(is_hidden).unwrap_or(list.len());
+    list.insert(at, tag);
+    write(path, &root).ok()?;
+    Some(entry)
+}
+
+/// `ServerList.set` (the static helper behind `saveSingleServer`): replaces
+/// the first entry with the same name and ip (visible entries first, then
+/// hidden ones), keeping its hidden flag, and saves. False when none matched.
+pub fn set(path: &Path, entry: &ServerEntry) -> std::io::Result<bool> {
+    let mut root = read_root(path).unwrap_or_else(|| NamedTag {
+        name: JavaString::from(""),
+        tag: Tag::Compound(Default::default()),
+    });
+    let Tag::Compound(top) = &mut root.tag else {
+        return Err(std::io::Error::other("servers.dat is not a compound"));
+    };
+    let list = match top
+        .entry(JavaString::from("servers"))
+        .or_insert_with(|| Tag::List(Vec::new()))
+    {
+        Tag::List(list) => list,
+        _ => return Err(std::io::Error::other("servers.dat has no server list")),
+    };
+    let matches = |t: &Tag| {
+        let string = |k: &str| match t.get(k) {
+            Some(Tag::String(s)) => Some(s.to_string_lossy()),
+            _ => None,
+        };
+        string("name").as_deref() == Some(entry.name.as_str())
+            && string("ip").as_deref() == Some(entry.ip.as_str())
+    };
+    let found = list
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !is_hidden(t))
+        .chain(list.iter().enumerate().filter(|(_, t)| is_hidden(t)))
+        .find(|(_, t)| matches(t))
+        .map(|(i, t)| (i, is_hidden(t)));
+    let Some((index, hidden)) = found else {
+        return Ok(false);
+    };
+    let mut replacement = entry.to_tag();
+    if hidden {
+        if let Tag::Compound(map) = &mut replacement {
+            map.insert(JavaString::from("hidden"), Tag::Byte(1));
+        }
+    }
+    list[index] = replacement;
+    write(path, &root)?;
+    Ok(true)
+}
+/// Puts `entry` first, keeping every other entry and field as the file has them (the hidden
+/// ones too). A file that is there but can't be read is left as it is.
+pub fn prepend(path: &Path, entry: &ServerEntry) -> std::io::Result<()> {
+    insert(path, entry, |_| None)
+}
+/// Puts `entry` just after the first entry whose address `after` accepts, or last when none
+/// does, keeping every other entry and field as the file has them (the hidden ones too).
+pub fn insert_after(
+    path: &Path,
+    entry: &ServerEntry,
+    after: impl Fn(&str) -> bool,
+) -> std::io::Result<()> {
+    insert(path, entry, |list| {
+        let ip = |t: &Tag| match t.get("ip") {
+            Some(Tag::String(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        Some(
+            list.iter()
+                .position(|t| after(&ip(t)))
+                .map_or(list.len(), |i| i + 1),
+        )
+    })
+}
+/// Inserts `entry` at the index `at` picks in the file's list (`None`: first).
+fn insert(
+    path: &Path,
+    entry: &ServerEntry,
+    at: impl Fn(&[Tag]) -> Option<usize>,
+) -> std::io::Result<()> {
+    let mut root = match std::fs::read(path) {
+        Ok(bytes) => {
+            nbt::read_named(&bytes, nbt::Limits::default())
+                .map_err(std::io::Error::other)?
+                .0
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NamedTag {
+            name: JavaString::from(""),
+            tag: Tag::Compound(Default::default()),
+        },
+        Err(e) => return Err(e),
+    };
+    let Tag::Compound(top) = &mut root.tag else {
+        return Err(std::io::Error::other("servers.dat is not a compound"));
+    };
+    match top
+        .entry(JavaString::from("servers"))
+        .or_insert_with(|| Tag::List(Vec::new()))
+    {
+        Tag::List(list) => {
+            let index = at(list).unwrap_or(0);
+            list.insert(index, entry.to_tag());
+        }
+        _ => return Err(std::io::Error::other("servers.dat has no server list")),
+    }
+    write(path, &root)
+}
+fn write(path: &Path, root: &NamedTag) -> std::io::Result<()> {
+    let bytes = nbt::write_named(root, nbt::Limits::default()).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("dat_tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, path)
@@ -129,6 +291,98 @@ mod tests {
             nbt::read_named(&std::fs::read(&path).unwrap(), nbt::Limits::default()).unwrap();
         assert_eq!(root.name, JavaString::from(""));
         assert!(matches!(root.tag.get("servers"), Some(Tag::List(l)) if l.len() == 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prepend_keeps_hidden_entries_and_unknown_fields() {
+        let dir = std::env::temp_dir().join(format!("horizon-prepend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("servers.dat");
+        prepend(&path, &ServerEntry::new("First", "a.example")).unwrap();
+        assert_eq!(load(&path), [ServerEntry::new("First", "a.example")]);
+        let hidden = Tag::compound([
+            ("name", Tag::String(JavaString::from("Direct"))),
+            ("ip", Tag::String(JavaString::from("b.example"))),
+            ("hidden", Tag::Byte(1)),
+            ("someUnknownField", Tag::String(JavaString::from("x"))),
+        ]);
+        let root = NamedTag {
+            name: JavaString::from(""),
+            tag: Tag::compound([("servers", Tag::List(vec![hidden.clone()]))]),
+        };
+        write(&path, &root).unwrap();
+        prepend(&path, &ServerEntry::new("Top", "c.example")).unwrap();
+        let (root, _) =
+            nbt::read_named(&std::fs::read(&path).unwrap(), nbt::Limits::default()).unwrap();
+        let Some(Tag::List(list)) = root.tag.get("servers") else {
+            panic!("a server list");
+        };
+        assert_eq!(
+            list,
+            &[ServerEntry::new("Top", "c.example").to_tag(), hidden]
+        );
+        // A file that can't be read stays as it is.
+        std::fs::write(&path, b"not nbt").unwrap();
+        assert!(prepend(&path, &ServerEntry::new("Top", "c.example")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not nbt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn server_list_get_unhide_and_set_match_vanilla() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-serverlist-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("servers.dat");
+        let hidden = |name: &str, ip: &str| {
+            let mut t = ServerEntry::new(name, ip).to_tag();
+            if let Tag::Compound(map) = &mut t {
+                map.insert(JavaString::from("hidden"), Tag::Byte(1));
+            }
+            t
+        };
+        let root = NamedTag {
+            name: JavaString::from(""),
+            tag: Tag::compound([(
+                "servers",
+                Tag::List(vec![
+                    ServerEntry::new("Visible", "visible.example").to_tag(),
+                    hidden("Direct", "direct.example"),
+                ]),
+            )]),
+        };
+        write(&path, &root).unwrap();
+
+        // get looks at visible entries and then hidden ones, by exact ip.
+        assert_eq!(
+            get(&path, "visible.example"),
+            Some(ServerEntry::new("Visible", "visible.example"))
+        );
+        assert_eq!(
+            get(&path, "direct.example"),
+            Some(ServerEntry::new("Direct", "direct.example"))
+        );
+        assert_eq!(get(&path, "missing.example"), None);
+
+        // set replaces by name and ip, keeping a hidden entry hidden.
+        let mut direct = ServerEntry::new("Direct", "direct.example");
+        direct.accept_textures = Some(true);
+        assert!(set(&path, &direct).unwrap());
+        assert!(!set(&path, &ServerEntry::new("Other", "direct.example")).unwrap());
+        assert_eq!(get(&path, "direct.example"), Some(direct.clone()));
+
+        // unhide moves the hidden entry to the visible end; unknown fields stay.
+        let unhidden = unhide(&path, "direct.example").unwrap();
+        assert_eq!(unhidden, direct);
+        assert_eq!(
+            load(&path),
+            [
+                ServerEntry::new("Visible", "visible.example"),
+                direct.clone(),
+            ]
+        );
+        assert!(unhide(&path, "direct.example").is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -4,13 +4,13 @@ use crate::worldgen::{
     DecodeError, Object, decode_noise, int_range, integer, number_text, required,
 };
 use horizon_core::{
-    noise::{Noise, NoiseStack},
+    noise::v1215::NormalNoise,
     random::{LegacyRandom, RandomSource, WorldgenRandom},
 };
 use serde_json::value::RawValue;
 #[derive(Clone, Debug)]
 pub(super) struct NoiseProvider {
-    noise: NoiseStack,
+    noise: NormalNoise,
     scale: f32,
     choice: Choice,
 }
@@ -27,7 +27,7 @@ enum Choice {
     Dual {
         states: Vec<BlockStateId>,
         variety: [i32; 2],
-        slow: NoiseStack,
+        slow: NormalNoise,
         scale: f32,
     },
 }
@@ -38,8 +38,10 @@ impl NoiseProvider {
         kind: &str,
     ) -> Result<Self, DecodeError> {
         let seed = long(required(object, "seed")?)?;
-        let noise = decode_noise(required(object, "noise")?.get())?
-            .create(&mut WorldgenRandom::new(LegacyRandom::new(seed)))?;
+        let noise = NormalNoise::create(
+            &mut WorldgenRandom::new(LegacyRandom::new(seed)),
+            decode_noise(required(object, "noise")?.get())?,
+        );
         let scale = positive(required(object, "scale")?)?;
         let choice = match kind {
             "minecraft:noise" => Choice::States(states(required(object, "states")?, bindings)?),
@@ -53,8 +55,10 @@ impl NoiseProvider {
             "minecraft:dual_noise" => Choice::Dual {
                 states: states(required(object, "states")?, bindings)?,
                 variety: variety(required(object, "variety")?)?,
-                slow: decode_noise(required(object, "slow_noise")?.get())?
-                    .create(&mut WorldgenRandom::new(LegacyRandom::new(seed)))?,
+                slow: NormalNoise::create(
+                    &mut WorldgenRandom::new(LegacyRandom::new(seed)),
+                    decode_noise(required(object, "slow_noise")?.get())?,
+                ),
                 scale: positive(required(object, "slow_scale")?)?,
             },
             _ => return Err(DecodeError::Field("noise state provider type")),
@@ -71,7 +75,7 @@ impl NoiseProvider {
         p: [i32; 3],
     ) -> Result<BlockStateId, StateProviderError<E>> {
         let fast = || {
-            self.noise.get3(
+            self.noise.get_value(
                 f64::from(p[0]) * f64::from(self.scale),
                 f64::from(p[1]) * f64::from(self.scale),
                 f64::from(p[2]) * f64::from(self.scale),
@@ -86,7 +90,8 @@ impl NoiseProvider {
                 low,
                 high,
             } => {
-                if fast() < *threshold {
+                // threshold is a float widened to double for the compare.
+                if fast() < f64::from(*threshold) {
                     low[random.next_int_bound(low.len() as i32)? as usize]
                 } else if random.next_float() < *chance {
                     high[random.next_int_bound(high.len() as i32)? as usize]
@@ -101,14 +106,15 @@ impl NoiseProvider {
                 scale,
             } => {
                 // The slow path intentionally multiplies at float precision.
+                // Slow coordinates multiply int * float in f32, then widen.
                 let sample = |p: [i32; 3]| {
-                    slow.get3(
+                    slow.get_value(
                         f64::from(p[0] as f32 * *scale),
                         f64::from(p[1] as f32 * *scale),
                         f64::from(p[2] as f32 * *scale),
                     )
                 };
-                let fraction = (f64::from(sample(p)) - -1.) / 2.;
+                let fraction = (sample(p) - -1.0) / 2.0;
                 let low = f64::from(variety[0]);
                 let high = f64::from(variety[1] + 1);
                 let count = (if fraction < 0. {
@@ -134,8 +140,8 @@ impl NoiseProvider {
         })
     }
 }
-fn index(noise: f32, count: usize) -> usize {
-    (((1.0f32 + noise) / 2.0f32).clamp(0., 0.9999) * count as f32) as usize
+fn index(noise: f64, count: usize) -> usize {
+    (((1.0 + noise) / 2.0).clamp(0.0, 0.9999) * count as f64) as usize
 }
 fn states(
     raw: &RawValue,

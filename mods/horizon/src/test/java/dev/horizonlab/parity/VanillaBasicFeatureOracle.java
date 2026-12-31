@@ -15,11 +15,41 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.*;
-import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 
 /** Invokes native block-writing features through an observable mutable world. */
 public final class VanillaBasicFeatureOracle {
     private static final class Stop extends RuntimeException {}
+    /** 1.21.5 has no FeaturePlacer; 26.3's placer (with reusable buffers) over 1.21.5 placement APIs. */
+    private static final class FeaturePlacer {
+        final WorldGenLevel level;final net.minecraft.world.level.chunk.ChunkGenerator generator;
+        final List<BlockPos> positions=new ArrayList<>();final List<Integer> modifierIndices=new ArrayList<>();final List<BlockPos> modifiedPositions=new ArrayList<>();
+        FeaturePlacer(WorldGenLevel level,net.minecraft.world.level.chunk.ChunkGenerator generator){this.level=level;this.generator=generator;}
+        boolean place(PlacedFeature placedFeature,RandomSource random,BlockPos origin){return place(placedFeature,random,origin,false);}
+        boolean placeWithBiomeCheck(PlacedFeature placedFeature,RandomSource random,BlockPos origin){return place(placedFeature,random,origin,true);}
+        private boolean place(PlacedFeature placedFeature,RandomSource random,BlockPos origin,boolean biomeCheck){
+            var topFeature=biomeCheck?Optional.of(placedFeature):Optional.<PlacedFeature>empty();
+            var context=new PlacementContext(level,generator,topFeature);
+            var feature=placedFeature.feature().value();
+            List<PlacementModifier> placement=placedFeature.placement();
+            if(placement.isEmpty())return feature.place(level,generator,random,origin);
+            boolean placedAny=false;
+            positions.add(origin);modifierIndices.add(0);
+            for(;!positions.isEmpty();modifiedPositions.clear()){
+                BlockPos pos=positions.remove(positions.size()-1);
+                int modifierIndex=modifierIndices.remove(modifierIndices.size()-1);
+                PlacementModifier modifier=placement.get(modifierIndex);
+                modifier.getPositions(context,random,pos).forEach(modifiedPositions::add);
+                int nextModifierIndex=modifierIndex+1;
+                if(nextModifierIndex<placement.size()){
+                    for(int i=modifiedPositions.size()-1;i>=0;i--){positions.add(modifiedPositions.get(i));modifierIndices.add(nextModifierIndex);}
+                } else {
+                    for(BlockPos nextPos:modifiedPositions)placedAny|=feature.place(level,generator,random,nextPos);
+                }
+            }
+            return placedAny;
+        }
+    }
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
         final Block[] BLOCKS={Blocks.AIR,Blocks.STONE,Blocks.COBBLESTONE,Blocks.END_STONE,Blocks.OBSIDIAN};
@@ -34,7 +64,7 @@ public final class VanillaBasicFeatureOracle {
             for(var line:Files.readAllLines(dir.resolve("inputs.txt"))) {
                 var f=JsonParser.parseString(line).getAsJsonObject();long seed=f.get("seed").getAsLong();
                 RandomSource random=f.get("legacy").getAsBoolean()?new LegacyRandomSource(seed):new XoroshiroRandomSource(seed);
-                var decoded=Feature.DIRECT_CODEC.parse(JsonOps.INSTANCE,JsonParser.parseString(f.get("definition").getAsString())).result();
+                var decoded=ConfiguredFeature.DIRECT_CODEC.parse(JsonOps.INSTANCE,JsonParser.parseString(f.get("definition").getAsString())).result();
                 var modifiers=new ArrayList<PlacementModifier>();boolean valid=true;
                 if(f.has("placement"))for(var json:f.getAsJsonArray("placement")) {
                     try {var modifier=PlacementModifier.CODEC.parse(JsonOps.INSTANCE,json).result();if(modifier.isPresent())modifiers.add(modifier.get());else valid=false;}
@@ -44,6 +74,7 @@ public final class VanillaBasicFeatureOracle {
                     out.println("decode ok");int[] calls={0};int fail=f.get("fail").getAsInt(),reject=f.get("reject").getAsInt();
                     var states=new TreeMap<BlockPos,BlockState>(Comparator.<BlockPos>comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getZ));
                     var world=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class<?>[]{WorldGenLevel.class},(proxy,method,values)->{
+                        if(method.getName().equals("ensureCanWrite"))return true;
                         if(method.getName().equals("getMinY"))return -64;
                         if(method.getName().equals("getHeight")&&(values==null||values.length==0))return 384;
                         if(method.getName().equals("getSeaLevel"))return 63;

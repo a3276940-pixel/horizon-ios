@@ -979,3 +979,84 @@ pub fn rule_in<V: super::packrat::Value>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_fully;
+
+    /// A crafted over-deep value must be rejected, never overflow the stack.
+    #[test]
+    fn deeply_nested_compound_is_rejected_not_overflowed() {
+        let mut deep = String::from("1");
+        for _ in 0..400 {
+            deep = format!("{{a:{deep}}}");
+        }
+        assert!(parse_fully(&deep).is_err());
+    }
+
+    /// The `extra` chain of a JSON text component is the same SNBT shape.
+    #[test]
+    fn deeply_nested_list_is_rejected_not_overflowed() {
+        let mut deep = String::from("\"x\"");
+        for _ in 0..400 {
+            deep = format!("[{deep}]");
+        }
+        assert!(parse_fully(&deep).is_err());
+    }
+
+    /// Shallow, real command values must still parse (the cap is not too low).
+    #[test]
+    fn shallow_values_still_parse() {
+        assert!(parse_fully("{a:{b:{c:1}}}").is_ok());
+        assert!(parse_fully("[[1,2],[3,4]]").is_ok());
+    }
+
+    /// At EOF the failed character literal is stored too, so the first
+    /// terminal error of the float/integer path wins (`argument.literal.incorrect`);
+    /// inside an array the leading-zero error is still the furthest one.
+    #[test]
+    fn leading_zero_error_in_eof_context_and_array() {
+        let e = parse_fully("012").unwrap_err();
+        assert_eq!(e.key, "argument.literal.incorrect");
+        assert_eq!(e.cursor, 3);
+        let e = parse_fully("[B;012]").unwrap_err();
+        assert_eq!(e.key, "snbt.parser.leading_zero_not_allowed");
+        assert_eq!(e.cursor, 6);
+    }
+
+    /// Failed terminal characters at EOF are stored and surfaced as
+    /// `argument.literal.incorrect` at the end of the input.
+    #[test]
+    fn eof_errors_report_the_expected_literal() {
+        for (text, cursor) in [
+            ("{", 1),
+            ("[", 1),
+            ("{ x", 3),
+            ("{a:1", 4),
+            ("{a:{}", 5),
+            ("[B;1", 4),
+        ] {
+            let e = parse_fully(text).unwrap_err();
+            assert_eq!(e.key, "argument.literal.incorrect", "{text}");
+            assert_eq!(e.cursor, cursor, "{text}");
+        }
+    }
+
+    /// Deep but real values parse: 50 nested compounds, and an item whose
+    /// `container` holds an item with a `container`, ten levels down.
+    #[test]
+    fn deep_real_values_still_parse() {
+        let mut compound = String::from("1");
+        for _ in 0..50 {
+            compound = format!("{{a:{compound}}}");
+        }
+        assert!(parse_fully(&compound).is_ok());
+        let mut item = String::from("{id:\"minecraft:stone\",count:1}");
+        for _ in 0..10 {
+            item = format!(
+                "{{id:\"minecraft:shulker_box\",count:1,components:{{\"minecraft:container\":[{{slot:0,item:{item}}}]}}}}"
+            );
+        }
+        assert!(parse_fully(&item).is_ok());
+    }
+}

@@ -127,10 +127,10 @@ What was ported to get there:
 
 Exported facts used: `block-behaviours.json` (class chains, `isSolid`, full
 face sturdiness), `gameplay-facts.json` (`offset` flag, emission, shapes),
-the `#minecraft:blocks_fluid_flow` tag and the occlusion faces already loaded
-for face visibility. Offset types and maximum offsets, shade-brightness and
-emissive overrides are keyed by class or block name and checked by the facts
-gate.
+`BlockState.blocksMotion()` (legacy solidity except cobweb and bamboo sapling)
+and the occlusion faces already loaded for face visibility. Offset types and
+maximum offsets, shade-brightness and emissive overrides are keyed by class or
+block name and checked by the facts gate.
 
 ## What remains different or untested
 
@@ -142,6 +142,11 @@ gate.
 - Opaque leaves: the vertex layer carries a flag (`OPAQUE_LAYER`) that makes
   the terrain shader ignore the texture's alpha; the shader side is not
   compared (GPU pixels).
+- Leaf culling: the fixture builds its `Mesher` with `LeafCullingMode::Off`,
+  so the gate compares vanilla's leaves. The Solid, Solid Aggressive and
+  Hollow modes deliberately change the opaque layer or drop quads; they are
+  covered by `crates/horizon-client-render/src/mesher/leaf_culling_tests.rs`
+  and never by the parity corpus.
 - Layers: vanilla's solid and cutout layers are compared as one class because
   Horizon draws both in its opaque pass.
 - Not compared: block entities and their renderers, animated sprite frames,

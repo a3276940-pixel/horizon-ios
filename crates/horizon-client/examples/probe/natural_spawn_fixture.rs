@@ -7,7 +7,7 @@
 //! 0.75); `neutral_box` is the box that leaves a mob with: polar bears,
 //! ocelots and rabbits after the first of their group are babies (chance
 //! 1.0), foxes and axolotls from the third, sulfur cubes have size 2, salmon
-//! are small, slimes and magma cubes keep size 1, tropical fish school.
+//! are small, pufferfish are half size (puff state 0), slimes and magma cubes keep size 1, tropical fish school.
 //!
 //! Spawner cases (`mode=spawner`, tools/test_spawner_parity.py) tick a
 //! `mobs::spawner::Spawner` loaded from the case's SNBT on the same world and
@@ -38,7 +38,7 @@ use horizon_client::{
         },
         spawner::{
             SpawnDataExt, Spawner, SpawnerAdded, SpawnerEvent, SpawnerExt, SpawnerLevel,
-            SpawnerSpawn,
+            SpawnerSpawn, loaded_dimensions,
         },
         species::{self, Baby},
         trial_spawner::{
@@ -53,7 +53,8 @@ use horizon_core::{
     random::{LegacyRandom, RandomSource},
 };
 use horizon_world::{
-    block_collision::BlockCollisionRegistry, chunk::BlockState, nbt::Tag, registry::BlockStateId,
+    block_collision::BlockCollisionRegistry, chunk::BlockState, loot::PackOverlay, nbt::Tag,
+    registry::BlockStateId,
 };
 use serde_json::Value;
 use std::{
@@ -267,7 +268,8 @@ impl NaturalLevel for World<'_> {
         self.biome_info(x, y, z).map(|b| &b.spawns)
     }
     fn spawn_cost(&self, entity: &str, x: i32, y: i32, z: i32) -> Option<SpawnCost> {
-        self.biome_info(x, y, z)?.spawn_costs.get(entity).copied()
+        // getRoughBiome: the chunk's quart-resolution noise biome (no zoom).
+        self.biome_info(x & !3, y & !3, z & !3)?.spawn_costs.get(entity).copied()
     }
     fn creature_probability(&self, x: i32, y: i32, z: i32) -> f32 {
         self.biome_info(x, y, z)
@@ -337,9 +339,6 @@ impl NaturalLevel for World<'_> {
             .borrow()
             .iter()
             .any(|(_, b)| b.intersects(bounds))
-    }
-    fn spawn_mobs(&self) -> bool {
-        self.spawn_mobs
     }
     fn heightmap(&self, kind: Heightmap, x: i32, z: i32) -> i32 {
         (self.min_y()..=self.max_y())
@@ -475,7 +474,7 @@ fn neutral_box(l: &World, r: &SpawnRequest) -> Aabb {
     }
     match r.species {
         Species::SulfurCube => (w, h) = (w * 2.0, h * 2.0),
-        Species::Salmon => (w, h) = (w * 0.5, h * 0.5),
+        Species::Salmon | Species::Pufferfish => (w, h) = (w * 0.5, h * 0.5),
         _ => {}
     }
     let [x, y, z] = r.position;
@@ -522,11 +521,11 @@ pub fn main() -> horizon_client::Result<()> {
     let registry = assets.registry;
     let facts = BlockFacts::load(root, registry)?;
     let data = MobData::load(root, &facts);
-    let items = Items::tags_only(root)?;
+    let items = Items::tags_only(root, &PackOverlay::NONE)?;
     // Trial spawner rewards: the loot tables and the configs.
     let loot = if input.contains("mode=trial") || input.contains("mode=vault") {
         horizon_client::mobs::trial_spawner::load_registry(root);
-        horizon_client::structure_blocks::loot_data(root)
+        horizon_client::structure_blocks::loot_data(root, &PackOverlay::NONE)
     } else {
         None
     };
@@ -670,9 +669,10 @@ pub fn main() -> horizon_client::Result<()> {
         };
         let respawn = {
             let r = get("respawn", "0,-1000,0/minecraft:overworld");
-            let (p, d) = r.split_once('/').ok_or("bad respawn")?;
+            // The world spawn is the level data's, shared by every dimension.
+            let (p, _) = r.split_once('/').ok_or("bad respawn")?;
             let v: Vec<i32> = p.split(',').map(|n| n.parse().unwrap_or(0)).collect();
-            (d == dimension_id).then_some([v[0], v[1], v[2]])
+            Some([v[0], v[1], v[2]])
         };
         let unloaded = c
             .get("unloaded")
@@ -693,14 +693,7 @@ pub fn main() -> horizon_client::Result<()> {
                 .split(',')
                 .map(|n| n.parse().unwrap_or(0.0))
                 .collect();
-            // EntityType.create makes no monsters in peaceful.
-            if get("difficulty", "normal") == "peaceful"
-                && types.types.get(parts[0]).is_some_and(|t| {
-                    !horizon_client::mobs::spawn_rules::allowed_in_peaceful(t.species)
-                })
-            {
-                continue;
-            }
+            // 1.21.5's EntityType.create makes monsters in peaceful too (they despawn when ticked).
             case_entities.push((
                 parts[0].to_owned(),
                 [v[0], v[1], v[2]],
@@ -744,12 +737,24 @@ pub fn main() -> horizon_client::Result<()> {
                 case_entities
                     .iter()
                     .filter_map(|(id, p, _)| {
-                        let t = types.types.get(id)?;
+                        // `BuiltInRegistries.ENTITY_TYPE.getValue`: an unknown id (a 26.x mob, say)
+                        // is the registry's default, the pig.
+                        let id = if types.types.contains_key(id) {
+                            id.clone()
+                        } else {
+                            "minecraft:pig".to_owned()
+                        };
+                        let t = types.types.get(&id)?;
                         // Entity.setPos (a shulker sits at its block's centre).
                         let p = horizon_client::mobs::spawner::entity_position(t.species, *p);
                         Some((
-                            id.clone(),
-                            spawn_box(p[0], p[1], p[2], t.width as f32, t.height as f32),
+                            id,
+                            // A pufferfish (puff state 0) is half its type's size (`getDefaultDimensions`).
+                            if t.species == Species::Pufferfish {
+                                spawn_box(p[0], p[1], p[2], t.width as f32 * 0.5, t.height as f32 * 0.5)
+                            } else {
+                                spawn_box(p[0], p[1], p[2], t.width as f32, t.height as f32)
+                            },
                         ))
                     })
                     .collect(),
@@ -765,7 +770,7 @@ pub fn main() -> horizon_client::Result<()> {
         };
         let mut random = LegacyRandom::new(get("seed", "0").parse()?);
         let mut log: Vec<String> = Vec::new();
-        let mut spawn = |l: &World, r: &SpawnRequest| -> Option<Spawned> {
+        let mut spawn = |l: &World, r: &SpawnRequest, _: &mut LegacyRandom| -> Option<Spawned> {
             let bounds = neutral_box(l, r);
             l.entities.borrow_mut().push((r.entity.to_owned(), bounds));
             Some(Spawned {
@@ -795,7 +800,7 @@ pub fn main() -> horizon_client::Result<()> {
                 chunk,
                 &mut gen_random,
                 &mut rules,
-                &mut spawn,
+                &mut |l, r, rng| spawn(l, r, rng).is_some(),
                 &mut |e| match e {
                     GenEvent::Column(x, z) => log.push(format!("col {x} {z}")),
                     GenEvent::Spawn(t, p, yaw) => spawns.push(format!(
@@ -925,7 +930,14 @@ fn spawner_case(
         let mut spawn = |l: &World, r: &SpawnerSpawn| -> Option<SpawnerAdded> {
             let t = l.s.types.types.get(r.id)?;
             let [x, y, z] = r.position;
-            let bounds = spawn_box(x, y, z, t.width as f32, t.height as f32);
+            let (w, h) = loaded_dimensions(
+                r.id,
+                t.species,
+                t.width as f32,
+                t.height as f32,
+                r.entity,
+            );
+            let bounds = spawn_box(x, y, z, w, h);
             l.entities.borrow_mut().push((r.id.to_owned(), bounds));
             spawned.push_back(format!(
                 "{tick} spawn {} {} {} {} {}",
@@ -1045,22 +1057,12 @@ fn trial_case(
                 1
             };
             let [x, y, z] = r.position;
-            let scale = size as f32;
-            let bounds = spawn_box(x, y, z, t.width as f32 * scale, t.height as f32 * scale);
+            let (width, height) =
+                loaded_dimensions(r.id, t.species, t.width as f32, t.height as f32, r.entity);
+            let bounds = spawn_box(x, y, z, width, height);
             l.entities.borrow_mut().push((r.id.to_owned(), bounds));
             let uuid = [1, 0, 0, l.trial_count.get()];
             l.trial_count.set(l.trial_count.get() + 1);
-            // Zombie.readAdditionalSaveData: IsBaby halves the box
-            // (getAgeScale); finalizeSpawn's fixed random never makes one.
-            let baby = match r
-                .entity
-                .get(&horizon_world::nbt::JavaString::from("IsBaby"))
-            {
-                Some(Tag::Byte(v)) => *v != 0,
-                Some(Tag::Int(v)) => *v != 0,
-                _ => false,
-            };
-            let height = t.height as f32 * scale * if baby { 0.5 } else { 1.0 };
             l.trial_mobs
                 .borrow_mut()
                 .push((uuid, r.position, height, bounds));
@@ -1084,6 +1086,10 @@ fn trial_case(
                 None => loot.roll_split(table, random),
             };
             for stack in &drops {
+                // ItemEntity's constructor draws initial x and z velocities;
+                // spawnItem replaces those velocities after drawing its power.
+                random.next_double();
+                random.next_double();
                 random.next_double();
                 let spread = 0.017_227_5 * 2.0;
                 let v = [

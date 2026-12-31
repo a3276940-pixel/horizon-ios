@@ -197,7 +197,7 @@ public final class ServerPackClient {
                     send(ServerboundLoginAcknowledgedPacket.INSTANCE);
                     break;
                 } else if (p instanceof ClientboundLoginDisconnectPacket d) {
-                    record("login refused " + d.reason().getString());
+                    record("login refused " + d.getReason().getString());
                     return;
                 }
             }
@@ -258,11 +258,6 @@ public final class ServerPackClient {
                 new GameProtocols.Context() {
                     @Override
                     public boolean hasInfiniteMaterials() {
-                        return false;
-                    }
-
-                    @Override
-                    public boolean canUseCommandBlocks() {
                         return false;
                     }
                 });

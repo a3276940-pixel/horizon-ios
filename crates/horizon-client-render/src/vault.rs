@@ -463,8 +463,11 @@ impl Vault {
                         self.config.deactivation_range,
                     );
                 };
-                // DefaultDispenseItemBehavior.spawnItem going up, accuracy 2: the
-                // power only scales x and z, which are 0.
+                // ItemEntity's constructor draws initial x and z velocities;
+                // spawnItem replaces those after drawing its power. Going up,
+                // accuracy 2: the power only scales x and z, which are 0.
+                random.next_double();
+                random.next_double();
                 random.next_double();
                 let spread = 0.017_227_5 * 2.0;
                 let v = [
@@ -734,6 +737,56 @@ mod tests {
                 1.0
             )]
         );
+    }
+
+    #[test]
+    fn cycling_to_the_same_display_item_does_not_resend_shared_data() {
+        let mut v = Vault::default();
+        v.state_updating_resumes_at = 100;
+        let mut random = LegacyRandom::new(1);
+        let mut events = Vec::new();
+        let mut rolls = 0;
+        let mut roll = |_: &str, _: &mut LegacyRandom, _: bool| {
+            let mut item = ItemStack::new("minecraft:diamond_axe", 1);
+            if rolls == 0 {
+                item.enchant("minecraft:efficiency", 2);
+                item.enchant("minecraft:unbreaking", 2);
+            } else {
+                item.enchant("minecraft:unbreaking", 2);
+                item.enchant("minecraft:efficiency", 2);
+            }
+            rolls += 1;
+            vec![item]
+        };
+        let state = v.server_tick(
+            &Level {
+                time: 20,
+                players: Vec::new(),
+            },
+            &mut random,
+            [0, 0, 0],
+            VaultState::Active,
+            false,
+            &mut roll,
+            &mut events,
+        );
+        assert_eq!(state, VaultState::Active);
+        assert_eq!(events, [VaultEvent::BlockUpdated]);
+        events.clear();
+        let state = v.server_tick(
+            &Level {
+                time: 40,
+                players: Vec::new(),
+            },
+            &mut random,
+            [0, 0, 0],
+            VaultState::Active,
+            false,
+            &mut roll,
+            &mut events,
+        );
+        assert_eq!(state, VaultState::Active);
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]

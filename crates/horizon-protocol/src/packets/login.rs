@@ -1,10 +1,61 @@
 //! Login state: offline/online hello, encryption request, compression,
 //! login plugin queries and the finished game profile.
 use crate::{
-    buf::{Bool, Bytes, Ident, Opt, Rest, Str, StrN, Uuid, VarInt},
+    buf::{Bool, Bytes, Codec, Ident, Opt, Reader, Str, StrN, Uuid, VarInt, Writer},
     packet, packet_enum,
     packets::Empty,
 };
+
+/// `ClientboundCustomQueryPacket.MAX_PAYLOAD_SIZE` /
+/// `ServerboundCustomQueryAnswerPacket.MAX_PAYLOAD_SIZE`.
+const MAX_QUERY_PAYLOAD: usize = 1_048_576;
+
+fn query_payload(r: &mut Reader) -> crate::Result<Vec<u8>> {
+    if r.remaining() > MAX_QUERY_PAYLOAD {
+        return Err(crate::Error::new(format!(
+            "Payload may not be larger than {MAX_QUERY_PAYLOAD} bytes"
+        )));
+    }
+    Ok(r.rest().to_vec())
+}
+
+/// `ClientboundCustomQueryPacket.readUnknownPayload`: the rest of the packet
+/// is the query payload, at most 1 MiB. Horizon keeps the bytes raw instead
+/// of replacing them with a discarded payload.
+pub struct QueryPayload;
+impl Codec<Vec<u8>> for QueryPayload {
+    fn read(r: &mut Reader) -> crate::Result<Vec<u8>> {
+        query_payload(r)
+    }
+    fn write(v: &Vec<u8>, w: &mut Writer) {
+        w.bytes(v);
+    }
+}
+
+/// `ServerboundCustomQueryAnswerPacket.readUnknownPayload`: an optional
+/// payload whose presence byte and data together may not exceed 1 MiB. The
+/// bytes stay raw instead of becoming a discarded answer.
+pub struct QueryAnswerPayload;
+impl Codec<Option<Vec<u8>>> for QueryAnswerPayload {
+    fn read(r: &mut Reader) -> crate::Result<Option<Vec<u8>>> {
+        if r.remaining() > MAX_QUERY_PAYLOAD {
+            return Err(crate::Error::new(format!(
+                "Payload may not be larger than {MAX_QUERY_PAYLOAD} bytes"
+            )));
+        }
+        Ok(if r.bool()? {
+            Some(r.rest().to_vec())
+        } else {
+            None
+        })
+    }
+    fn write(v: &Option<Vec<u8>>, w: &mut Writer) {
+        w.bool(v.is_some());
+        if let Some(v) = v {
+            w.bytes(v);
+        }
+    }
+}
 
 packet!(
     /// com.mojang.authlib.properties.Property.
@@ -29,9 +80,10 @@ packet!(Hello {
     challenge: Vec<u8> => Bytes,
     should_authenticate: bool => Bool,
 });
-packet!(LoginFinished { profile: GameProfile => GameProfile, session: u128 => Uuid });
+// 1.21.5 sends no session id after the profile.
+packet!(LoginFinished { profile: GameProfile => GameProfile, session: u128 => crate::buf::Absent });
 packet!(Compression { threshold: i32 => VarInt });
-packet!(CustomQuery { transaction: i32 => VarInt, channel: String => Ident, data: Vec<u8> => Rest });
+packet!(CustomQuery { transaction: i32 => VarInt, channel: String => Ident, data: Vec<u8> => QueryPayload });
 packet!(CookieRequest { key: String => Ident });
 
 packet_enum!(Clientbound, crate::ids::login::clientbound {
@@ -45,7 +97,7 @@ packet_enum!(Clientbound, crate::ids::login::clientbound {
 
 packet!(ServerHello { name: String => StrN<16>, uuid: u128 => Uuid });
 packet!(Key { key: Vec<u8> => Bytes, challenge: Vec<u8> => Bytes });
-packet!(CustomQueryAnswer { transaction: i32 => VarInt, payload: Option<Vec<u8>> => Opt<Rest> });
+packet!(CustomQueryAnswer { transaction: i32 => VarInt, payload: Option<Vec<u8>> => QueryAnswerPayload });
 packet!(CookieResponse { key: String => Ident, payload: Option<Vec<u8>> => Opt<Bytes> });
 
 packet_enum!(Serverbound, crate::ids::login::serverbound {
@@ -84,7 +136,7 @@ mod tests {
             }),
             Clientbound::LoginFinished(LoginFinished {
                 profile,
-                session: 7,
+                session: 0,
             }),
             Clientbound::Compression(Compression { threshold: 256 }),
             Clientbound::CustomQuery(CustomQuery {
@@ -130,5 +182,45 @@ mod tests {
         })
         .encode();
         assert!(Serverbound::decode(0, &long[1..]).is_err());
+    }
+
+    #[test]
+    fn unknown_query_payloads_are_capped_at_one_mib() {
+        let mut body = custom_query_body(&vec![7; MAX_QUERY_PAYLOAD]);
+        let id = crate::ids::login::clientbound::CUSTOM_QUERY;
+        assert!(matches!(
+            Clientbound::decode(id, &body).unwrap(),
+            Clientbound::CustomQuery(CustomQuery { data, .. }) if data.len() == MAX_QUERY_PAYLOAD
+        ));
+        body = custom_query_body(&vec![7; MAX_QUERY_PAYLOAD + 1]);
+        assert!(Clientbound::decode(id, &body).is_err());
+
+        let answer = |payload: Option<Vec<u8>>| {
+            let encoded = Serverbound::CustomQueryAnswer(CustomQueryAnswer {
+                transaction: 3,
+                payload,
+            })
+            .encode();
+            let mut r = Reader::new(&encoded);
+            let id = r.varint().unwrap();
+            Serverbound::decode(id, r.rest())
+        };
+        // The unknown payload cap counts the presence byte too.
+        assert!(answer(None).is_ok());
+        assert!(matches!(
+            answer(Some(vec![7; MAX_QUERY_PAYLOAD - 1])).unwrap(),
+            Serverbound::CustomQueryAnswer(CustomQueryAnswer { payload: Some(data), .. })
+                if data.len() == MAX_QUERY_PAYLOAD - 1
+        ));
+        assert!(answer(Some(vec![7; MAX_QUERY_PAYLOAD])).is_err());
+    }
+
+    /// A `CustomQuery` body without its packet id.
+    fn custom_query_body(data: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(3);
+        w.string("velocity:player_info");
+        w.bytes(data);
+        w.data
     }
 }

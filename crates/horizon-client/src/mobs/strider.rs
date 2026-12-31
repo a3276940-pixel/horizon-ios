@@ -75,6 +75,22 @@ pub fn pre_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         .is_some_and(|v| v.species == Species::Strider && !v.cold_strider);
     m.extra.flag = !in_warm && !on_warm_strider;
 }
+/// `Entity.isEyeInFluid(LAVA)`: the eye block is lava whose surface is above
+/// the eye (`Entity.updateFluidOnEyes`).
+pub fn eye_in_lava(m: &Mob, w: &MobWorld) -> bool {
+    let eye_y = m.eye_y();
+    let (x, y, z) = (
+        m.position.x.floor() as i32,
+        eye_y.floor() as i32,
+        m.position.z.floor() as i32,
+    );
+    let (fluid, height) = w.fluid_height(x, y, z);
+    fluid == Fluid::Lava && f64::from(y) + height > eye_y
+}
+/// `Strider.canAddPassenger`: no rider aboard and no lava at the eyes.
+pub fn can_add_passenger(m: &Mob, w: &MobWorld) -> bool {
+    !super::equine::is_vehicle(m) && !eye_in_lava(m, w)
+}
 /// `Strider.floatStrider`, after the living tick: standing on the surface of
 /// lava, or bobbing up through it.
 pub fn float(m: &mut Mob, w: &MobWorld) {
@@ -166,5 +182,56 @@ impl Goal for GoToLava {
             self.0.reached = true;
             self.0.try_ticks -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod passenger_tests {
+    use super::*;
+    use crate::mobs::sensor_scan_tests::kind as test_kind;
+    use crate::mobs::world::with_built_test_world;
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    fn strider() -> Mob {
+        let mut kind = test_kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = "minecraft:strider".into();
+        k.species = Species::Strider;
+        Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0)
+    }
+
+    fn with_lava(y: i32, f: impl FnOnce(&MobWorld<'_>)) {
+        let ran = with_built_test_world(
+            &[],
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let lava = registry.default_state("minecraft:lava").unwrap();
+                world.set(0, y, 0, lava).unwrap();
+            },
+            |w, _| f(w),
+        );
+        let _ = ran;
+    }
+
+    /// `Strider.canAddPassenger`: no lava at the eyes and no rider aboard.
+    #[test]
+    fn a_strider_refuses_boarding_in_lava_at_its_eyes_or_with_a_rider() {
+        with_lava(65, |w| {
+            let m = strider();
+            assert!(m.eye_y().floor() as i32 == 65, "strider eye height");
+            assert!(eye_in_lava(&m, w), "lava covers the eyes");
+            assert!(!can_add_passenger(&m, w), "lava at the eyes refuses");
+        });
+        with_lava(64, |w| {
+            let mut m = strider();
+            assert!(!eye_in_lava(&m, w), "lava only under the feet");
+            assert!(can_add_passenger(&m, w), "clear eyes allow boarding");
+            m.extra.rider = Some(9);
+            assert!(!can_add_passenger(&m, w), "an existing rider refuses");
+        });
     }
 }

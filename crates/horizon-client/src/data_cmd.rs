@@ -198,7 +198,43 @@ pub fn scaled_value(tag: &Tag, path: &NbtPath, scale: f64) -> Result<i32, Comman
 }
 /// The text `data get ... <scale>` prints for the scale (`%.2f`).
 pub fn scale_text(scale: f64) -> Text {
-    Text::literal(format!("{scale:.2}"))
+    Text::literal(crate::java_text::format_fixed(scale, 2))
+}
+
+/// `StorageValue.getNumericTag`: `(floatValue, intValue)` of the one numeric
+/// tag at `path` in the command storage `storage` of the roll's level; None
+/// when the storage or path is missing, matches more than one tag or is not
+/// numeric. Used by the loot engine's `storage` number provider.
+pub fn loot_storage_number(
+    storage: &str,
+    path: &str,
+    level: &horizon_world::loot::NativeLootLevel,
+) -> Option<(f32, i32)> {
+    let data = &level
+        .command_storage
+        .iter()
+        .find(|(id, _)| id == storage)?
+        .1;
+    let path = NbtPath::parse(path).ok()?;
+    let tags = path.get(data).ok()?;
+    if tags.len() != 1 {
+        return None;
+    }
+    match &tags[0] {
+        Tag::Byte(v) => Some((f32::from(*v), i32::from(*v))),
+        Tag::Short(v) => Some((f32::from(*v), i32::from(*v))),
+        Tag::Int(v) => Some((*v as f32, *v)),
+        Tag::Long(v) => Some((*v as f32, *v as i32)),
+        Tag::Float(v) => {
+            let value = f32::from_bits(*v);
+            Some((value, value as i32))
+        }
+        Tag::Double(v) => {
+            let value = f64::from_bits(*v);
+            Some((value as f32, value as i32))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +310,37 @@ mod tests {
     }
 
     #[test]
+    fn loot_storage_number_reads_one_numeric_path() {
+        let level = horizon_world::loot::NativeLootLevel {
+            command_storage: vec![(
+                "minecraft:test".into(),
+                tag(r#"{n:7,d:2.5d,s:"x",list:[1,2],deep:{v:3b}}"#),
+            )],
+            ..horizon_world::loot::NativeLootLevel::default()
+        };
+        assert_eq!(
+            loot_storage_number("minecraft:test", "n", &level),
+            Some((7.0, 7))
+        );
+        assert_eq!(
+            loot_storage_number("minecraft:test", "d", &level),
+            Some((2.5, 2))
+        );
+        assert_eq!(
+            loot_storage_number("minecraft:test", "deep.v", &level),
+            Some((3.0, 3))
+        );
+        assert_eq!(loot_storage_number("minecraft:test", "s", &level), None);
+        // More than one tag is not a single numeric value (fallback 0).
+        assert_eq!(
+            loot_storage_number("minecraft:test", "list[]", &level),
+            None
+        );
+        assert_eq!(loot_storage_number("minecraft:other", "n", &level), None);
+        assert_eq!(loot_storage_number("minecraft:test", "bad[", &level), None);
+    }
+
+    #[test]
     fn strings_and_values() {
         assert_eq!(substring("abcdef", 1, Some(3)).unwrap(), "bc");
         assert_eq!(substring("abcdef", -2, None).unwrap(), "ef");
@@ -311,5 +378,6 @@ mod tests {
             "commands.data.get.multiple"
         );
         assert_eq!(scale_text(1.0).plain(), "1.00");
+        assert_eq!(scale_text(0.125).plain(), "0.13");
     }
 }

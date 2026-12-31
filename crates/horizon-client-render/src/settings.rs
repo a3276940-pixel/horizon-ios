@@ -3,13 +3,17 @@
 //! The option screens live in `options_ui`.
 use crate::keybinds::KeyBinds;
 use crate::options_file::{OptionsFile, V};
+use horizon_protocol::packets::configuration::ClientInformation;
 use std::{fs, path::Path};
 
 pub use horizon_client_core::sound_source::SOUND_SOURCES;
 
+/// 1.21.5's `graphicsMode` names, by id (Fast, Fancy, Fabulous).
+pub const GRAPHICS_MODES: [&str; 3] = ["fast", "fancy", "fabulous"];
+
 /// Per-source volumes for the mixer (soundCategory_* except master).
-static SOURCE_VOLUMES: std::sync::RwLock<[f32; 11]> = std::sync::RwLock::new([1.0; 11]);
-pub fn set_source_volumes(volumes: [f32; 11]) {
+static SOURCE_VOLUMES: std::sync::RwLock<[f32; 10]> = std::sync::RwLock::new([1.0; 10]);
+pub fn set_source_volumes(volumes: [f32; 10]) {
     *SOURCE_VOLUMES.write().unwrap_or_else(|e| e.into_inner()) = volumes;
 }
 /// The SoundSource an event plays on. Vanilla callers pick the source; this
@@ -17,13 +21,15 @@ pub fn set_source_volumes(volumes: [f32; 11]) {
 pub fn sound_source(event: &str) -> usize {
     let e = event.trim_start_matches("minecraft:");
     let index = |name: &str| SOUND_SOURCES.iter().position(|n| *n == name).unwrap_or(0);
-    const HOSTILE: [&str; 25] = [
+    const HOSTILE: [&str; 39] = [
         "zombie",
+        "zombie_villager",
         "skeleton",
         "creeper",
         "spider",
         "cave_spider",
         "enderman",
+        "endermite",
         "witch",
         "slime",
         "magma_cube",
@@ -32,22 +38,37 @@ pub fn sound_source(event: &str) -> usize {
         "drowned",
         "husk",
         "stray",
+        "bogged",
         "phantom",
         "pillager",
         "vindicator",
         "evoker",
         "illusioner",
         "ravager",
+        "vex",
         "guardian",
         "elder_guardian",
         "silverfish",
         "zombified_piglin",
         "wither_skeleton",
+        "wither",
+        "ender_dragon",
+        "shulker",
+        "breeze",
+        "hoglin",
+        "zoglin",
+        "piglin",
+        "piglin_brute",
+        "warden",
+        "creaking",
     ];
     if e == "block.potent_sulfur.noxious_gas" {
         // PotentSulfurBlock.animateTick, its only caller, plays it as AMBIENT.
         index("ambient")
     } else if e.starts_with("music_disc.") {
+        index("record")
+    } else if e.starts_with("item.goat_horn.") {
+        // InstrumentItem.play: SoundSource.RECORDS.
         index("record")
     } else if e.starts_with("music.") {
         index("music")
@@ -57,8 +78,7 @@ pub fn sound_source(event: &str) -> usize {
         index("block")
     } else if e.starts_with("ambient.") {
         index("ambient")
-    } else if e.starts_with("ui.") {
-        index("ui")
+    // 1.21.5's SimpleSoundInstance.forUI plays on MASTER (there is no UI source).
     } else if e.starts_with("entity.player.")
         || e.starts_with("item.")
         || e.starts_with("entity.item.")
@@ -68,7 +88,7 @@ pub fn sound_source(event: &str) -> usize {
         index("player")
     } else if let Some(rest) = e.strip_prefix("entity.") {
         let mob = rest.split('.').next().unwrap_or("");
-        if HOSTILE.contains(&mob) {
+        if mob == "hostile" || HOSTILE.contains(&mob) {
             index("hostile")
         } else {
             index("neutral")
@@ -99,7 +119,9 @@ pub struct Settings {
     /// 0..1 (soundCategory_master).
     pub master_volume: f32,
     /// Volumes of every other sound source, indexed like SOUND_SOURCES.
-    pub volumes: [f32; 11],
+    pub volumes: [f32; 10],
+    /// Empty for system default, or a specific audio device name.
+    pub sound_device: String,
     /// Requested scale (0 = auto); rendering caps it to the current framebuffer.
     pub gui_scale: u32,
     pub view_bobbing: bool,
@@ -119,7 +141,11 @@ pub struct Settings {
     pub entity_distance: f32,
     pub entity_shadows: bool,
     pub biome_blend: i32,
-    /// "fast", "fancy", "fabulous" or "custom".
+    /// Horizon's texture filtering (0 none, 1 RGSS, 2 anisotropic) and
+    /// anisotropy bit (0 off, else 2^n), kept out of 1.21.5's options.txt.
+    pub texture_filtering: u8,
+    pub anisotropy_bit: i32,
+    /// "fast", "fancy" or "fabulous", derived from `graphicsMode`.
     pub graphics_preset: String,
     pub mipmap_levels: i32,
     pub weather_radius: i32,
@@ -147,6 +173,8 @@ pub struct Settings {
     pub chat_links: bool,
     pub chat_links_prompt: bool,
     pub chat_opacity: f32,
+    /// Chat Delay in seconds (`chatDelay`): player chat shows this far apart.
+    pub chat_delay: f64,
     pub text_background_opacity: f32,
     pub chat_scale: f32,
     pub chat_width: f32,
@@ -173,8 +201,18 @@ pub struct Settings {
     pub toggle_use: bool,
     /// Taps of the sprint key counted as double taps (sprintWindow).
     pub sprint_window: i32,
+    /// Show the operator items tab in a creative inventory.
+    pub operator_items_tab: bool,
+    /// Allow platform quit shortcuts to close the game window.
+    pub quit_shortcuts: bool,
+    /// On macOS, turn Control-click into a right click.
+    pub ctrl_click_emulates_right_click: bool,
     /// Horizon's own graphics settings (`horizon-graphics.txt`, not options.txt).
     pub horizon: crate::graphics::Graphics,
+    /// The graphics API the game started with: `Options.preferredGraphicsBackendFromStartup`.
+    pub startup_api: crate::graphics::GraphicsApi,
+    /// `Monitor.videoModes` of the window's monitor, for the Video page (set by the game).
+    pub video_modes: Vec<crate::window::VideoMode>,
     /// Controller settings (`horizon-controller.txt`, Horizon's own).
     pub controller: crate::gamepad::PadSettings,
     /// Horizon's optional extras (`horizon-extras.txt`), all off by default.
@@ -184,6 +222,8 @@ pub struct Settings {
     /// The packs in `shaderpacks/`, listed when the Shader Packs page opens; the pick is
     /// `horizon.shader_pack`.
     pub shader_packs: Vec<crate::shader_pack_list::Entry>,
+    /// The picked pack's options while its Shader Options page is open.
+    pub shader_options: Option<crate::shader_options::ShaderOptions>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -193,7 +233,8 @@ impl Default for Settings {
             simulation_distance: 12,
             sensitivity: 0.5,
             master_volume: 1.0,
-            volumes: [1.0; 11],
+            volumes: [1.0; 10],
+            sound_device: String::new(),
             gui_scale: 0,
             view_bobbing: true,
             gamma: 0.5,
@@ -209,6 +250,8 @@ impl Default for Settings {
             entity_distance: 1.0,
             entity_shadows: true,
             biome_blend: 2,
+            texture_filtering: 0,
+            anisotropy_bit: 2,
             graphics_preset: "fancy".into(),
             mipmap_levels: 4,
             weather_radius: 10,
@@ -236,6 +279,7 @@ impl Default for Settings {
             chat_links: true,
             chat_links_prompt: true,
             chat_opacity: 1.0,
+            chat_delay: 0.0,
             text_background_opacity: 0.5,
             chat_scale: 1.0,
             chat_width: 1.0,
@@ -255,11 +299,17 @@ impl Default for Settings {
             toggle_attack: false,
             toggle_use: false,
             sprint_window: 7,
+            operator_items_tab: false,
+            quit_shortcuts: true,
+            ctrl_click_emulates_right_click: false,
             horizon: Default::default(),
+            startup_api: Default::default(),
+            video_modes: Vec::new(),
             controller: Default::default(),
             extras: Default::default(),
             mods: Default::default(),
             shader_packs: Vec::new(),
+            shader_options: None,
         }
     }
 }
@@ -289,31 +339,70 @@ fn put_s(f: &mut OptionsFile, key: &str, v: &str) {
     }
 }
 impl Settings {
+    /// 1.21.5's `graphicsMode` (0 Fast, 1 Fancy, 2 Fabulous) over the settings
+    /// 26.x split it into (the options fix 4651 maps it the same way).
+    pub fn graphics_mode(&self) -> u8 {
+        if self.improved_transparency {
+            2
+        } else if self.cutout_leaves {
+            1
+        } else {
+            0
+        }
+    }
+    /// Options.graphicsMode's setter: leaves, weather radius, vignette and
+    /// improved transparency as Fast, Fancy or Fabulous has them.
+    pub fn set_graphics_mode(&mut self, mode: u8) {
+        let mode = mode.min(2);
+        self.cutout_leaves = mode >= 1;
+        self.vignette = mode >= 1;
+        self.weather_radius = if mode >= 1 { 10 } else { 5 };
+        self.improved_transparency = mode == 2;
+        self.graphics_preset = GRAPHICS_MODES[usize::from(mode)].to_owned();
+    }
+
+    /// The index in `video_modes` of the preferred fullscreen mode, -1 (the desktop's own mode)
+    /// when none is set or the monitor lacks it: `Monitor.indexOfMode`.
+    pub fn video_mode_index(&self) -> i32 {
+        self.file
+            .fullscreen_resolution
+            .as_deref()
+            .and_then(crate::window::VideoMode::read)
+            .and_then(|mode| self.video_modes.iter().position(|m| *m == mode))
+            .map_or(-1, |i| i as i32)
+    }
     pub fn load(path: &Path) -> Self {
         let horizon = path
             .parent()
             .map(crate::graphics::Graphics::load)
             .unwrap_or_default();
+        crate::mipmap::set_dither_cutouts(horizon.dither_cutout_mips);
         let controller = path
             .parent()
             .map(crate::gamepad::PadSettings::load)
             .unwrap_or_default();
-        let extras = path
+        let extras_text = path
             .parent()
-            .map(crate::extras::Extras::load)
+            .and_then(|dir| fs::read_to_string(dir.join(crate::extras::FILE)).ok())
             .unwrap_or_default();
+        let mut extras = crate::extras::Extras::parse(&extras_text);
+        // The enabled mods are the game folder's, shared by its players (`--player-dir`).
         let mods = path
             .parent()
-            .map(crate::mod_list::ModList::load)
+            .map(|dir| crate::mod_list::ModList::load(&crate::logging::shared_dir(dir)))
             .unwrap_or_default();
         let settings = match fs::read(path) {
-            Ok(bytes) => Self {
-                horizon,
-                controller,
-                extras,
-                mods,
-                ..Self::parse(&String::from_utf8_lossy(&bytes))
-            },
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                extras.read_old_options(&extras_text, &text);
+                Self {
+                    horizon,
+                    controller,
+                    extras,
+                    mods,
+                    ..Self::parse(&text)
+                }
+            }
             Err(_) => Self {
                 horizon,
                 controller,
@@ -323,7 +412,11 @@ impl Settings {
             },
         };
         settings.describe_for_crashes();
-        settings
+        // Options.load: the backend asked for at startup, what a restart is measured from.
+        Self {
+            startup_api: settings.horizon.api,
+            ..settings
+        }
     }
     /// The render settings and resource packs a crash report lists.
     fn describe_for_crashes(&self) {
@@ -338,7 +431,7 @@ impl Settings {
                 "render distance {}, simulation distance {}, graphics {}, FOV {:.0}, max FPS {}, VSync {}, fullscreen {}, GUI scale {scale}, smooth lighting {}, clouds {}, biome blend {}, mipmap levels {}",
                 self.render_distance,
                 self.simulation_distance,
-                self.graphics_preset,
+                GRAPHICS_MODES[usize::from(self.graphics_mode())],
                 self.fov,
                 if self.max_fps >= 260 {
                     "unlimited".to_owned()
@@ -371,10 +464,14 @@ impl Settings {
         for (name, _, _) in crate::keybinds::MAPPINGS {
             keys.set(name, &f.key_binding(name));
         }
-        let mut volumes = [1.0; 11];
+        let mut volumes = [1.0; 10];
         for (i, source) in SOUND_SOURCES.iter().enumerate() {
             volumes[i] = f.double(&format!("soundCategory_{source}")) as f32;
         }
+        // Options.graphicsMode is 1.21.5's only graphics quality switch; the
+        // fields below mirror Fast (0), Fancy (1) and Fabulous (2).
+        let graphics_mode = f.int("graphicsMode").clamp(0, 2) as u8;
+        let graphics_preset = GRAPHICS_MODES[usize::from(graphics_mode)].to_owned();
         Self {
             fov: f.int("fov") as f32,
             render_distance: f.int("renderDistance"),
@@ -382,6 +479,7 @@ impl Settings {
             sensitivity: f.double("mouseSensitivity") as f32,
             master_volume: volumes[0],
             volumes,
+            sound_device: f.string("soundDevice"),
             gui_scale: f.int("guiScale").max(0) as u32,
             view_bobbing: f.bool("bobView"),
             gamma: f.double("gamma") as f32,
@@ -390,38 +488,46 @@ impl Settings {
             fullscreen: f.bool("fullscreen"),
             smooth_lighting: f.bool("ao"),
             clouds: f.name("renderClouds"),
-            cloud_range: f.int("cloudRange"),
+            cloud_range: 128,
             particles: f.int("particles") as u8,
             entity_distance: f.double("entityDistanceScaling") as f32,
             entity_shadows: f.bool("entityShadows"),
             biome_blend: f.int("biomeBlendRadius"),
-            graphics_preset: f.name("graphicsPreset"),
+            texture_filtering: 0,
+            anisotropy_bit: 2,
+            graphics_preset,
             mipmap_levels: f.int("mipmapLevels"),
-            weather_radius: f.int("weatherRadius"),
-            chunk_fade: f.double("chunkSectionFadeInTime") as f32,
-            vignette: f.bool("vignette"),
+            weather_radius: if graphics_mode >= 1 { 10 } else { 5 },
+            chunk_fade: 0.75,
+            vignette: graphics_mode >= 1,
             autosave_indicator: f.bool("showAutosaveIndicator"),
-            cutout_leaves: f.bool("cutoutLeaves"),
-            improved_transparency: f.bool("improvedTransparency"),
+            cutout_leaves: graphics_mode >= 1,
+            improved_transparency: graphics_mode == 2,
             attack_indicator: f.int("attackIndicator") as u8,
             inactivity_fps_limit: f.name("inactivityFpsLimit"),
             prioritize_chunk_updates: f.int("prioritizeChunkUpdates") as u8,
             menu_blur: f.int("menuBackgroundBlurriness"),
-            invert_x: f.bool("invertXMouse"),
+            invert_x: false,
             invert_y: f.bool("invertYMouse"),
             mouse_wheel_sensitivity: f.double("mouseWheelSensitivity") as f32,
             discrete_scroll: f.bool("discrete_mouse_scroll"),
-            allow_cursor_changes: f.bool("allowCursorChanges"),
+            allow_cursor_changes: true,
             toggle_crouch: f.bool("toggleCrouch"),
             toggle_sprint: f.bool("toggleSprint"),
-            toggle_attack: f.bool("toggleAttack"),
-            toggle_use: f.bool("toggleUse"),
-            sprint_window: f.int("sprintWindow"),
+            toggle_attack: false,
+            toggle_use: false,
+            sprint_window: 7,
+            operator_items_tab: f.bool("operatorItemsTab"),
+            quit_shortcuts: true,
+            ctrl_click_emulates_right_click: false,
             horizon: Default::default(),
+            startup_api: Default::default(),
+            video_modes: Vec::new(),
             controller: Default::default(),
             extras: Default::default(),
             mods: Default::default(),
             shader_packs: Vec::new(),
+            shader_options: None,
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),
@@ -431,6 +537,7 @@ impl Settings {
             chat_links: f.bool("chatLinks"),
             chat_links_prompt: f.bool("chatLinksPrompt"),
             chat_opacity: f.double("chatOpacity") as f32,
+            chat_delay: f.double("chatDelay"),
             text_background_opacity: f.double("textBackgroundOpacity") as f32,
             chat_scale: f.double("chatScale") as f32,
             chat_width: f.double("chatWidth") as f32,
@@ -446,6 +553,19 @@ impl Settings {
             resource_packs: f.list("resourcePacks"),
             keys,
             file: f,
+        }
+    }
+    /// `Options.createInformation`: what the server learns about this player.
+    pub fn client_information(&self, view_distance: i8) -> ClientInformation {
+        ClientInformation {
+            language: self.language.clone(),
+            chat_visibility: self.chat_visibility as i32,
+            chat_colors: self.chat_colors,
+            model_customisation: self.file.model_customisation(),
+            main_hand: i32::from(!self.main_hand_left),
+            allows_listing: self.file.bool("allowServerListing"),
+            particle_status: i32::from(self.particles),
+            ..ClientInformation::new(view_distance)
         }
     }
     /// The options file reflecting the typed fields; values the game did not
@@ -464,27 +584,22 @@ impl Settings {
             };
             put_f(&mut f, &format!("soundCategory_{source}"), v);
         }
+        put_s(&mut f, "soundDevice", &self.sound_device);
         put_i(&mut f, "guiScale", self.gui_scale as i32);
         put_b(&mut f, "bobView", self.view_bobbing);
         put_f(&mut f, "gamma", self.gamma);
+        put_i(&mut f, "graphicsMode", i32::from(self.graphics_mode()));
         put_i(&mut f, "maxFps", self.max_fps as i32);
         put_b(&mut f, "enableVsync", self.vsync);
         put_b(&mut f, "fullscreen", self.fullscreen);
         put_b(&mut f, "ao", self.smooth_lighting);
         put_name(&mut f, "renderClouds", &self.clouds);
-        put_i(&mut f, "cloudRange", self.cloud_range);
         put_i(&mut f, "particles", i32::from(self.particles));
         put_f(&mut f, "entityDistanceScaling", self.entity_distance);
         put_b(&mut f, "entityShadows", self.entity_shadows);
         put_i(&mut f, "biomeBlendRadius", self.biome_blend);
-        put_name(&mut f, "graphicsPreset", &self.graphics_preset);
         put_i(&mut f, "mipmapLevels", self.mipmap_levels);
-        put_i(&mut f, "weatherRadius", self.weather_radius);
-        put_f(&mut f, "chunkSectionFadeInTime", self.chunk_fade);
-        put_b(&mut f, "vignette", self.vignette);
         put_b(&mut f, "showAutosaveIndicator", self.autosave_indicator);
-        put_b(&mut f, "cutoutLeaves", self.cutout_leaves);
-        put_b(&mut f, "improvedTransparency", self.improved_transparency);
         put_i(&mut f, "attackIndicator", i32::from(self.attack_indicator));
         put_name(&mut f, "inactivityFpsLimit", &self.inactivity_fps_limit);
         put_i(
@@ -493,7 +608,6 @@ impl Settings {
             i32::from(self.prioritize_chunk_updates),
         );
         put_i(&mut f, "menuBackgroundBlurriness", self.menu_blur);
-        put_b(&mut f, "invertXMouse", self.invert_x);
         put_b(&mut f, "invertYMouse", self.invert_y);
         put_f(
             &mut f,
@@ -501,12 +615,9 @@ impl Settings {
             self.mouse_wheel_sensitivity,
         );
         put_b(&mut f, "discrete_mouse_scroll", self.discrete_scroll);
-        put_b(&mut f, "allowCursorChanges", self.allow_cursor_changes);
         put_b(&mut f, "toggleCrouch", self.toggle_crouch);
         put_b(&mut f, "toggleSprint", self.toggle_sprint);
-        put_b(&mut f, "toggleAttack", self.toggle_attack);
-        put_b(&mut f, "toggleUse", self.toggle_use);
-        put_i(&mut f, "sprintWindow", self.sprint_window);
+        put_b(&mut f, "operatorItemsTab", self.operator_items_tab);
         put_b(&mut f, "autoJump", self.auto_jump);
         put_s(&mut f, "lang", &self.language);
         put_b(&mut f, "forceUnicodeFont", self.force_unicode);
@@ -516,6 +627,9 @@ impl Settings {
         put_b(&mut f, "chatLinks", self.chat_links);
         put_b(&mut f, "chatLinksPrompt", self.chat_links_prompt);
         put_f(&mut f, "chatOpacity", self.chat_opacity);
+        if self.chat_delay != f.double("chatDelay") {
+            f.set("chatDelay", V::Double(self.chat_delay));
+        }
         put_f(
             &mut f,
             "textBackgroundOpacity",
@@ -551,7 +665,7 @@ impl Settings {
     /// These settings with one `options.txt` value changed (`horizon-ctl
     /// options-set`, as `OptionsFile::set_text` reads it). Horizon's own
     /// files (graphics, controller, extras, the mod list) aren't in
-    /// `options.txt`, so they stay as they are.
+    /// `options.txt`, so they stay as they are, as do the monitor's video modes.
     pub fn with_option(&self, key: &str, value: &str) -> Result<Self, String> {
         let mut file = self.to_file();
         file.set_text(key, value)?;
@@ -560,6 +674,7 @@ impl Settings {
             controller: self.controller.clone(),
             extras: self.extras.clone(),
             mods: self.mods.clone(),
+            video_modes: self.video_modes.clone(),
             ..Self::from_file(file)
         })
     }
@@ -569,12 +684,14 @@ impl Settings {
     }
     pub fn save(&self, path: &Path) {
         self.describe_for_crashes();
-        let _ = fs::write(path, self.serialize());
+        if let Err(e) = fs::write(path, self.serialize()) {
+            log::warn!("Horizon: options.txt is not saved: {e}");
+        }
         if let Some(dir) = path.parent() {
             self.horizon.save(dir);
             self.controller.save(dir);
             self.extras.save(dir);
-            self.mods.save(dir);
+            self.mods.save(&crate::logging::shared_dir(dir));
         }
     }
     /// Volume of a sound source (master excluded).
@@ -589,6 +706,22 @@ impl Settings {
                     self.volumes[i]
                 }
             })
+    }
+    /// `Options.getFinalSoundSourceVolume`: a source's volume times master's.
+    pub fn final_volume(&self, source: &str) -> f32 {
+        if source == "master" {
+            self.master_volume
+        } else {
+            self.volume(source) * self.master_volume
+        }
+    }
+    /// `Options.narrator`: the `narrator` id in options.txt.
+    pub fn narrator(&self) -> horizon_narrator::Status {
+        horizon_narrator::Status::by_id(self.file.int("narrator"))
+    }
+    pub fn set_narrator(&mut self, status: horizon_narrator::Status) {
+        self.file
+            .set("narrator", crate::options_file::V::Int(status.id()));
     }
     /// `Options.getBackgroundColor(float)`: the text backdrop colour, `default`
     /// opacity unless `backgroundForChatOnly` is off.
@@ -616,6 +749,11 @@ impl Settings {
 /// One option instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opt {
+    /// MouseSettingsScreen (1.21.5): Touchscreen Mode and Raw Input (options.txt).
+    Touchscreen,
+    RawMouseInput,
+    /// 1.21.5's Graphics (Fast, Fancy, Fabulous!): `Settings::graphics_mode`.
+    GraphicsMode,
     Fov,
     RenderDistance,
     SimulationDistance,
@@ -626,6 +764,7 @@ pub enum Opt {
     InvertY,
     AllowCursorChanges,
     Volume(usize),
+    SoundDevice,
     GuiScale,
     ViewBobbing,
     Gamma,
@@ -653,7 +792,13 @@ pub enum Opt {
     MenuBlur,
     ToggleCrouch,
     ToggleSprint,
+    ToggleAttack,
+    ToggleUse,
     AutoJump,
+    SprintWindow,
+    QuitShortcuts,
+    CtrlClickEmulatesRightClick,
+    OperatorItemsTab,
     ChatVisibility,
     ChatColors,
     ChatLinks,
@@ -698,19 +843,115 @@ pub enum Opt {
     PadAdaptiveTriggers,
     PadLightbar,
     PadLookSensitivity,
+    PadPointerSpeed,
+    PadScrollSpeed,
+    PadRepeatDelay,
+    PadRepeatInterval,
     PadInvertX,
     PadInvertY,
     PadToggleSneak,
     PadMoveDeadzone,
     PadLookDeadzone,
     PadGlyphs,
-    PadMenuNav,
     PadKeyboard,
+    /// `options.modelPart.*`: one skin layer (index into `options_file::MODEL_PARTS`).
+    ModelPart(usize),
+    /// 3D skin layers: the player's outer layer as extruded slabs.
+    SkinLayers3d,
+    MainHand,
+    AllowServerListing,
+    RealmsNotifications,
+    InGameNotification,
+    SharePresence,
+    DirectionalAudio,
+    MusicToast,
+    /// `Options.exclusiveFullscreen`.
+    ExclusiveFullscreen,
+    /// VideoSettingsScreen's "Exclusive Fullscreen Mode": the monitor's mode to take.
+    ExclusiveMode,
+    /// `Options.preferredGraphicsBackend`.
+    GraphicsBackend,
+    /// `Options.textureFiltering`.
+    TextureFiltering,
+    /// `Options.maxAnisotropyBit`.
+    MaxAnisotropy,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 1.21.5 calls Mob/Monster's SoundSource, not a name guess: every
+    /// Monster (and the HOSTILE overrides) plays on the hostile slider.
+    #[test]
+    fn hostile_mobs_and_voice_events_use_the_hostile_source() {
+        let source = |event: &str| SOUND_SOURCES[sound_source(event)];
+        for event in [
+            "minecraft:entity.warden.heartbeat",
+            "minecraft:entity.breeze.whirl",
+            "minecraft:entity.bogged.ambient",
+            "minecraft:entity.bogged.step",
+            "minecraft:entity.endermite.hurt",
+            "minecraft:entity.vex.charge",
+            "minecraft:entity.shulker.shoot",
+            "minecraft:entity.wither.spawn",
+            "minecraft:entity.ender_dragon.growl",
+            "minecraft:entity.hoglin.angry",
+            "minecraft:entity.zoglin.attack",
+            "minecraft:entity.piglin.angry",
+            "minecraft:entity.piglin_brute.ambient",
+            "minecraft:entity.zombie_villager.cure",
+            "minecraft:entity.creaking.spawn",
+            "minecraft:entity.hostile.hurt",
+            "minecraft:entity.hostile.death",
+        ] {
+            assert_eq!(source(event), "hostile", "{event}");
+        }
+        // The remaining families keep their vanilla sounds.
+        assert_eq!(source("minecraft:entity.cow.ambient"), "neutral");
+        assert_eq!(source("minecraft:entity.player.attack.strong"), "player");
+        assert_eq!(source("minecraft:block.stone.break"), "block");
+        assert_eq!(source("minecraft:item.trident.throw"), "player");
+        // 1.21.5's SimpleSoundInstance.forUI plays on MASTER; there is no UI source.
+        assert_eq!(source("minecraft:ui.button.click"), "master");
+    }
+    #[test]
+    fn the_narrator_reads_its_status_and_the_voice_under_master() {
+        let s = Settings::parse("narrator:2\nsoundCategory_master:0.5\nsoundCategory_voice:0.5\n");
+        assert_eq!(s.narrator(), horizon_narrator::Status::Chat);
+        assert_eq!(s.final_volume("voice"), 0.25);
+        assert_eq!(s.final_volume("master"), 0.5);
+        let mut s = s;
+        s.set_narrator(horizon_narrator::Status::Off);
+        assert_eq!(
+            Settings::parse(&s.serialize()).narrator(),
+            horizon_narrator::Status::Off
+        );
+    }
+    #[test]
+    fn three_d_skin_layers_move_from_options_txt_to_the_extras_file() {
+        // #8091 wrote the switch into options.txt; a player who had it on keeps
+        // it, and the next options.txt is vanilla's again.
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-skin-layers-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("options.txt"), "fov:0.5\nthreeDSkinLayers:true\n").unwrap();
+        let s = Settings::load(&dir.join("options.txt"));
+        assert!(s.extras.three_d_skin_layers);
+        assert_eq!(s.fov, 90.0);
+        assert!(!s.serialize().contains("threeDSkinLayers"));
+        assert!(crate::extras::Extras::parse(&s.extras.serialize()).three_d_skin_layers);
+        // Once horizon-extras.txt has its own line, a stale options.txt one is ignored.
+        fs::write(dir.join(crate::extras::FILE), "threeDSkinLayers:false\n").unwrap();
+        assert!(
+            !Settings::load(&dir.join("options.txt"))
+                .extras
+                .three_d_skin_layers
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn an_option_set_keeps_horizon_files() {
         let mut s = Settings::parse("fov:70\n");
@@ -774,6 +1015,57 @@ mod tests {
         assert_eq!(again.keys.get("key.jump"), "key.keyboard.j");
     }
     #[test]
+    fn graphics_mode_drives_the_quality_fields_and_round_trips() {
+        for (mode, preset, leaves, vignette, radius, transparency) in [
+            (0, "fast", false, false, 5, false),
+            (1, "fancy", true, true, 10, false),
+            (2, "fabulous", true, true, 10, true),
+        ] {
+            let s = Settings::parse(&format!(
+                "graphicsMode:{mode}\ngraphicsPreset:\"custom\"\ncutoutLeaves:false\n"
+            ));
+            assert_eq!(s.graphics_preset, preset);
+            assert_eq!(s.cutout_leaves, leaves);
+            assert_eq!(s.vignette, vignette);
+            assert_eq!(s.weather_radius, radius);
+            assert_eq!(s.improved_transparency, transparency);
+            assert_eq!(s.graphics_mode(), mode);
+            let out = s.serialize();
+            assert!(out.contains(&format!("graphicsMode:{mode}\n")));
+            assert!(!out.contains("graphicsPreset"));
+            assert!(!out.contains("cutoutLeaves"));
+            assert!(!out.contains("improvedTransparency"));
+            assert!(!out.contains("weatherRadius"));
+            let mut again = Settings::parse(&out);
+            assert_eq!(again.graphics_preset, preset);
+            again.set_graphics_mode(mode);
+            assert_eq!(again.graphics_preset, preset);
+            assert_eq!(again.graphics_mode(), mode);
+        }
+    }
+    #[test]
+    fn sound_volumes_are_the_ten_1215_sources() {
+        let s = Settings::parse("soundCategory_master:0.8\nsoundCategory_ui:0.5\n");
+        assert_eq!(SOUND_SOURCES.len(), 10);
+        assert_eq!(s.volumes.len(), 10);
+        assert!(!s.serialize().contains("soundCategory_ui"));
+        let out = s.serialize();
+        for source in SOUND_SOURCES {
+            assert!(out.contains(&format!("soundCategory_{source}:")), "{source}");
+        }
+    }
+    #[test]
+    fn client_information_maps_the_stored_main_hand() {
+        // The Skin Customization option is stored by name; ClientInformation
+        // sends HumanoidArm (LEFT = 0, RIGHT = 1).
+        for (stored, arm) in [("left", 0), ("right", 1)] {
+            let s = Settings::parse(&format!("mainHand:{stored}\n"));
+            assert_eq!(s.client_information(10).main_hand, arm);
+            assert!(s.serialize().contains(&format!("mainHand:\"{stored}\"")));
+        }
+        assert_eq!(Settings::default().client_information(10).main_hand, 1);
+    }
+    #[test]
     fn no_options_txt_paces_frames_like_an_empty_one() {
         let (fresh, empty) = (Settings::default(), Settings::parse(""));
         assert_eq!(fresh.max_fps, 120);
@@ -799,5 +1091,16 @@ mod tests {
             Settings::parse("notificationDisplayTime:50\n").notification_display_time,
             1.0
         );
+    }
+    #[test]
+    fn sound_device_option() {
+        let s = Settings::parse("soundDevice:\"Headphones\"\n");
+        assert_eq!(s.sound_device, "Headphones");
+        let serialized = s.serialize();
+        assert!(serialized.contains("soundDevice:\"Headphones\""));
+        let again = Settings::parse(&serialized);
+        assert_eq!(again.sound_device, "Headphones");
+        let empty = Settings::parse("");
+        assert_eq!(empty.sound_device, "");
     }
 }

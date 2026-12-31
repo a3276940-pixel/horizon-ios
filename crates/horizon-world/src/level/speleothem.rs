@@ -11,9 +11,8 @@ use horizon_core::{geometry::Direction, position::BlockPos, random::RandomSource
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn speleothem_tag(&self, state: BlockStateId) -> bool {
-        self.b
-            .tag("minecraft:speleothems")
-            .is_some_and(|tag| self.b.in_set(state, tag))
+        // 1.21.5 has only `PointedDripstoneBlock` (no `speleothems` tag).
+        self.b.is_block(state, self.b.named.pointed_dripstone)
     }
     fn speleothem_with(&self, state: BlockStateId, direction: Direction) -> bool {
         self.speleothem_tag(state)
@@ -97,17 +96,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let block = b.block(state);
         let data = b.data(state);
-        let mut can_grow = data
-            .link
-            .is_some_and(|grow_on| b.is_block(self.above_state(pos), grow_on));
-        if data.is(Class::PointedDripstone) {
-            let fluid = b.fluid(self.state(pos.offset(0, 2, 0)));
-            can_grow &= fluid.kind() == FluidKind::Water;
-        }
+        // 1.21.5 `PointedDripstoneBlock.canGrow`: dripstone, then a water source block.
+        let _ = data;
+        let water = self.state(pos.offset(0, 2, 0));
+        let can_grow = b.is_block(self.above_state(pos), b.named.dripstone_block)
+            && b.is_block(water, b.named.water)
+            && b.fluid(water).is_source();
         if !can_grow {
             return;
         }
-        let max = if data.is(Class::SulfurSpike) { 2 } else { 7 };
+        let max = 7;
         let Some(tip_pos) = self.speleothem_find_tip(state, pos, max, false) else {
             return;
         };
@@ -161,8 +159,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             .table
             .set_dir(b.default_of(block), b.props.vertical_direction, direction);
         let state = b.table.set_text(state, b.props.thickness, thickness);
-        let water = self.fluid_at(pos) == crate::fluid::FluidState::WATER
-            || self.fluid_at(pos).kind() == FluidKind::Water;
+        // `getFluidState(pos).getType() == Fluids.WATER`: the still type only.
+        let fluid = self.fluid_at(pos);
+        let water = fluid.kind() == FluidKind::Water && fluid.is_source();
         self.set_block_and_update(pos, b.table.set_bool(state, b.props.waterlogged, water));
     }
     fn speleothem_grow_to(&mut self, block: BlockId, from: BlockPos, direction: Direction) {
@@ -267,7 +266,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         {
             FluidKind::Water
         } else {
-            b.fluid(above_state).kind()
+            // `getType()` of a flowing state is the flowing fluid, which is
+            // neither `Fluids.WATER` nor `Fluids.LAVA`.
+            let above_fluid = b.fluid(above_state);
+            if above_fluid.is_source() {
+                above_fluid.kind()
+            } else {
+                FluidKind::Empty
+            }
         };
         Some((above_pos, fluid, above_state))
     }
@@ -354,12 +360,25 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             } else {
                 (b.named.lava_cauldron, 1046)
             };
+            let to = if fluid == FluidKind::Water { 1 } else { 3 };
+            if !self
+                .level
+                .allow_cauldron_level_change(pos, 0, to, "dripstone")
+            {
+                return;
+            }
             self.set_block_and_update(pos, b.default_of(next));
             self.game_event(pos, "minecraft:block_change");
             self.level_event(event, pos, 0);
         } else if data.is(Class::LayeredCauldron) {
             let level = b.table.int(state, b.props.level);
             if level < 3 {
+                if !self
+                    .level
+                    .allow_cauldron_level_change(pos, level, level + 1, "dripstone")
+                {
+                    return;
+                }
                 self.set_block_and_update(pos, b.table.set_int(state, b.props.level, level + 1));
                 self.game_event(pos, "minecraft:block_change");
                 self.level_event(1047, pos, 0);

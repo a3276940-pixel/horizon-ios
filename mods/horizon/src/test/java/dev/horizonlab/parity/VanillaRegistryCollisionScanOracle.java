@@ -20,7 +20,7 @@ public final class VanillaRegistryCollisionScanOracle {
         PrintWriter out;int calls,fail;
         void query(String text){out.println(text);if(calls++==fail)throw new Stop();}
     }
-    static PalettedContainerFactory factory;
+    static net.minecraft.core.Registry<Biome> factory;
     static class Chunk extends ProtoChunk {
         Trace trace;BlockEntity entity;boolean liquidTrace;
         Chunk(int x,int z,Trace trace,BlockEntity entity){super(new ChunkPos(x,z),UpgradeData.EMPTY,LevelHeightAccessor.create(-16,48),factory,null);this.trace=trace;this.entity=entity;}
@@ -39,7 +39,7 @@ public final class VanillaRegistryCollisionScanOracle {
     static final class StepLevel extends net.minecraft.server.level.ServerLevel {
         Trace trace;StepBorder border;List<VoxelShape> entities;CollisionGetter world;CollisionContext context;LevelReader liquidWorld;Collection<Chunk> chunks;
         boolean filterEntities;
-        private StepLevel(){super(null,null,null,null,null,null,false,0L,List.of(),false);}
+        private StepLevel(){super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);}
         @Override public boolean containsAnyLiquid(AABB bounds){for(var c:chunks)c.liquidTrace=true;try{return liquidWorld.containsAnyLiquid(bounds);}finally{for(var c:chunks)c.liquidTrace=false;}}
         @Override public net.minecraft.world.level.border.WorldBorder getWorldBorder(){trace.query("border");return border;}
         @Override public List<VoxelShape> getEntityCollisions(net.minecraft.world.entity.Entity entity,AABB bounds){trace.query(boxText("entities",bounds));return filterEntities ? entities.stream().filter(s -> s.bounds().intersects(bounds.inflate(1.0e-7))).toList() : entities;}
@@ -54,13 +54,23 @@ public final class VanillaRegistryCollisionScanOracle {
     }
     static final class EdgePlayer extends net.minecraft.world.entity.player.Player {
         float step;boolean grounded,staying;
-        private EdgePlayer(){super(null,null);}
+        private EdgePlayer(){super(null,null,0.0F,null);}
         @Override public GameType gameMode(){return GameType.SURVIVAL;}
         @Override public float maxUpStep(){return step;}
         @Override public boolean onGround(){return grounded;}
         @Override protected boolean isStayingOnGroundSurface(){return staying;}
         void configure(StepLevel level,AABB bounds,float step,boolean grounded,boolean staying){setLevel(level);setBoundingBox(bounds);this.step=step;this.grounded=grounded;this.staying=staying;}
         Vec3 backoff(Vec3 delta,net.minecraft.world.entity.MoverType mover){return maybeBackOffFromEdge(delta,mover);}
+    }
+    /** 26.3's emptyWithFluidCollisions: empty, with liquids colliding as full blocks. */
+    static final class FluidEmptyContext extends net.minecraft.world.phys.shapes.EntityCollisionContext {
+        FluidEmptyContext(){super(false,false,Double.NEGATIVE_INFINITY,net.minecraft.world.item.ItemStack.EMPTY,f->false,null);}
+        @Override public boolean isAbove(VoxelShape shape,BlockPos pos,boolean defaultValue){return defaultValue;}
+        @Override public VoxelShape getCollisionShape(BlockState state,CollisionGetter getter,BlockPos pos){return state.getBlock() instanceof LiquidBlock?Shapes.block():super.getCollisionShape(state,getter,pos);}
+    }
+    /** 26.3's positionContext(y): no entity, bottom at y. */
+    static final class PositionContext extends net.minecraft.world.phys.shapes.EntityCollisionContext {
+        PositionContext(double y){super(false,false,y,net.minecraft.world.item.ItemStack.EMPTY,f->false,null);}
     }
     static long key(int x,int z){return (long)x<<32|Integer.toUnsignedLong(z);}
     static double number(JsonElement v){return Double.longBitsToDouble(Long.parseUnsignedLong(v.getAsString(),16));}
@@ -69,7 +79,7 @@ public final class VanillaRegistryCollisionScanOracle {
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();Path dir=Path.of(args[1]);
         VanillaHeightmapOracle.bindTags(JsonParser.parseString(Files.readString(dir.resolve("tags.json"))).getAsJsonObject());
         Holder<Biome> biome=Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},Biomes.PLAINS);var ids=new IdMapper<Holder<Biome>>();ids.add(biome);
-        factory=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,Strategy.createForBiomes(ids),biome,null);
+        factory=Compat1215.plainsOnly();
         var allocator=Class.forName("sun.misc.Unsafe");var access=allocator.getDeclaredField("theUnsafe");access.setAccessible(true);var unsafe=access.get(null);var allocate=allocator.getMethod("allocateInstance",Class.class);
         var animation=ShulkerBoxBlockEntity.class.getDeclaredField("animationStatus");animation.setAccessible(true);
         var progress=ShulkerBoxBlockEntity.class.getDeclaredField("progress");progress.setAccessible(true);var previous=ShulkerBoxBlockEntity.class.getDeclaredField("progressOld");previous.setAccessible(true);
@@ -92,7 +102,7 @@ public final class VanillaRegistryCollisionScanOracle {
                     if(method.getName().equals("getBlockEntity")){var p=(BlockPos)values[0];trace.query("entity global "+p.getX()+" "+p.getY()+" "+p.getZ());return entities[modes.get(0).getAsInt()];}
                     throw new AssertionError(method);
                 });
-                int mode=f.get("context").getAsInt();var context=mode==0?CollisionContext.empty():mode==1?CollisionContext.emptyWithFluidCollisions():mode==2?CollisionContext.positionContext(number(f.get("y"))):CollisionContext.placementContext(null);
+                int mode=f.get("context").getAsInt();var context=mode==0?CollisionContext.empty():mode==1?new FluidEmptyContext():mode==2?new PositionContext(number(f.get("y"))):CollisionContext.placementContext((net.minecraft.world.entity.Entity)null);
                 var v=f.getAsJsonArray("box");var bounds=new AABB(number(v.get(0)),number(v.get(1)),number(v.get(2)),number(v.get(3)),number(v.get(4)),number(v.get(5)));
                 if(f.has("movement")){
                     var m=f.getAsJsonObject("movement");var level=(StepLevel)allocate.invoke(unsafe,StepLevel.class);level.trace=trace;level.world=world;level.context=context;

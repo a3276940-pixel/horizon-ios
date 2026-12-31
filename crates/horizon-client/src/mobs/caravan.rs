@@ -251,18 +251,27 @@ impl Goal for DefendTrader {
     }
 }
 /// `TraderLlama.maybeDespawn`: counts down its own delay, or follows the
-/// trader's when led by one, unless tamed, led by something else, ridden,
-/// age-locked or kept.
+/// trader's when led by one, unless tamed, led by something else or ridden
+/// by a player. `PersistenceRequired` and an age lock do not stop it.
 pub fn trader_llama_tick(m: &mut Mob, w: &MobWorld) {
+    // Leashable.tickLeash, earlier in this baseTick, drops the lead when the
+    // mob or its holder is dead. `m.extra.leash` is only cleared when the
+    // tick's LeashBreak event is applied, so read the live state here.
+    let holder_alive = match m.extra.leash {
+        Some(super::leash::Holder::Mob(id)) => w.seen(id).is_some_and(|s| s.alive),
+        Some(_) => true,
+        None => false,
+    };
+    let leashed = m.alive() && holder_alive;
     let trader = match m.extra.leash {
-        Some(super::leash::Holder::Mob(id)) => w
+        Some(super::leash::Holder::Mob(id)) if leashed => w
             .seen(id)
             .filter(|s| s.species == Species::WanderingTrader)
             .map(|s| s.delay),
         _ => None,
     };
-    let leashed_other = m.extra.leash.is_some() && trader.is_none();
-    if m.extra.tame || leashed_other || m.rider.is_some() || m.extra.age_locked || m.persistent {
+    let leashed_other = leashed && trader.is_none();
+    if m.extra.tame || leashed_other || m.rider.is_some() {
         return;
     }
     m.extra.ints[0] = trader.unwrap_or(m.extra.ints[0]) - 1;

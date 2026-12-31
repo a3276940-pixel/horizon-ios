@@ -3,26 +3,36 @@
 //! The game's tick code reads one level: the one in place, held in `Game`'s
 //! own fields (the world, its streaming and save, block ticks, entities).
 //! A server (the dedicated server and single player's server thread) keeps
-//! the other dimensions' levels here and ticks each one with players or forced
-//! chunks by swapping it into place (`enter_level`), the way `as_guest` swaps a player
-//! in, so the tick code runs unchanged, one level at a time. The in-frame
-//! game holds one level, which follows its player (`enter_dimension`).
+//! the other dimensions' levels here as [`Parked`] values and swaps one into
+//! place (`enter_level`) whenever the server thread needs it (a command, a
+//! save, a hub pass).
+//!
+//! When a server tick runs more than one level, each active dimension
+//! simulates on its own thread (`game/level_threads.rs`): the first level
+//! (usually the Overworld) stays in place on the server thread, and the
+//! other active levels are moved to per-dimension worker threads for
+//! `Game::tick_world_pre`, then brought back for the hub pass and the rest
+//! of their tick in dimension order. A single active level takes the serial
+//! path unchanged.
 //!
 //! Shared by every level, as vanilla's derived levels share the
 //! Overworld's level data: the game time, the day time and the weather, the
 //! game rules, the scoreboard, the maps and the entities waiting to arrive
-//! through a portal.
+//! through a portal. The entity id counter is one atomic counter shared by
+//! the server thread and the workers (`entity_counter::EntityCounter`).
 
 use super::{
-    Dim, ExperienceOrb, FallingBlock, Game, ItemEntity, Mob, boats, commands,
-    creaking::CreakingState, dragon, fireworks, lan::LanHost, lightning, machines, minecarts,
-    ominous_item_spawner, persist, raids::Raiding, sculk::SculkState, tnt, trident,
+    Dim, ExperienceOrb, FallingBlock, Game, ItemEntity, Mob, boats, commands, creatures, dragon,
+    end, fireworks, lan::LanHost, lightning, machines, minecarts, ominous_item_spawner,
+    ordered_tick, persist, raids::Raiding, sculk::SculkState, tnt, trident,
 };
+use horizon_client::world::{HealthRules, Weather};
 use horizon_client::{
-    Result, block_entity_anim::BlockEntityAnims, random_tick_sections::RandomTickSections,
-    save::SaveDir, streaming::Streaming, tick_chunk_membership::TickChunkMembership,
-    ticket_levels::ChunkTickets, vanillagen::VanillaTerrain, world::World,
+    Result, block_entity_anim::BlockEntityAnims, portal_sections::PortalSections,
+    random_tick_sections::RandomTickSections, save::SaveDir, streaming::Streaming,
+    tick_chunk_membership::TickChunkMembership, ticket_levels::ChunkTickets, world::World,
 };
+use horizon_core::{geometry::Vec3, position::BlockPos};
 use horizon_world::level::{LevelEvent, Ticks};
 use std::{
     collections::HashMap,
@@ -36,41 +46,62 @@ use std::{
 const IDLE_TICKS: u32 = 300;
 
 /// A level that is not in place: every per-level field of `Game`.
+///
+/// `Send` so a level can be moved to its dimension's worker thread and back
+/// (`level_threads`); `parked_is_send` checks it at compile time.
 pub(super) struct Parked {
     world: World,
     streaming: Streaming,
-    locator: Option<Arc<VanillaTerrain>>,
     save: Arc<SaveDir>,
     block_ticks: Ticks,
     tick_chunks: TickChunkMembership,
     tickets: ChunkTickets,
     random_tick_sections: RandomTickSections,
     level_events: Vec<LevelEvent>,
-    falling: Vec<FallingBlock>,
+    /// Entity portal processes and cooldowns belong to this level's entities.
+    portal_states: HashMap<u32, horizon_client::nether_portal::PortalState>,
+    /// Positions before this tick's entity moves, by entity id.
+    portal_before: horizon_client::fast_hash::FxHashMap<u32, Vec3>,
+    /// A carried vehicle's motion and position at its portal entry.
+    portal_carried_motion: HashMap<u32, Vec3>,
+    portal_carried_at: HashMap<u32, Vec3>,
+    /// Ridden vehicles of this level that went through a portal this tick.
+    portal_carrying: Vec<(Dim, u32, BlockPos)>,
+    /// Per-chunk portal palette masks, kept across ticks.
+    portal_sections: PortalSections,
+    falling: horizon_client::join_seq::JoinList<FallingBlock>,
     paintings: Vec<horizon_client::entities::Painting>,
     item_frames: Vec<horizon_client::entities::ItemFrame>,
-    armor_stands: Vec<horizon_client::entities::ArmorStand>,
+    armor_stands: horizon_client::join_seq::JoinList<horizon_client::entities::ArmorStand>,
     cushions: Vec<horizon_client::entities::Cushion>,
     others: Vec<commands::OtherEntity>,
-    pub(super) boats: Vec<boats::Boat>,
-    pub(super) carts: Vec<minecarts::Minecart>,
+    fangs: super::fangs::FangState,
+    pub(super) boats: horizon_client::join_seq::JoinList<boats::Boat>,
+    pub(super) carts: horizon_client::join_seq::JoinList<minecarts::Minecart>,
     jukebox_sounds: HashMap<(i32, i32, i32), u64>,
     bolts: Vec<lightning::Bolt>,
     crystals: Vec<dragon::Crystal>,
     dragon: Option<dragon::Dragon>,
     dragon_fireballs: Vec<dragon::DragonFireball>,
     breath_clouds: Vec<dragon::Breath>,
-    tridents: Vec<trident::ThrownTrident>,
-    rockets: Vec<fireworks::Rocket>,
+    /// The ender dragon fight (game/dragon.rs), per level (the End's).
+    fight: dragon::Fight,
+    /// The End's gateways, eyes and flash (game/end.rs), per level.
+    end: end::EndState,
+    tridents: horizon_client::join_seq::JoinList<trident::ThrownTrident>,
+    rockets: horizon_client::join_seq::JoinList<fireworks::Rocket>,
     ominous_spawners: Vec<ominous_item_spawner::OminousItemSpawner>,
-    tnts: Vec<tnt::PrimedTnt>,
+    tnts: horizon_client::join_seq::JoinList<tnt::PrimedTnt>,
+    /// This level's tick order beyond its joins (`ordered_tick::OrderedTicks`).
+    ordered: ordered_tick::OrderedTicks,
     hoppers: HashMap<(i32, i32, i32), machines::HopperState>,
-    pub(super) mobs: Vec<Mob>,
+    pub(super) mobs: horizon_client::join_seq::JoinList<Mob>,
     /// The entity ids of the level's fence knots (`knot_ids`).
     knot_ids: HashMap<[i32; 3], u32>,
-    projectiles: Vec<horizon_client::projectiles::Projectile>,
-    dropped: Vec<ItemEntity>,
-    orbs: Vec<ExperienceOrb>,
+    /// The creatures' non-entity state (game/creatures.rs), per level.
+    creatures: creatures::Creatures,
+    dropped: horizon_client::join_seq::JoinList<ItemEntity>,
+    orbs: horizon_client::join_seq::JoinList<ExperienceOrb>,
     persist: persist::EntityMemory,
     lectern_pulses: Vec<((i32, i32, i32), i32)>,
     lid_openers: HashMap<(i32, i32, i32), i32>,
@@ -78,22 +109,81 @@ pub(super) struct Parked {
     lan_block_events: Vec<([i32; 3], i32, i32, u32)>,
     lan_entity_events: Vec<(i32, i8, [f64; 3])>,
     lan_critical_hits: Vec<(Option<u32>, i32, bool)>,
-    /// Only the per-level parts of these are used (`swap_level`).
+    /// The hub's tracked entities of this level (`LanHost::states`), as its last tick described
+    /// them: what its players' moves are checked against before this tick describes them again.
+    lan_states: horizon_client::lan::entity::States,
+    /// The level's block entity animation state.
     anims: BlockEntityAnims,
     raiding: Raiding,
     sculk: SculkState,
-    creaking: CreakingState,
+    creaking: super::creaking::CreakingState,
+    /// The level's random sequences (`ServerLevel.getRandomSequence`).
+    rand_sequences: horizon_client::random_sequences::RandomSequences,
+    /// Mobs a player hurt in this level, by entity id.
+    last_hurt_by_player: HashMap<u32, Option<u32>>,
+    /// Leashed mobs a player killed in this level.
+    lead_killers: HashMap<u32, (u128, Dim)>,
+    /// Animals a player fed into love in this level, by mob id.
+    love_cause: HashMap<u32, Option<u32>>,
+    /// Mobs whose death this level handled.
+    died: horizon_client::fast_hash::FxHashSet<u32>,
+    /// `ServerChunkCache.lastSpawnState` of this level, for the debug overlay.
+    spawn_counts: Option<(i32, [i32; 8])>,
+    /// Natural spawning's candidate cache: each level keeps its own players' squares.
+    spawn_scratch: super::natural_spawning::SpawnScratch,
     /// Server ticks since a player was last in the level.
     idle: u32,
 }
 
+impl Parked {
+    /// Give a worker's level the server's clock, weather and health rules
+    /// and the sculk table's watched blocks for its tick, as `enter_level`
+    /// gives them to a level moved into place.
+    pub(super) fn apply_shared_world(
+        &mut self,
+        game_time: i64,
+        day_time: i64,
+        weather: Weather,
+        health_rules: HealthRules,
+        watched: &[bool],
+    ) {
+        self.world.game_time = game_time;
+        self.world.day_time = day_time;
+        self.world.weather = weather;
+        self.world.health_rules = health_rules;
+        self.world.watched.clear();
+        self.world.watched.extend_from_slice(watched);
+    }
+
+    /// The ids of the level's mobs, for splitting the hub's mob bindings.
+    pub(super) fn mob_ids(&self) -> Vec<u32> {
+        self.mobs.iter().map(|m| m.id).collect()
+    }
+
+    /// Exchange the tracked entity states with the hub replica.
+    pub(super) fn swap_lan_states(&mut self, states: &mut horizon_client::lan::entity::States) {
+        std::mem::swap(states, &mut self.lan_states);
+    }
+}
+
+/// Compile-time check that a level can cross to its worker thread.
+#[allow(dead_code)]
+fn parked_is_send(p: Parked) -> impl Send {
+    p
+}
+
 /// Which passes of the server tick the level in place runs: the first
 /// reads the network (`Hub::poll`), the last ends the tick for every player
-/// (`Hub::end_tick`). A tick with one level is both.
+/// (`Hub::end_tick`). A tick with one level is both. `running` is the
+/// tick rate manager's answer for this server tick, asked once before the
+/// levels (`MinecraftServer.tickServer`); `None` outside `tick_server`.
 #[derive(Clone, Copy)]
 pub(super) struct Pass {
     pub first: bool,
     pub last: bool,
+    pub running: Option<bool>,
+    /// Set once this level's player packets were handled before block ticks.
+    pub packets_drained: bool,
 }
 
 impl Default for Pass {
@@ -101,6 +191,8 @@ impl Default for Pass {
         Self {
             first: true,
             last: true,
+            running: None,
+            packets_drained: false,
         }
     }
 }
@@ -108,19 +200,66 @@ impl Default for Pass {
 /// The levels not in place, by dimension.
 #[derive(Default)]
 pub(super) struct Levels {
-    parked: HashMap<Dim, Parked>,
+    pub(super) parked: HashMap<Dim, Parked>,
+    /// The levels whose open the mods heard (`native_level_load`), each to
+    /// be told closed once.
+    heard_open: Vec<Dim>,
+    /// The spawn counts of the level in place, with its dimension: the
+    /// in-place level's counts live in `Game::spawn_counts`, copied here so
+    /// `spawn_counts_for` can read them by dimension id.
+    current_spawn_counts: Option<(Dim, (i32, [i32; 8]))>,
 }
 
 impl Levels {
-    /// The chunks of each level not in place (capability `world` lends
-    /// them to server mods for a call).
-    #[cfg_attr(not(feature = "mods"), allow(dead_code))]
-    pub(super) fn parked_chunks(
-        &mut self,
-    ) -> impl Iterator<Item = (Dim, &mut horizon_client::chunk_map::ChunkMap)> {
-        self.parked
-            .iter_mut()
-            .map(|(d, p)| (*d, &mut p.world.chunks))
+    /// Clear every parked level and dimensions recorded as heard open.
+    pub(super) fn clear(&mut self) {
+        self.parked.clear();
+        self.heard_open.clear();
+        self.current_spawn_counts = None;
+    }
+
+    /// `/player shadow` replaces a guest's connection: the parked levels'
+    /// guest-keyed `last_hurt_by_player` and `love_cause` entries follow it.
+    pub(in crate::game) fn retarget_conn(&mut self, from: u32, to: u32) {
+        for level in self.parked.values_mut() {
+            retarget_conn_map(&mut level.last_hurt_by_player, from, to);
+            retarget_conn_map(&mut level.love_cause, from, to);
+        }
+    }
+
+    /// Records the in-place level's spawn counts (its `Game::spawn_counts`).
+    pub(super) fn set_current_spawn_counts(&mut self, dim: Dim, counts: Option<(i32, [i32; 8])>) {
+        self.current_spawn_counts = counts.map(|counts| (dim, counts));
+    }
+
+    /// `ServerChunkCache.lastSpawnState` of the level in `dimension`: its
+    /// spawnable chunk count and each `MobCategory`'s count.
+    pub(in crate::game) fn spawn_counts_for(&self, dimension: &str) -> Option<(i32, [i32; 8])> {
+        let dim = Dim::from_id(dimension);
+        if dim.id() != dimension {
+            return None;
+        }
+        if let Some((current_dim, counts)) = self.current_spawn_counts
+            && current_dim == dim
+        {
+            return Some(counts);
+        }
+        self.parked.get(&dim).and_then(|level| level.spawn_counts)
+    }
+
+    /// A parked level, without opening or loading it.
+    pub(super) fn parked_world(&self, dim: Dim) -> Option<&World> {
+        self.parked.get(&dim).map(|level| &level.world)
+    }
+
+    /// The worlds of the levels not in place.
+    pub(super) fn parked_worlds(&self) -> impl Iterator<Item = &World> {
+        self.parked.values().map(|level| &level.world)
+    }
+
+    /// The world of the level not in place, in `dim`, to change.
+    pub(super) fn parked_world_mut(&mut self, dim: Dim) -> Option<&mut World> {
+        self.parked.get_mut(&dim).map(|level| &mut level.world)
     }
 
     /// The level not in place, in `dim`.
@@ -128,7 +267,40 @@ impl Levels {
         self.parked.get_mut(&dim)
     }
 
+    /// The entities of a parked level, counted as `Game::entity_count` counts the one in place.
+    pub(super) fn parked_entity_count(&self, dim: Dim) -> Option<usize> {
+        let l = self.parked.get(&dim)?;
+        Some(
+            l.mobs.iter().filter(|m| !m.removed).count()
+                + l.dropped.len()
+                + l.orbs.len()
+                + l.creatures.projectiles.len()
+                + l.carts.len()
+                + l.boats.len()
+                + l.falling.len()
+                + l.paintings.len()
+                + l.item_frames.len()
+                + l.armor_stands.len()
+                + l.cushions.len()
+                + l.tridents.len()
+                + l.rockets.len()
+                + l.tnts.len(),
+        )
+    }
+
+    /// The mobs of a parked level.
+    pub(super) fn parked_mobs(&self, dim: Dim) -> Option<&[Mob]> {
+        self.parked.get(&dim).map(|level| level.mobs.as_slice())
+    }
+
     /// The levels that are not in place, by dimension.
+    /// The forced chunks of every level not in place, released.
+    pub(super) fn release_parked_forced_chunks(&mut self) {
+        for level in self.parked.values_mut() {
+            level.streaming.forced.clear();
+        }
+    }
+
     pub(super) fn parked_dims(&self) -> Vec<Dim> {
         self.parked.keys().copied().collect()
     }
@@ -144,44 +316,63 @@ impl Game<'_> {
             &self.settings,
             &self.world_root,
             dim,
+            self.level_shapes.get(dim.id()),
             self.level.seed,
+            &self.level.enabled_features,
         )?;
-        let mut world = World::new(self.res.facts().air, self.level.seed);
+        // Level.<init>: randValue first (`RandomSource.create().nextInt()`),
+        // then `Level.random` (`RandomSource.create()`), independent of the
+        // world seed (`self.level.seed` stays the biome/noise seed).
+        let block_ticks = Ticks::unseeded();
+        let mut world = World::unseeded(self.res.facts().air);
+        world.attachments = save.load_attachments();
+        world.shape = self.level_shapes.get(dim.id());
         world.fast_lava = dim == Dim::Nether;
+        let end = end::EndState::default();
+        end.set_locator(locator);
         Ok(Parked {
             world,
             streaming,
-            locator,
             save,
-            block_ticks: Ticks::new(self.level.seed as i32),
+            block_ticks,
             tick_chunks: Default::default(),
             tickets: Default::default(),
             random_tick_sections: Default::default(),
             level_events: Vec::new(),
-            falling: Vec::new(),
+            portal_states: HashMap::new(),
+            portal_before: Default::default(),
+            portal_carried_motion: HashMap::new(),
+            portal_carried_at: HashMap::new(),
+            portal_carrying: Vec::new(),
+            portal_sections: Default::default(),
+            falling: Default::default(),
             paintings: Vec::new(),
             item_frames: Vec::new(),
-            armor_stands: Vec::new(),
+            armor_stands: Default::default(),
             cushions: Vec::new(),
             others: Vec::new(),
-            boats: Vec::new(),
-            carts: Vec::new(),
+            fangs: Default::default(),
+            boats: Default::default(),
+            carts: Default::default(),
             jukebox_sounds: HashMap::new(),
             bolts: Vec::new(),
             crystals: Vec::new(),
             dragon: None,
             dragon_fireballs: Vec::new(),
             breath_clouds: Vec::new(),
-            tridents: Vec::new(),
-            rockets: Vec::new(),
+            fight: Default::default(),
+            end,
+            tridents: Default::default(),
+            rockets: Default::default(),
             ominous_spawners: Vec::new(),
-            tnts: Vec::new(),
+            tnts: Default::default(),
+            ordered: Default::default(),
             hoppers: HashMap::new(),
-            mobs: Vec::new(),
+            mobs: Default::default(),
             knot_ids: HashMap::new(),
-            projectiles: Vec::new(),
-            dropped: Vec::new(),
-            orbs: Vec::new(),
+            creatures: Default::default(),
+            dropped: Default::default(),
+            orbs: Default::default(),
             persist: Default::default(),
             lectern_pulses: Vec::new(),
             lid_openers: HashMap::new(),
@@ -189,22 +380,28 @@ impl Game<'_> {
             lan_block_events: Vec::new(),
             lan_entity_events: Vec::new(),
             lan_critical_hits: Vec::new(),
+            lan_states: Default::default(),
             anims: Default::default(),
             raiding: Default::default(),
             sculk: Default::default(),
             creaking: Default::default(),
+            rand_sequences: Default::default(),
+            last_hurt_by_player: HashMap::new(),
+            lead_killers: HashMap::new(),
+            love_cause: HashMap::new(),
+            died: Default::default(),
+            spawn_counts: None,
+            spawn_scratch: Default::default(),
             idle: 0,
         })
     }
 
     /// Exchange the level in place with `p`.
-    fn swap_level(&mut self, p: &mut Parked) {
+    pub(super) fn swap_level(&mut self, p: &mut Parked) {
         use std::mem::swap;
         swap(&mut self.world, &mut p.world);
         swap(&mut self.streaming, &mut p.streaming);
-        let mut locator = self.end.locator();
-        swap(&mut locator, &mut p.locator);
-        self.end.set_locator(locator);
+        swap(&mut self.end, &mut p.end);
         self.share_spawn_conditions();
         swap(&mut self.save, &mut p.save);
         swap(&mut self.block_ticks, &mut p.block_ticks);
@@ -212,12 +409,22 @@ impl Game<'_> {
         swap(&mut self.tickets, &mut p.tickets);
         swap(&mut self.random_tick_sections, &mut p.random_tick_sections);
         swap(&mut self.level_events, &mut p.level_events);
+        swap(&mut self.portals.entities, &mut p.portal_states);
+        swap(&mut self.portals.before, &mut p.portal_before);
+        swap(
+            &mut self.portals.carried_motion,
+            &mut p.portal_carried_motion,
+        );
+        swap(&mut self.portals.carried_at, &mut p.portal_carried_at);
+        swap(&mut self.portals.carrying, &mut p.portal_carrying);
+        swap(&mut self.portals.sections, &mut p.portal_sections);
         swap(&mut self.falling, &mut p.falling);
         swap(&mut self.paintings, &mut p.paintings);
         swap(&mut self.item_frames, &mut p.item_frames);
         swap(&mut self.armor_stands, &mut p.armor_stands);
         swap(&mut self.cushions, &mut p.cushions);
         swap(&mut self.others, &mut p.others);
+        swap(&mut self.fangs, &mut p.fangs);
         swap(&mut self.boats, &mut p.boats);
         swap(&mut self.carts, &mut p.carts);
         swap(&mut self.jukebox_sounds, &mut p.jukebox_sounds);
@@ -230,10 +437,11 @@ impl Game<'_> {
         swap(&mut self.rockets, &mut p.rockets);
         swap(&mut self.ominous_spawners, &mut p.ominous_spawners);
         swap(&mut self.tnts, &mut p.tnts);
+        swap(&mut self.ordered, &mut p.ordered);
         swap(&mut self.hoppers, &mut p.hoppers);
         swap(&mut self.mobs, &mut p.mobs);
         swap(&mut self.knot_ids, &mut p.knot_ids);
-        swap(&mut self.creatures.projectiles, &mut p.projectiles);
+        swap(&mut self.creatures, &mut p.creatures);
         swap(&mut self.dropped, &mut p.dropped);
         swap(&mut self.orbs, &mut p.orbs);
         swap(&mut self.persist, &mut p.persist);
@@ -257,6 +465,14 @@ impl Game<'_> {
         self.raiding.swap_level(&mut p.raiding);
         self.sculk.swap_level(&mut p.sculk);
         self.creaking.swap_level(&mut p.creaking);
+        swap(&mut self.fight, &mut p.fight);
+        swap(&mut self.rand_sequences, &mut p.rand_sequences);
+        swap(&mut self.last_hurt_by_player, &mut p.last_hurt_by_player);
+        swap(&mut self.lead_killers, &mut p.lead_killers);
+        swap(&mut self.love_cause, &mut p.love_cause);
+        swap(&mut self.died, &mut p.died);
+        swap(&mut self.spawn_counts, &mut p.spawn_counts);
+        swap(&mut self.spawn_scratch, &mut p.spawn_scratch);
         // What only the client draws starts over.
         self.particles.clear();
         self.pickups.clear();
@@ -266,8 +482,12 @@ impl Game<'_> {
     /// The level that was in place is kept with the others; the shared
     /// clock and weather go with the swap. `host` is the hub when the caller
     /// holds it (`self.lan` is taken during the network tick).
-    pub(super) fn enter_level(&mut self, host: Option<&mut LanHost>, target: Dim) -> Result<()> {
-        // The in-frame game keeps its one level (`enter_dimension`).
+    pub(super) fn enter_level(
+        &mut self,
+        mut host: Option<&mut LanHost>,
+        target: Dim,
+    ) -> Result<()> {
+        // A client holds no levels.
         if self.options.execution_role.is_client() {
             return Ok(());
         }
@@ -285,12 +505,25 @@ impl Game<'_> {
             // The sculk tables' watched blocks are built once per game.
             p.world.watched = std::mem::take(&mut self.world.watched);
             self.swap_level(&mut p);
+            // The tracked entities go with their level: a level's moves, read before its tick
+            // describes its entities again, would otherwise meet the last level's (the anticheat
+            // missed the boat under a player while anyone was in another dimension).
+            let states = match host.as_deref_mut() {
+                Some(h) => Some(&mut h.states),
+                None => self.lan.as_mut().map(|h| &mut h.states),
+            };
+            if let Some(states) = states {
+                std::mem::swap(states, &mut p.lan_states);
+            }
             p.idle = 0;
             let left = std::mem::replace(&mut self.dim, target);
+            self.levels
+                .set_current_spawn_counts(target, self.spawn_counts);
             self.levels.parked.insert(left, p);
             if opened {
                 // The new streaming's radius and meshing options.
                 self.apply_settings();
+                self.native_level_opened(target);
             }
         }
         let host = match host {
@@ -320,6 +553,19 @@ impl Game<'_> {
         }
     }
 
+    /// Far terrain for a client in `dim`: the level in place may be another
+    /// one, the server ticking its levels in turn.
+    pub(super) fn lod_source_in(
+        &self,
+        dim: Dim,
+    ) -> Option<Arc<dyn horizon_client::streaming::LodSource>> {
+        if dim == self.dim {
+            return Some(self.streaming.lod_source());
+        }
+        let parked = self.levels.parked.get(&dim)?;
+        Some(parked.streaming.lod_source())
+    }
+
     /// Put `dim`'s level in place for a command whose source is there
     /// (`execute in`, `execute at` a player in another level), opening it if
     /// nobody is in it; returns the level to put back afterwards. Only a
@@ -343,76 +589,165 @@ impl Game<'_> {
     /// and loaded and its world ticked. The first pass reads the network and runs the
     /// tick's shared parts (the clock, the weather, functions, the autosave);
     /// the next ones only their level. While `paused`, only the connections
-    /// run.
+    /// run. The native server tick hook brackets it (`ServerTickStart` before
+    /// the first level, `ServerTickEnd` after the last).
     pub(super) fn tick_server(&mut self, paused: bool) -> Result<()> {
-        let dims = self.levels_to_tick();
-        let n = dims.len();
-        let mut result = Ok(());
-        for (k, dim) in dims.into_iter().enumerate() {
-            if let Err(e) = self.enter_level(None, dim) {
-                result = Err(e);
-                break;
-            }
-            self.level_pass = Pass {
-                first: k == 0,
-                last: k + 1 == n,
-            };
-            self.update_dedicated_streaming();
-            self.update_world();
-            // What server mods set in this level since its last tick.
-            self.apply_mod_block_writes();
-            result = if paused {
-                self.tick_lan(true);
-                Ok(())
-            } else if k == 0 {
-                self.tick()
-            } else {
-                let running = self.clock.world_runs();
-                if running {
-                    self.tick_weather_effects();
-                }
-                self.tick_world(running)
-            };
-            if result.is_err() {
-                break;
-            }
+        // `tickRateManager.tick()` once per server tick, before any level
+        // (each `ServerLevel.tick` only reads `runsNormally`), and the native
+        // `ServerTickStart` before that level work, where NeoForge fires
+        // `ServerTickEvent.Pre`. A paused pass and a held server tick nothing.
+        let running = (!paused && !self.agent.hold_server).then(|| self.clock.world_runs());
+        let server = self.serving.is_some() || self.options.dedicated.is_some();
+        // A config edited while the server is paused (empty) still reloads.
+        if server {
+            self.native_configs_poll();
         }
+        if let Some(running) = running
+            && server
+        {
+            self.native_lifecycle_server_tick_start(running);
+        }
+        let observe_level =
+            running.is_some() && (self.serving.is_some() || self.options.dedicated.is_some());
+        let dims = self.levels_to_tick();
+        let result = if !paused
+            && let Some(running) = running
+            && self.parallel_levels_allowed(&dims, paused)
+        {
+            // Each active dimension simulates on its own thread
+            // (game/level_threads.rs).
+            self.tick_server_parallel(&dims, running)
+        } else {
+            let order = dims.clone();
+            let n = dims.len();
+            let mut result = Ok(());
+            for (k, dim) in dims.into_iter().enumerate() {
+                if let Err(e) = self.enter_level(None, dim) {
+                    result = Err(e);
+                    break;
+                }
+                self.level_pass = Pass {
+                    first: k == 0,
+                    last: k + 1 == n,
+                    running,
+                    packets_drained: false,
+                };
+                if observe_level {
+                    self.native_level_tick_pre(dim.id());
+                }
+                self.update_dedicated_streaming();
+                self.update_world();
+                result = horizon_client::block_contact::in_level(
+                    (self.serving.is_some() || self.options.dedicated.is_some())
+                        .then_some(dim.id()),
+                    || {
+                        if paused {
+                            self.tick_lan(true);
+                            Ok(())
+                        } else if k == 0 {
+                            self.tick()
+                        } else {
+                            let running = running.unwrap_or_else(|| self.clock.world_runs());
+                            // ClientLevel.tick: the sky flash fades in a frozen level too.
+                            self.tick_weather_effects();
+                            self.tick_world(running)
+                        }
+                    },
+                );
+                if result.is_err() {
+                    break;
+                }
+                if observe_level {
+                    self.native_level_tick_post(dim.id());
+                }
+                self.publish_server_debug(dim);
+                // An entity that crossed into a level that already ticked this
+                // server tick is in it when the tick ends (`addDuringTeleport`).
+                if running == Some(true) {
+                    let mut moved = false;
+                    for &earlier in &order[..k] {
+                        if !self.arrival_chunks(earlier).is_empty()
+                            && self.enter_level(None, earlier).is_ok()
+                        {
+                            self.land_portal_arrivals();
+                            moved = true;
+                        }
+                    }
+                    if moved && let Err(e) = self.enter_level(None, dim) {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            result
+        };
         self.level_pass = Pass::default();
+        if result.is_err() {
+            self.native_lifecycle.cancel_server_tick();
+        }
         result?;
-        self.close_idle_levels()
+        if let Err(error) = self.close_idle_levels() {
+            self.native_lifecycle.cancel_server_tick();
+            return Err(error);
+        }
+        // `ServerTickEnd`: an errored tick or an idle-close failure (at
+        // the `?` above) never reaches this site.
+        self.native_lifecycle_server_tick_end(paused);
+        Ok(())
     }
 
     /// `tick_server` as a server thread runs it. With `HORIZON_SPIKES=MS`, a
     /// tick longer than MS is logged with its thread CPU time and spans.
     pub(super) fn tick_server_timed(&mut self, paused: bool) -> Result<()> {
-        let Some(threshold) = self.options.spikes else {
+        self.tick_server_spans(paused, |_, _, _| {})
+    }
+
+    /// `tick_server_timed`, handing the tick's wall time, thread CPU time
+    /// and spans (milliseconds) to `record` while spans are on: a dedicated
+    /// server's performance report turns them on to record its ticks.
+    pub(super) fn tick_server_spans(
+        &mut self,
+        paused: bool,
+        record: impl FnOnce(f32, Option<f32>, Vec<horizon_client::spans::Span>),
+    ) -> Result<()> {
+        if self.options.spikes.is_none() && !horizon_client::spans::enabled() {
             return self.tick_server(paused);
-        };
+        }
         let (started, cpu) = (Instant::now(), horizon_client::spans::thread_cpu());
         let result = self.tick_server(paused);
         let wall = started.elapsed().as_secs_f32() * 1000.0;
+        let cpu = horizon_client::spans::thread_cpu()
+            .zip(cpu)
+            .map(|(end, start)| (end - start).as_secs_f32() * 1000.0);
         // Taken every tick: nothing else takes this thread's spans.
         let spans = horizon_client::spans::take();
-        if wall > threshold {
-            let cpu = horizon_client::spans::thread_cpu()
-                .zip(cpu)
-                .map_or_else(String::new, |(end, start)| {
-                    format!(", cpu {:.1} ms", (end - start).as_secs_f32() * 1000.0)
-                });
+        let notes = horizon_client::spans::take_notes();
+        if let Some(threshold) = self.options.spikes
+            && wall > threshold
+        {
+            let cpu = cpu.map_or_else(String::new, |c| format!(", cpu {c:.1} ms"));
             log::info!(
-                "Horizon: slow tick {wall:.1} ms{cpu} ({} mobs): {}",
+                "Horizon: slow tick {wall:.1} ms{cpu} ({} mobs): {}{}",
                 self.mobs.len(),
-                horizon_client::spans::describe(&spans)
+                horizon_client::spans::describe(&spans),
+                slowest_steps(&notes)
             );
         }
+        record(wall, cpu, spans);
         result
     }
 
     /// The end of `MinecraftServer.runServer`'s loop for a server thread: a
     /// finished `/tick sprint` reports to the operators as the server, then
     /// the next tick starts one tick length after this one, or straight away
-    /// while the sprint runs (`checkShouldSprintThisTick`).
-    pub(super) fn wait_for_next_server_tick(&mut self, next: &mut Instant, paused: bool) {
+    /// while the sprint runs (`checkShouldSprintThisTick`). A server more
+    /// than two seconds behind skips the ticks it missed: that returns how far
+    /// behind it was, for the overload warning.
+    pub(super) fn wait_for_next_server_tick(
+        &mut self,
+        next: &mut Instant,
+        paused: bool,
+    ) -> Option<Duration> {
         if let Some(report) = self.clock.take_sprint_report() {
             // ServerTickRateManager.finishTickSprint: the server's sendSuccess.
             self.console_broadcast = Some(true);
@@ -427,7 +762,7 @@ impl Game<'_> {
         let now = Instant::now();
         if !paused && self.clock.sprinting() {
             *next = now;
-            return;
+            return None;
         }
         *next += self.clock.tick_duration();
         if *next > now {
@@ -439,8 +774,11 @@ impl Game<'_> {
                 std::thread::sleep(*next - now);
             }
         } else if now - *next > Duration::from_secs(2) {
+            let behind = now - *next;
             *next = now;
+            return Some(behind);
         }
+        None
     }
 
     /// The levels this server tick runs, in `MinecraftServer.levels` order
@@ -454,27 +792,102 @@ impl Game<'_> {
         let mut dims: Vec<Dim> = [Dim::Overworld, Dim::Nether, Dim::End]
             .into_iter()
             .filter(|d| {
+                // `/forceload`ed chunks, or a native mod's tickets.
+                let held = |s: &Streaming| !s.forced.is_empty() || !s.mod_forced.is_empty();
                 let forced = if *d == self.dim {
-                    !self.streaming.forced.is_empty()
+                    held(&self.streaming)
                 } else {
                     self.levels
                         .parked
                         .get(d)
-                        .is_some_and(|p| !p.streaming.forced.is_empty())
+                        .is_some_and(|p| held(&p.streaming))
                 };
                 guests.iter().any(|g| g.dimension == d.id())
+                    // A viewer count not yet told to 0 (`tick_mod_container_viewers`).
+                    || self.mod_container_viewers.keys().any(|(k, _)| *k == d.id())
                     || self.player_bed_levels().any(|b| b == *d)
                     || forced
+                    // A game test runs in its own level, players or not.
+                    || self.game_tests.has_tests_in(*d)
                     || self.pregen_level() == Some(*d)
                     // A pending portal arrival keeps its destination level
                     // running so it can land and tick (the portal ticket).
                     || !self.arrival_chunks(*d).is_empty()
+                    // A portal ticket keeps its dimension active
+                    // (`TicketType.shouldKeepDimensionActive`).
+                    || !self.portal_ticket_chunks(*d).is_empty()
+                    || !self.pearl_ticket_chunks(*d).is_empty()
+                    // The `START` ticket: every level's chunk source ticks, so the
+                    // Overworld's spawn chunks keep running with nobody in it.
+                    || (*d == Dim::Overworld && self.spawn_ticket_at(*d).is_some())
             })
             .collect();
         if dims.is_empty() {
             dims.push(Dim::Overworld);
         }
         dims
+    }
+
+    /// `ServerLevel.tick`'s `emptyTime` gate, once a tick: whether this level's
+    /// entities, block entities and dragon fight tick. With a player in it or a
+    /// forced chunk the counter resets; without, they run for 300 ticks more.
+    /// Only a server's levels count (a game with no server ticks everything).
+    pub(super) fn level_entities_run(&mut self) -> bool {
+        if self.serving.is_none() && self.options.dedicated.is_none() {
+            return true;
+        }
+        let players = match self.lan.as_ref() {
+            Some(h) => h.hub.guests.iter().any(|g| h.hub.here(g)),
+            None => self.player.is_some(),
+        };
+        let forced = !self.streaming.forced.is_empty() || !self.streaming.mod_forced.is_empty();
+        self.tickets.tick_empty(players || forced)
+    }
+
+    /// The `START` ticket of `dim`'s level: `ServerLevel.setDefaultSpawnPos`
+    /// (at boot and whenever the spawn or the `spawnChunkRadius` rule changes)
+    /// holds the Overworld's world spawn chunk with a ticket of radius
+    /// `spawnChunkRadius + 1` (level 33 minus it), none at rule 0. The chunk
+    /// and the radius. Only a server holds it.
+    pub(super) fn spawn_ticket_at(&self, dim: Dim) -> Option<((i32, i32), i32)> {
+        if dim != Dim::Overworld || self.options.execution_role.is_client() {
+            return None;
+        }
+        let [x, _, z] = self.level.world_spawn?;
+        let rule = match self.ui.rules.get_1215("spawnChunkRadius") {
+            Some(horizon_client::gamerules::Value::Int(r)) => r,
+            _ => 2,
+        };
+        (rule > 0).then_some(((x >> 4, z >> 4), rule.min(32) + 1))
+    }
+
+    /// The level in place's `START` ticket (`spawn_ticket_at`).
+    pub(super) fn spawn_ticket(&self) -> Option<((i32, i32), i32)> {
+        self.spawn_ticket_at(self.dim)
+    }
+
+    /// The chunks holding an `ENDER_PEARL` ticket in `dim`'s level.
+    pub(super) fn pearl_ticket_chunks(&self, dim: Dim) -> Vec<(i32, i32)> {
+        if dim == self.dim {
+            self.tickets.pearl_chunks().collect()
+        } else {
+            self.levels
+                .parked
+                .get(&dim)
+                .map_or_else(Vec::new, |p| p.tickets.pearl_chunks().collect())
+        }
+    }
+
+    /// The chunks holding a portal ticket in `dim`'s level (`placePortalTicket`).
+    pub(super) fn portal_ticket_chunks(&self, dim: Dim) -> Vec<(i32, i32)> {
+        if dim == self.dim {
+            self.tickets.portal_chunks().collect()
+        } else {
+            self.levels
+                .parked
+                .get(&dim)
+                .map_or_else(Vec::new, |p| p.tickets.portal_chunks().collect())
+        }
     }
 
     /// Count the parked levels' empty ticks, and save and close the ones
@@ -506,11 +919,50 @@ impl Game<'_> {
         let back = self.dim;
         for dim in closing {
             self.enter_level(None, dim)?;
+            // Its chunks leave with it: the mods hear before its last save.
+            let chunks: Vec<_> = self.world.chunks.values().cloned().collect();
+            self.native_chunks_changed(&chunks);
             self.save_level(true)?;
+            // Its entities' attachments are saved with them; they leave memory too.
+            for uuid in self.persist.uuids.values() {
+                self.entity_attachments.remove(uuid);
+            }
             self.enter_level(None, back)?;
             self.levels.parked.remove(&dim);
+            self.native_level_closed(dim);
         }
         Ok(())
+    }
+
+    /// The mods hear `dim`'s level open (`LevelEvent.Load`), on a server.
+    pub(super) fn native_level_opened(&mut self, dim: Dim) {
+        if self.remote.is_some()
+            || self.options.execution_role.is_client()
+            || self.levels.heard_open.contains(&dim)
+        {
+            return;
+        }
+        self.levels.heard_open.push(dim);
+        self.native_level_load(dim.id());
+    }
+
+    /// The mods hear `dim`'s level close (`LevelEvent.Unload`), once for
+    /// each open they heard.
+    fn native_level_closed(&mut self, dim: Dim) {
+        let Some(i) = self.levels.heard_open.iter().position(|d| *d == dim) else {
+            return;
+        };
+        self.levels.heard_open.remove(i);
+        self.native_level_unload(dim.id());
+    }
+
+    /// Every level still open closes with the server, however it ends
+    /// (`MinecraftServer.stopServer`'s `level.close()` loop), in vanilla's
+    /// order of its levels: the Overworld, the Nether, the End.
+    pub(super) fn native_levels_closing(&mut self) {
+        for dim in [Dim::Overworld, Dim::Nether, Dim::End] {
+            self.native_level_closed(dim);
+        }
     }
 
     /// Save every parked level (`MinecraftServer.saveAllChunks`); the level
@@ -526,5 +978,63 @@ impl Game<'_> {
             self.save_level(wait)?;
         }
         self.enter_level(None, back)
+    }
+}
+
+/// Move a guest connection value in a `mob id -> Some(conn)` map, keeping the
+/// host (`None`) and other guests' entries.
+pub(in crate::game) fn retarget_conn_map(map: &mut HashMap<u32, Option<u32>>, from: u32, to: u32) {
+    for value in map.values_mut() {
+        if *value == Some(from) {
+            *value = Some(to);
+        }
+    }
+}
+
+/// A slow tick's line's end: the steps it noted as its slowest (`spans::note`), whose packets
+/// or which player's event, or nothing.
+fn slowest_steps(notes: &[(f32, String)]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = notes
+        .iter()
+        .map(|(ms, what)| format!("{what} {ms:.1}"))
+        .collect();
+    format!("; slowest: {}", list.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_level_is_send() {
+        fn send<T: Send>() {}
+        send::<Parked>();
+    }
+
+    #[test]
+    fn levels_clear_empties_parked_and_heard_open() {
+        let mut levels = Levels::default();
+        levels.heard_open.push(Dim::Nether);
+        assert!(!levels.heard_open.is_empty());
+        levels.clear();
+        assert!(levels.heard_open.is_empty());
+        assert!(levels.parked.is_empty());
+    }
+
+    #[test]
+    fn retargeting_a_shadow_connection_moves_only_that_guests_entries() {
+        let mut map = HashMap::from([(1u32, Some(7u32)), (2, Some(8)), (3, None), (4, Some(7))]);
+        retarget_conn_map(&mut map, 7, 9);
+        assert_eq!(map.get(&1), Some(&Some(9)));
+        assert_eq!(map.get(&2), Some(&Some(8)));
+        assert_eq!(map.get(&3), Some(&None));
+        assert_eq!(map.get(&4), Some(&Some(9)));
+        // An empty Levels retarget is a no-op.
+        let mut levels = Levels::default();
+        levels.retarget_conn(7, 9);
+        assert!(levels.parked.is_empty());
     }
 }

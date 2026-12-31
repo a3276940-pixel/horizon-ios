@@ -36,8 +36,8 @@ pub mod trace {
         for raw in text.lines() {
             let raw = raw.trim();
             match raw.strip_prefix("at ") {
-                Some(at) if at.contains("horizon-client/src/") && n < 7 => {
-                    let file = at.rsplit('/').next().unwrap_or(at);
+                Some(at) if at.contains("horizon-client") && at.contains("src") && n < 7 => {
+                    let file = at.rsplit(['/', '\\']).next().unwrap_or(at);
                     let file = file.rsplit_once(':').map_or(file, |(f, _)| f);
                     let short = name.split('<').next().unwrap_or(name);
                     let short = short.rsplit("::").next().unwrap_or(short);
@@ -117,6 +117,20 @@ impl LegacyRandom {
     pub fn new(seed: i64) -> Self {
         Self {
             state: (seed as u64 ^ Self::MULTIPLIER) & Self::MASK,
+            gaussian: None,
+        }
+    }
+
+    /// A fresh `RandomSource.create()` source: a `LegacyRandom` whose seed
+    /// comes from [`unique_seed`].
+    pub fn unseeded() -> Self {
+        Self::new(unique_seed())
+    }
+
+    /// Construct from an already-masked 48-bit state.
+    pub const fn from_state(state: u64) -> Self {
+        Self {
+            state,
             gaussian: None,
         }
     }
@@ -317,6 +331,38 @@ pub const fn mix_stafford13(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
+/// The initial seed-uniquifier value (`RandomSupport.generateUniqueSeed`).
+const UNIQUIFIER_START: i64 = 8_682_522_807_148_012;
+/// The multiplier the uniquifier advances by on each unique seed.
+const UNIQUIFIER_STEP: i64 = 1_181_783_497_276_652_981;
+
+/// `RandomSupport.generateUniqueSeed`: the seed behind `RandomSource.create()`.
+/// Each call yields a fresh seed, independent of any level seed.
+pub fn unique_seed() -> i64 {
+    static UNIQUIFIER: std::sync::atomic::AtomicI64 =
+        std::sync::atomic::AtomicI64::new(UNIQUIFIER_START);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64);
+    next_unique_seed(&UNIQUIFIER, nanos)
+}
+
+/// `seedUniquifier.updateAndGet(s -> s * STEP) ^ nanoTime`; `nanos` is the
+/// clock term (split out so the update formula is testable).
+fn next_unique_seed(uniquifier: &std::sync::atomic::AtomicI64, nanos: i64) -> i64 {
+    use std::sync::atomic::Ordering;
+    let mut current = uniquifier.load(Ordering::Relaxed);
+    let seed = loop {
+        let next = current.wrapping_mul(UNIQUIFIER_STEP);
+        match uniquifier.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => break next,
+            Err(actual) => current = actual,
+        }
+    };
+    seed ^ nanos
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +388,24 @@ mod tests {
     fn invalid_inputs_preserve_both_streams() {
         invalid_bounds_do_not_consume_state(LegacyRandom::new(0));
         invalid_bounds_do_not_consume_state(XoroshiroRandom::new(0));
+    }
+
+    #[test]
+    fn unique_seed_advances() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        // RandomSupport.generateUniqueSeed: updateAndGet(s -> s * STEP) ^ nanoTime.
+        let uniquifier = AtomicI64::new(UNIQUIFIER_START);
+        let first = next_unique_seed(&uniquifier, 0);
+        assert_eq!(first, UNIQUIFIER_START.wrapping_mul(UNIQUIFIER_STEP));
+        let second = next_unique_seed(&uniquifier, 0);
+        assert_eq!(second, first.wrapping_mul(UNIQUIFIER_STEP));
+        assert_eq!(uniquifier.load(Ordering::Relaxed), second);
+        assert_eq!(
+            next_unique_seed(&uniquifier, 0x2a),
+            second.wrapping_mul(UNIQUIFIER_STEP) ^ 0x2a
+        );
+        // The process-wide uniquifier advances as well.
+        assert_ne!(unique_seed(), unique_seed());
     }
 
     #[test]

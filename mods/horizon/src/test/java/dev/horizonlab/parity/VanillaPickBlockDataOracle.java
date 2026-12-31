@@ -1,7 +1,6 @@
 package dev.horizonlab.parity;
 
 import com.google.gson.JsonParser;
-import com.mojang.logging.LogUtils;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -12,14 +11,11 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.TagParser;
-import net.minecraft.resources.Identifier;
-import net.minecraft.util.ProblemReporter;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.storage.TagValueOutput;
-import org.slf4j.Logger;
 
 /**
  * Original oracle: block entity data on items. Each case line is JSON: a block,
@@ -30,7 +26,6 @@ import org.slf4j.Logger;
  * entity's saveWithFullMetadata.
  */
 public final class VanillaPickBlockDataOracle {
-    static final Logger LOGGER = LogUtils.getLogger();
     static final BlockPos POS = new BlockPos(0, 64, 0);
 
     static BlockEntity load(BlockState state, String snbt) throws Exception {
@@ -42,20 +37,18 @@ public final class VanillaPickBlockDataOracle {
     /** ServerGamePacketListenerImpl.addBlockDataToItem on the block's item. */
     static ItemStack pick(BlockState state, BlockEntity entity) {
         ItemStack item = new ItemStack(state.getBlock().asItem());
-        try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(entity.problemPath(), LOGGER)) {
-            TagValueOutput output = TagValueOutput.createWithContext(reporter, ParityData.access);
-            entity.saveCustomOnly(output);
-            entity.removeComponentsFromTag(output);
-            BlockItem.setBlockEntityData(item, entity.getType(), output);
-            item.applyComponents(entity.collectComponents());
-        }
+        CompoundTag output = entity.saveCustomOnly(ParityData.access);
+        entity.removeComponentsFromTag(output);
+        BlockItem.setBlockEntityData(item, entity.getType(), output);
+        item.applyComponents(entity.collectComponents());
         return item;
     }
 
     /** BlockItem.updateCustomBlockEntityTag, then updateBlockEntityComponents. */
     static void place(BlockEntity entity, ItemStack item, boolean gameMaster) {
         var data = item.get(DataComponents.BLOCK_ENTITY_DATA);
-        if (data != null && data.type() == entity.getType() && (!entity.getType().onlyOpCanSetNbt() || gameMaster)) {
+        var type = data == null ? null : data.parseEntityType(ParityData.access, net.minecraft.core.registries.Registries.BLOCK_ENTITY_TYPE);
+        if (data != null && type == entity.getType() && (!entity.getType().onlyOpCanSetNbt() || gameMaster)) {
             data.loadInto(entity, ParityData.access);
         }
         entity.applyComponentsFromItemStack(item);
@@ -68,7 +61,7 @@ public final class VanillaPickBlockDataOracle {
             for (String line : (Iterable<String>) lines::iterator) {
                 var c = JsonParser.parseString(line).getAsJsonObject();
                 try {
-                    BlockState state = BuiltInRegistries.BLOCK.getValue(Identifier.parse(c.get("block").getAsString())).defaultBlockState();
+                    BlockState state = BuiltInRegistries.BLOCK.getValue(ResourceLocation.parse(c.get("block").getAsString())).defaultBlockState();
                     ItemStack picked = pick(state, load(state, c.get("nbt").getAsString()));
                     ItemStack item = picked;
                     if (c.has("patch")) {

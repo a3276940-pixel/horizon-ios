@@ -5,7 +5,7 @@ use horizon_core::{
         graph::{DensityCompiler, FunctionId},
     },
     noise::DensityVolume,
-    noise::{Noise, NormalNoise},
+    noise::v1215::{NoiseParameters, NormalNoise},
     random::{LegacyRandom, RandomSource, XoroshiroRandom},
 };
 use horizon_world::worldgen::{
@@ -15,29 +15,29 @@ use horizon_world::worldgen::{
 };
 use std::io::{self, BufRead, Write};
 
-fn bits(value: f32) -> u32 {
+fn bits(value: f64) -> u64 {
     if value.is_nan() {
-        0x7fc0_0000
+        0x7ff8_0000_0000_0000
     } else {
         value.to_bits()
     }
 }
 fn probe(
-    noise: &NormalNoise,
+    noise: &NoiseParameters,
     random: &mut impl RandomSource,
     nether: bool,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let sampler = match if nether {
-        noise.create_for_legacy_nether_biome(random)
-    } else {
-        noise.create(random)
-    } {
-        Ok(sampler) => sampler,
-        Err(_) => {
-            writeln!(out, "sample error {}", random.next_long())?;
-            return Ok(());
+    let sampler = if nether {
+        match NormalNoise::create_legacy_nether_biome(random, noise.clone()) {
+            Ok(sampler) => sampler,
+            Err(_) => {
+                writeln!(out, "sample error {}", random.next_long())?;
+                return Ok(());
+            }
         }
+    } else {
+        NormalNoise::create(random, noise.clone())
     };
     for [x, y, z] in [
         [0., 0., 0.],
@@ -49,8 +49,8 @@ fn probe(
         writeln!(
             out,
             "query {} {}",
-            bits(sampler.get2(x, z)),
-            bits(sampler.get3(x, y, z))
+            bits(sampler.get_value(x, 0.0, z)),
+            bits(sampler.get_value(x, y, z))
         )?;
     }
     writeln!(out, "parent {}", random.next_long())?;
@@ -71,6 +71,7 @@ fn registry_probe(
         .map(|(name, id)| (name.to_owned(), id))
         .collect();
     let mut compiler = DensityCompiler::new_seeded(registry.into_graph(), seed, legacy);
+    let mut cache_total = 0usize;
     writeln!(out, "registry {}", entries.len())?;
     for (name, id) in entries {
         sample_root(
@@ -79,6 +80,7 @@ fn registry_probe(
             &name,
             optimized,
             false,
+            &mut cache_total,
             &mut SamplerContext::cached(),
             out,
         )?;
@@ -91,17 +93,22 @@ fn sample_root(
     name: &str,
     optimized: bool,
     router: bool,
+    cache_total: &mut usize,
     context: &mut SamplerContext,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let range = compiler.graph().range(id)?;
+    let (min, max) = compiler.declared_range(id)?;
     writeln!(
         out,
         "entry {name} {} {} {}",
-        bits(range.min()),
-        bits(range.max()),
+        bits(min),
+        bits(max),
         compiler.graph().domain_axes(id)?
     )?;
+    if optimized {
+        *cache_total += compiler.marker_count(id)?;
+    }
+    writeln!(out, "compile ok {}", *cache_total)?;
     let sampler = match if optimized {
         compiler.get_sampler(id)
     } else {
@@ -113,7 +120,6 @@ fn sample_root(
             return Ok(());
         }
     };
-    writeln!(out, "compile ok {}", compiler.cache_count())?;
     for position in [
         [0, 0, 0],
         [-17, -64, 32],
@@ -164,8 +170,15 @@ fn router_probe(
     let settings: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
         serde_json::from_str(&bundle["settings"][setting])?;
     let router = NoiseRouter::from_json(settings["noise_router"].get(), &mut registry)?;
-    let mut compiler = DensityCompiler::new_seeded(registry.into_graph(), seed, legacy);
+    // In router mode the oracle's RandomState uses the legacy flag decoded
+    // from the noise-setting resource, not the transport command argument.
+    let settings_legacy = settings
+        .get("legacy_random_source")
+        .and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok())
+        .unwrap_or(legacy);
+    let mut compiler = DensityCompiler::new_seeded(registry.into_graph(), seed, settings_legacy);
     let mut context = SamplerContext::cached();
+    let mut cache_total = 0usize;
     writeln!(out, "router {setting} 8")?;
     for field in RouterField::ALL {
         sample_root(
@@ -174,12 +187,13 @@ fn router_probe(
             field.name(),
             optimized,
             true,
+            &mut cache_total,
             &mut context,
             out,
         )?;
     }
     let climate = router.compile_climate(&mut compiler)?;
-    writeln!(out, "climate caches {}", compiler.cache_count())?;
+    writeln!(out, "climate caches {cache_total}")?;
     for position in [
         [0, 0, 0],
         [-5, -16, 8],
@@ -429,7 +443,7 @@ fn noise_aquifer_probe(line: &str, out: &mut impl Write) -> Result<(), Box<dyn s
             &self,
             context: &mut SamplerContext,
             position: [i32; 3],
-        ) -> Result<f32, SampleError> {
+        ) -> Result<f64, SampleError> {
             self.enter(format!(
                 "sample {} value {} {} {}",
                 self.field, position[0], position[1], position[2]
@@ -444,7 +458,7 @@ fn noise_aquifer_probe(line: &str, out: &mut impl Write) -> Result<(), Box<dyn s
         fn sample_volume(
             &self,
             context: &mut SamplerContext,
-            buffer: &mut [f32],
+            buffer: &mut [f64],
             volume: DensityVolume,
         ) -> Result<(), SampleError> {
             let size = volume.sizes();
@@ -610,9 +624,9 @@ fn noise_aquifer_probe(line: &str, out: &mut impl Write) -> Result<(), Box<dyn s
             .and_then(|v| v.get(i))
             .and_then(|v| v.as_str())
         {
-            Arc::new(ConstantSampler(f32::from_bits(u32::from_str_radix(
-                value, 16,
-            )?))) as Arc<dyn DensitySampler>
+            Arc::new(ConstantSampler(f64::from(f32::from_bits(
+                u32::from_str_radix(value, 16)?,
+            )))) as Arc<dyn DensitySampler>
         } else {
             samplers.get(field).clone()
         };
@@ -741,6 +755,7 @@ fn tag_registry_probe(path: &str, out: &mut impl Write) -> Result<(), Box<dyn st
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut density_fixture: Option<(String, DensityRegistry)> = None;
     for line in io::stdin().lock().lines() {
         let line = line?;
         let mut args = line.splitn(5, ' ');
@@ -780,6 +795,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &serde_json::from_str(line.strip_prefix("tags ").ok_or("tags")?)?,
                 &mut out,
             )?;
+            continue;
+        }
+        if command == "density_function" {
+            let rest = line
+                .strip_prefix("density_function ")
+                .ok_or("density_function arguments")?;
+            let (path, json) = rest.split_once(' ').ok_or("density_function arguments")?;
+            if density_fixture.as_ref().map(|(cached, _)| cached.as_str()) != Some(path) {
+                let bundle: std::collections::BTreeMap<
+                    String,
+                    std::collections::BTreeMap<String, String>,
+                > = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+                let registry = DensityRegistry::from_json(&bundle["noises"], &bundle["densities"])?;
+                density_fixture = Some((path.to_owned(), registry));
+            }
+            let registry = &mut density_fixture.as_mut().unwrap().1;
+            match registry.clone().decode_direct_root(json) {
+                Ok(_) => writeln!(out, "density ok")?,
+                Err(_) => writeln!(out, "density error")?,
+            }
             continue;
         }
         if command == "noise_aquifer" {
@@ -860,7 +895,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(
                 out,
                 "unquantized {}",
-                bits(horizon_world::worldgen::climate::unquantize(value))
+                bits(f64::from(horizon_world::worldgen::climate::unquantize(value)))
             )?;
             continue;
         }
@@ -887,22 +922,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
-        let [min, max] = noise.range();
+        // Oracle computes NormalNoise with a fresh Xoroshiro stream seeded 0 to
+        // read the definition factor and range metadata.
+        let definition = NormalNoise::create(&mut XoroshiroRandom::new(0), noise.clone());
+        let mut octaves = Vec::new();
+        let mut frequency = horizon_core::jmath::pow(2.0, f64::from(noise.first_octave));
+        for (index, amplitude) in noise.amplitudes.iter().enumerate() {
+            if *amplitude != 0.0 {
+                octaves.push((
+                    noise.first_octave.wrapping_add(index as i32),
+                    frequency,
+                    *amplitude,
+                ));
+            }
+            frequency *= 2.0;
+        }
+        let max = definition.max_value();
         writeln!(
             out,
             "decode {} {} {} {}",
-            noise.octaves().len(),
-            noise.normalization_factor().to_bits(),
-            bits(min),
+            octaves.len(),
+            bits(definition.value_factor()),
+            bits(-max),
             bits(max)
         )?;
-        for octave in noise.octaves() {
+        for (octave, frequency, amplitude) in octaves {
             writeln!(
                 out,
                 "octave {} {} {}",
-                octave.octave_index,
-                octave.frequency.to_bits(),
-                octave.amplitude.to_bits()
+                octave,
+                bits(frequency),
+                bits(amplitude)
             )?;
         }
         if legacy {

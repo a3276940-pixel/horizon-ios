@@ -17,7 +17,9 @@ use super::{
     brain::Timed,
     goals::Cx,
     path::Path,
-    villager_brain::{Slot, Tracker, Visible, WalkTarget, compute_path, reached},
+    villager_brain::{
+        Slot, Tracker, Visible, WalkTarget, compute_path, is_walk_target_spectator, reached,
+    },
     warden::{self, Pose},
 };
 use horizon_core::{
@@ -587,7 +589,7 @@ fn tracker_visible(m: &mut Mob, w: &MobWorld, t: Tracker) -> bool {
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
+        (Some(a), Some(b)) => a.same_as(Some(b)) && a.target == b.target,
         _ => false,
     }
 }
@@ -686,7 +688,7 @@ impl B {
                     t.begin(cx.lr, cx.now);
                     // start
                     mem(m).path.set_opt(path.clone());
-                    m.nav_move_to_path(path.clone(), f64::from(*speed));
+                    m.nav_move_to_path(cx.w, path.clone(), f64::from(*speed));
                     return true;
                 }
                 let mm = mem(m);
@@ -962,7 +964,7 @@ impl B {
                 }
                 mem(m).look_target.set(Tracker::Entity(target, true));
                 m.swing();
-                warden::do_hurt_target(m, target, w, cx.events);
+                warden::do_hurt_target(m, target, w, cx.lr, cx.events);
                 mem(m)
                     .attack_cooling_down
                     .set_ttl(true, MELEE_ATTACK_COOLDOWN);
@@ -1006,8 +1008,7 @@ impl B {
                     && mem(m).walk_target.value().is_some_and(|walk| {
                         !m.ai.nav.is_done()
                             && !reached(m, cx.w, &walk)
-                            && !matches!(walk.target, Tracker::Entity(Who::Player, _)
-                                if cx.w.player.as_ref().is_some_and(|p| p.spectator))
+                            && !is_walk_target_spectator(cx.w, &walk)
                     });
                 if now > t.end || !still {
                     self.do_stop(m, cx);
@@ -1027,7 +1028,7 @@ impl B {
                 {
                     *last_target = Some(now_target);
                     mem(m).path.set_opt(path.clone());
-                    m.nav_move_to_path(path.clone(), f64::from(*speed));
+                    m.nav_move_to_path(cx.w, path.clone(), f64::from(*speed));
                 }
             }
             // canStillUse is true: they run their duration.
@@ -1188,8 +1189,12 @@ fn swim_condition(m: &Mob) -> bool {
     m.fluids.water > m.fluid_jump_threshold() || m.fluids.in_lava
 }
 /// The `Cx` the mob library's attacks take.
-pub(super) fn cx<'a, 'w>(w: &'a MobWorld<'w>, events: &'a mut Vec<MobEvent>) -> Cx<'a, 'w> {
-    Cx { w, events }
+pub(super) fn cx<'a, 'w>(
+    w: &'a MobWorld<'w>,
+    lr: &'a mut LegacyRandom,
+    events: &'a mut Vec<MobEvent>,
+) -> Cx<'a, 'w> {
+    Cx { w, lr, events }
 }
 
 // ---- Printing ---------------------------------------------------------------

@@ -8,8 +8,9 @@ use super::{
         Stroll, goal_clone, reduced,
     },
 };
+use crate::items::ItemStack;
 use crate::projectiles::{Projectile, ProjectileKind};
-use horizon_core::geometry::trig::Mth;
+use horizon_core::geometry::trig::{self, DEG_TO_RAD, Mth};
 use horizon_core::{geometry::Vec3, random::RandomSource};
 use std::f32::consts::PI;
 
@@ -69,13 +70,24 @@ pub fn register_vindicator(m: &mut Mob) {
     g.add(10, LookAtPlayer::mobs(8.0));
     targets(m, true);
     // VindicatorJohnnyAttackGoal: a vindicator named Johnny attacks any
-    // living entity, other raiders included.
+    // living entity, other raiders included. The flag is latched when the
+    // name is set (`Vindicator.setCustomName`, `note_custom_name`).
     m.ai.targets.add(
         4,
         NearestTarget::new(Prey::Filter(|_| true), true)
             .interval(0)
-            .when(|m, _| m.custom_name.as_deref() == Some("Johnny")),
+            .when(|m, _| m.extra.johnny),
     );
+}
+/// `Vindicator.setCustomName`: once the plain custom name is `Johnny`, the
+/// vindicator is Johnny for good, even if renamed later.
+pub fn note_custom_name(m: &mut Mob) {
+    if m.species() == Species::Vindicator
+        && !m.extra.johnny
+        && m.custom_name.as_deref() == Some("Johnny")
+    {
+        m.extra.johnny = true;
+    }
 }
 /// `Vindicator.customServerAiStep`: its navigation opens doors while a raid
 /// is at its position.
@@ -109,6 +121,42 @@ enum Spell {
     Vexes = 1,
     Fangs = 2,
     Wololo = 3,
+}
+/// `IllagerSpell.spellColor` as `(float)` red, green and blue, by spell id
+/// (1 summon vex, 2 fangs, 3 wololo, 4 disappear, 5 blindness).
+fn spell_color(id: u8) -> [f32; 3] {
+    match id {
+        1 => [0.7, 0.7, 0.8],
+        2 => [0.4, 0.3, 0.35],
+        3 => [0.7, 0.5, 0.2],
+        4 => [0.3, 0.3, 0.8],
+        5 => [0.1, 0.1, 0.2],
+        _ => [0.0; 3],
+    }
+}
+/// The client half of `SpellcasterIllager.tick`: while the casting-spell data
+/// is above 0, two `entity_effect` particles in the spell's colour, one at each
+/// hand, which swing with the body and a wobble of the age.
+pub fn cast_particles(m: &Mob, events: &mut Vec<MobEvent>) {
+    if m.extra.variant2 == 0 {
+        return;
+    }
+    let [r, g, b] = spell_color(m.extra.variant2);
+    let angle = m.body_yaw * DEG_TO_RAD + (m.age as f32 * 0.6662).mcos() * 0.25;
+    let (cos, sin) = (f64::from(angle.mcos()), f64::from(angle.msin()));
+    let scale = super::riders::scale(m);
+    let (reach, height) = (0.6 * scale, 1.8 * scale);
+    let p = m.position;
+    for side in [1.0, -1.0] {
+        events.push(MobEvent::ParticleColored {
+            at: [
+                p.x + side * cos * reach,
+                p.y + height,
+                p.z + side * sin * reach,
+            ],
+            color: [r, g, b],
+        });
+    }
 }
 /// `SpellcasterCastingSpellGoal`: stand still facing the target while a
 /// spell is cast.
@@ -308,12 +356,13 @@ fn cast_fangs(m: &mut Mob, cx: &mut Cx) {
     };
     let min_y = t.position.y.min(m.position.y);
     let max_y = t.position.y.max(m.position.y) + 1.0;
-    let angle = (t.position.z - m.position.z).atan2(t.position.x - m.position.x) as f32;
+    let angle = trig::atan2(t.position.z - m.position.z, t.position.x - m.position.x) as f32;
     let mut place = |x: f64, z: f64, a: f32, delay: i32| {
         if let Some(y) = fang_floor(cx.w, x, z, min_y, max_y) {
             cx.events.push(MobEvent::Fangs {
                 at: [x, y, z],
-                yaw: a.to_degrees(),
+                // `EvokerFangs`' `setYRot(yaw * 57.295776F)`.
+                yaw: a * trig::RAD_TO_DEG,
                 delay,
                 owner: m.id,
             });
@@ -351,14 +400,18 @@ fn cast_fangs(m: &mut Mob, cx: &mut Cx) {
         }
     }
 }
-/// `createSpellEntity`: the first sturdy floor going down from `max_y`,
-/// standing on the top of any block in the way.
+/// `createSpellEntity`: the first block below `max_y` whose up face is
+/// sturdy, standing on the top of whatever collision shape is in the way.
+///
+/// The floor test is `BlockState.isFaceSturdy(.., UP)`, not a full cube: a
+/// soul sand or mud block is 14/16 high and still supports a fang, where
+/// requiring a full collision shape drops the fang into the block.
 fn fang_floor(w: &super::MobWorld, x: f64, z: f64, min_y: f64, max_y: f64) -> Option<f64> {
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
     let mut y = max_y.floor() as i32;
     while y >= min_y.floor() as i32 - 1 {
-        let below = w.facts.get(w.world.block(bx, y - 1, bz));
-        if below.full_collision {
+        let below = w.world.block(bx, y - 1, bz);
+        if w.data.state(below).flags & super::data::STURDY_TOP != 0 {
             let here = w.world.block(bx, y, bz);
             let top = if w.facts.is_air(here) {
                 0.0
@@ -404,12 +457,65 @@ impl CrossbowAttack {
 pub fn crossbow_goal(speed: f64, radius: f64) -> impl Goal {
     CrossbowAttack::new(speed, radius)
 }
-/// `CrossbowItem.getChargeDuration` (25 ticks, 5 fewer per level of Quick Charge).
+/// `CrossbowItem.getChargeDuration` of the crossbow in the weapon hand
+/// (25 ticks, 5 fewer per level of Quick Charge).
 pub fn charge_ticks(m: &Mob) -> i32 {
-    25 - 5 * super::gear::level(m, super::gear::MAIN, "minecraft:quick_charge") as i32
+    25 - 5 * super::gear::level(m, crossbow_gear_slot(m), "minecraft:quick_charge") as i32
 }
+/// `LivingEntity.isHolding(Items.CROSSBOW)`: either hand may hold it (a
+/// pillager spawns with its crossbow in the off hand 11% of the time).
 fn holding_crossbow(m: &Mob) -> bool {
     m.extra.main_hand.as_deref() == Some("minecraft:crossbow")
+        || m.extra.off_hand.as_deref() == Some("minecraft:crossbow")
+}
+/// `ProjectileUtil.getWeaponHoldingHand(this, Items.CROSSBOW)`: the main hand
+/// when it holds the crossbow, otherwise the off hand.
+fn crossbow_off_hand(m: &Mob) -> bool {
+    m.extra.main_hand.as_deref() != Some("minecraft:crossbow")
+}
+pub fn crossbow_slot(m: &Mob) -> usize {
+    if crossbow_off_hand(m) {
+        super::finalize::OFFHAND
+    } else {
+        super::finalize::MAINHAND
+    }
+}
+/// The gear slot of the weapon hand (`gear`'s hand ordinals match the
+/// equipment ones).
+fn crossbow_gear_slot(m: &Mob) -> usize {
+    if crossbow_off_hand(m) {
+        super::gear::OFF
+    } else {
+        super::gear::MAIN
+    }
+}
+
+/// `CrossbowItem.setCharged`: the loaded arrow lives in the stack's
+/// `charged_projectiles` component, which is what draws it in the crossbow and
+/// what `CrossbowItem.isCharged` reads. A mob's held stack carries the
+/// components it was spawned or equipped with, so a pillager that loads its
+/// own crossbow has to set them itself.
+fn set_crossbow_charged(m: &mut Mob, charged: bool) {
+    // `CrossbowItem.setCharged` on the weapon-holding hand's stack: nothing
+    // happens when that hand holds no crossbow.
+    let slot = crossbow_slot(m);
+    let Some(mut stack) = super::finalize::item_stack(m, slot) else {
+        return;
+    };
+    if &*stack.item != "minecraft:crossbow" {
+        return;
+    }
+    if charged {
+        if stack.data().is_some_and(|d| !d.charged.is_empty()) {
+            return;
+        }
+        stack.data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
+    } else if stack.data().is_none_or(|d| d.charged.is_empty()) {
+        return;
+    } else {
+        stack.data_mut().charged.clear();
+    }
+    super::finalize::set_item_stack(m, slot, stack);
 }
 impl Goal for CrossbowAttack {
     goal_clone!();
@@ -437,6 +543,7 @@ impl Goal for CrossbowAttack {
         m.extra.flag = false;
         m.extra.using_item = 0;
         self.state = Crossbow::Uncharged;
+        set_crossbow_charged(m, false);
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         m.ai.aggressive = true;
@@ -466,7 +573,7 @@ impl Goal for CrossbowAttack {
                 } else {
                     self.speed * 0.5
                 };
-                m.nav_move_to_entity(cx.w, [t.position.x, t.position.y, t.position.z], 0, speed);
+                m.nav_move_to_entity(cx.w, [t.position.x, t.position.y, t.position.z], 1, speed);
                 self.path_delay = 20 + m.random.next_int_bound(21).unwrap_or(0);
             }
         } else {
@@ -480,6 +587,7 @@ impl Goal for CrossbowAttack {
                     self.state = Crossbow::Charging;
                     m.extra.flag = true;
                     m.extra.using_item = 0;
+                    m.extra.using_off_hand = crossbow_off_hand(m);
                     let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
                     cx.events.push(MobEvent::Sound(
                         "item.crossbow.loading_start",
@@ -495,13 +603,18 @@ impl Goal for CrossbowAttack {
                     m.extra.using_item = 0;
                     m.extra.flag = false;
                     self.state = Crossbow::Charged;
+                    let weapon = super::finalize::item_stack(m, crossbow_slot(m))
+                        .unwrap_or_else(|| ItemStack::new("minecraft:crossbow", 1));
+                    set_crossbow_charged(m, true);
+                    // The attack delay is drawn before the sound's pitch, as before.
                     self.attack_delay = 20 + m.random.next_int_bound(20).unwrap_or(0);
-                    cx.events.push(MobEvent::Sound(
-                        "item.crossbow.loading_end",
-                        m.center(),
-                        1.0,
-                        1.0 / (m.random.next_float() * 0.5 + 1.0) + 0.2,
-                    ));
+                    let pitch = 1.0 / (m.random.next_float() * 0.5 + 1.0) + 0.2;
+                    cx.events.push(MobEvent::CrossbowLoad {
+                        mob: m.id,
+                        at: m.center(),
+                        pitch,
+                        weapon,
+                    });
                 }
             }
             Crossbow::Charged => {
@@ -514,6 +627,7 @@ impl Goal for CrossbowAttack {
                 if sees {
                     shoot_crossbow(m, who, cx);
                     self.state = Crossbow::Uncharged;
+                    set_crossbow_charged(m, false);
                 }
             }
         }
@@ -523,6 +637,13 @@ impl Goal for CrossbowAttack {
 /// third of the way up the target, lifted by a fifth of the distance.
 fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
     let Some(t) = cx.w.target_info(who) else {
+        return;
+    };
+    // CrossbowItem.shootAll on the weapon-holding hand: only the charged
+    // projectile flies.
+    let Some(ammo) = super::finalize::item_stack(m, crossbow_slot(m))
+        .and_then(|s| s.data().and_then(|d| d.charged.first().cloned()))
+    else {
         return;
     };
     let start = Vec3::new(m.position.x, m.eye_y() - 0.1, m.position.z);
@@ -541,7 +662,12 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
         start,
         Some(Who::Mob(m.id)),
     );
-    p.set_bonus(super::gear::arrow_bonus(m));
+    // The crossbow's own enchantments (Piercing above all) come from the
+    // weapon hand, whichever hand holds it.
+    p.set_bonus(super::gear::arrow_bonus_in(m, crossbow_gear_slot(m)));
+    if let Some(state) = p.arrow.as_mut() {
+        state.fired_from_weapon = super::finalize::item_stack(m, crossbow_slot(m));
+    }
     // rangedAttackUncertainty: 14 - 4 * difficulty.
     p.shoot(
         &mut crate::projectiles::own_random(m),
@@ -549,7 +675,7 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
         1.6,
         (14 - i32::from(cx.w.difficulty.id) * 4) as f32,
     );
-    cx.events.push(MobEvent::Projectile(p));
+    cx.events.push(MobEvent::CrossbowShot { ammo, arrow: p });
     let pitch = 1.0 / (m.random.next_float() * 0.5 + 1.8) + 0.53;
     cx.events.push(MobEvent::Sound(
         "item.crossbow.shoot",
@@ -761,5 +887,210 @@ pub fn anim_pose(m: &Mob, s: &State, p: &mut Poses, pose: ArmPose) {
         hide(p, "right_arm");
     } else {
         hide(p, "arms");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mobs::Species;
+    use crate::mobs::sensor_scan_tests::kind;
+    use std::sync::Arc;
+
+    fn evoker(spell: u8) -> Mob {
+        let mut kind = kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = "minecraft:evoker".into();
+        k.species = Species::Evoker;
+        let mut m = Mob::new(1, kind, Vec3::new(10.0, 64.0, -5.0), 0.0);
+        m.extra.variant2 = spell;
+        m.body_yaw = 90.0;
+        m.age = 7;
+        m
+    }
+
+    /// `SpellcasterIllager.tick`: two coloured particles at the hands while a
+    /// spell is cast, none otherwise; the colours are `IllagerSpell.spellColor`.
+    #[test]
+    fn a_casting_evoker_has_a_particle_in_each_hand() {
+        let mut events = Vec::new();
+        cast_particles(&evoker(0), &mut events);
+        assert!(events.is_empty());
+        for (id, want) in [
+            (1, [0.7, 0.7, 0.8]),
+            (2, [0.4, 0.3, 0.35]),
+            (3, [0.7, 0.5, 0.2]),
+            (4, [0.3, 0.3, 0.8]),
+            (5, [0.1, 0.1, 0.2]),
+        ] {
+            events.clear();
+            cast_particles(&evoker(id), &mut events);
+            assert_eq!(events.len(), 2);
+            let hands: Vec<([f64; 3], [f32; 3])> = events
+                .iter()
+                .map(|e| match e {
+                    MobEvent::ParticleColored { at, color } => (*at, *color),
+                    _ => panic!("not a coloured particle"),
+                })
+                .collect();
+            assert_eq!(hands[0].1, want);
+            assert_eq!(hands[1].1, want);
+            // Both at y + 1.8, mirrored about the mob, 0.6 away.
+            assert!((hands[0].0[1] - 65.8).abs() < 1e-9);
+            assert!((hands[0].0[0] + hands[1].0[0] - 20.0).abs() < 1e-9);
+            assert!((hands[0].0[2] + hands[1].0[2] + 10.0).abs() < 1e-9);
+            let (dx, dz) = (hands[0].0[0] - 10.0, hands[0].0[2] + 5.0);
+            assert!((dx.hypot(dz) - 0.6).abs() < 1e-6);
+        }
+    }
+
+    fn pillager() -> Mob {
+        let mut kind = kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = "minecraft:pillager".into();
+        k.species = Species::Pillager;
+        Mob::new(1, kind, Vec3::ZERO, 0.0)
+    }
+
+    /// `CrossbowItem.setCharged`: the arrow lives in the stack's components,
+    /// and the model draws whatever the stack carries.
+    #[test]
+    fn a_charged_crossbow_carries_its_arrow() {
+        let mut m = pillager();
+        m.extra
+            .set_main_hand_stack(Some(ItemStack::new("minecraft:crossbow", 1)));
+        set_crossbow_charged(&mut m, true);
+        let stack = m.extra.main_hand_stack().unwrap();
+        let charged = &stack.data().unwrap().charged;
+        assert_eq!(charged.len(), 1);
+        assert_eq!(&*charged[0].item, "minecraft:arrow");
+        set_crossbow_charged(&mut m, false);
+        assert!(
+            m.extra
+                .main_hand_stack()
+                .unwrap()
+                .data()
+                .unwrap()
+                .charged
+                .is_empty()
+        );
+    }
+
+    /// A shot crossbow keeps its stack; only the loaded arrow goes.
+    #[test]
+    fn charging_leaves_anything_but_a_crossbow_alone() {
+        let mut m = pillager();
+        m.extra
+            .set_main_hand_stack(Some(ItemStack::new("minecraft:iron_sword", 1)));
+        set_crossbow_charged(&mut m, true);
+        assert!(
+            m.extra
+                .main_hand_stack()
+                .unwrap()
+                .data()
+                .is_none_or(|d| d.charged.is_empty())
+        );
+    }
+
+    /// `ProjectileUtil.getWeaponHoldingHand`: a crossbow in the off hand (the
+    /// main hand holding something else) is charged there, and the main hand
+    /// keeps its item; with crossbows in both hands the main hand is the
+    /// weapon hand.
+    #[test]
+    fn an_offhand_crossbow_is_the_weapon_hand() {
+        let off = super::super::finalize::OFFHAND;
+        let main = super::super::finalize::MAINHAND;
+        let charged = |m: &Mob, slot: usize| {
+            super::super::finalize::item_stack(m, slot)
+                .and_then(|s| s.data().map(|d| d.charged.len()))
+                .unwrap_or(0)
+        };
+
+        let mut m = pillager();
+        m.extra
+            .set_main_hand_stack(Some(ItemStack::new("minecraft:iron_sword", 1)));
+        super::super::finalize::set_item_stack(
+            &mut m,
+            off,
+            ItemStack::new("minecraft:crossbow", 1),
+        );
+        assert!(holding_crossbow(&m));
+        assert_eq!(arm_pose(&m), ArmPose::CrossbowHold);
+        assert_eq!(crossbow_slot(&m), off);
+        super::super::gear::upgrade(&mut m, super::super::gear::OFF, "minecraft:piercing", 2);
+        assert_eq!(
+            super::super::gear::arrow_bonus_in(&m, super::super::gear::OFF).pierce,
+            2
+        );
+        set_crossbow_charged(&mut m, true);
+        assert_eq!(charged(&m, off), 1, "the off-hand crossbow took the arrow");
+        assert_eq!(
+            &*m.extra.main_hand_stack().unwrap().item,
+            "minecraft:iron_sword"
+        );
+        set_crossbow_charged(&mut m, false);
+        assert_eq!(charged(&m, off), 0);
+        m.extra
+            .set_main_hand_stack(Some(ItemStack::new("minecraft:crossbow", 1)));
+        set_crossbow_charged(&mut m, true);
+        assert_eq!(
+            charged(&m, main),
+            1,
+            "both hands loaded: the main hand charges"
+        );
+        assert_eq!(charged(&m, off), 0);
+    }
+    /// `EvokerAttackSpellGoal.createSpellEntity` asks the block below for a
+    /// sturdy up face, not for a full cube. Soul sand is 14/16 high and still
+    /// supports a fang, which a full-collision test drops into the block.
+    #[test]
+    fn a_fang_stands_on_a_soul_sand_floor() {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let soul_sand = registry.default_state("minecraft:soul_sand").unwrap();
+            for cx in -1..1 {
+                for cz in -1..1 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -4..4 {
+                for z in -4..4 {
+                    world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            world.set(0, 64, 0, soul_sand).unwrap();
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, _| {
+            // An evoker standing on the soul sand has its feet at 64.875, so
+            // the cast asks for a floor from 65 down: the soul sand at 64 is
+            // the first sturdy block and the fang sits at 65.
+            assert_eq!(fang_floor(w, 0.5, 0.5, 64.0, 65.875), Some(65.0));
+        });
+        let _ = ran;
+    }
+}
+
+#[cfg(test)]
+mod johnny_tests {
+    use super::*;
+    use crate::mobs::sensor_scan_tests::kind;
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    #[test]
+    fn johnny_latches_once_when_the_name_is_set() {
+        let mut kind = kind();
+        Arc::make_mut(&mut kind).species = Species::Vindicator;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        m.custom_name = Some("Johnny".into());
+        note_custom_name(&mut m);
+        assert!(m.extra.johnny);
+        // Renaming it later keeps the flag.
+        m.custom_name = Some("Steve".into());
+        note_custom_name(&mut m);
+        assert!(m.extra.johnny);
     }
 }

@@ -111,12 +111,13 @@ impl<'a> Reader<'a> {
         }
         Ok(n)
     }
-    /// Utf8String.read: VarInt byte length, UTF-8, at most `max` chars.
+    /// Utf8String.read: VarInt byte length, UTF-8, at most `max` chars of Java's
+    /// String (UTF-16 units: a character outside the BMP counts twice).
     pub fn string(&mut self, max: usize) -> Result<String> {
         let len = self.count(max.saturating_mul(3))?;
         let s = std::str::from_utf8(self.bytes(len)?)
             .map_err(|e| Error::new(format!("bad UTF-8: {e}")))?;
-        if s.chars().count() > max {
+        if s.encode_utf16().count() > max {
             return Err(Error::new(format!("string longer than {max} chars")));
         }
         Ok(s.to_owned())
@@ -393,6 +394,18 @@ impl Codec<Option<i32>> for OptVarInt {
         w.varint(v.map_or(0, |v| v + 1))
     }
 }
+/// Vec3i.STREAM_CODEC: three var ints.
+pub struct VarVec3i;
+impl Codec<[i32; 3]> for VarVec3i {
+    fn read(r: &mut Reader) -> Result<[i32; 3]> {
+        Ok([r.varint()?, r.varint()?, r.varint()?])
+    }
+    fn write(v: &[i32; 3], w: &mut Writer) {
+        for n in v {
+            w.varint(*n);
+        }
+    }
+}
 /// Vec3.STREAM_CODEC: three doubles.
 pub struct Vec3d;
 impl Codec<[f64; 3]> for Vec3d {
@@ -458,15 +471,33 @@ impl Codec<[i32; 3]> for SectionPos {
     }
 }
 /// ByteBufCodecs.BIT_SET: java.util.BitSet as a VarInt-prefixed byte array.
+/// FriendlyByteBuf.writeBitSet (1.21.5): `BitSet.toLongArray` as a long array (a VarInt
+/// count, then the longs). Kept as the bytes `BitSet.toByteArray` gives (bit i in byte i / 8).
 pub struct BitSet;
 impl Codec<Vec<u8>> for BitSet {
     fn read(r: &mut Reader) -> Result<Vec<u8>> {
-        r.byte_array(r.remaining())
+        let n = r.count(r.remaining() / 8)?;
+        let mut bytes = Vec::with_capacity(n * 8);
+        for _ in 0..n {
+            bytes.extend_from_slice(&r.i64()?.to_le_bytes());
+        }
+        let len = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        bytes.truncate(len);
+        Ok(bytes)
     }
     fn write(v: &Vec<u8>, w: &mut Writer) {
-        // BitSet.toByteArray drops trailing zero bytes.
+        // toLongArray drops trailing zero words.
         let len = v.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        w.byte_array(&v[..len])
+        let words: Vec<i64> = v[..len]
+            .chunks(8)
+            .map(|c| {
+                let mut b = [0u8; 8];
+                b[..c.len()].copy_from_slice(c);
+                i64::from_le_bytes(b)
+            })
+            .collect();
+        w.varint(words.len() as i32);
+        words.iter().for_each(|&l| w.i64(l));
     }
 }
 pub fn bit(set: &[u8], i: usize) -> bool {
@@ -486,6 +517,12 @@ impl LpVec3 {
     }
     fn pack(v: f64) -> u64 {
         ((v * 0.5 + 0.5) * 32766.0).round() as u64
+    }
+    /// `v` as a reader decodes it after it was written.
+    pub fn quantize(v: [f64; 3]) -> [f64; 3] {
+        let mut w = Writer::new();
+        Self::write(&v, &mut w);
+        Self::read(&mut Reader::new(&w.data)).unwrap_or([0.0; 3])
     }
     fn sanitize(v: f64) -> f64 {
         if v.is_nan() {
@@ -567,6 +604,36 @@ macro_rules! packet {
     };
 }
 
+/// A field 26.x sends that 1.21.5 doesn't: nothing on the wire, the default when read.
+pub struct Absent;
+impl<T: Default> Codec<T> for Absent {
+    fn read(_: &mut Reader) -> Result<T> {
+        Ok(T::default())
+    }
+    fn write(_: &T, _: &mut Writer) {}
+}
+/// A game type as `writeByte(GameType.getId())` (1.21.5's CommonPlayerSpawnInfo).
+pub struct ByteId;
+impl Codec<i32> for ByteId {
+    fn read(r: &mut Reader) -> Result<i32> {
+        Ok(i32::from(r.i8()?))
+    }
+    fn write(v: &i32, w: &mut Writer) {
+        w.i8(*v as i8)
+    }
+}
+/// `GameType.getNullableId` as a byte: -1 for none.
+pub struct NullableByteId;
+impl Codec<Option<i32>> for NullableByteId {
+    fn read(r: &mut Reader) -> Result<Option<i32>> {
+        let v = r.i8()?;
+        Ok((v != -1).then_some(i32::from(v)))
+    }
+    fn write(v: &Option<i32>, w: &mut Writer) {
+        w.i8(v.map_or(-1, |v| v as i8))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +699,11 @@ mod tests {
         let mut w = Writer::new();
         w.string("seventeen chars!!");
         assert!(Reader::new(&w.data).string(16).is_err());
+        // Java counts UTF-16 units: 8 emoji are 16 of them, more than 15.
+        let mut w = Writer::new();
+        w.string(&"😀".repeat(8));
+        assert!(Reader::new(&w.data).string(16).is_ok());
+        assert!(Reader::new(&w.data).string(15).is_err());
         for p in [
             [0, 0, 0],
             [-1, -64, -1],
@@ -653,13 +725,14 @@ mod tests {
     }
 
     #[test]
-    fn bitset_drops_trailing_zero_bytes() {
-        let mut set = vec![0u8; 4];
+    fn bitset_is_a_long_array_without_trailing_zero_words() {
+        let mut set = vec![0u8; 16];
         set_bit(&mut set, 3);
         set_bit(&mut set, 9);
         let mut w = Writer::new();
         BitSet::write(&set, &mut w);
-        assert_eq!(w.data, [2, 0b1000, 0b10]);
+        // BitSet.toLongArray: one long (bits 3 and 9), big-endian on the wire.
+        assert_eq!(w.data, [1, 0, 0, 0, 0, 0, 0, 0b10, 0b1000]);
         let read = BitSet::read(&mut Reader::new(&w.data)).unwrap();
         assert!(bit(&read, 3) && bit(&read, 9) && !bit(&read, 4) && !bit(&read, 100));
     }

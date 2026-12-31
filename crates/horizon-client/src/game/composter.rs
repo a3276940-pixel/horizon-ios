@@ -22,7 +22,7 @@ impl Game<'_> {
     }
     /// The item's `compostable` layers provider.
     fn compostable(&self, stack: &ItemStack) -> Option<serde_json::Value> {
-        self.res.items().get(&stack.item)?.compostable.clone()
+        self.items().get(&stack.item)?.compostable.clone()
     }
     /// `ComposterBlock.addLayer` and level event 1500: the provider is
     /// evaluated in the composter's block-interaction loot context (its
@@ -32,7 +32,14 @@ impl Game<'_> {
             block: Some(pos),
             target: None,
         };
-        let layers = self.provider_int(layers, &context, 0).unwrap_or(0);
+        let layers = if let Some(chance) = layers.get("compost_chance").and_then(|c| c.as_f64()) {
+            // 1.21.5's ComposterBlock.addItem: an empty composter always takes a
+            // layer of a compostable item, else it does with the item's chance.
+            let empty = self.composter_level(pos) == Some(0);
+            i32::from((empty && chance > 0.0) || self.world.random.next_double() < chance)
+        } else {
+            self.provider_int(layers, &context, 0).unwrap_or(0)
+        };
         let before = self.world.block(pos[0], pos[1], pos[2]);
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
         let after = self.with_level(|b, level, ticks| b.composter_insert(level, ticks, at, layers));
@@ -59,12 +66,24 @@ impl Game<'_> {
         }
         if level < 7 {
             self.composter_add(pos, &layers);
-            self.stats.add("used", &stack.item, 1);
+            self.native_compost_item(pos, &stack.item);
+            self.award_stat("used", &stack.item, 1);
             self.consume_held();
         }
         // ServerPlayerGameMode.useItemOn: the action was consumed.
         self.trigger_block("minecraft:item_used_on_block", pos, stack);
         true
+    }
+    /// `ComposterBlock.useItemOn` on a client's level: whether `held` is
+    /// compostable and the composter at `pos` below level 8 (SUCCESS).
+    pub(super) fn composter_takes(&self, pos: [i32; 3], held: Option<&ItemStack>) -> bool {
+        self.composter_level(pos).is_some_and(|level| level < 8)
+            && held.is_some_and(|stack| {
+                self.res
+                    .items()
+                    .get(&stack.item)
+                    .is_some_and(|i| i.compostable.is_some())
+            })
     }
     /// `HopperBlockEntity.addItem` into the composter's `InputContainer`
     /// (levels 0 to 6; one item, compostable, from above): the remainder.
@@ -74,7 +93,9 @@ impl Game<'_> {
         mut stack: ItemStack,
         from_above: bool,
     ) -> Option<ItemStack> {
-        let level = self.composter_level(pos)?;
+        let Some(level) = self.composter_level(pos) else {
+            return Some(stack);
+        };
         if !from_above || level >= 7 {
             return Some(stack);
         }
@@ -176,7 +197,9 @@ impl Game<'_> {
         } else {
             "minecraft:block.composter.fill"
         };
-        self.audio.play(sound, Some(center), 1.0, 1.0);
+        // `handleFill` is `playLocalSound`: the client that receives event 1500
+        // plays it. Capturing it here would also send a sound packet.
+        self.audio.play_unshared(sound, Some(center), 1.0, 1.0);
         // getShape(..).max(Y, 0.5, 0.5): the compost surface (SHAPES[8] = SHAPES[7]).
         let level = self.composter_level([pos.x, pos.y, pos.z]).unwrap_or(0);
         let height = f64::from((1 + level.min(7) * 2).clamp(2, 16)) / 16.0 + 0.03125;

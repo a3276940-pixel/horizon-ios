@@ -23,231 +23,182 @@ class DensityRunnerTests(unittest.TestCase):
         commands = list(parity.corpus())
         self.assertEqual(commands, list(parity.corpus()))
         counts = Counter(line.split()[0] for line in commands)
-        self.assertEqual(counts["gradient"], 2041)
-        self.assertEqual(counts["shift"], 1200)
-        self.assertGreater(counts["query"], 140000)
-        self.assertEqual(counts["bounds"], 41176)
-        self.assertEqual(counts["offset"], 816)
-        self.assertEqual(counts["blended"], 192)
-        self.assertEqual(counts["blendfail"], 10)
-        self.assertEqual(counts["blendfbm"], 256)
-        self.assertEqual(counts["counted"], 3120)
-        self.assertEqual(counts["context"], 34805)
-        self.assertEqual(counts["lookup"], 10000)
-        self.assertEqual(counts["slice"], 384)
-        self.assertEqual(counts["interpolate"], 384)
-        self.assertEqual(counts["surface"], 384)
-        self.assertEqual(counts["sppoints"], 768)
-        self.assertEqual(counts["spconstant"], 78)
-        self.assertEqual(counts["spsampler"] + counts["spfail"], 334)
-        self.assertGreaterEqual(counts["spfail"], 2)
-        self.assertEqual(counts["sprange"], 13536)
-        self.assertEqual(counts["greset"], 368)
-        self.assertEqual(counts["gcompile"], 18282)
-        self.assertEqual(counts["power"], 1456)
-        self.assertEqual(counts["gpow"], 1552)
-        self.assertEqual(counts["round"], 1576)
-        self.assertEqual(counts["ground"], 880)
-        self.assertEqual(counts["gsconstant"], 1120)
-        self.assertEqual(counts["gspoints"], 1456)
-        self.assertEqual(counts["gspline"], 2160)
-        self.assertEqual(counts["gseed"], 70)
-        self.assertEqual(counts["gready"], 70)
-        self.assertEqual(counts["gregister"], 326)
-        self.assertEqual(counts["gnoise"], 838)
-        self.assertEqual(counts["goffset"], 262)
-        self.assertEqual(counts["gblended"], 64)
-        self.assertEqual(counts["gend"], 128)
-        self.assertEqual(counts["gref"], 288)
-        self.assertEqual(counts["gnamed"], 224)
-        self.assertEqual(counts["glookup"], 64)
-        self.assertEqual(counts["wfield"], 96)
-        self.assertEqual(counts["blenddensity"], 96)
-        self.assertEqual(counts["gwfield"], 96)
-        self.assertEqual(counts["gblenddensity"], 176)
-        self.assertEqual(counts["wcontext"], 20416)
-        self.assertEqual(counts["ginstance"], 640)
-        self.assertEqual(counts["ginterval"], 1024)
-        self.assertEqual(counts["gdistance"], 128)
-        self.assertEqual({line.split()[1] for line in commands if line.startswith("bounds ")}, set("012345"))
-        samplers = noises = splines = graph_nodes = graph_splines = graph_noises = 0
-        tilings = set()
-        noise_modes = set()
-        shift_modes = set()
-        graph_ready = False
-        named_functions = set()
-        for command in commands:
-            fields = command.split()
-            if fields[0] in ["greset", "gseed"]:
-                graph_nodes = 0
-                graph_splines = 0
-                graph_noises = 0
-                graph_ready = False
-                named_functions.clear()
-            elif fields[0] in ["gref", "gnamed", "glookup"]:
-                if fields[0] == "gnamed":
-                    self.assertNotIn(fields[1], named_functions)
-                    self.assertLess(int(fields[2]), graph_nodes)
-                    named_functions.add(fields[1])
-                elif fields[0] == "glookup":
-                    self.assertIn(fields[1], named_functions)
-                else:
-                    self.assertLess(int(fields[1]), graph_nodes)
-                graph_nodes += 1
-            elif fields[0] == "gregister":
-                self.assertFalse(graph_ready)
-                self.assertIn(":", fields[1])
-                self.assertEqual(len(fields), 7 + int(fields[6]))
-                graph_noises += 1
-            elif fields[0] == "gready":
-                self.assertFalse(graph_ready)
-                self.assertGreater(graph_noises, 0)
-                graph_ready = True
-            elif fields[0] == "ginstance":
-                self.assertTrue(graph_ready)
-                self.assertLess(int(fields[1]), graph_noises)
-            elif fields[0] == "gnoise":
-                self.assertTrue(graph_ready)
-                self.assertLess(int(fields[1]), graph_noises)
-                for reference in map(int,fields[4:7]):
-                    self.assertLess(reference, graph_nodes)
-                graph_nodes += 1
-            elif fields[0] == "goffset":
-                self.assertLess(int(fields[1]), graph_noises)
-                self.assertIn(fields[2], ["0", "1", "2"])
-                graph_nodes += 1
-            elif fields[0] == "gsconstant":
-                graph_splines += 1
-            elif fields[0] == "gspoints":
-                self.assertLess(int(fields[1]), graph_nodes)
-                count = int(fields[2])
-                self.assertEqual(len(fields), 3 + 3*count)
-                for reference in map(int, fields[5::3]):
-                    self.assertLess(reference, graph_splines)
-                graph_splines += 1
-            elif fields[0] == "gspline":
-                self.assertLess(int(fields[1]), graph_splines)
-                graph_nodes += 1
-            elif fields[0] == "gbind":
-                self.assertLess(int(fields[1]), samplers)
-                graph_nodes += 1
-            elif fields[0] in ["gconst", "ggradient", "gdistance", "gblended", "gend", "gwfield"]:
-                graph_nodes += 1
-            elif fields[0] == "ginterval":
-                count = int(fields[2])
-                self.assertEqual(len(fields), 4 + 2*count)
-                for reference in map(int, fields[1:2] + fields[3+count:]):
-                    self.assertLess(reference,graph_nodes)
-                graph_nodes += 1
-            elif fields[0] in ["gunary", "gbinary", "ground", "gpow", "gclamp", "gchoice", "glerp", "gslice", "gcache", "ginterp", "gsurface", "gblenddensity"]:
-                references = {
-                    "gunary": fields[2:3], "gbinary": fields[2:4], "ground": fields[2:4], "gpow": fields[1:3], "gclamp": fields[1:2],
-                    "gchoice": fields[1:2] + fields[4:6], "glerp": fields[1:4], "gslice": fields[3:4],
-                    "gcache": fields[1:2], "gblenddensity": fields[1:2], "ginterp": fields[1:2], "gsurface": fields[1:3],
-                }[fields[0]]
-                for reference in map(int,references):
-                    self.assertLess(reference,graph_nodes)
-                graph_nodes += 1
-            elif fields[0] in ["gcompile", "gtry"]:
-                self.assertLess(int(fields[2]),graph_nodes)
-            elif fields[0] in ["ginfo", "gsame"]:
-                for reference in map(int,fields[1:]):
-                    self.assertLess(reference,graph_nodes)
-            elif fields[0] in ["cache", "counted"]:
-                self.assertLess(int(fields[-1]), samplers)
-            elif fields[0] == "spconstant":
-                splines += 1
-            elif fields[0] == "sppoints":
-                self.assertLess(int(fields[1]), samplers)
-                self.assertEqual(len(fields), 3 + int(fields[2])*3)
-                for reference in map(int, fields[5::3]):
-                    self.assertLess(reference, splines)
-                splines += 1
-            elif fields[0] in ["spsampler", "spfail", "sprange"]:
-                self.assertLess(int(fields[1]), splines)
-            elif fields[0] == "surface":
-                for reference in map(int, fields[2:4]):
-                    self.assertLess(reference, samplers)
-                self.assertGreater(int(fields[5]), 0)
-            elif fields[0] == "interpolate":
-                self.assertLess(int(fields[1]), samplers)
-                self.assertGreater(int(fields[2]), 0)
-                self.assertGreater(int(fields[3]), 0)
-            elif fields[0] == "slice":
-                self.assertIn(fields[1], list("0123"))
-                self.assertLess(int(fields[2]), samplers)
-            elif fields[0] == "offset":
-                self.assertIn(fields[1], ["0", "1", "2"])
-                self.assertLess(int(fields[2]), noises)
-            elif fields[0] == "interval":
-                count = int(fields[3])
-                references = [fields[2]] + fields[4+count:]
-                self.assertEqual(len(references), count + 2)
-                if fields[1] == "1":
-                    self.assertEqual(count, 1)
-                for reference in map(int, references):
-                    self.assertGreaterEqual(reference, 0)
-                    self.assertLess(reference, samplers)
-            elif fields[0] in ["choice", "lerp"]:
-                mode = int(fields[1])
-                references = [fields[2]]
-                if fields[0] == "choice" and mode == 0:
-                    references += fields[5:7]
-                elif fields[0] == "lerp":
-                    if mode != 1:
-                        references.append(fields[3])
-                    if mode != 2:
-                        references.append(fields[4])
-                for reference in map(int, references):
-                    self.assertGreaterEqual(reference, 0)
-                    self.assertLess(reference, samplers)
-            elif fields[0] == "wcontext":
-                self.assertIn(fields[1], ["0", "1"])
-                self.assertIn(fields[5], ["0", "1"])
-                for reference in map(int,fields[2:5]):
-                    self.assertGreaterEqual(reference, -1)
-                    self.assertLess(reference, samplers)
-            elif fields[0] == "wfield":
-                self.assertIn(fields[1], ["0", "1", "2"])
-                self.assertGreaterEqual(int(fields[2]), -1)
-                self.assertLess(int(fields[2]), samplers)
-            elif fields[0] == "blenddensity":
-                self.assertLess(int(fields[1]), samplers)
-            elif fields[0] == "round":
-                self.assertIn(fields[1], ["0", "1", "2", "3"])
-                self.assertGreaterEqual(int(fields[2]), 0)
-                self.assertLess(int(fields[2]), samplers)
-                self.assertGreaterEqual(int(fields[3]), -1)
-                self.assertLess(int(fields[3]), samplers)
-            elif fields[0] == "power":
-                self.assertIn(fields[1], ["0", "1", "2"])
-                references = fields[2:4] if fields[1] == "0" else fields[3:4] if fields[1] == "1" else fields[2:3]
-                for reference in map(int,references):
-                    self.assertGreaterEqual(reference, 0)
-                    self.assertLess(reference, samplers)
-            elif fields[0] in ["unary", "binary"]:
-                references = fields[2:3] if fields[0] == "unary" else fields[2:4]
-                for reference in map(int, references):
-                    self.assertGreaterEqual(reference, 0)
-                    self.assertLess(reference, samplers)
-            elif fields[0] == "shift":
-                self.assertLess(int(fields[1]), noises)
-                for reference in map(int, fields[2:]):
-                    self.assertGreaterEqual(reference, -1)
-                    self.assertLess(reference, samplers)
-                shift_modes.add(int(fields[3]) >= 0)
-            elif fields[0] == "noise":
-                noise_modes.add(tuple(fields[1:3]))
+        self.assertEqual(len(commands), 6669)
+        self.assertEqual(counts, Counter({
+            "beard_marker": 2, "beardifier": 24, "binary": 348, "blend_alpha": 2,
+            "blend_density": 8, "blend_offset": 2, "blended": 13, "blended_unseeded": 5,
+            "blender_empty": 2, "cache_2d": 8, "cache_all_in_cell": 8, "cache_once": 13,
+            "choice": 16, "clamp": 31, "const": 114, "end_islands": 8, "flat_cache": 9,
+            "info": 1118, "interpolated": 10, "mapped": 149, "noise": 113,
+            "noise_direct": 20, "noise_reg": 133, "query": 3687, "reset": 31, "shift": 32,
+            "shifta": 21, "shiftb": 15, "shifted": 3, "shifted3": 25, "spline_const": 22,
+            "spline_multi": 22, "spline_node": 43, "volume": 423,
+            "weird_scaled_sampler": 84, "ygrad": 105,
+        }))
+        nodes = noises = splines = graphs = 0
+        for line in commands:
+            fields = line.split()
+            op = fields[0]
+            if op == "reset":
+                self.assertEqual(len(fields), 3)
+                int(fields[1])
+                self.assertIn(fields[2], ["0", "1"])
+                nodes = noises = splines = 0
+                graphs += 1
+            elif op == "noise_reg":
+                self.assertGreaterEqual(len(fields), 4)
+                int(fields[2]); count = int(fields[3])
+                self.assertGreaterEqual(count, 0)
+                self.assertEqual(len(fields), 4 + count)
+                for word in fields[4:]:
+                    int(word, 16)
                 noises += 1
-            elif fields[0] == "gradient":
-                tilings.add(tuple(fields[1:3]))
-            elif fields[0] in ["volume", "query"]:
-                self.assertLess(int(fields[1]), samplers)
-            if fields[0] in ["constant", "gradient", "noise", "shift", "unary", "binary", "round", "power", "choice", "lerp", "interval", "offset", "blended", "distance", "cache", "counted", "slice", "interpolate", "surface", "spsampler", "gcompile", "wfield", "blenddensity"]:
-                samplers += 1
-        self.assertEqual(shift_modes, {False, True})
-        self.assertEqual(tilings, {(str(axis), str(mode)) for axis in range(3) for mode in range(3)})
-        self.assertEqual(noise_modes, {(kind, stream) for kind in ["perlin", "simplex", "smeared", "normal"] for stream in ["legacy", "xoroshiro"]})
+            elif op == "spline_const":
+                self.assertEqual(len(fields), 2)
+                int(fields[1], 16)
+                splines += 1
+            elif op == "spline_multi":
+                self.assertGreaterEqual(len(fields), 3)
+                coord, count = int(fields[1]), int(fields[2])
+                self.assertLess(coord, nodes)
+                self.assertGreaterEqual(count, 0)
+                self.assertEqual(len(fields), 3 + 3 * count)
+                for i in range(count):
+                    int(fields[3 + 3 * i], 16)
+                    int(fields[4 + 3 * i], 16)
+                    self.assertLess(int(fields[5 + 3 * i]), splines)
+                if count:
+                    splines += 1
+            elif op == "spline_node":
+                self.assertEqual(len(fields), 2)
+                self.assertLess(int(fields[1]), splines)
+                nodes += 1
+            elif op == "const":
+                self.assertEqual(len(fields), 2)
+                int(fields[1], 16)
+                nodes += 1
+            elif op == "ygrad":
+                self.assertEqual(len(fields), 5)
+                int(fields[1]); int(fields[2])
+                int(fields[3], 16); int(fields[4], 16)
+                nodes += 1
+            elif op == "mapped":
+                self.assertEqual(len(fields), 3)
+                self.assertIn(fields[1], ["abs", "square", "cube", "half_negative", "quarter_negative", "squeeze"])
+                self.assertLess(int(fields[2]), nodes)
+                nodes += 1
+            elif op == "clamp":
+                self.assertEqual(len(fields), 4)
+                self.assertLess(int(fields[1]), nodes)
+                int(fields[2], 16); int(fields[3], 16)
+                nodes += 1
+            elif op == "binary":
+                self.assertEqual(len(fields), 4)
+                self.assertIn(fields[1], ["add", "mul", "min", "max"])
+                self.assertLess(int(fields[2]), nodes)
+                self.assertLess(int(fields[3]), nodes)
+                nodes += 1
+            elif op == "blend_density":
+                self.assertEqual(len(fields), 2)
+                arg = int(fields[1])
+                self.assertTrue(arg < nodes or arg < noises)
+                nodes += 1
+            elif op == "choice":
+                self.assertEqual(len(fields), 6)
+                self.assertLess(int(fields[1]), nodes)
+                int(fields[2], 16); int(fields[3], 16)
+                self.assertLess(int(fields[4]), nodes)
+                self.assertLess(int(fields[5]), nodes)
+                nodes += 1
+            elif op == "noise":
+                self.assertEqual(len(fields), 4)
+                self.assertLess(int(fields[1]), noises)
+                int(fields[2], 16); int(fields[3], 16)
+                nodes += 1
+            elif op in ("shift", "shifta", "shiftb"):
+                self.assertEqual(len(fields), 2)
+                self.assertLess(int(fields[1]), noises)
+                nodes += 1
+            elif op == "shifted":
+                self.assertEqual(len(fields), 5)
+                self.assertLess(int(fields[1]), nodes)
+                self.assertLess(int(fields[2]), nodes)
+                int(fields[3], 16)
+                self.assertLess(int(fields[4]), noises)
+                nodes += 1
+            elif op == "shifted3":
+                self.assertEqual(len(fields), 7)
+                for index in (1, 2, 3):
+                    self.assertLess(int(fields[index]), nodes)
+                int(fields[4], 16); int(fields[5], 16)
+                self.assertLess(int(fields[6]), noises)
+                nodes += 1
+            elif op in ("cache_once", "cache_2d", "flat_cache", "cache_all_in_cell"):
+                self.assertEqual(len(fields), 2)
+                self.assertLess(int(fields[1]), nodes)
+                nodes += 1
+            elif op == "interpolated":
+                self.assertEqual(len(fields), 4)
+                self.assertLess(int(fields[1]), nodes)
+                int(fields[2]); int(fields[3])
+                nodes += 1
+            elif op == "noise_direct":
+                self.assertIn(fields[1], ["legacy", "xoroshiro"])
+                int(fields[2]); int(fields[3]); count = int(fields[4])
+                self.assertGreaterEqual(count, 0)
+                self.assertEqual(len(fields), 7 + count)
+                for word in fields[5:]:
+                    int(word, 16)
+                nodes += 1
+            elif op in ("blended", "blended_unseeded"):
+                self.assertEqual(len(fields), 6)
+                for word in fields[1:]:
+                    int(word, 16)
+                nodes += 1
+            elif op == "weird_scaled_sampler":
+                self.assertEqual(len(fields), 4)
+                self.assertLess(int(fields[1]), nodes)
+                self.assertLess(int(fields[2]), noises)
+                self.assertIn(fields[3], ["type_1", "type_2"])
+                nodes += 1
+            elif op == "beard_marker":
+                self.assertEqual(len(fields), 1)
+                nodes += 1
+            elif op in ("blend_alpha", "blend_offset"):
+                self.assertEqual(len(fields), 1)
+                nodes += 1
+            elif op == "blender_empty":
+                self.assertEqual(len(fields), 2)
+                self.assertIn(fields[1], ["0", "1"])
+            elif op == "beardifier":
+                self.assertGreaterEqual(len(fields), 3)
+                pieces = int(fields[1])
+                offset = 2 + 8 * pieces
+                junction_count = int(fields[offset])
+                self.assertGreaterEqual(junction_count, 0)
+                self.assertEqual(len(fields), offset + 1 + 3 * junction_count)
+                for word in fields[2:]:
+                    int(word)
+                nodes += 1
+            elif op == "end_islands":
+                self.assertEqual(len(fields), 1)
+                nodes += 1
+            elif op == "info":
+                self.assertEqual(len(fields), 2)
+                self.assertLess(int(fields[1]), nodes)
+            elif op == "query":
+                self.assertEqual(len(fields), 5)
+                self.assertLess(int(fields[1]), nodes)
+                for word in fields[2:]:
+                    int(word)
+            elif op == "volume":
+                self.assertEqual(len(fields), 12)
+                self.assertLess(int(fields[1]), nodes)
+                for word in fields[2:]:
+                    int(word)
+            else:
+                self.fail(f"unknown command {op}")
+        self.assertEqual(graphs, 31)
 
 
 if __name__ == "__main__":

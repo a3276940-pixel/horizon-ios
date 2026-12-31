@@ -53,7 +53,7 @@ public final class VanillaEntityAnimOracle {
                 polys++;
                 for (ModelPart.Vertex v : polygon.vertices()) {
                     float u = Float.isFinite(v.u()) ? v.u() : 0.0F, w = Float.isFinite(v.v()) ? v.v() : 0.0F;
-                    sum += v.x() + 2.0 * v.y() + 3.0 * v.z() + 5.0 * u + 7.0 * w;
+                    sum += v.pos().x() + 2.0 * v.pos().y() + 3.0 * v.pos().z() + 5.0 * u + 7.0 * w;
                 }
             }
         }
@@ -62,6 +62,16 @@ public final class VanillaEntityAnimOracle {
         out.add(path, pose);
         for (var entry : ((Map<String, ModelPart>) children.get(part)).entrySet())
             dump(path.isEmpty() ? entry.getKey() : path + "/" + entry.getKey(), entry.getValue(), out);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ModelPart findPart(ModelPart root, String name) throws Exception {
+        for (var entry : ((Map<String, ModelPart>) children.get(root)).entrySet()) {
+            if (entry.getKey().equals(name)) return entry.getValue();
+            var nested = findPart(entry.getValue(), name);
+            if (nested != null) return nested;
+        }
+        return null;
     }
 
     private static Class<?> findClass(String simple) throws Exception {
@@ -103,8 +113,6 @@ public final class VanillaEntityAnimOracle {
         @Override public VertexConsumer setUv(float u, float v) { return this; }
         @Override public VertexConsumer setUv1(int u, int v) { return this; }
         @Override public VertexConsumer setUv2(int u, int v) { return this; }
-        @Override public VertexConsumer setUv3(float u, float v) { return this; }
-        @Override public VertexConsumer setLineWidth(float width) { return this; }
 
         JsonObject json() throws Exception {
             var packed = new JsonArray();
@@ -167,7 +175,7 @@ public final class VanillaEntityAnimOracle {
         var env = new HashMap<java.lang.reflect.TypeVariable<?>, java.lang.reflect.Type>();
         Class<?> current = model;
         for (var v : current.getTypeParameters()) env.put(v, raw(v.getBounds()[0], env));
-        while (current != net.minecraft.client.model.Model.class) {
+        while (current != net.minecraft.client.model.EntityModel.class) {
             var sup = current.getGenericSuperclass();
             if (sup instanceof java.lang.reflect.ParameterizedType p) {
                 var params = ((Class<?>) p.getRawType()).getTypeParameters();
@@ -177,7 +185,7 @@ public final class VanillaEntityAnimOracle {
                 current = (Class<?>) sup;
             }
         }
-        return raw(net.minecraft.client.model.Model.class.getTypeParameters()[0], env);
+        return raw(net.minecraft.client.model.EntityModel.class.getTypeParameters()[0], env);
     }
 
     private static Field field(Class<?> type, String name) {
@@ -194,6 +202,10 @@ public final class VanillaEntityAnimOracle {
         boolean optional = name.startsWith("?") || Set.of("walkAnimationPos", "walkAnimationSpeed", "yRot", "xRot", "isBaby", "swingAnimation", "ageScale", "ageInTicks", "entityId", "yHeadRot", "yBodyRot", "eatTick", "flapOffset", "interest").contains(name);
         if (name.startsWith("?")) name = name.substring(1);
         Field f = field(state.getClass(), name);
+        if (f == null && name.equals("swingAnimation")) {
+            f = field(state.getClass(), "attackTime");
+            if (f == null) f = field(state.getClass(), "attackAnim");
+        }
         if (f == null && optional) return;
         if (f == null) throw new IllegalArgumentException("no field " + name + " on " + state.getClass());
         f.setAccessible(true);
@@ -207,9 +219,11 @@ public final class VanillaEntityAnimOracle {
         } else if (t == net.minecraft.world.item.ItemStack.class) {
             // value = an item id. The item components are not bound outside a level, so the stack
             // carries none: models only test that it is not empty.
-            var item = net.minecraft.core.registries.BuiltInRegistries.ITEM.wrapAsHolder(net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(
-                net.minecraft.resources.Identifier.parse(value.getAsString())));
-            var ctor = net.minecraft.world.item.ItemStack.class.getDeclaredConstructor(net.minecraft.core.Holder.class, int.class,
+            var item = net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(
+                net.minecraft.resources.ResourceLocation.parse(value.getAsString()));
+            // 1.21.5's private ItemStack prototype constructor takes ItemLike (not Holder).
+            var ctor = net.minecraft.world.item.ItemStack.class.getDeclaredConstructor(
+                net.minecraft.world.level.ItemLike.class, int.class,
                 net.minecraft.core.component.PatchedDataComponentMap.class);
             ctor.setAccessible(true);
             f.set(state, ctor.newInstance(item, 1, new net.minecraft.core.component.PatchedDataComponentMap(
@@ -308,9 +322,9 @@ public final class VanillaEntityAnimOracle {
                 if (location == null) throw new IllegalArgumentException("no layer " + layer);
                 var cls = findClass(head[1]);
                 var baked = roots.get(location).bakeRoot();
-                var model = (net.minecraft.client.model.Model<EntityRenderState>) cls.getConstructor(ModelPart.class).newInstance(baked);
+                var model = (net.minecraft.client.model.EntityModel<EntityRenderState>) cls.getConstructor(ModelPart.class).newInstance(baked);
                 // IllusionerRenderer shows the hat IllagerModel hides.
-                if (layer.equals("minecraft:illusioner#main")) ((net.minecraft.client.model.monster.illager.IllagerModel<?>) (Object) model).getHat().visible = true;
+                if (layer.equals("minecraft:illusioner#main")) ((net.minecraft.client.model.IllagerModel<?>) (Object) model).getHat().visible = true;
                 var type = stateClass(cls);
                 var state = (EntityRenderState) type.getDeclaredConstructor().newInstance();
                 state.getClass();
@@ -330,12 +344,10 @@ public final class VanillaEntityAnimOracle {
                     result.add("walk", gson.toJsonTree(new float[]{walk.position(partial), walk.speed(partial)}));
                 }
                 hooks(state, kase);
-                if (state instanceof net.minecraft.client.renderer.entity.state.ArmedEntityRenderState armed && armed.swingAnimation > 0)
-                    armed.currentSwing = new net.minecraft.world.entity.LivingEntity.SwingDescription(net.minecraft.world.InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, 6);
                 model.setupAnim(state);
                 if (kase.has("@partScale")) {
                     var override = kase.getAsJsonArray("@partScale");
-                    var part = baked.createPartLookup().apply(override.get(0).getAsString());
+                    var part = findPart(baked, override.get(0).getAsString());
                     if (part == null) throw new IllegalArgumentException("no part " + override.get(0));
                     part.xScale = override.get(1).getAsFloat();
                     part.yScale = override.get(2).getAsFloat();
@@ -347,7 +359,7 @@ public final class VanillaEntityAnimOracle {
                 // LivingEntityRenderer.render/setupRotations, without the entity's position.
                 var poseStack = new PoseStack();
                 float yaw = kase.has("@rootYaw") ? kase.get("@rootYaw").getAsFloat() : 0.0F;
-                poseStack.rotateDegrees(Axis.YP, 180.0F - yaw);
+                poseStack.mulPose(Axis.YP.rotationDegrees(180.0F - yaw));
                 poseStack.scale(-1.0F, -1.0F, 1.0F);
                 if (kase.has("@rootScale")) {
                     var scale = kase.getAsJsonArray("@rootScale");

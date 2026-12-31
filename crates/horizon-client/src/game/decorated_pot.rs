@@ -10,6 +10,7 @@ use horizon_client::{
     particles::{ParticleOptions, ParticleType},
     random_sequences::RandomSequences,
     save,
+    world::World,
 };
 use horizon_core::random::LegacyRandom;
 use horizon_world::{loot::LootData, nbt::Tag};
@@ -17,6 +18,15 @@ use horizon_world::{loot::LootData, nbt::Tag};
 /// `DecoratedPotBlockEntity.WobbleStyle` ordinals.
 const WOBBLE_POSITIVE: i32 = 0;
 const WOBBLE_NEGATIVE: i32 = 1;
+
+/// The item in the pot's saved tag (`item`), as stored: `DecoratedPotBlockEntity`
+/// without unpacking its loot table. Used by container reads (`machines.rs`),
+/// which run before the mutable get/split path unpacks the loot.
+pub(super) fn saved_item(world: &World, pos: [i32; 3]) -> Option<ItemStack> {
+    let tag = spill::saved_entity(world, pos)?;
+    let item = tag.get("item").and_then(save::item_from_nbt)?;
+    (item.count > 0).then_some(item)
+}
 
 /// `RandomizableContainer.unpackLootTable(null)` on a pot's saved tag: the
 /// loot table, if any, is removed and `LootTable.fill` puts its roll in
@@ -59,6 +69,46 @@ pub(super) fn unpack_loot(
 }
 
 impl Game<'_> {
+    /// `DecoratedPotBlockEntity.saveAdditional` for commands: a pure view of
+    /// the existing saved state. Unlike pot_tag, this never unpacks loot.
+    pub(super) fn pot_data(&self, pos: [i32; 3]) -> Option<Tag> {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        if &*self.res.facts().get(state).name != "minecraft:decorated_pot" {
+            return None;
+        }
+        let mut tag = spill::saved_entity(&self.world, pos).unwrap_or_else(|| {
+            Tag::compound([
+                ("id", Tag::String("minecraft:decorated_pot".into())),
+                ("x", Tag::Int(pos[0])),
+                ("y", Tag::Int(pos[1])),
+                ("z", Tag::Int(pos[2])),
+            ])
+        });
+        tag = horizon_client::block_entity_nbt::canonical(&tag)?;
+        if let Tag::Compound(map) = &mut tag {
+            map.remove(&"keepPacked".into());
+        }
+        Some(tag)
+    }
+    /// `DecoratedPotBlockEntity.loadAdditional`: command edits and BlockInput
+    /// loading write back to the same saved tag that live pot interactions use.
+    pub(super) fn set_pot_data(&mut self, pos: [i32; 3], input: &Tag) -> Option<bool> {
+        let before = self.pot_data(pos)?;
+        let mut input = input.clone();
+        if let Tag::Compound(map) = &mut input {
+            for key in ["id", "x", "y", "z"] {
+                map.insert(key.into(), before.get(key)?.clone());
+            }
+        }
+        let mut tag = horizon_client::block_entity_nbt::canonical(&input)?;
+        if let Tag::Compound(map) = &mut tag {
+            map.remove(&"keepPacked".into());
+        }
+        let changed = tag != before;
+        spill::put_saved_entity(&mut self.world, pos, tag);
+        self.mark_block_entity_updated((pos[0], pos[1], pos[2]));
+        Some(changed)
+    }
     /// The pot's saved tag at `pos` with its loot unpacked (a new one for a
     /// pot without), or None when no pot is there.
     fn pot_tag(&mut self, pos: [i32; 3]) -> Option<Tag> {
@@ -74,7 +124,10 @@ impl Game<'_> {
                 ("z", Tag::Int(pos[2])),
             ])
         });
-        let loot = horizon_client::structure_blocks::loot_data(&self.options.resources);
+        let loot = horizon_client::structure_blocks::loot_data(
+            &self.options.resources,
+            &self.pack_files(),
+        );
         unpack_loot(
             &mut tag,
             loot.as_deref(),
@@ -83,6 +136,80 @@ impl Game<'_> {
             self.level.seed,
         );
         Some(tag)
+    }
+    /// `DecoratedPotBlockEntity.getTheItem`: unpacks the pot's loot table and
+    /// returns its item (None for an empty pot). The unpacked tag is stored
+    /// back, so the loot table is consumed as vanilla's block entity does.
+    pub(super) fn the_item(&mut self, pos: [i32; 3]) -> Option<ItemStack> {
+        let before = spill::saved_entity(&self.world, pos);
+        let tag = self.pot_tag(pos)?;
+        let item = tag
+            .get("item")
+            .and_then(save::item_from_nbt)
+            .filter(|stack| stack.count > 0);
+        if before.is_some() && before.as_ref() != Some(&tag) {
+            spill::put_saved_entity(&mut self.world, pos, tag);
+        }
+        item
+    }
+    /// `DecoratedPotBlockEntity.splitTheItem`: unpacks the pot's loot table,
+    /// splits `amount` off its item stack (clearing `item` when the stack
+    /// empties), and returns the split stack; None when the pot is empty.
+    /// `ContainerSingleItem.removeItem(0, 1)` reaches this from a hopper's
+    /// extraction, so one item is taken at a time.
+    pub(super) fn split_the_item(&mut self, pos: [i32; 3], amount: u32) -> Option<ItemStack> {
+        let before = spill::saved_entity(&self.world, pos);
+        let mut tag = self.pot_tag(pos)?;
+        let Some(mut item) = tag
+            .get("item")
+            .and_then(save::item_from_nbt)
+            .filter(|stack| stack.count > 0)
+        else {
+            if before.is_some() && before.as_ref() != Some(&tag) {
+                spill::put_saved_entity(&mut self.world, pos, tag);
+            }
+            return None;
+        };
+        let taken = amount.min(item.count);
+        if taken == 0 {
+            if before.is_some() && before.as_ref() != Some(&tag) {
+                spill::put_saved_entity(&mut self.world, pos, tag);
+            }
+            return None;
+        }
+        let split = ItemStack {
+            count: taken,
+            ..item.clone()
+        };
+        item.count -= taken;
+        if let Tag::Compound(map) = &mut tag {
+            if item.count == 0 {
+                map.remove(&"item".into());
+            } else {
+                map.insert("item".into(), save::item_to_nbt(&item));
+            }
+        }
+        spill::put_saved_entity(&mut self.world, pos, tag);
+        Some(split)
+    }
+    /// `DecoratedPotBlockEntity.setTheItem`: unpacks the loot table, then
+    /// replaces the pot's item (`None` empties it). A hopper uses this to put
+    /// back a failed move and to fill the pot.
+    pub(super) fn set_the_item(&mut self, pos: [i32; 3], stack: Option<ItemStack>) {
+        let Some(mut tag) = self.pot_tag(pos) else {
+            return;
+        };
+        if let Tag::Compound(map) = &mut tag {
+            match stack.filter(|stack| stack.count > 0) {
+                Some(stack) => {
+                    map.insert("item".into(), save::item_to_nbt(&stack));
+                }
+                None => {
+                    map.remove(&"item".into());
+                }
+            }
+        }
+        spill::put_saved_entity(&mut self.world, pos, tag);
     }
     /// `DecoratedPotBlock.useItemOn` with `held`, then `useWithoutItem` on the
     /// main hand's turn: true when the pot took the click.
@@ -108,13 +235,19 @@ impl Game<'_> {
                 1.0,
                 1.0,
             );
+            // DecoratedPotBlockEntity.wobble: Level.blockEvent, which the
+            // clients answer with triggerEvent (the window's pot wobbles).
             self.block_entity_event(pos, 1, WOBBLE_NEGATIVE);
+            self.lan_block_event(pos, 1, WOBBLE_NEGATIVE);
             self.post_block_game_event("minecraft:block_change", pos, Some(Who::Player), None);
+            // ServerPlayerGameMode.useItemOn: useWithoutItem consumed the click.
+            self.trigger_default_block_use(pos);
             return true;
         };
         let stack = stack.clone();
         self.block_entity_event(pos, 1, WOBBLE_POSITIVE);
-        self.stats.add("used", &stack.item, 1);
+        self.lan_block_event(pos, 1, WOBBLE_POSITIVE);
+        self.award_stat("used", &stack.item, 1);
         // consumeAndReturn(1): one item goes in (a creative player keeps theirs).
         let inserted = match &mut pot_item {
             Some(p) => {
@@ -140,13 +273,25 @@ impl Game<'_> {
             1.0,
             0.7 + 0.5 * pitch_bend,
         );
-        self.particles.send_particles(
-            &ParticleOptions::simple(ParticleType::DustPlume),
-            [center[0], f64::from(pos[1]) + 1.2, center[2]],
-            [0.0; 3],
-            0.0,
-            7,
-        );
+        // ServerLevel.sendParticles(DUST_PLUME, x + 0.5, y + 1.2, z + 0.5, 7, 0, 0, 0, 0):
+        // the server draws none of it; the players within 32 blocks do, the window included.
+        let plume = ParticleOptions::simple(ParticleType::DustPlume);
+        let plume_at = [center[0], f64::from(pos[1]) + 1.2, center[2]];
+        self.particles
+            .send_particles(&plume, plume_at, [0.0; 3], 0.0, 7);
+        self.lan_send_particles(super::lan_particles::QueuedParticle {
+            dimension: self.dim.id(),
+            options: plume,
+            state: None,
+            at: plume_at,
+            spread: [0.0; 3],
+            speed: [0.0; 3],
+            count: 7,
+            randomization: 0,
+        });
+        // DecoratedPotBlock.useItemOn: `setChanged()` before the game event, so
+        // a comparator beside the pot re-reads it (`updateNeighbourForOutputSignal`).
+        self.container_changed((pos[0], pos[1], pos[2]));
         self.post_block_game_event("minecraft:block_change", pos, Some(Who::Player), None);
         self.trigger_block("minecraft:item_used_on_block", pos, &stack);
         true

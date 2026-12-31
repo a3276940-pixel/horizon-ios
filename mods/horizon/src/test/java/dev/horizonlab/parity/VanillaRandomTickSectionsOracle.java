@@ -10,7 +10,9 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunkSection;
-import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.core.registries.Registries;
 
 /**
  * Original oracle for which sections of a chunk random-tick and where: the
@@ -32,7 +34,7 @@ public final class VanillaRandomTickSectionsOracle {
 
     public static void main(String[] args) throws Exception {
         ParityData.init();
-        var factory = PalettedContainerFactory.create(ParityData.access);
+        var biomes = ParityData.access.lookupOrThrow(Registries.BIOME);
         Level level = ParityData.level;
         Field randValue = Level.class.getDeclaredField("randValue");
         randValue.setAccessible(true);
@@ -45,7 +47,7 @@ public final class VanillaRandomTickSectionsOracle {
                 int speed = Integer.parseInt(words[1]);
                 RandomSource random = RandomSource.create(0);
                 LevelChunkSection[] sections = new LevelChunkSection[SECTIONS];
-                for (int i = 0; i < SECTIONS; i++) sections[i] = new LevelChunkSection(factory);
+                for (int i = 0; i < SECTIONS; i++) sections[i] = new LevelChunkSection(biomes);
                 StringBuilder result = new StringBuilder();
                 for (int w = 2; w < words.length; w++) {
                     String[] op = words[w].split(":");
@@ -58,12 +60,12 @@ public final class VanillaRandomTickSectionsOracle {
                         case "f" -> {
                             BlockState a = state(op[2]), b = state(op[3]);
                             int m = Integer.parseInt(op[4]);
-                            var states = factory.createForBlockStates();
+                            var states = new PalettedContainer<>(Block.BLOCK_STATE_REGISTRY, Blocks.AIR.defaultBlockState(), PalettedContainer.Strategy.SECTION_STATES);
                             for (int index = 0; index < 4096; index++) {
                                 states.getAndSetUnchecked(index & 15, index >> 8, index >> 4 & 15,
                                     index % m == m - 1 ? b : a);
                             }
-                            sections[Integer.parseInt(op[1])] = new LevelChunkSection(states, factory.createForBiomes());
+                            sections[Integer.parseInt(op[1])] = new LevelChunkSection(states, new LevelChunkSection(biomes).getBiomes());
                         }
                         case "t" -> {
                             result.append('|');

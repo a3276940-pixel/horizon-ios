@@ -89,7 +89,6 @@ pub trait BlockLandingWorld: BlockPushWorld {
     fn is_client_side(&mut self) -> Result<bool, Self::Error>;
     fn random_float(&mut self) -> Result<f32, Self::Error>;
     fn random_int(&mut self, bound: i32) -> Result<i32, Self::Error>;
-    fn under_spawn_protection(&mut self, position: BlockPos) -> Result<bool, Self::Error>;
     fn mob_griefing(&mut self) -> Result<bool, Self::Error>;
     fn entity_dimensions(&self) -> (f32, f32);
     fn suppressing_bounce(&mut self) -> Result<bool, Self::Error>;
@@ -295,13 +294,9 @@ impl BlockLandingRegistry {
         {
             return Ok(());
         }
-        let allowed = if entity == LandingEntityKind::Player {
-            !world
-                .under_spawn_protection(position)
-                .map_err(LandingError::World)?
-        } else {
-            entity.living() && world.mob_griefing().map_err(LandingError::World)?
-        };
+        // TurtleEggBlock.canDestroyEgg (1.21.5): a living entity, a player or with mob griefing.
+        let allowed = entity == LandingEntityKind::Player
+            || (entity.living() && world.mob_griefing().map_err(LandingError::World)?);
         if allowed && world.random_int(randomness).map_err(LandingError::World)? == 0 {
             let sound = world.known_sound(LandingSound::TurtleEggBreak);
             let pitch = 0.9f32 + world.random_float().map_err(LandingError::World)? * 0.2f32;
@@ -410,13 +405,9 @@ impl BlockLandingRegistry {
                         < distance - 0.5
                     && entity.living()
                 {
-                    let allowed = if entity == LandingEntityKind::Player {
-                        !world
-                            .under_spawn_protection(position)
-                            .map_err(LandingError::World)?
-                    } else {
-                        world.mob_griefing().map_err(LandingError::World)?
-                    };
+                    // FarmBlock.fallOn (1.21.5): a player, or mob griefing.
+                    let allowed = entity == LandingEntityKind::Player
+                        || world.mob_griefing().map_err(LandingError::World)?;
                     if allowed {
                         let (width, height) = world.entity_dimensions();
                         if width * width * height > 0.512f32 {

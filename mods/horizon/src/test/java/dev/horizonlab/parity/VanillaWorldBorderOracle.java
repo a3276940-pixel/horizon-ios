@@ -24,12 +24,12 @@ public final class VanillaWorldBorderOracle {
                         case "center"->border.setCenter(number(op.get(1)),number(op.get(2)));
                         case "size"->border.setSize(number(op.get(1)));
                         case "limit"->border.setAbsoluteMaxSize(op.get(1).getAsInt());
-                        case "lerp"->border.lerpSizeBetween(number(op.get(1)),number(op.get(2)),op.get(3).getAsLong(),op.get(4).getAsLong());
+                        case "lerp"->border.lerpSizeBetween(number(op.get(1)),number(op.get(2)),op.get(3).getAsLong());
                         case "tick"->{for(int i=0;i<op.get(1).getAsInt();i++)border.tick();}
                         default->throw new AssertionError(op);
                     }
-                    out.println("status "+border.getStatus().name()+" "+border.getLerpTime()+" "+border.getAbsoluteMaxSize());values(out,"state",border.getCenterX(),border.getCenterZ(),border.getSize(),border.getLerpTarget(),border.getLerpSpeed());
-                    for(var partial:f.getAsJsonArray("partials")){float t=Float.intBitsToFloat(Integer.parseUnsignedInt(partial.getAsString(),16));values(out,"bounds",border.getMinX(t),border.getMinZ(t),border.getMaxX(t),border.getMaxZ(t));}
+                    out.println("status "+border.getStatus().name()+" "+border.getLerpRemainingTime()+" "+border.getAbsoluteMaxSize());values(out,"state",border.getCenterX(),border.getCenterZ(),border.getSize(),border.getLerpTarget(),border.getLerpSpeed());
+                    for(var partial:f.getAsJsonArray("partials")){float t=Float.intBitsToFloat(Integer.parseUnsignedInt(partial.getAsString(),16));values(out,"bounds",border.getMinX(),border.getMinZ(),border.getMaxX(),border.getMaxZ());}
                     emit.invoke(null,out,border.getCollisionShape());
                     for(var item:f.getAsJsonArray("queries")){
                         var q=item.getAsJsonArray();double x=number(q.get(0)),z=number(q.get(1)),margin=number(q.get(2));position.set(entity,new Vec3(x,0,z));

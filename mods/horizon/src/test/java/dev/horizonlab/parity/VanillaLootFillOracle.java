@@ -10,7 +10,7 @@ import net.minecraft.core.*;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
@@ -46,14 +46,14 @@ public final class VanillaLootFillOracle {
         var resources=new MultiPackResourceManager(PackType.SERVER_DATA,repo.openAllSelected());
         var layers=RegistryLayer.createRegistryAccess();
         var staticTags=TagLoader.loadTagsForExistingRegistries(resources,layers.getLayer(RegistryLayer.STATIC));
-        var context=TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD),staticTags);
-        RegistryAccess.Frozen world=RegistryDataLoader.load(resources,context,RegistryDataLoader.WORLD_REGISTRIES,Runnable::run).join();
-        var worldLayers=layers.replaceFrom(RegistryLayer.WORLD,world);
+        var context=TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLDGEN),staticTags);
+        RegistryAccess.Frozen world=RegistryDataLoader.load(resources,context,RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dimensionContext=java.util.stream.Stream.concat(context.stream(),world.listRegistries()).toList();
+        RegistryAccess.Frozen dimensions=RegistryDataLoader.load(resources,dimensionContext,RegistryDataLoader.DIMENSION_REGISTRIES);
+        var worldLayers=layers.replaceFrom(RegistryLayer.WORLDGEN,world,dimensions);
         var loaded=ReloadableServerRegistries.reload(worldLayers,staticTags,resources,Runnable::run).join();
         HolderLookup.Provider lookup=loaded.lookupWithUpdatedTags();
-        var components=BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup);
         staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
         RegistryAccess access=loaded.layers().compositeAccess();
         var unsafeField=Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");unsafeField.setAccessible(true);
         Object unsafe=unsafeField.get(null);
@@ -63,19 +63,19 @@ public final class VanillaLootFillOracle {
         unsafe.getClass().getMethod("putObject",Object.class,long.class,Object.class).invoke(unsafe,level,offset,access);
         var tables=lookup.lookupOrThrow(Registries.LOOT_TABLE);
         List<String> names=new ArrayList<>();
-        if(args[1].equals("chests"))tables.listElementIds().map(k->k.identifier().toString()).filter(n->n.startsWith("minecraft:chests/")).sorted().forEach(names::add);
+        if(args[1].equals("chests"))tables.listElementIds().map(k->k.location().toString()).filter(n->n.startsWith("minecraft:chests/")).sorted().forEach(names::add);
         else names.addAll(Arrays.asList(args[1].split(",")));
         Constructor<LootContext> ctor=LootContext.class.getDeclaredConstructor(LootParams.class,RandomSource.class,HolderGetter.Provider.class);ctor.setAccessible(true);
         Method slots=LootTable.class.getDeclaredMethod("getAvailableSlots",net.minecraft.world.Container.class,RandomSource.class);slots.setAccessible(true);
         Method split=LootTable.class.getDeclaredMethod("shuffleAndSplitItems",it.unimi.dsi.fastutil.objects.ObjectArrayList.class,int.class,RandomSource.class);split.setAccessible(true);
         try(var w=new PrintWriter(Files.newBufferedWriter(out,StandardCharsets.UTF_8))) {
             for(String name:names) {
-                LootTable table=tables.getOrThrow(ResourceKey.create(Registries.LOOT_TABLE,Identifier.parse(name))).value();
+                LootTable table=tables.getOrThrow(ResourceKey.create(Registries.LOOT_TABLE,ResourceLocation.parse(name))).value();
                 for(int i=2;i<args.length;i++) {
                     long seed=Long.parseLong(args[i]);
                     w.println("table "+name+" "+seed);
                     try {
-                        var params=new LootParams(level,ContextMap.EMPTY,Map.of(),0.0F);
+                        var contextCtor=ContextMap.class.getDeclaredConstructor(Map.class);contextCtor.setAccessible(true);var params=new LootParams(level,(ContextMap)contextCtor.newInstance(Map.of()),Map.of(),0.0F);
                         LootContext lootContext=ctor.newInstance(params,RandomSource.create(seed),lookup);
                         var items=new it.unimi.dsi.fastutil.objects.ObjectArrayList<ItemStack>();
                         table.getRandomItemsRaw(lootContext,result->{
@@ -93,8 +93,8 @@ public final class VanillaLootFillOracle {
                             StringBuilder line=new StringBuilder("fill "+name+" "+seed+" "+slot+" "+BuiltInRegistries.ITEM.getKey(stack.getItem())+" "+stack.getCount()+" "+stack.getDamageValue());
                             var enchantments=stack.getOrDefault(DataComponents.ENCHANTMENTS,net.minecraft.world.item.enchantment.ItemEnchantments.EMPTY);
                             var stored=stack.getOrDefault(DataComponents.STORED_ENCHANTMENTS,net.minecraft.world.item.enchantment.ItemEnchantments.EMPTY);
-                            for(var e:enchantments.entrySet())line.append(" "+e.getKey().unwrapKey().get().identifier()+"="+e.getIntValue());
-                            for(var e:stored.entrySet())line.append(" "+e.getKey().unwrapKey().get().identifier()+"="+e.getIntValue());
+                            for(var e:enchantments.entrySet())line.append(" "+e.getKey().unwrapKey().get().location()+"="+e.getIntValue());
+                            for(var e:stored.entrySet())line.append(" "+e.getKey().unwrapKey().get().location()+"="+e.getIntValue());
                             w.println(line);
                         }
                     } catch(Exception e) {

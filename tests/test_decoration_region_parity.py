@@ -12,7 +12,7 @@ class DecorationRegionCorpusTests(unittest.TestCase):
         self.assertTrue(any(f['palettes'] == [[0]] * 9 for f in fixtures))
         self.assertTrue(any(3 in p for f in fixtures for p in f['palettes']))
         for f in fixtures:
-            self.assertEqual(len(f['features']), 6)
+            self.assertEqual(len(f['features']), 9)
             self.assertEqual(len(f['placements']), len(f['features']))
             self.assertTrue(all(any(m['type'] == 'biome' for m in p) for p in f['placements']))
             self.assertTrue(all(0 <= feature < len(f['features']) for biome in f['biomes'] for step in biome for feature in step))

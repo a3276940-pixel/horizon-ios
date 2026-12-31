@@ -398,6 +398,11 @@ pub trait TrialSpawnerExt: Sized {
     /// and both configs spawn only `id` (`withSpawning`), saved inline as
     /// `Holder.direct`. The caller then sets the state to `inactive`.
     fn override_entity(&mut self, id: &str);
+    /// `overrideEntityToSpawn(TypedEntityData)` (an op's spawn egg with entity
+    /// data, `FullConfig.overrideEntityData`): as [`Self::override_entity`],
+    /// but each config's spawn data is `id` with `data` merged over it
+    /// (`TypedEntityData.loadInto`).
+    fn override_entity_data(&mut self, id: &str, data: &Compound);
     /// `resetStatistics`.
     fn reset_statistics(&mut self);
     /// `reset`.
@@ -621,6 +626,16 @@ impl TrialSpawnerExt for TrialSpawner {
             slot.saved = Some(slot.config.encode());
         }
     }
+    fn override_entity_data(&mut self, id: &str, data: &Compound) {
+        self.reset();
+        for slot in [&mut self.normal, &mut self.ominous] {
+            let mut entity = Compound::new();
+            entity.insert("id".into(), Tag::String(id.into()));
+            crate::data_cmd::merge_compound(&mut entity, data);
+            slot.config.spawn_potentials = vec![(SpawnData::new(entity, None, None), 1)];
+            slot.saved = Some(slot.config.encode());
+        }
+    }
     fn next_or_create(
         &mut self,
         random: &mut impl RandomSource,
@@ -641,8 +656,9 @@ impl TrialSpawnerExt for TrialSpawner {
         events: &mut Vec<TrialEvent>,
     ) -> bool {
         self.next_or_create(random, events).id().is_some()
-            // WeightedList.isEmpty: a total weight of 0.
-            || self.active_config().spawn_potentials.iter().any(|(_, w)| *w > 0)
+            // WeightedList.isEmpty checks whether it has entries, even when
+            // every entry has zero weight.
+            || !self.active_config().spawn_potentials.is_empty()
     }
     fn can_spawn_in_level<L: TrialSpawnerLevel>(l: &L) -> bool {
         l.spawner_blocks_work() && !l.peaceful() && l.mob_spawning()
@@ -1073,15 +1089,17 @@ impl TrialSpawnerExt for TrialSpawner {
         let yaw = random.next_float() * 360.0;
         let placed = spawner::entity_position(species, at);
         let own = placed.map(|v| v.floor() as i32);
-        let scale = spawner::cube_scale(&id, &data.entity);
-        let bounds = spawn_selection::spawn_box(
-            placed[0],
-            placed[1],
-            placed[2],
-            width * scale,
-            height * scale,
-        );
-        if !spawn_selection::spawn_obstruction(species, l, bounds, &[], own[0], own[1], own[2]) {
+        let (width, height) = spawner::loaded_dimensions(&id, species, width, height, &data.entity);
+        let bounds = spawn_selection::spawn_box(placed[0], placed[1], placed[2], width, height);
+        if !spawn_selection::spawn_obstruction(
+            species,
+            l,
+            bounds,
+            Some(&[]),
+            own[0],
+            own[1],
+            own[2],
+        ) {
             return None;
         }
         let request = SpawnerSpawn {

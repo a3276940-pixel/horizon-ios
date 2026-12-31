@@ -21,7 +21,7 @@ except ImportError:
 CLASS_RULES={
     'FireBlock':'Fire',
     'CactusBlock':'Cactus',
-    'PathBlock':'Path',
+    'DirtPathBlock':'Path',
     'MushroomBlock':'Mushroom',
 
     'MultifaceBlock':'Multiface',
@@ -33,17 +33,17 @@ CLASS_RULES={
     'BellBlock':'Bell','ShelfMushroomBlock':'FullBehind',
     'GrowingPlantBlock':'GrowingPlant',
     'MangrovePropaguleBlock':'MangrovePropagule',
-    'SpeleothemBlock':'Speleothem',
+    'SpeleothemBlock':'Speleothem','PointedDripstoneBlock':'Speleothem',
     'ScaffoldingBlock':'Scaffolding',
     'PistonHeadBlock':'PistonHead',
     'ChorusPlantBlock':'ChorusPlant',
     'ChorusFlowerBlock':'ChorusFlower',
     'PitcherCropBlock':'PitcherCrop',
 
-    'BigDripleafBlock':'BigDripleaf','BigDripleafStemBlock':'BigDripleafStem','FarmlandBlock':'Farmland','CocoaBlock':'Cocoa',
+    'BigDripleafBlock':'BigDripleaf','BigDripleafStemBlock':'BigDripleafStem','FarmBlock':'Farmland','CocoaBlock':'Cocoa',
     'SugarCaneBlock':'SugarCane','SporeBlossomBlock':'SporeBlossom','FrogspawnBlock':'Frogspawn','SmallDripleafBlock':'SmallDripleaf','TallSeagrassBlock':'TallSeagrass',
     'DoorBlock':'Door',
-    'BaseRailBlock':'RigidBelow','LeafLitterBlock':'FullBelow','WallSignBlock':'SolidBehind','GrindstoneBlock':'Always','RedstoneWallTorchBlock':'FullBehind','BubbleColumnBlock':'BubbleColumn','RedstoneWireBlock':'RedstoneWire','SoulFireBlock':'TagBelow:minecraft:soul_fire_base_blocks',
+    'BaseRailBlock':'RigidBelow','LeafLitterBlock':'FullBelow','WallSignBlock':'SolidBehind','GrindstoneBlock':'Always','RedstoneWallTorchBlock':'FullBehind','BubbleColumnBlock':'BubbleColumn','RedStoneWireBlock':'RedstoneWire','SoulFireBlock':'TagBelow:minecraft:soul_fire_base_blocks',
     'BlockBehaviour':'Always','CakeBlock':'SolidBelow','CandleCakeBlock':'SolidBelow','BannerBlock':'SolidBelow','StandingSignBlock':'SolidBelow',
     'WallBannerBlock':'SolidBehind','CarpetBlock':'NonAirBelow','MossyCarpetBlock':'MossCarpet','BaseTorchBlock':'CenterBelow','CandleBlock':'CenterBelow','LanternBlock':'Lantern',
     'HangingRootsBlock':'FullAbove','LadderBlock':'FullBehind','AmethystClusterBlock':'FullBehind','TripWireHookBlock':'FullBehind','BaseCoralWallFanBlock':'FullBehind','WallTorchBlock':'FullBehind',
@@ -52,17 +52,20 @@ CLASS_RULES={
 }
 
 VEGETATION_RULES={
-    'LilyPadBlock':'LilyPad',
+    'WaterlilyBlock':'LilyPad',
+    'StemBlock':'FarmlandBelow','AttachedStemBlock':'FarmlandBelow',
     'VegetationBlock':'TagBelow:minecraft:supports_vegetation',
     'AzaleaBlock':'TagBelow:minecraft:supports_azalea',
     'DryVegetationBlock':'TagBelow:minecraft:supports_dry_vegetation',
     'NetherSproutsBlock':'TagBelow:minecraft:supports_nether_sprouts',
     'NetherWartBlock':'TagBelow:minecraft:supports_nether_wart',
     'WitherRoseBlock':'TagBelow:minecraft:supports_wither_rose',
+    'FungusBlock':'TagBelow:minecraft:supports_warped_fungus',
+    'RootsBlock':'TagBelow:minecraft:supports_warped_roots',
     'CactusFlowerBlock':'CactusFlower','SeagrassBlock':'Seagrass',
 }
 
-def bind_definitions(classes,placement,support_tags):
+def bind_definitions(classes,placement,_support_tags):
     definitions={name:CLASS_RULES[owner] for name,owner in classes.items() if owner in CLASS_RULES}
     for name,owner in classes.items():
         if owner=='CropBlock' and placement.get(name)=='CropBlock':definitions[name]='Crop'
@@ -70,9 +73,6 @@ def bind_definitions(classes,placement,support_tags):
         if owner!='VegetationBlock':continue
         method=placement[name]
         if method in VEGETATION_RULES:definitions[name]=VEGETATION_RULES[method]
-        elif method in ['AttachedStemBlock','StemBlock','NetherFungusBlock','NetherRootsBlock']:
-            field='stemSupportBlocks' if method=='StemBlock' else 'supportBlocks'
-            definitions[name]='TagBelow:'+support_tags[name][field]
     return definitions
 
 
@@ -82,9 +82,13 @@ def fluid_tag_resources(jar):
         return {'minecraft:'+name[len(prefix):-5]:archive.read(name).decode('utf-8') for name in sorted(archive.namelist()) if name.startswith(prefix) and name.endswith('.json')}
 
 
+def state_name(value):return value['Name'] if 'Name' in value else value['id']
+
+def state_properties(value):return value.get('Properties', value.get('properties', {}))
+
 def behavior_key(rule,value):
-    properties=value.get('properties',{})
-    return (rule,properties.get('facing') if rule in ['FullBehind','SolidBehind','Cocoa','PistonHead','Bell'] or rule=='FaceAttached' and properties.get('face')=='wall' else None,properties.get('hanging') if rule in ['Lantern','MangrovePropagule'] else None,properties.get('bottom') if rule=='MossCarpet' else None,properties.get('face') if rule=='FaceAttached' else None,properties.get('half') if rule in ['Door','DoublePlant','SmallDripleaf','TallSeagrass','PitcherCrop'] else None,properties.get('vertical_direction') if rule=='Speleothem' else None,properties.get('type') if rule=='PistonHead' else None,value['id'] if rule in ['GrowingPlant','Speleothem'] else None,properties.get('attachment') if rule=='Bell' else None,tuple(properties.get(face) for face in ['down','up','north','south','west','east']) if rule in ['Multiface','Vine'] else None)
+    properties=state_properties(value)
+    return (rule,properties.get('facing') if rule in ['FullBehind','SolidBehind','Cocoa','PistonHead','Bell'] or rule=='FaceAttached' and properties.get('face')=='wall' else None,properties.get('hanging') if rule in ['Lantern','MangrovePropagule'] else None,properties.get('bottom') if rule=='MossCarpet' else None,properties.get('face') if rule=='FaceAttached' else None,properties.get('half') if rule in ['Door','DoublePlant','SmallDripleaf','TallSeagrass','PitcherCrop'] else None,properties.get('vertical_direction') if rule=='Speleothem' else None,properties.get('type') if rule=='PistonHead' else None,state_name(value) if rule in ['GrowingPlant','Speleothem'] else None,properties.get('attachment') if rule=='Bell' else None,tuple(properties.get(face) for face in ['down','up','north','south','west','east']) if rule in ['Multiface','Vine'] else None)
 
 def corpus(facts,definitions):
     positions=[[0,0,0],[2147483647,-2147483648,2147483647],[-17,2147483647,-33]]
@@ -93,18 +97,18 @@ def corpus(facts,definitions):
     defaults=facts['defaults'];samples=[defaults[name] for name in ['minecraft:air','minecraft:stone','minecraft:water','minecraft:pale_moss_carpet'] if name in defaults]
     representatives={}
     for state,value in enumerate(facts['states']):
-        rule=definitions.get(value['id'])
+        rule=definitions.get(state_name(value))
         if rule is None:continue
         yield case(state,samples or [0],state,fail=0)
         if rule=='Always':continue
-        for neighbor in [*samples,state,defaults[value['id']]]:yield case(state,[neighbor],state)
+        for neighbor in [*samples,state,defaults[state_name(value)]]:yield case(state,[neighbor],state)
         key=behavior_key(rule,value)
         representatives.setdefault(key,state)
     special=[defaults[name] for name in ['minecraft:shulker_box','minecraft:moving_piston','minecraft:scaffolding','minecraft:oak_slab','minecraft:stone','minecraft:air','minecraft:pale_moss_carpet','minecraft:bamboo'] if name in defaults] or [0]
     for candidate in representatives.values():
-        rule=definitions[facts['states'][candidate]['id']]
+        rule=definitions[state_name(facts['states'][candidate])]
         for neighbor in range(len(facts['states'])):yield case(candidate,[neighbor],neighbor)
-        extra=['big_dripleaf','big_dripleaf_stem','clay','dirt'] if rule=='BigDripleafStem' else ['oak_fence_gate','dirt','oak_trapdoor'] if rule=='Farmland' else ['farmland','dirt'] if rule in ['Crop','PitcherCrop'] else []
+        extra=['big_dripleaf','big_dripleaf_stem','clay','dirt'] if rule=='BigDripleafStem' else ['oak_fence_gate','dirt','oak_trapdoor'] if rule=='Farmland' else ['farmland','dirt'] if rule in ['FarmlandBelow','Crop','PitcherCrop'] else []
         neighbors=[*special,*[defaults['minecraft:'+name] for name in extra if 'minecraft:'+name in defaults]]
         if rule in ['Crop','PitcherCrop']:
             for brightness in [-2147483648,-1,0,7,8,9,15,2147483647]:
@@ -112,7 +116,7 @@ def corpus(facts,definitions):
                     for fail in [-1,0]:
                         for light_fail in [-1,0]:yield case(candidate,[neighbor],candidate,brightness=brightness,fail=fail,light_fail=light_fail)
         if rule in ['LilyPad','Frogspawn','SporeBlossom','SmallDripleaf','TallSeagrass','SugarCane']:
-            fluid_states=[index for index,state in enumerate(facts['states']) if state['id'] in ['minecraft:water','minecraft:lava','minecraft:air']]
+            fluid_states=[index for index,state in enumerate(facts['states']) if state_name(state) in ['minecraft:water','minecraft:lava','minecraft:air']]
             supporting=[defaults['minecraft:'+name] for name in ['stone','dirt','clay','ice','big_dripleaf','small_dripleaf','tall_seagrass','sugar_cane','oak_leaves'] if 'minecraft:'+name in defaults]
             for first in fluid_states:
                 for second in [defaults[name] for name in ['minecraft:air','minecraft:water','minecraft:lava'] if name in defaults]:
@@ -138,7 +142,7 @@ def corpus(facts,definitions):
             for neighbor in range(len(facts['states'])):
                 yield case(candidate,[air,air,air,air,cactus,neighbor],neighbor,fluid_states=[air])
             supports=[defaults['minecraft:'+name] for name in ['air','sand','red_sand','cactus','stone'] if 'minecraft:'+name in defaults]
-            fluid_states=[index for index,state in enumerate(facts['states']) if state['id'] in ['minecraft:air','minecraft:water','minecraft:lava']]
+            fluid_states=[index for index,state in enumerate(facts['states']) if state_name(state) in ['minecraft:air','minecraft:water','minecraft:lava']]
             for support in supports:
                 for fluid in fluid_states:
                     for slot in range(4):
@@ -147,7 +151,7 @@ def corpus(facts,definitions):
                             for fluid_fail in [-1,*range(4)]:
                                 yield case(candidate,[air,air,air,air,support,air],slot,fluid_states=fluids,fail=fail,fluid_fail=fluid_fail)
         if rule in ['Multiface','Vine','HangingMoss','SnowLayer','SeaPickle']:
-            shulkers=[index for index,state in enumerate(facts['states']) if state['id']=='minecraft:shulker_box']
+            shulkers=[index for index,state in enumerate(facts['states']) if state_name(state)=='minecraft:shulker_box']
             for neighbor in shulkers:
                 for old,current in [(0,0),(0,1),(1,0),(0.1,0.2),(0.7,0.8),(1,1)]:
                     for entity in ['closed','opened']:
@@ -159,7 +163,7 @@ def corpus(facts,definitions):
             names=['air','stone','end_stone','chorus_plant','chorus_flower','vine','pale_hanging_moss','shulker_box','scaffolding','oak_slab','oak_planks','sand','cactus','water']
             palette=[defaults['minecraft:'+name] for name in names if 'minecraft:'+name in defaults]
             if rule=='Scaffolding':
-                palette.extend(index for index,state in enumerate(facts['states']) if state['id']=='minecraft:scaffolding')
+                palette.extend(index for index,state in enumerate(facts['states']) if state_name(state)=='minecraft:scaffolding')
             rng=random.Random(0x484f52495a4f4e+candidate)
             sequences=(tuple(rng.choice(palette) for _ in range(10)) for _ in range(4096 if rule in ["ChorusPlant","ChorusFlower","Scaffolding"] else 512))
             for index,sequence in enumerate(sequences):
@@ -205,7 +209,7 @@ def main():
     lock,jars,libraries=base.verify_artifacts()
     oracle=lab.ROOT/'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaBlockSurvivalOracle.java'
     helpers=[oracle.with_name(name+'.java') for name in ['VanillaBlockPropertiesOracle','VanillaBlockSupportOracle','VanillaBlockStateCodecOracle','VanillaCollisionOracle','VanillaHeightmapOracle']]
-    sources=[oracle,*helpers,lab.ROOT/'tools/test_worldgen_parity.py',Path(__file__),lab.ROOT/'tools/test_rust_parity.py',lab.ROOT/'tools/lab.py',lab.ROOT/'Cargo.toml',lab.ROOT/'Cargo.lock',lab.ROOT/'crates/horizon-core/Cargo.toml',lab.ROOT/'crates/horizon-world/Cargo.toml',*sorted((lab.ROOT/'crates/horizon-core/src').rglob('*.rs')),*sorted((lab.ROOT/'crates/horizon-world/src').rglob('*.rs')),lab.ROOT/'crates/horizon-world/examples/probe/block_survival_fixture.rs']
+    sources=[oracle,*helpers,lab.ROOT/'tools/test_worldgen_parity.py',Path(__file__),lab.ROOT/'tools/test_rust_parity.py',lab.ROOT/'tools/lab.py',lab.ROOT/'Cargo.toml',lab.ROOT/'Cargo.lock',lab.ROOT/'crates/horizon-core/Cargo.toml',lab.ROOT/'crates/horizon-world/Cargo.toml',lab.ROOT/'crates/horizon-prepare/src/compat_tags.json',*sorted((lab.ROOT/'crates/horizon-core/src').rglob('*.rs')),*sorted((lab.ROOT/'crates/horizon-world/src').rglob('*.rs')),lab.ROOT/'crates/horizon-world/examples/probe/block_survival_fixture.rs']
     tested_sources=base.source_hashes(sources)
     environment={'minecraft':lock['minecraft']['version'],'manifest_sha1':lock['minecraft']['manifest_sha1'],'platform':platform.platform(),'java':subprocess.check_output(['java','--version'],text=True).splitlines()[0],'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),'dependencies':{str(path):lab.digest(path,'sha256') for path in [*jars.values(),*libraries]}}
     checkpoint=load_checkpoint(checkpoint_path,tested_sources,environment) if args.resume else None
@@ -219,6 +223,12 @@ def main():
         checkpoint_path.unlink(missing_ok=True)
         tags=worldgen.tag_resources(jars['server'])
         if tags!=worldgen.tag_resources(jars['client']):raise ValueError('client/server tags differ')
+        # The survival rules use 26.x/compat tag names for checks 1.21.5 hard-codes (and
+        # #minecraft:bamboo_plantable_on); horizon-prepare adds the same compat tags to
+        # the bundle's block_tags (crates/horizon-prepare/src/lib.rs add_compat_tags).
+        compat=json.loads((lab.ROOT/'crates/horizon-prepare/src/compat_tags.json').read_text(encoding='utf-8'))
+        for name,text in compat.items():
+            if name not in tags:tags[name]=text
         (build/'tags.json').write_text(json.dumps(tags,separators=(',',':')))
         fluid_tags=fluid_tag_resources(jars['server'])
         if fluid_tags!=fluid_tag_resources(jars['client']):raise ValueError('client/server fluid tags differ')
@@ -227,7 +237,7 @@ def main():
         java('server','export',build)
         facts=json.loads((build/'facts.json').read_text());definition_classes=json.loads((build/'survival-classes.json').read_text())
         definitions=bind_definitions(definition_classes,json.loads((build/'survival-placement-classes.json').read_text()),json.loads((build/'survival-support-tags.json').read_text()))
-        if len(facts['states'])!=35723:raise ValueError('incomplete pinned registry')
+        if len(facts['states'])!=27914:raise ValueError('incomplete pinned registry')
         if len(definitions)!=len(facts['defaults']):raise ValueError('incomplete pinned survival definitions')
         (build/'survival-rules.json').write_text(json.dumps(definitions,separators=(',',':')))
         inputs=build/'inputs.txt';fixture_count=0
@@ -236,11 +246,11 @@ def main():
                 output.write(json.dumps(fixture,separators=(',',':'))+'\n');fixture_count+=1
         fixture_paths=[inputs,build/'survival-extra-definitions.json',build/'fluid-tags.json',build/'survival-placement-classes.json',build/'survival-support-tags.json',build/'facts.json',build/'survival-classes.json',build/'survival-rules.json',build/'tags.json',build/'block-registry.nbt',build/'cached-collision.nbt',build/'block-properties.nbt',build/'cached-support.nbt']
         tested_fixtures=base.source_hashes(fixture_paths)
-        run(['cargo','build','--release','-p','horizon-world','--example','world_probe'],'compile-rust')
+        run(['cargo','build','--profile','fast','-p','horizon-world','--example','world_probe'],'compile-rust')
         metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True))
-        binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
+        binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
         base.ensure_sources_unchanged(sources,tested_sources)
-        checkpoint={'schema':1,'environment':environment,'sources_sha256':tested_sources,'fixtures_sha256':{str(lab.ROOT/name):digest for name,digest in tested_fixtures.items()},'artifacts_sha256':{str(path):lab.digest(path,'sha256') for path in [binary,*sorted(classes.rglob('*.class'))]},'binary':str(binary),'counts':{'supported_blocks':len(definitions),'supported_states':sum(state['id'] in definitions for state in facts['states']),'survival_rules':len(set(definitions.values())),'survival_rule_kinds':len({rule.split(':',1)[0] for rule in definitions.values()}),'fluid_tag_files':len(fluid_tags),'fixtures':fixture_count},'outputs':{}}
+        checkpoint={'schema':1,'environment':environment,'sources_sha256':tested_sources,'fixtures_sha256':{str(lab.ROOT/name):digest for name,digest in tested_fixtures.items()},'artifacts_sha256':{str(path):lab.digest(path,'sha256') for path in [binary,*sorted(classes.rglob('*.class'))]},'binary':str(binary),'counts':{'supported_blocks':len(definitions),'supported_states':sum(state_name(state) in definitions for state in facts['states']),'survival_rules':len(set(definitions.values())),'survival_rule_kinds':len({rule.split(':',1)[0] for rule in definitions.values()}),'fluid_tag_files':len(fluid_tags),'fixtures':fixture_count},'outputs':{}}
         save_checkpoint(checkpoint_path,checkpoint)
         print('Verified inputs and compiled executables checkpointed',flush=True)
     def stage(name, action):

@@ -2,9 +2,9 @@
 use crate::{
     Error, Result,
     buf::{
-        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, LpVec3, Nbt,
-        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong,
-        Vec3d, Writer,
+        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, Nbt, Opt,
+        OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong,
+        VarVec3i, Vec3d, Writer,
     },
     chunk::{ChunkData, LightData},
     entity_data::{EntityData, Particle, Value},
@@ -34,8 +34,8 @@ packet!(
         dimension_type: i32 => VarInt,
         dimension: String => Ident,
         seed: i64 => Long,
-        game_type: i32 => VarInt,
-        previous_game_type: Option<i32> => OptVarInt,
+        game_type: i32 => crate::buf::ByteId,
+        previous_game_type: Option<i32> => crate::buf::NullableByteId,
         debug: bool => Bool,
         flat: bool => Bool,
         last_death: Option<GlobalPos> => Opt<GlobalPos>,
@@ -59,22 +59,49 @@ pub mod relative {
 
 // ---- clientbound -------------------------------------------------------
 
+/// 1.21.5's entity velocity: three shorts in 1/8000 blocks per tick, clamped to 3.9
+/// (`(int)(Mth.clamp(v, -3.9, 3.9) * 8000.0)`); 26.x packs an LpVec3.
+pub struct ShortVelocity;
+impl Codec<[f64; 3]> for ShortVelocity {
+    fn read(r: &mut Reader) -> Result<[f64; 3]> {
+        Ok([
+            f64::from(r.i16()?) / 8000.0,
+            f64::from(r.i16()?) / 8000.0,
+            f64::from(r.i16()?) / 8000.0,
+        ])
+    }
+    fn write(v: &[f64; 3], w: &mut Writer) {
+        for c in v {
+            w.i16((c.clamp(-3.9, 3.9) * 8000.0) as i32 as i16);
+        }
+    }
+}
+// 1.21.5 sends the velocity last.
 packet!(AddEntity {
     id: i32 => VarInt,
     uuid: u128 => Uuid,
     kind: i32 => VarInt,
     position: [f64; 3] => Vec3d,
-    velocity: [f64; 3] => LpVec3,
     pitch: i8 => Byte,
     yaw: i8 => Byte,
     head_yaw: i8 => Byte,
     data: i32 => VarInt,
+    velocity: [f64; 3] => ShortVelocity,
 });
 packet!(Animate { id: i32 => VarInt, action: u8 => UByte });
 packet!(BlockChangedAck { sequence: i32 => VarInt });
+packet!(
+    /// ClientboundSelectAdvancementsTabPacket: the advancement tab the server keeps for the
+    /// player, or none. `ClientPacketListener.handleSelectAdvancementsTab` opens the screen on
+    /// that tab, and closes it for none.
+    SelectAdvancementsTab { tab: Option<String> => Opt<Ident> }
+);
 packet!(BlockDestruction { id: i32 => VarInt, pos: [i32; 3] => Pos, progress: u8 => UByte });
 packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => Nbt });
 packet!(BlockUpdate { pos: [i32; 3] => Pos, state: i32 => VarInt });
+// ClientboundAddTransientBlockPacket: a block the client shows for a moment
+// while its section mesh catches up (a falling block that landed).
+packet!(AddTransientBlock { pos: [i32; 3] => Pos, state: i32 => VarInt });
 packet!(ChangeDifficulty { difficulty: i32 => VarInt, locked: bool => Bool });
 // ResourceKey<GameRule<?>> is an identifier, followed by its string value.
 packet!(GameRuleEntry { name: String => Ident, value: String => Str });
@@ -211,6 +238,18 @@ packet!(ContainerSetData { container: i32 => VarInt, id: i16 => Short, value: i1
 // ClientboundCooldownPacket: the cooldown group (an identifier) and the ticks
 // its entry lasts (0 ends it).
 packet!(Cooldown { group: String => Ident, duration: i32 => VarInt });
+packet!(
+    /// ClientboundCustomChatCompletionsPacket: how the server changes the
+    /// extra chat completions (`custom_chat_action`) and the entries.
+    CustomChatCompletions { action: i32 => VarInt, entries: Vec<String> => List<Str> }
+);
+/// ClientboundCustomChatCompletionsPacket.Action, by id (`ByIdMap.continuous`
+/// with `OutOfBoundsStrategy.ZERO`: an unknown id is `ADD`).
+pub mod custom_chat_action {
+    pub const ADD: i32 = 0;
+    pub const REMOVE: i32 = 1;
+    pub const SET: i32 = 2;
+}
 packet!(ContainerSetSlot { container: i32 => VarInt, state: i32 => VarInt, slot: i16 => Short, item: Option<Stack> => Slot });
 /// A holder reference: registry id + 1, or 0 for an inline value (unsupported).
 pub struct HolderId;
@@ -225,35 +264,6 @@ impl Codec<i32> for HolderId {
         w.varint(v + 1)
     }
 }
-/// `Holder<Dialog>` as Dialog.STREAM_CODEC sends it: an entry of the
-/// `minecraft:dialog` registry the server sent in configuration, or the
-/// dialog itself.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DialogHolder {
-    Registry(i32),
-    Direct(Tag),
-}
-impl Codec<DialogHolder> for DialogHolder {
-    fn read(r: &mut Reader) -> Result<Self> {
-        Ok(match r.varint()? {
-            0 => Self::Direct(r.nbt()?),
-            id => Self::Registry(id - 1),
-        })
-    }
-    fn write(v: &Self, w: &mut Writer) {
-        match v {
-            Self::Registry(id) => w.varint(id + 1),
-            Self::Direct(tag) => {
-                w.varint(0);
-                w.nbt(tag);
-            }
-        }
-    }
-}
-packet!(
-    /// ClientboundShowDialogPacket.
-    ShowDialog { dialog: DialogHolder => DialogHolder }
-);
 packet!(
     /// ChatType.Bound.
     ChatTypeBound { chat_type: i32 => HolderId, name: Tag => Nbt, target: Option<Tag> => Opt<Nbt> }
@@ -305,8 +315,55 @@ impl Codec<PositionPath> for PositionPath {
         }
     }
 }
-packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => PositionPath, yaw: f32 => Float, pitch: f32 => Float, on_ground: bool => Bool });
+/// 1.21.5's PositionMoveRotation position and delta movement (the delta goes unused by
+/// handleEntityPositionSync), as 26.x's path to that position.
+pub struct SyncPosition;
+impl Codec<PositionPath> for SyncPosition {
+    fn read(r: &mut Reader) -> Result<PositionPath> {
+        let position = Vec3d::read(r)?;
+        Vec3d::read(r)?;
+        Ok(PositionPath::Linear(position))
+    }
+    fn write(v: &PositionPath, w: &mut Writer) {
+        Vec3d::write(&v.end(), w);
+        Vec3d::write(&[0.0; 3], w);
+    }
+}
+packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => SyncPosition, yaw: f32 => Float, pitch: f32 => Float, on_ground: bool => Bool });
 packet!(ForgetLevelChunk { pos: [i32; 2] => ChunkPos });
+packet!(
+    /// ClientboundChunksBiomesPacket.ChunkBiomeData: a column and its
+    /// sections' biome containers, in order (`extractChunkData`).
+    ChunkBiomeData { pos: [i32; 2] => ChunkPos, buffer: Vec<u8> => BytesN<2097152> }
+);
+impl ChunkBiomeData {
+    /// `LevelChunk.replaceBiomes`' read: `count` sections' biome
+    /// containers, one after another.
+    pub fn biomes(&self, count: usize, biome_bits: u8) -> Result<Vec<crate::chunk::Paletted>> {
+        let mut r = Reader::new(&self.buffer);
+        (0..count)
+            .map(|_| {
+                crate::chunk::Paletted::read(&mut r, crate::chunk::Strategy::Biomes, biome_bits)
+            })
+            .collect()
+    }
+    /// `extractChunkData`: the sections' biome containers, in order.
+    pub fn from_biomes(pos: [i32; 2], biomes: &[crate::chunk::Paletted]) -> Self {
+        let mut w = Writer::new();
+        for b in biomes {
+            b.write(&mut w);
+        }
+        Self {
+            pos,
+            buffer: w.data,
+        }
+    }
+}
+packet!(
+    /// ClientboundChunksBiomesPacket: columns whose biomes changed
+    /// (`/fillbiome`, through `ChunkMap.resendBiomesForChunks`).
+    ChunksBiomes { chunks: Vec<ChunkBiomeData> => List<ChunkBiomeData> }
+);
 packet!(GameEvent { event: u8 => UByte, param: f32 => Float });
 packet!(HurtAnimation { id: i32 => VarInt, yaw: f32 => Float });
 packet!(
@@ -335,7 +392,7 @@ packet!(Login {
     show_death_screen: bool => Bool,
     limited_crafting: bool => Bool,
     spawn: SpawnInfo => SpawnInfo,
-    online_mode: bool => Bool,
+    online_mode: bool => crate::buf::Absent,
     enforces_secure_chat: bool => Bool,
 });
 packet!(
@@ -413,7 +470,9 @@ impl VecDelta {
         let mut out = base;
         for i in 0..3 {
             if delta[i] != 0 {
-                out[i] = ((base[i] * 4096.0).round() as i64 + i64::from(delta[i])) as f64 / 4096.0;
+                out[i] = (horizon_core::jmath::round(base[i] * 4096.0) + i64::from(delta[i]))
+                    as f64
+                    / 4096.0;
             }
         }
         out
@@ -425,6 +484,8 @@ impl VecDelta {
             Self::Stepped(steps) => steps.iter().fold(base, |p, (d, _)| Self::apply(p, *d)),
         }
     }
+    // 26.x's stepped VecDelta encoding; 1.21.5 sends three shorts (move_entity!).
+    #[allow(dead_code)]
     fn read(r: &mut Reader, steps: usize) -> Result<Self> {
         if steps == 0 {
             return Ok(Self::Linear([r.i16()?, r.i16()?, r.i16()?]));
@@ -441,12 +502,14 @@ impl VecDelta {
                 .collect::<Result<_>>()?,
         ))
     }
+    #[allow(dead_code)]
     fn steps(&self) -> usize {
         match self {
             Self::Linear(_) => 0,
             Self::Stepped(s) => s.len(),
         }
     }
+    #[allow(dead_code)]
     fn write(&self, w: &mut Writer) {
         match self {
             Self::Linear(d) => d.iter().for_each(|v| w.i16(*v)),
@@ -480,41 +543,41 @@ macro_rules! move_entity {
             }
         }
         impl $name {
+            // ClientboundMoveEntityPacket (1.21.5): the id, the position delta as three
+            // shorts (1/4096 blocks), the rotation as two bytes, then on_ground.
             fn read_inner(r: &mut Reader) -> Result<MoveEntity> {
                 let id = r.varint()?;
-                if !$pos {
-                    let on_ground = r.bool()?;
-                    let rotation = Some((r.i8()?, r.i8()?));
-                    return Ok(MoveEntity {
-                        id,
-                        delta: None,
-                        rotation,
-                        on_ground,
-                    });
-                }
-                let properties = r.varint()?;
-                let delta = Some(VecDelta::read(r, (properties as u32 >> 1) as usize)?);
+                let delta = if $pos {
+                    Some(VecDelta::Linear([r.i16()?, r.i16()?, r.i16()?]))
+                } else {
+                    None
+                };
                 let rotation = if $rot { Some((r.i8()?, r.i8()?)) } else { None };
                 Ok(MoveEntity {
                     id,
                     delta,
                     rotation,
-                    on_ground: properties & 1 != 0,
+                    on_ground: r.bool()?,
                 })
             }
             fn write_inner(v: &MoveEntity, w: &mut Writer) {
                 w.varint(v.id);
-                if !$pos {
-                    w.bool(v.on_ground);
-                } else {
-                    let delta = v.delta.clone().unwrap_or(VecDelta::Linear([0; 3]));
-                    w.varint(i32::from(v.on_ground) | (delta.steps() as i32) << 1);
-                    delta.write(w);
+                if $pos {
+                    // 1.21.5 has one step per packet: a stepped path sends its end.
+                    let delta = match v.delta.clone().unwrap_or(VecDelta::Linear([0; 3])) {
+                        VecDelta::Linear(d) => d,
+                        VecDelta::Stepped(steps) => steps.iter().fold([0i16; 3], |acc, (d, _)| {
+                            std::array::from_fn(|i| acc[i].wrapping_add(d[i]))
+                        }),
+                    };
+                    delta.iter().for_each(|d| w.i16(*d));
                 }
-                if let Some((y, x)) = v.rotation.filter(|_| $rot) {
+                if $rot {
+                    let (y, x) = v.rotation.unwrap_or((0, 0));
                     w.i8(y);
                     w.i8(x);
                 }
+                w.bool(v.on_ground);
             }
         }
     };
@@ -565,23 +628,142 @@ impl Codec<Vec<u8>> for Signature {
     }
 }
 /// FilterMask: 0 pass-through, 1 fully filtered, 2 partially (with a BitSet).
-pub struct FilterMask;
-impl Codec<(i32, Vec<i64>)> for FilterMask {
-    fn read(r: &mut Reader) -> Result<(i32, Vec<i64>)> {
+/// The BitSet indexes UTF-16 code units of the signed content, as vanilla's
+/// `char[]` does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterMask {
+    kind: i32,
+    mask: Vec<i64>,
+}
+impl FilterMask {
+    pub const PASS_THROUGH: Self = Self {
+        kind: 0,
+        mask: Vec::new(),
+    };
+    pub const FULLY_FILTERED: Self = Self {
+        kind: 1,
+        mask: Vec::new(),
+    };
+    /// A partially filtered mask with its raw BitSet words.
+    pub fn partial(mask: Vec<i64>) -> Self {
+        Self { kind: 2, mask }
+    }
+    /// `FilterMask.setFiltered`.
+    pub fn set_filtered(&mut self, index: usize) {
+        let word = index / 64;
+        if self.mask.len() <= word {
+            self.mask.resize(word + 1, 0);
+        }
+        self.mask[word] |= 1i64 << (index % 64);
+    }
+    fn bit(&self, index: usize) -> bool {
+        self.mask
+            .get(index / 64)
+            .is_some_and(|w| (w >> (index % 64)) & 1 != 0)
+    }
+    fn next_set_bit(&self, from: usize) -> Option<usize> {
+        let end = self.mask.len().saturating_mul(64);
+        (from..end).find(|&i| self.bit(i))
+    }
+    fn next_clear_bit(&self, from: usize) -> usize {
+        let end = self.mask.len().saturating_mul(64);
+        let mut i = from;
+        while i < end && self.bit(i) {
+            i += 1;
+        }
+        i
+    }
+    /// `FilterMask.isEmpty`.
+    pub fn is_empty(&self) -> bool {
+        self.kind == 0
+    }
+    /// `FilterMask.isFullyFiltered`.
+    pub fn is_fully_filtered(&self) -> bool {
+        self.kind == 1
+    }
+    /// `FilterMask.apply`: pass-through, None when fully filtered, or each
+    /// filtered UTF-16 character replaced with `#`.
+    pub fn apply(&self, text: &str) -> Option<String> {
+        match self.kind {
+            0 => Some(text.to_owned()),
+            1 => None,
+            _ => {
+                let mut units: Vec<u16> = text.encode_utf16().collect();
+                for (i, unit) in units.iter_mut().enumerate() {
+                    if self.bit(i) {
+                        *unit = u16::from(b'#');
+                    }
+                }
+                Some(String::from_utf16_lossy(&units))
+            }
+        }
+    }
+    /// `FilterMask.applyWithFormatting`: filtered runs become `#` repeated
+    /// in dark gray with the `chat.filtered` hover, the rest plain, under an
+    /// empty root; None when fully filtered.
+    pub fn apply_with_formatting(&self, text: &str) -> Option<Tag> {
+        match self.kind {
+            0 => Some(crate::text::literal(text)),
+            1 => None,
+            _ => {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let len = units.len();
+                let mut parts = Vec::new();
+                let mut pos = 0usize;
+                let mut filtered = self.bit(0);
+                loop {
+                    let end = if filtered {
+                        self.next_clear_bit(pos)
+                    } else {
+                        self.next_set_bit(pos).unwrap_or(len).min(len)
+                    };
+                    if end == pos {
+                        break;
+                    }
+                    if filtered {
+                        let hashes = "#".repeat(end - pos);
+                        parts.push(Tag::compound([
+                            ("text", Tag::String(hashes.as_str().into())),
+                            ("color", Tag::String("dark_gray".into())),
+                            (
+                                "hover_event",
+                                Tag::compound([
+                                    ("action", Tag::String("show_text".into())),
+                                    ("value", crate::text::translatable("chat.filtered", &[])),
+                                ]),
+                            ),
+                        ]));
+                    } else {
+                        let piece = String::from_utf16_lossy(&units[pos..end]);
+                        parts.push(Tag::String(piece.as_str().into()));
+                    }
+                    pos = end;
+                    filtered = !filtered;
+                }
+                Some(Tag::compound([
+                    ("text", Tag::String("".into())),
+                    ("extra", Tag::List(parts)),
+                ]))
+            }
+        }
+    }
+}
+impl Codec<FilterMask> for FilterMask {
+    fn read(r: &mut Reader) -> Result<FilterMask> {
         let kind = r.varint()?;
-        Ok((
+        Ok(FilterMask {
             kind,
-            if kind == 2 {
+            mask: if kind == 2 {
                 r.long_array()?
             } else {
                 Vec::new()
             },
-        ))
+        })
     }
-    fn write(v: &(i32, Vec<i64>), w: &mut Writer) {
-        w.varint(v.0);
-        if v.0 == 2 {
-            w.long_array(&v.1);
+    fn write(v: &FilterMask, w: &mut Writer) {
+        w.varint(v.kind);
+        if v.kind == 2 {
+            w.long_array(&v.mask);
         }
     }
 }
@@ -595,9 +777,14 @@ packet!(PlayerChat {
     salt: i64 => Long,
     last_seen: Vec<(i32, Option<Vec<u8>>)> => List<PackedSignature>,
     unsigned_content: Option<Tag> => Opt<Nbt>,
-    filter: (i32, Vec<i64>) => FilterMask,
+    filter: FilterMask => FilterMask,
     chat_type: ChatTypeBound => ChatTypeBound,
 });
+packet!(
+    /// ClientboundDeleteChatPacket: the server deleted a player message,
+    /// named by its packed signature.
+    DeleteChat { signature: (i32, Option<Vec<u8>>) => PackedSignature }
+);
 packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => Nbt });
 packet!(PlayerInfoRemove { uuids: Vec<u128> => List<Uuid> });
 /// One ClientboundPlayerInfoUpdatePacket entry; fields are set for the
@@ -722,7 +909,48 @@ packet!(
     /// ClientboundProjectilePowerPacket: an AbstractHurtingProjectile's accelerationPower.
     ProjectilePower { id: i32 => VarInt, power: f64 => Double }
 );
-packet!(PlayerRotation { yaw: f32 => Float, relative_yaw: bool => Bool, pitch: f32 => Float, relative_pitch: bool => Bool });
+packet!(
+    /// ClientboundPlayerLookAtPacket's entity target: its id and the anchor
+    /// (`EntityAnchorArgument.Anchor`: 0 feet, 1 eyes) to look at on it.
+    LookAtEntity { id: i32 => VarInt, anchor: i32 => VarInt }
+);
+packet!(
+    /// ClientboundPlayerLookAtPacket: turn this player's `from` anchor towards
+    /// a point, or towards an entity when the client knows it.
+    PlayerLookAt {
+        from: i32 => VarInt,
+        target: [f64; 3] => Vec3d,
+        entity: Option<LookAtEntity> => Opt<LookAtEntity>,
+    }
+);
+packet!(
+    /// ClientboundPostEffectsPacket: the `post_effect` chains (ids) the player's
+    /// screen runs, in order (`ServerPlayer.postEffects`).
+    PostEffects { effects: Vec<String> => List<Ident> }
+);
+/// ClientboundPlayerRotationPacket. 1.21.5 sends only the absolute yaw and pitch;
+/// 26.x's relative flags read as false (and a relative turn can't be sent).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerRotation {
+    pub yaw: f32,
+    pub relative_yaw: bool,
+    pub pitch: f32,
+    pub relative_pitch: bool,
+}
+impl Codec<PlayerRotation> for PlayerRotation {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            yaw: r.f32()?,
+            relative_yaw: false,
+            pitch: r.f32()?,
+            relative_pitch: false,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        w.f32(v.yaw);
+        w.f32(v.pitch);
+    }
+}
 packet!(RemoveEntities { ids: Vec<i32> => List<VarInt> });
 packet!(Respawn { spawn: SpawnInfo => SpawnInfo, keep: i8 => Byte });
 packet!(RotateHead { id: i32 => VarInt, head_yaw: i8 => Byte });
@@ -742,9 +970,24 @@ packet!(
 );
 packet!(Distance { distance: i32 => VarInt });
 packet!(SetCursorItem { item: Option<Stack> => Slot });
-packet!(SetDefaultSpawnPosition { pos: GlobalPos => GlobalPos, yaw: f32 => Float, pitch: f32 => Float });
+/// 1.21.5's spawn position: a block position only, in the player's dimension.
+pub struct SpawnPos;
+impl Codec<GlobalPos> for SpawnPos {
+    fn read(r: &mut Reader) -> Result<GlobalPos> {
+        // The world spawn is the overworld's (LevelData).
+        Ok(GlobalPos {
+            dimension: "minecraft:overworld".into(),
+            pos: crate::buf::Pos::read(r)?,
+        })
+    }
+    fn write(v: &GlobalPos, w: &mut Writer) {
+        crate::buf::Pos::write(&v.pos, w)
+    }
+}
+// 1.21.5: the position and an angle (26.x: a GlobalPos, yaw and pitch).
+packet!(SetDefaultSpawnPosition { pos: GlobalPos => SpawnPos, yaw: f32 => Float, pitch: f32 => crate::buf::Absent });
 packet!(SetEntityData { id: i32 => VarInt, values: Vec<(u8, i32, Value)> => EntityData });
-packet!(SetEntityMotion { id: i32 => VarInt, velocity: [f64; 3] => LpVec3 });
+packet!(SetEntityMotion { id: i32 => VarInt, velocity: [f64; 3] => ShortVelocity });
 packet!(
     /// ClientboundSetEntityLinkPacket: the entity holding a leashed entity's
     /// lead, 0 when none (Leashable.setDelayedLeashHolderId).
@@ -758,6 +1001,24 @@ packet!(
     /// ClientboundMoveVehiclePacket: the server puts a vehicle its rider
     /// controls back where it was (PositionAndRotation: x, y, z, yRot, xRot).
     MoveVehicle { position: [f64; 3] => Vec3d, yaw: f32 => Float, pitch: f32 => Float }
+);
+packet!(
+    /// NewMinecartBehavior.MinecartStep: where a minecart is at the end of one
+    /// of the server's steps along the track, its motion, its rotation (yRot,
+    /// xRot) and the step's weight in the 3 ticks they are played over.
+    MinecartStep {
+        position: [f64; 3] => Vec3d,
+        movement: [f64; 3] => Vec3d,
+        yaw: i8 => Byte,
+        pitch: i8 => Byte,
+        weight: f32 => Float,
+    }
+);
+packet!(
+    /// ClientboundMoveMinecartPacket: the steps a minecart took along the
+    /// track since the last one (the `minecart_improvements` experiment sends
+    /// these in place of move packets).
+    MoveMinecartAlongTrack { id: i32 => VarInt, steps: Vec<MinecartStep> => List<MinecartStep> }
 );
 /// ClientboundSetEquipmentPacket: (EquipmentSlot ordinal, stack) pairs.
 pub struct Equipment;
@@ -783,12 +1044,43 @@ packet!(SetEquipment { id: i32 => VarInt, slots: Vec<(u8, Option<Stack>)> => Equ
 packet!(SetExperience { progress: f32 => Float, level: i32 => VarInt, total: i32 => VarInt });
 packet!(SetHealth { health: f32 => Float, food: i32 => VarInt, saturation: f32 => Float });
 packet!(SetHeldSlot { slot: i32 => VarInt });
+packet!(
+    /// ClientboundSetCameraPacket: the entity the view is attached to (the
+    /// player's own id puts it back on the player).
+    SetCamera { camera_id: i32 => VarInt }
+);
 packet!(SetPlayerInventory { slot: i32 => VarInt, item: Option<Stack> => Slot });
 packet!(
     /// ClockNetworkState for one world clock (registry id).
+    ///
+    /// `ClientboundSetTimePacket` keys its map by `Holder<WorldClock>`, but
+    /// `WorldClock.STREAM_CODEC` is `ByteBufCodecs.holderRegistry`, not
+    /// `holder`: the key is the plain registry id, with no inline form and no
+    /// off-by-one. The test below is a join packet captured from a vanilla
+    /// 26.3 server.
     ClockState { clock: i32 => VarInt, total_ticks: i64 => VarLong, partial_tick: f32 => Float, rate: f32 => Float }
 );
-packet!(SetTime { game_time: i64 => Long, clocks: Vec<ClockState> => List<ClockState> });
+/// 1.21.5's ClientboundSetTimePacket after the game time: the day time and whether it
+/// advances (the gamerule doDaylightCycle), as the one clock 26.x would send.
+pub struct DayTime;
+impl Codec<Vec<ClockState>> for DayTime {
+    fn read(r: &mut Reader) -> Result<Vec<ClockState>> {
+        let total_ticks = r.i64()?;
+        let ticking = r.bool()?;
+        Ok(vec![ClockState {
+            clock: 0,
+            total_ticks,
+            partial_tick: 0.0,
+            rate: if ticking { 1.0 } else { 0.0 },
+        }])
+    }
+    fn write(v: &Vec<ClockState>, w: &mut Writer) {
+        let clock = v.first();
+        w.i64(clock.map_or(0, |c| c.total_ticks));
+        w.bool(clock.is_some_and(|c| c.rate != 0.0));
+    }
+}
+packet!(SetTime { game_time: i64 => Long, clocks: Vec<ClockState> => DayTime });
 packet!(TitlesAnimation { fade_in: i32 => Int, stay: i32 => Int, fade_out: i32 => Int });
 /// SoundEvent holder: a registry id, or an inline location with optional range.
 pub struct SoundHolder;
@@ -796,7 +1088,7 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
     fn read(r: &mut Reader) -> Result<(i32, Option<(String, Option<f32>)>)> {
         let id = r.varint()?;
         if id != 0 {
-            return Ok((id - 1, None));
+            return Ok((crate::adapter::ids::sound_event(id - 1), None));
         }
         let location = r.string(32767)?;
         let range = if r.bool()? { Some(r.f32()?) } else { None };
@@ -824,6 +1116,11 @@ packet!(Sound {
     seed: i64 => Long,
 });
 packet!(SystemChat { content: Tag => Nbt, overlay: bool => Bool });
+packet!(
+    /// ClientboundTagQueryPacket: the answer to a debug NBT query (F3+I), with
+    /// the transaction it answers; `Tag::End` when there was no block entity.
+    TagQuery { transaction: i32 => VarInt, tag: Tag => Nbt }
+);
 packet!(TakeItemEntity { item: i32 => VarInt, player: i32 => VarInt, amount: i32 => VarInt });
 packet!(TeleportEntity {
     id: i32 => VarInt,
@@ -863,7 +1160,7 @@ packet!(
     SetBorderSize { size: f64 => Double }
 );
 packet!(
-    /// ClientboundSetBorderWarningDelayPacket (ticks).
+    /// ClientboundSetBorderWarningDelayPacket (seconds in 1.21.5).
     SetBorderWarningDelay { delay: i32 => VarInt }
 );
 packet!(
@@ -961,7 +1258,8 @@ impl Codec<SetObjective> for SetObjective {
 /// client's particle setting (`overrideLimiter`) and its distance limit
 /// (`alwaysShow`), where, the spread and the speed on each axis, how many
 /// (0: one, moving by speed times spread) and the randomization type
-/// (0 default: gaussian spread and speed).
+/// (0 default: gaussian spread and speed). 1.21.5 sends one speed for every
+/// axis, the count as an int and the particle last, and has no randomization.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelParticles {
     pub particle: Particle,
@@ -975,27 +1273,32 @@ pub struct LevelParticles {
 }
 impl Codec<LevelParticles> for LevelParticles {
     fn read(r: &mut Reader) -> Result<Self> {
+        let (override_limiter, always_show) = (r.bool()?, r.bool()?);
+        let pos = Vec3d::read(r)?;
+        let dist = [r.f32()?, r.f32()?, r.f32()?];
+        let max_speed = r.f32()?;
+        let count = r.i32()?;
         Ok(Self {
             particle: Particle::read(r)?,
-            override_limiter: r.bool()?,
-            always_show: r.bool()?,
-            pos: Vec3d::read(r)?,
-            dist: [r.f32()?, r.f32()?, r.f32()?],
-            max_speed: [r.f32()?, r.f32()?, r.f32()?],
-            count: r.varint()?,
-            randomization: r.varint()?,
+            override_limiter,
+            always_show,
+            pos,
+            dist,
+            max_speed: [max_speed; 3],
+            count,
+            randomization: 0,
         })
     }
     fn write(v: &Self, w: &mut Writer) {
-        v.particle.write(w);
         w.bool(v.override_limiter);
         w.bool(v.always_show);
         Vec3d::write(&v.pos, w);
-        for f in v.dist.iter().chain(&v.max_speed) {
-            w.f32(*f);
+        for f in v.dist {
+            w.f32(f);
         }
-        w.varint(v.count);
-        w.varint(v.randomization);
+        w.f32(v.max_speed[0]);
+        w.i32(v.count);
+        v.particle.write(w);
     }
 }
 /// `ExplosionParticleInfo` in a `WeightedList`: a particle the blast
@@ -1009,7 +1312,9 @@ pub struct ExplosionParticle {
 }
 /// ClientboundExplodePacket: the centre, radius and blocks destroyed, the
 /// push the receiving player takes, the particle at the centre, the sound,
-/// the particles the blast scatters, and whether the sound plays.
+/// the particles the blast scatters, and whether the sound plays. 1.21.5
+/// sends the centre, the push, the particle and the sound: no blocks or block
+/// particles, and the sound always plays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Explode {
     pub center: [f64; 3],
@@ -1023,51 +1328,27 @@ pub struct Explode {
 }
 impl Codec<Explode> for Explode {
     fn read(r: &mut Reader) -> Result<Self> {
-        let center = Vec3d::read(r)?;
-        let radius = r.f32()?;
-        let block_count = r.i32()?;
-        let knockback = <Opt<Vec3d>>::read(r)?;
-        let particle = Particle::read(r)?;
-        let sound = SoundHolder::read(r)?;
-        let n = r.varint()?;
-        let mut block_particles = Vec::new();
-        for _ in 0..n {
-            block_particles.push(ExplosionParticle {
-                particle: Particle::read(r)?,
-                scaling: r.f32()?,
-                speed: r.f32()?,
-                weight: r.varint()?,
-            });
-        }
         Ok(Self {
-            center,
-            radius,
-            block_count,
-            knockback,
-            particle,
-            sound,
-            block_particles,
-            play_sound: r.bool()?,
+            center: Vec3d::read(r)?,
+            radius: 0.0,
+            block_count: 0,
+            knockback: <Opt<Vec3d>>::read(r)?,
+            particle: Particle::read(r)?,
+            sound: SoundHolder::read(r)?,
+            block_particles: Vec::new(),
+            play_sound: true,
         })
     }
     fn write(v: &Self, w: &mut Writer) {
         Vec3d::write(&v.center, w);
-        w.f32(v.radius);
-        w.i32(v.block_count);
         <Opt<Vec3d>>::write(&v.knockback, w);
         v.particle.write(w);
         SoundHolder::write(&v.sound, w);
-        w.varint(v.block_particles.len() as i32);
-        for b in &v.block_particles {
-            b.particle.write(w);
-            w.f32(b.scaling);
-            w.f32(b.speed);
-            w.varint(b.weight);
-        }
-        w.bool(v.play_sound);
     }
 }
-/// `ClientboundSetPlayerTeamPacket.Parameters`.
+/// `ClientboundSetPlayerTeamPacket.Parameters`. 1.21.5 sends the display name,
+/// the options, the name tag visibility, the collision rule, the colour as a
+/// `ChatFormatting` ordinal (21, RESET, for none), then the prefix and suffix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TeamParameters {
     pub display_name: Tag,
@@ -1082,6 +1363,8 @@ pub struct TeamParameters {
     /// 1: friendly fire, 2: see friendly invisibles.
     pub options: i8,
 }
+/// `ChatFormatting.RESET`'s ordinal: a team with no colour.
+const CHAT_FORMATTING_RESET: i32 = 21;
 /// ClientboundSetPlayerTeamPacket: method 0 adds (parameters and players),
 /// 1 removes, 2 changes (parameters), 3 joins and 4 leaves (players).
 #[derive(Clone, Debug, PartialEq)]
@@ -1096,14 +1379,20 @@ impl Codec<SetPlayerTeam> for SetPlayerTeam {
         let name = r.string(32767)?;
         let method = r.i8()?;
         let parameters = if method == 0 || method == 2 {
+            let display_name = r.nbt()?;
+            let options = r.i8()?;
+            let name_tag_visibility = r.varint()?;
+            let collision_rule = r.varint()?;
+            // ChatFormatting: the 16 colours first; a format code or RESET is no colour.
+            let color = Some(r.varint()?).filter(|c| (0..16).contains(c));
             Some(TeamParameters {
-                display_name: r.nbt()?,
+                display_name,
                 prefix: r.nbt()?,
                 suffix: r.nbt()?,
-                name_tag_visibility: r.varint()?,
-                collision_rule: r.varint()?,
-                color: <Opt<VarInt>>::read(r)?,
-                options: r.i8()?,
+                name_tag_visibility,
+                collision_rule,
+                color,
+                options,
             })
         } else {
             None
@@ -1134,12 +1423,12 @@ impl Codec<SetPlayerTeam> for SetPlayerTeam {
                 options: 0,
             });
             w.nbt(&p.display_name);
-            w.nbt(&p.prefix);
-            w.nbt(&p.suffix);
+            w.i8(p.options);
             w.varint(p.name_tag_visibility);
             w.varint(p.collision_rule);
-            <Opt<VarInt>>::write(&p.color, w);
-            w.i8(p.options);
+            w.varint(p.color.unwrap_or(CHAT_FORMATTING_RESET));
+            w.nbt(&p.prefix);
+            w.nbt(&p.suffix);
         }
         if matches!(v.method, 0 | 3 | 4) {
             <List<Str>>::write(&v.players, w);
@@ -1225,6 +1514,8 @@ pub struct CommandNode {
     /// 0 root, 1 literal, 2 argument.
     pub kind: u8,
     pub executable: bool,
+    /// 26.x's FLAG_RESTRICTED (32), which 1.21.5 neither sends nor reads: always
+    /// false from a 1.21.5 server, and never written.
     pub restricted: bool,
     pub children: Vec<i32>,
     pub redirect: Option<i32>,
@@ -1234,8 +1525,9 @@ pub struct CommandNode {
     /// Custom suggestion provider (`minecraft:ask_server`).
     pub suggestions: Option<String>,
 }
-/// The `minecraft:command_argument_type` registry of 26.3 in id order
-/// (ArgumentTypeInfos.bootstrap).
+/// The `minecraft:command_argument_type` registry of 1.21.5 in id order
+/// (ArgumentTypeInfos.bootstrap). `minecraft:color` is 26.x's `team_color`; 1.21.5
+/// has no `hex_color`.
 pub const ARGUMENT_TYPES: &[&str] = &[
     "brigadier:bool",
     "brigadier:float",
@@ -1253,8 +1545,7 @@ pub const ARGUMENT_TYPES: &[&str] = &[
     "minecraft:block_predicate",
     "minecraft:item_stack",
     "minecraft:item_predicate",
-    "minecraft:team_color",
-    "minecraft:hex_color",
+    "minecraft:color",
     "minecraft:component",
     "minecraft:style",
     "minecraft:message",
@@ -1292,12 +1583,6 @@ pub const ARGUMENT_TYPES: &[&str] = &[
     "minecraft:loot_table",
     "minecraft:loot_predicate",
     "minecraft:loot_modifier",
-    "minecraft:context_float_provider",
-    "minecraft:context_int_provider",
-    "minecraft:slot_source",
-    "minecraft:dialog",
-    "minecraft:feature",
-    "minecraft:swing_animation",
     "minecraft:uuid",
 ];
 
@@ -1405,6 +1690,46 @@ fn read_argument_properties(r: &mut Reader, id: i32) -> Result<()> {
     ArgumentProperties::read(r, id).map(|_| ())
 }
 
+/// Whether following `edges` from any node never comes back to it. An index
+/// outside the nodes leads nowhere (the dispatcher drops it).
+fn acyclic(nodes: &[CommandNode], edges: impl Fn(&CommandNode) -> &[i32]) -> bool {
+    const NEW: u8 = 0;
+    const ON_PATH: u8 = 1;
+    const DONE: u8 = 2;
+    let mut state = vec![NEW; nodes.len()];
+    // Depth first without recursion: a node and how many of its edges are followed.
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    for start in 0..nodes.len() {
+        if state[start] != NEW {
+            continue;
+        }
+        state[start] = ON_PATH;
+        path.push((start, 0));
+        while let Some(&(node, followed)) = path.last() {
+            let Some(&edge) = edges(&nodes[node]).get(followed) else {
+                state[node] = DONE;
+                path.pop();
+                continue;
+            };
+            if let Some(top) = path.last_mut() {
+                top.1 += 1;
+            }
+            let Some(next) = usize::try_from(edge).ok().filter(|&e| e < nodes.len()) else {
+                continue;
+            };
+            match state[next] {
+                ON_PATH => return false,
+                NEW => {
+                    state[next] = ON_PATH;
+                    path.push((next, 0));
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
 /// The command tree: nodes and the index of the root.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Commands {
@@ -1449,6 +1774,12 @@ impl Codec<Commands> for Commands {
                 suggestions,
             });
         }
+        // ClientboundCommandsPacket.validateEntries: every node's redirect builds
+        // first (canBuild), then its children (canResolve). A cycle in either never
+        // does, and walking it would recurse without end.
+        if !acyclic(&nodes, |n| n.redirect.as_slice()) || !acyclic(&nodes, |n| &n.children) {
+            return Err(crate::Error::new("Server sent an impossible command tree"));
+        }
         Ok(Self {
             nodes,
             root: r.varint()?,
@@ -1466,9 +1797,6 @@ impl Codec<Commands> for Commands {
             }
             if n.suggestions.is_some() {
                 flags |= 16;
-            }
-            if n.restricted {
-                flags |= 32;
             }
             w.u8(flags);
             w.varint(n.children.len() as i32);
@@ -1539,6 +1867,9 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
             } else {
                 None
             };
+            // 1.21.5's DisplayInfo carries the tree position (x, y) at its end; 26.x moves it
+            // after the telemetry flag.
+            let (mut x, mut y) = (0.0, 0.0);
             let display = if r.bool()? {
                 let title = r.nbt()?;
                 let description = r.nbt()?;
@@ -1550,6 +1881,7 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 } else {
                     None
                 };
+                (x, y) = (r.f32()?, r.f32()?);
                 Some(AdvancementDisplay {
                     title,
                     description,
@@ -1569,7 +1901,6 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 requirements.push((0..k).map(|_| r.string(32767)).collect::<Result<_>>()?);
             }
             let telemetry = r.bool()?;
-            let (x, y) = (r.f32()?, r.f32()?);
             added.push(Advancement {
                 id,
                 parent,
@@ -1627,6 +1958,8 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 if let Some(b) = &d.background {
                     w.string(b);
                 }
+                w.f32(a.x);
+                w.f32(a.y);
             }
             w.varint(a.requirements.len() as i32);
             for g in &a.requirements {
@@ -1636,8 +1969,6 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 }
             }
             w.bool(a.telemetry);
-            w.f32(a.x);
-            w.f32(a.y);
         }
         w.varint(v.removed.len() as i32);
         for id in &v.removed {
@@ -1815,6 +2146,7 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     ChunkBatchFinished(ChunkBatchFinished) = CHUNK_BATCH_FINISHED,
     ChunkBatchStart(Empty) = CHUNK_BATCH_START,
     ClearTitles(Bool1) = CLEAR_TITLES,
+    LowDiskSpaceWarning(Empty) = LOW_DISK_SPACE_WARNING,
     Commands(Commands) = COMMANDS,
     RecipeBookAdd(super::recipes::RecipeBookAdd) = RECIPE_BOOK_ADD,
     RecipeBookRemove(super::recipes::RecipeBookRemove) = RECIPE_BOOK_REMOVE,
@@ -1826,13 +2158,17 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     ContainerSetSlot(ContainerSetSlot) = CONTAINER_SET_SLOT,
     CookieRequest(CookieRequest) = COOKIE_REQUEST,
     Cooldown(Cooldown) = COOLDOWN,
+    CustomChatCompletions(CustomChatCompletions) = CUSTOM_CHAT_COMPLETIONS,
     CustomPayload(CustomPayload) = CUSTOM_PAYLOAD,
     Disconnect(Disconnect) = DISCONNECT,
+    DeleteChat(DeleteChat) = DELETE_CHAT,
     DisguisedChat(DisguisedChat) = DISGUISED_CHAT,
     EntityEvent(EntityEvent) = ENTITY_EVENT,
     EntityPositionSync(EntityPositionSync) = ENTITY_POSITION_SYNC,
+    ChunksBiomes(ChunksBiomes) = CHUNKS_BIOMES,
     ForgetLevelChunk(ForgetLevelChunk) = FORGET_LEVEL_CHUNK,
     GameEvent(GameEvent) = GAME_EVENT,
+    GameTestHighlightPos(GameTestHighlightPos) = GAME_TEST_HIGHLIGHT_POS,
     GameRuleValues(GameRuleValues) = GAME_RULE_VALUES,
     HurtAnimation(HurtAnimation) = HURT_ANIMATION,
     DamageEvent(DamageEvent) = DAMAGE_EVENT,
@@ -1858,8 +2194,10 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     PlayerCombatKill(PlayerCombatKill) = PLAYER_COMBAT_KILL,
     PlayerInfoRemove(PlayerInfoRemove) = PLAYER_INFO_REMOVE,
     PlayerInfoUpdate(PlayerInfoUpdate) = PLAYER_INFO_UPDATE,
+    PlayerLookAt(PlayerLookAt) = PLAYER_LOOK_AT,
     PlayerPosition(PlayerPosition) = PLAYER_POSITION,
     PlayerRotation(PlayerRotation) = PLAYER_ROTATION,
+    PostEffects(PostEffects) = POST_EFFECTS,
     RemoveEntities(RemoveEntities) = REMOVE_ENTITIES,
     RemoveMobEffect(RemoveMobEffect) = REMOVE_MOB_EFFECT,
     ResetScore(ResetScore) = RESET_SCORE,
@@ -1876,6 +2214,7 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     SetBorderWarningDelay(SetBorderWarningDelay) = SET_BORDER_WARNING_DELAY,
     SetBorderWarningDistance(SetBorderWarningDistance) = SET_BORDER_WARNING_DISTANCE,
     SetChunkCacheCenter(SetChunkCacheCenter) = SET_CHUNK_CACHE_CENTER,
+    SetCamera(SetCamera) = SET_CAMERA,
     SetChunkCacheRadius(Distance) = SET_CHUNK_CACHE_RADIUS,
     SetCursorItem(SetCursorItem) = SET_CURSOR_ITEM,
     SetDefaultSpawnPosition(SetDefaultSpawnPosition) = SET_DEFAULT_SPAWN_POSITION,
@@ -1890,6 +2229,7 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     SetObjective(SetObjective) = SET_OBJECTIVE,
     SetPassengers(SetPassengers) = SET_PASSENGERS,
     MoveVehicle(MoveVehicle) = MOVE_VEHICLE,
+    MoveMinecartAlongTrack(MoveMinecartAlongTrack) = MOVE_MINECART_ALONG_TRACK,
     ProjectilePower(ProjectilePower) = PROJECTILE_POWER,
     SetPlayerInventory(SetPlayerInventory) = SET_PLAYER_INVENTORY,
     SetPlayerTeam(SetPlayerTeam) = SET_PLAYER_TEAM,
@@ -1907,11 +2247,14 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     // A common packet: the same `configuration::ServerLinks` the
     // configuration phase sends.
     ServerLinks(ServerLinks) = SERVER_LINKS,
+    SelectAdvancementsTab(SelectAdvancementsTab) = SELECT_ADVANCEMENTS_TAB,
     SwingAnimation(SwingAnimation) = SWING_ANIMATION,
     SystemChat(SystemChat) = SYSTEM_CHAT,
     TabList(TabList) = TAB_LIST,
+    TagQuery(TagQuery) = TAG_QUERY,
     TakeItemEntity(TakeItemEntity) = TAKE_ITEM_ENTITY,
     TeleportEntity(TeleportEntity) = TELEPORT_ENTITY,
+    TestInstanceBlockStatus(TestInstanceBlockStatus) = TEST_INSTANCE_BLOCK_STATUS,
     TickingState(TickingState) = TICKING_STATE,
     TickingStep(TickingStep) = TICKING_STEP,
     Transfer(Transfer) = TRANSFER,
@@ -1919,11 +2262,10 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     UpdateAttributes(UpdateAttributes) = UPDATE_ATTRIBUTES,
     LevelParticles(LevelParticles) = LEVEL_PARTICLES,
     Explode(Explode) = EXPLODE,
+    AddTransientBlock(AddTransientBlock) = ADD_TRANSIENT_BLOCK,
     UpdateMobEffect(UpdateMobEffect) = UPDATE_MOB_EFFECT,
     UpdateTags(UpdateTags) = UPDATE_TAGS,
     TrackedWaypoint(TrackedWaypoint) = WAYPOINT,
-    ClearDialog(Empty) = CLEAR_DIALOG,
-    ShowDialog(ShowDialog) = SHOW_DIALOG,
 });
 packet!(
     /// ClientboundClearTitlesPacket: whether to also reset the timings.
@@ -2045,9 +2387,15 @@ impl Codec<TrackedWaypoint> for TrackedWaypoint {
 
 // ---- serverbound -------------------------------------------------------
 
-packet!(AcceptTeleportation { id: i32 => VarInt, x: f64 => Double, y: f64 => Double, z: f64 => Double, yaw: f32 => Float, pitch: f32 => Float });
+// 1.21.5 sends only the id; 26.x adds the position and rotation.
+packet!(AcceptTeleportation { id: i32 => VarInt, x: f64 => crate::buf::Absent, y: f64 => crate::buf::Absent, z: f64 => crate::buf::Absent, yaw: f32 => crate::buf::Absent, pitch: f32 => crate::buf::Absent });
 packet!(Attack { id: i32 => VarInt });
 packet!(TeleportToEntity { uuid: u128 => Uuid });
+packet!(
+    /// ServerboundSpectatorActionPacket: the entity a spectator clicked, or
+    /// none for a click on nothing.
+    SpectatorAction { target: Option<i32> => OptVarInt }
+);
 packet!(
     /// GameType ids: 0 survival, 1 creative, 2 adventure, 3 spectator.
     ChangeGameMode { mode: i32 => VarInt }
@@ -2114,7 +2462,8 @@ packet!(PlayerAbilitiesRequest { flags: i8 => Byte });
 packet!(SetGameRule { entries: Vec<GameRuleEntry> => List<GameRuleEntry> });
 packet!(ChunkBatchReceived { chunks_per_tick: f32 => Float });
 packet!(
-    /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules.
+    /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules
+    /// (26.x's; 1.21.5 has no such request and must not be sent it).
     ClientCommand { action: i32 => VarInt }
 );
 /// Changed slots: (slot, hashed stack) pairs.
@@ -2146,7 +2495,41 @@ packet!(
         carried: Option<Hashed> => HashedSlot,
     }
 );
+/// ServerboundSeenAdvancementsPacket: the tab the player opened (action 0, `OPENED_TAB`), or
+/// that its screen closed (1, `CLOSED_SCREEN`, which carries no tab).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenAdvancements {
+    pub action: i32,
+    pub tab: Option<String>,
+}
+impl Codec<SeenAdvancements> for SeenAdvancements {
+    fn read(r: &mut Reader) -> Result<SeenAdvancements> {
+        let action = r.varint()?;
+        // The identifier is there for OPENED_TAB only (`readIdentifier` in the other branch).
+        let tab = match action {
+            0 => Some(r.string(32767)?),
+            _ => None,
+        };
+        Ok(SeenAdvancements { action, tab })
+    }
+    fn write(v: &SeenAdvancements, w: &mut Writer) {
+        w.varint(v.action);
+        if v.action == 0 {
+            w.string(v.tab.as_deref().unwrap_or_default());
+        }
+    }
+}
 packet!(SelectTrade { item: i32 => VarInt });
+packet!(
+    /// ServerboundBlockEntityTagQueryPacket: an operator's F3+I asks for the
+    /// block entity's data at a position.
+    BlockEntityTagQuery { transaction: i32 => VarInt, pos: [i32; 3] => Pos }
+);
+packet!(
+    /// ServerboundEntityTagQueryPacket: an operator's F3+I asks for an
+    /// entity's data, by its network id.
+    EntityTagQuery { transaction: i32 => VarInt, entity: i32 => VarInt }
+);
 packet!(
     /// ServerboundContainerButtonClickPacket: `AbstractContainerMenu.clickMenuButton`
     /// (the loom's patterns, the stonecutter's recipes, the enchanting table's offers).
@@ -2166,11 +2549,165 @@ packet!(
     SignUpdate { pos: [i32; 3] => Pos, lines: [String; 4] => SignLines, front: bool => SignSide }
 );
 packet!(
+    /// ServerboundSetJigsawBlockPacket: the jigsaw block's edit screen. The
+    /// joint is `JointType.getSerializedName`; an unknown one reads as aligned.
+    SetJigsawBlock {
+        pos: [i32; 3] => Pos,
+        name: String => Ident,
+        target: String => Ident,
+        pool: String => Ident,
+        final_state: String => Str,
+        joint: String => Str,
+        selection_priority: i32 => VarInt,
+        placement_priority: i32 => VarInt
+    }
+);
+packet!(
+    /// ServerboundSetTestBlockPacket: the test block's edit screen; `mode` is
+    /// a `TestBlockMode` id.
+    SetTestBlock { pos: [i32; 3] => Pos, mode: i32 => VarInt, message: String => Str }
+);
+packet!(
+    /// `TestInstanceBlockEntity.Data.STREAM_CODEC`: the test, size, rotation
+    /// (ordinal), ignore-entities flag, status (index) and error message.
+    TestInstanceData {
+        test: Option<String> => Opt<Ident>,
+        size: [i32; 3] => VarVec3i,
+        rotation: i32 => VarInt,
+        ignore_entities: bool => Bool,
+        status: i32 => VarInt,
+        error_message: Option<Tag> => Opt<Nbt>
+    }
+);
+packet!(
+    /// ServerboundTestInstanceBlockActionPacket: `action` is the `Action` id
+    /// (INIT 0, QUERY 1, SET 2, RESET 3, SAVE 4, EXPORT 5, RUN 6).
+    TestInstanceBlockAction { pos: [i32; 3] => Pos, action: i32 => VarInt, data: TestInstanceData => TestInstanceData }
+);
+packet!(
+    /// ClientboundGameTestHighlightPosPacket: the absolute position and the
+    /// position relative to the test's origin.
+    GameTestHighlightPos { absolute: [i32; 3] => Pos, relative: [i32; 3] => Pos }
+);
+packet!(
+    /// ClientboundTestInstanceBlockStatus: the test's description and, for a
+    /// query, the size of its structure.
+    TestInstanceBlockStatus { status: Tag => Nbt, size: Option<[i32; 3]> => Opt<VarVec3i> }
+);
+packet!(
+    /// ServerboundJigsawGeneratePacket: the jigsaw block's Generate button.
+    JigsawGenerate { pos: [i32; 3] => Pos, levels: i32 => VarInt, keep_jigsaws: bool => Bool }
+);
+packet!(
     /// ServerboundSetCommandBlockPacket: the command block's command, its
     /// mode (`CommandBlockEntity.Mode` ordinal) and the track output (1),
     /// conditional (2) and automatic (4) flags.
     SetCommandBlock { pos: [i32; 3] => Pos, command: String => Str, mode: i32 => VarInt, flags: i8 => Byte }
 );
+packet!(
+    /// ServerboundSetCommandMinecartPacket: the command minecart's entity id,
+    /// its command and whether it tracks output.
+    SetCommandMinecart { entity: i32 => VarInt, command: String => Str, track_output: bool => Bool }
+);
+/// ServerboundSetStructureBlockPacket: the structure block's edit screen.
+/// `update_type` and `mode` are `StructureBlockEntity.UpdateType` and
+/// `StructureMode` ordinals, `mirror` and `rotation` the enums' ordinals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetStructureBlock {
+    pub pos: [i32; 3],
+    pub update_type: i32,
+    pub mode: i32,
+    pub name: String,
+    pub offset: [i32; 3],
+    pub size: [i32; 3],
+    pub mirror: i32,
+    pub rotation: i32,
+    pub data: String,
+    pub ignore_entities: bool,
+    pub strict: bool,
+    pub show_air: bool,
+    pub show_bounding_box: bool,
+    pub integrity: f32,
+    pub seed: i64,
+}
+impl SetStructureBlock {
+    const FLAG_IGNORE_ENTITIES: i8 = 1;
+    const FLAG_SHOW_AIR: i8 = 2;
+    const FLAG_SHOW_BOUNDING_BOX: i8 = 4;
+    const FLAG_STRICT: i8 = 8;
+}
+impl Codec<SetStructureBlock> for SetStructureBlock {
+    /// `ServerboundSetStructureBlockPacket(FriendlyByteBuf)`: the offsets,
+    /// sizes and integrity are clamped as they are read.
+    fn read(r: &mut Reader) -> Result<Self> {
+        let pos = Pos::read(r)?;
+        let update_type = r.varint()?;
+        let mode = r.varint()?;
+        let name = r.string(32767)?;
+        let mut offset = [0; 3];
+        for v in &mut offset {
+            *v = i32::from(r.i8()?).clamp(-48, 48);
+        }
+        let mut size = [0; 3];
+        for v in &mut size {
+            *v = i32::from(r.i8()?).clamp(0, 48);
+        }
+        let mirror = r.varint()?;
+        let rotation = r.varint()?;
+        let data = r.string(128)?;
+        let integrity = r.f32()?.clamp(0.0, 1.0);
+        let seed = r.varlong()?;
+        let flags = r.i8()?;
+        Ok(Self {
+            pos,
+            update_type,
+            mode,
+            name,
+            offset,
+            size,
+            mirror,
+            rotation,
+            data,
+            ignore_entities: flags & Self::FLAG_IGNORE_ENTITIES != 0,
+            strict: flags & Self::FLAG_STRICT != 0,
+            show_air: flags & Self::FLAG_SHOW_AIR != 0,
+            show_bounding_box: flags & Self::FLAG_SHOW_BOUNDING_BOX != 0,
+            integrity,
+            seed,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        Pos::write(&v.pos, w);
+        w.varint(v.update_type);
+        w.varint(v.mode);
+        w.string(&v.name);
+        for o in v.offset {
+            w.i8(o as i8);
+        }
+        for s in v.size {
+            w.i8(s as i8);
+        }
+        w.varint(v.mirror);
+        w.varint(v.rotation);
+        w.string(&v.data);
+        w.f32(v.integrity);
+        w.varlong(v.seed);
+        let mut flags = 0;
+        if v.ignore_entities {
+            flags |= Self::FLAG_IGNORE_ENTITIES;
+        }
+        if v.show_air {
+            flags |= Self::FLAG_SHOW_AIR;
+        }
+        if v.show_bounding_box {
+            flags |= Self::FLAG_SHOW_BOUNDING_BOX;
+        }
+        if v.strict {
+            flags |= Self::FLAG_STRICT;
+        }
+        w.i8(flags);
+    }
+}
 packet!(
     /// ServerboundEditBookPacket: the book's slot (a hotbar slot, or 40 for
     /// the off hand), its pages and, to sign it, its title.
@@ -2227,7 +2764,68 @@ packet!(
     /// optional `mob_effect` id.
     SetBeacon { primary: Option<i32> => Opt<VarInt>, secondary: Option<i32> => Opt<VarInt> }
 );
-packet!(Interact { id: i32 => VarInt, hand: i32 => VarInt, location: [f64; 3] => LpVec3, secondary: bool => Bool });
+/// ServerboundInteractPacket (1.21.5): the entity, the action and its fields, and whether
+/// the player sneaks. 26.x sends attacks as their own packet and one interaction with its
+/// location.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interact {
+    pub id: i32,
+    /// [`interact_action`].
+    pub action: i32,
+    pub hand: i32,
+    /// For INTERACT_AT: the hit position relative to the entity.
+    pub location: [f64; 3],
+    pub secondary: bool,
+}
+/// ServerboundInteractPacket.ActionType, by ordinal.
+pub mod interact_action {
+    pub const INTERACT: i32 = 0;
+    pub const ATTACK: i32 = 1;
+    pub const INTERACT_AT: i32 = 2;
+}
+impl Codec<Interact> for Interact {
+    fn read(r: &mut Reader) -> Result<Self> {
+        let id = r.varint()?;
+        let action = r.varint()?;
+        let (hand, location) = match action {
+            interact_action::INTERACT => (r.varint()?, [0.0; 3]),
+            interact_action::ATTACK => (0, [0.0; 3]),
+            interact_action::INTERACT_AT => {
+                let location = [
+                    f64::from(r.f32()?),
+                    f64::from(r.f32()?),
+                    f64::from(r.f32()?),
+                ];
+                (r.varint()?, location)
+            }
+            other => {
+                return Err(crate::Error::new(format!(
+                    "unknown interact action {other}"
+                )));
+            }
+        };
+        Ok(Self {
+            id,
+            action,
+            hand,
+            location,
+            secondary: r.bool()?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        w.varint(v.id);
+        w.varint(v.action);
+        match v.action {
+            interact_action::INTERACT => w.varint(v.hand),
+            interact_action::INTERACT_AT => {
+                v.location.iter().for_each(|c| w.f32(*c as f32));
+                w.varint(v.hand);
+            }
+            _ => {}
+        }
+        w.bool(v.secondary);
+    }
+}
 packet!(
     /// ServerboundMovePlayerPacket flags: 1 on ground, 2 horizontal collision.
     MovePlayerPos { x: f64 => Double, y: f64 => Double, z: f64 => Double, flags: u8 => UByte }
@@ -2246,16 +2844,62 @@ packet!(
 );
 packet!(PickItemFromBlock { pos: [i32; 3] => Pos, include_data: bool => Bool });
 packet!(PickItemFromEntity { id: i32 => VarInt, include_data: bool => Bool });
+/// 26.x's PlayerAction numbers as 1.21.5's ServerboundPlayerActionPacket.Action: 26.x added
+/// "change destroy direction" (1) and STAB (8), which 1.21.5 has no use for, so nothing sends
+/// them to a 1.21.5 server.
+pub struct PlayerActionKind;
+const PLAYER_ACTIONS_1_21_5: [i32; 7] = [0, 2, 3, 4, 5, 6, 7];
+impl Codec<i32> for PlayerActionKind {
+    fn read(r: &mut Reader) -> Result<i32> {
+        let wire = r.varint()?;
+        usize::try_from(wire)
+            .ok()
+            .and_then(|i| PLAYER_ACTIONS_1_21_5.get(i).copied())
+            .ok_or_else(|| crate::Error::new(format!("player action {wire}")))
+    }
+    fn write(v: &i32, w: &mut Writer) {
+        let wire = PLAYER_ACTIONS_1_21_5.iter().position(|a| a == v);
+        debug_assert!(
+            wire.is_some(),
+            "player action {v} has no 1.21.5 counterpart"
+        );
+        w.varint(wire.map_or(-1, |i| i as i32));
+    }
+}
+
+/// PlayerCommand's 1.21.5 actions in 26.x's numbering: 1.21.5 has PRESS_SHIFT_KEY and
+/// RELEASE_SHIFT_KEY first, where 26.x's PlayerInput carries the shift key.
+pub mod player_command {
+    pub const PRESS_SHIFT_KEY: i32 = -2;
+    pub const RELEASE_SHIFT_KEY: i32 = -1;
+}
+/// 26.x's PlayerCommand numbers, as 1.21.5's: 2 higher.
+pub struct PlayerCommandKind;
+impl Codec<i32> for PlayerCommandKind {
+    fn read(r: &mut Reader) -> Result<i32> {
+        Ok(r.varint()? - 2)
+    }
+    fn write(v: &i32, w: &mut Writer) {
+        w.varint(v + 2);
+    }
+}
+
 packet!(
-    /// ServerboundPlayerActionPacket.Action: 0 start destroy, 1 change destroy
-    /// direction, 2 abort, 3 stop destroy, 4 drop all, 5 drop item, 6 release
-    /// use item, 7 swap offhand, 8 stab. Direction is the 3D data value.
-    PlayerAction { action: i32 => VarInt, pos: [i32; 3] => Pos, direction: u8 => UByte, sequence: i32 => VarInt }
+    /// ServerboundSwingPacket: the hand (0 main, 1 off), 26.x's Punch for the main hand.
+    Swing { hand: i32 => VarInt }
 );
 packet!(
-    /// ServerboundPlayerCommandPacket.Action: 0 stop sleeping, 1 start sprinting,
-    /// 2 stop sprinting, 3/4 riding jump, 5 open inventory, 6 start fall flying.
-    PlayerCommand { id: i32 => VarInt, action: i32 => VarInt, data: i32 => VarInt }
+    /// ServerboundPlayerActionPacket.Action, numbered as 26.x does: 0 start destroy, 1 change
+    /// destroy direction, 2 abort, 3 stop destroy, 4 drop all, 5 drop item, 6 release use
+    /// item, 7 swap offhand, 8 stab. On the wire as 1.21.5's (PlayerActionKind), which has no
+    /// 1 or 8. Direction is the 3D data value.
+    PlayerAction { action: i32 => PlayerActionKind, pos: [i32; 3] => Pos, direction: u8 => UByte, sequence: i32 => VarInt }
+);
+packet!(
+    /// ServerboundPlayerCommandPacket.Action, numbered as 26.x does: 0 stop sleeping, 1 start
+    /// sprinting, 2 stop sprinting, 3/4 riding jump, 5 open inventory, 6 start fall flying,
+    /// and 1.21.5's shift key before them (player_command). On the wire 1.21.5's, 2 higher.
+    PlayerCommand { id: i32 => VarInt, action: i32 => PlayerCommandKind, data: i32 => VarInt }
 );
 packet!(
     /// Input flags: forward 1, backward 2, left 4, right 8, jump 16, shift 32, sprint 64.
@@ -2295,7 +2939,10 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     SetGameRule(SetGameRule) = SET_GAME_RULE,
     AcceptTeleportation(AcceptTeleportation) = ACCEPT_TELEPORTATION,
     Attack(Attack) = ATTACK,
+    BlockEntityTagQuery(BlockEntityTagQuery) = BLOCK_ENTITY_TAG_QUERY,
+    EntityTagQuery(EntityTagQuery) = ENTITY_TAG_QUERY,
     TeleportToEntity(TeleportToEntity) = TELEPORT_TO_ENTITY,
+    SpectatorAction(SpectatorAction) = SPECTATOR_ACTION,
     ChangeGameMode(ChangeGameMode) = CHANGE_GAME_MODE,
     Chat(Chat) = CHAT,
     ChatAck(ChatAck) = CHAT_ACK,
@@ -2304,6 +2951,7 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     ChatSessionUpdate(ChatSessionUpdate) = CHAT_SESSION_UPDATE,
     PlaceRecipe(super::recipes::PlaceRecipe) = PLACE_RECIPE,
     RecipeBookChangeSettings(super::recipes::RecipeBookChangeSettings) = RECIPE_BOOK_CHANGE_SETTINGS,
+    RecipeBookSeenRecipe(super::recipes::RecipeBookSeenRecipe) = RECIPE_BOOK_SEEN_RECIPE,
     ChunkBatchReceived(ChunkBatchReceived) = CHUNK_BATCH_RECEIVED,
     ClientCommand(ClientCommand) = CLIENT_COMMAND,
     ClientInformation(ClientInformation) = CLIENT_INFORMATION,
@@ -2334,15 +2982,22 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     PlayerLoaded(Empty) = PLAYER_LOADED,
     Pong(Ping) = PONG,
     RenameItem(RenameItem) = RENAME_ITEM,
+    SeenAdvancements(SeenAdvancements) = SEEN_ADVANCEMENTS,
     ContainerSlotStateChanged(ContainerSlotStateChanged) = CONTAINER_SLOT_STATE_CHANGED,
-    Punch(Empty) = PUNCH,
+    Punch(Swing) = PUNCH,
+    JigsawGenerate(JigsawGenerate) = JIGSAW_GENERATE,
     ResourcePack(ResourcePackResponse) = RESOURCE_PACK,
     SelectBundleItem(SelectBundleItem) = BUNDLE_ITEM_SELECTED,
     SelectTrade(SelectTrade) = SELECT_TRADE,
     SetBeacon(SetBeacon) = SET_BEACON,
     SetCarriedItem(SetCarriedItem) = SET_CARRIED_ITEM,
     SetCommandBlock(SetCommandBlock) = SET_COMMAND_BLOCK,
+    SetCommandMinecart(SetCommandMinecart) = SET_COMMAND_MINECART,
     SetCreativeModeSlot(SetCreativeModeSlot) = SET_CREATIVE_MODE_SLOT,
+    SetJigsawBlock(SetJigsawBlock) = SET_JIGSAW_BLOCK,
+    SetTestBlock(SetTestBlock) = SET_TEST_BLOCK,
+    TestInstanceBlockAction(TestInstanceBlockAction) = TEST_INSTANCE_BLOCK_ACTION,
+    SetStructureBlock(SetStructureBlock) = SET_STRUCTURE_BLOCK,
     SignUpdate(SignUpdate) = SIGN_UPDATE,
     UseItem(UseItem) = USE_ITEM,
     UseItemOn(UseItemOn) = USE_ITEM_ON,
@@ -2351,15 +3006,74 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{chunk::BlockEntityInfo, packets::round_trip, text::literal};
+    use crate::{
+        chunk::BlockEntityInfo,
+        packets::{recipes::RecipeBookSeenRecipe, round_trip},
+        text::literal,
+    };
+
+    #[test]
+    fn a_command_tree_with_a_cycle_is_refused() {
+        let node = |kind: u8, name: &str, children: Vec<i32>, redirect: Option<i32>| CommandNode {
+            kind,
+            executable: false,
+            restricted: false,
+            children,
+            redirect,
+            name: name.into(),
+            parser: None,
+            suggestions: None,
+        };
+        let read = |nodes: Vec<CommandNode>| {
+            let mut w = Writer::new();
+            Commands::write(&Commands { nodes, root: 0 }, &mut w);
+            Commands::read(&mut Reader::new(&w.data))
+        };
+        // `execute` with `run` redirecting back to the root, as vanilla's tree has it.
+        let execute = vec![
+            node(0, "", vec![1], None),
+            node(1, "execute", vec![2], None),
+            node(1, "run", vec![], Some(0)),
+        ];
+        assert!(read(execute).is_ok());
+        // root -> a -> b -> a
+        let children = vec![
+            node(0, "", vec![1], None),
+            node(1, "a", vec![2], None),
+            node(1, "b", vec![1], None),
+        ];
+        assert!(read(children).is_err());
+        assert!(read(vec![node(0, "", vec![0], None)]).is_err());
+        // a redirects to b, b to a
+        let redirects = vec![
+            node(0, "", vec![1, 2], None),
+            node(1, "a", vec![], Some(2)),
+            node(1, "b", vec![], Some(1)),
+        ];
+        assert!(read(redirects).is_err());
+        // A long chain is fine and checked without recursing.
+        let mut chain: Vec<_> = (1..=100_000).map(|i| node(1, "x", vec![i], None)).collect();
+        chain[0].kind = 0;
+        chain.push(node(1, "x", vec![], None));
+        assert!(read(chain.clone()).is_ok());
+        chain.last_mut().unwrap().children.push(50_000);
+        assert!(read(chain).is_err());
+    }
+
+    #[test]
+    fn vec_delta_quantizes_the_base_like_math_round() {
+        // Math.round(-2.5) is -2, so a delta of 1 lands on -1/4096, not -2/4096.
+        let out = VecDelta::apply([-2.5 / 4096.0, 0.0, 0.0], [1, 0, 0]);
+        assert_eq!(out[0], -1.0 / 4096.0);
+    }
 
     #[test]
     fn merchant_cost_predicate_is_a_typed_list_without_patch_counts() {
         // ItemCost.STREAM_CODEC: item=7, count=1, one typed component,
-        // potion_contents=53, potion present (water=0), no color/effects/name.
+        // potion_contents=42, potion present (water=0), no color/effects/name.
         // Result: count=1, item=8, empty component patch. Secondary cost:
         // item=9, count=2, empty predicate, followed by the offer fields.
-        let mut bytes = vec![1, 7, 1, 1, 53, 1, 0, 0, 0, 0, 1, 8, 0, 0, 1, 9, 2, 0, 0];
+        let mut bytes = vec![1, 7, 1, 1, 42, 1, 0, 0, 0, 0, 1, 8, 0, 0, 1, 9, 2, 0, 0];
         bytes.extend_from_slice(&[0; 4]); // uses
         bytes.extend_from_slice(&2i32.to_be_bytes()); // max uses
         bytes.extend_from_slice(&[0; 16]); // xp, special price, multiplier, demand
@@ -2369,7 +3083,7 @@ mod tests {
         assert_eq!(
             offers[0].cost_a.components,
             vec![(
-                53,
+                42,
                 Component::Potion {
                     potion: Some(0),
                     color: None,
@@ -2384,6 +3098,34 @@ mod tests {
         for len in 0..bytes.len() {
             assert!(Offers::read(&mut Reader::new(&bytes[..len])).is_err());
         }
+    }
+
+    #[test]
+    fn custom_chat_completions_are_an_action_and_a_string_list() {
+        // ClientboundCustomChatCompletionsPacket.STREAM_CODEC: Action.STREAM_CODEC
+        // (ByteBufCodecs.idMapper, a VarInt), then STRING_UTF8 in a list.
+        let payload = b"Steve#tag";
+        let packet = Clientbound::CustomChatCompletions(CustomChatCompletions {
+            action: custom_chat_action::SET,
+            entries: vec!["Steve".into(), "#tag".into()],
+        });
+        assert_eq!(
+            Clientbound::decode(
+                crate::ids::play::clientbound::CUSTOM_CHAT_COMPLETIONS,
+                payload
+            )
+            .unwrap(),
+            packet
+        );
+        assert_eq!(&packet.encode()[1..], payload);
+        round_trip(packet, Clientbound::encode, Clientbound::decode);
+        assert!(
+            Clientbound::decode(
+                crate::ids::play::clientbound::CUSTOM_CHAT_COMPLETIONS,
+                &payload[..payload.len() - 1]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2408,6 +3150,7 @@ mod tests {
         assert_eq!(&lock.encode()[1..], &[1]);
         round_trip(lock, Serverbound::encode, Serverbound::decode);
         let payload = b"\x01\x18minecraft:keep_inventory\x04true";
+        // The game rule packets are 26.x's; their codecs still match it.
         let entry = GameRuleEntry {
             name: "minecraft:keep_inventory".into(),
             value: "true".into(),
@@ -2415,7 +3158,7 @@ mod tests {
         let set = Serverbound::SetGameRule(SetGameRule {
             entries: vec![entry.clone()],
         });
-        assert_eq!(&set.encode()[1..], payload);
+        assert_eq!(&set.encode()[5..], payload);
         assert_eq!(
             Serverbound::decode(crate::ids::play::serverbound::SET_GAME_RULE, payload).unwrap(),
             set
@@ -2423,7 +3166,7 @@ mod tests {
         let values = Clientbound::GameRuleValues(GameRuleValues {
             entries: vec![entry],
         });
-        assert_eq!(&values.encode()[1..], payload);
+        assert_eq!(&values.encode()[5..], payload);
         assert_eq!(
             Clientbound::decode(crate::ids::play::clientbound::GAME_RULE_VALUES, payload).unwrap(),
             values
@@ -2434,6 +3177,87 @@ mod tests {
                 &payload[..payload.len() - 1]
             )
             .is_err()
+        );
+    }
+
+    /// ServerboundRecipeBookSeenRecipePacket is one `RecipeDisplayId`, a
+    /// VarInt: display 300 is the two bytes `AC 02`, and a byte list that
+    /// stops early is not a display id.
+    #[test]
+    fn a_seen_recipe_is_one_varint_display_id() {
+        let payload = [0xAC, 0x02];
+        let seen = Serverbound::RecipeBookSeenRecipe(RecipeBookSeenRecipe { recipe: 300 });
+        assert_eq!(
+            Serverbound::decode(
+                crate::ids::play::serverbound::RECIPE_BOOK_SEEN_RECIPE,
+                &payload
+            )
+            .unwrap(),
+            seen
+        );
+        assert_eq!(&seen.encode()[1..], payload);
+        assert!(
+            Serverbound::decode(
+                crate::ids::play::serverbound::RECIPE_BOOK_SEEN_RECIPE,
+                &payload[..1]
+            )
+            .is_err()
+        );
+    }
+
+    /// ServerboundSeenAdvancementsPacket: the action, then the tab only when the player opened
+    /// one — a closed screen is the action on its own.
+    #[test]
+    fn a_seen_advancements_packet_carries_its_tab_only_when_one_was_opened() {
+        let opened = SeenAdvancements {
+            action: 0,
+            tab: Some("minecraft:story/root".into()),
+        };
+        let mut w = crate::buf::Writer::new();
+        w.varint(0);
+        w.string("minecraft:story/root");
+        assert_eq!(
+            Serverbound::decode(crate::ids::play::serverbound::SEEN_ADVANCEMENTS, &w.data).unwrap(),
+            Serverbound::SeenAdvancements(opened.clone())
+        );
+        assert_eq!(
+            &Serverbound::SeenAdvancements(opened).encode()[1..],
+            &w.data[..]
+        );
+        // CLOSED_SCREEN: the action alone, with nothing after it.
+        let closed = [0x01];
+        assert_eq!(
+            Serverbound::decode(crate::ids::play::serverbound::SEEN_ADVANCEMENTS, &closed).unwrap(),
+            Serverbound::SeenAdvancements(SeenAdvancements {
+                action: 1,
+                tab: None,
+            })
+        );
+        // Both packets are typed now, so neither reads as an unknown opcode, and a packet too
+        // short for its tab is malformed rather than a tab-less open.
+        assert!(!matches!(
+            Serverbound::decode(crate::ids::play::serverbound::SEEN_ADVANCEMENTS, &closed).unwrap(),
+            Serverbound::Unknown(..)
+        ));
+        assert!(
+            Serverbound::decode(crate::ids::play::serverbound::SEEN_ADVANCEMENTS, &[0x00]).is_err()
+        );
+        let tab = Clientbound::SelectAdvancementsTab(SelectAdvancementsTab {
+            tab: Some("minecraft:story/root".into()),
+        });
+        assert_eq!(
+            Clientbound::decode(
+                crate::ids::play::clientbound::SELECT_ADVANCEMENTS_TAB,
+                &tab.encode()[1..]
+            )
+            .unwrap(),
+            tab
+        );
+        let none = Clientbound::SelectAdvancementsTab(SelectAdvancementsTab { tab: None });
+        assert_eq!(
+            &none.encode()[1..],
+            &[0x00],
+            "no tab is the absence flag alone"
         );
     }
 
@@ -2456,45 +3280,20 @@ mod tests {
     }
 
     #[test]
-    fn tracked_waypoint_bytes() {
-        // TRACK, a UUID, the default style, red (#FF5555), a block position.
-        let track = Clientbound::TrackedWaypoint(TrackedWaypoint {
-            operation: waypoint_operation::TRACK,
-            id: WaypointId::Uuid(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10),
-            style: "minecraft:default".into(),
-            color: Some(0xFFFF_5555_u32 as i32),
-            target: WaypointTarget::Block([1, -2, 300]),
-        });
-        let mut expected = vec![141, 1, 0, 1];
-        expected.extend(1..=16u8);
-        expected.push(17);
-        expected.extend(b"minecraft:default");
-        expected.extend([
-            1, 0xFF, 0x55, 0x55, 1, 1, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F, 0xAC, 0x02,
-        ]);
-        assert_eq!(track.encode(), expected);
-        assert_eq!(Clientbound::decode(141, &expected[2..]).unwrap(), track);
-        for target in [
-            WaypointTarget::Empty,
-            WaypointTarget::Chunk([-3, 4]),
-            WaypointTarget::Azimuth(-1.25),
-        ] {
-            let packet = Clientbound::TrackedWaypoint(TrackedWaypoint {
-                operation: waypoint_operation::UPDATE,
-                id: WaypointId::Name("spawn".into()),
-                style: "minecraft:bowtie".into(),
-                color: None,
-                target,
-            });
-            let bytes = packet.encode();
-            assert_eq!(Clientbound::decode(141, &bytes[2..]).unwrap(), packet);
-        }
+    fn packets_newer_than_1_21_5_are_dropped() {
+        // Waypoints, game rules, and game mode requests are 26.x packets: negative
+        // ids, which ConnWriter::send drops.
+        const { assert!(crate::ids::play::clientbound::WAYPOINT < 0) };
+        const { assert!(crate::ids::play::clientbound::GAME_RULE_VALUES < 0) };
+        const { assert!(crate::ids::play::serverbound::SET_GAME_RULE < 0) };
+        const { assert!(crate::ids::play::serverbound::CHANGE_GAME_MODE < 0) };
     }
 
     #[test]
     fn clientbound_round_trips() {
         let packets = vec![
             Clientbound::BundleDelimiter(Empty),
+            Clientbound::LowDiskSpaceWarning(Empty),
             Clientbound::PongResponse(crate::packets::status::Ping { time: 1_234_567 }),
             Clientbound::SetBorderCenter(SetBorderCenter { x: 1.5, z: -2.0 }),
             Clientbound::SetBorderLerpSize(SetBorderLerpSize {
@@ -2568,6 +3367,10 @@ mod tests {
                 pos: [-5, -60, 7],
                 state: 1,
             }),
+            Clientbound::AddTransientBlock(AddTransientBlock {
+                pos: [-5, -60, 7],
+                state: 1,
+            }),
             Clientbound::ContainerSetContent(ContainerSetContent {
                 container: 0,
                 state: 3,
@@ -2585,10 +3388,22 @@ mod tests {
             }),
             Clientbound::EntityPositionSync(EntityPositionSync {
                 id: 1,
-                path: PositionPath::Stepped(vec![([1.0, 2.0, 3.0], 0), ([1.5, 2.0, 3.0], 2)]),
+                path: PositionPath::Linear([1.5, 2.0, 3.0]),
                 yaw: 1.0,
                 pitch: 2.0,
                 on_ground: true,
+            }),
+            Clientbound::ChunksBiomes(ChunksBiomes {
+                chunks: vec![
+                    ChunkBiomeData {
+                        pos: [-3, 7],
+                        buffer: vec![0, 4, 1, 2],
+                    },
+                    ChunkBiomeData {
+                        pos: [i32::MAX, i32::MIN],
+                        buffer: Vec::new(),
+                    },
+                ],
             }),
             Clientbound::ForgetLevelChunk(ForgetLevelChunk { pos: [-1, 2] }),
             Clientbound::GameEvent(GameEvent {
@@ -2639,7 +3454,7 @@ mod tests {
             })),
             Clientbound::MoveEntityPosRot(MoveEntityPosRot(MoveEntity {
                 id: 3,
-                delta: Some(VecDelta::Stepped(vec![([1, 2, 3], 1), ([0, 0, 1], 2)])),
+                delta: Some(VecDelta::Linear([1, 2, 4])),
                 rotation: Some((10, -10)),
                 on_ground: false,
             })),
@@ -2678,6 +3493,12 @@ mod tests {
                 show_progress: true,
                 can_restock: true,
             }),
+            Clientbound::DeleteChat(DeleteChat {
+                signature: (4, None),
+            }),
+            Clientbound::DeleteChat(DeleteChat {
+                signature: (-1, Some(vec![9; 256])),
+            }),
             Clientbound::PlayerChat(PlayerChat {
                 global_index: 0,
                 sender: 5,
@@ -2688,7 +3509,7 @@ mod tests {
                 salt: 2,
                 last_seen: vec![(3, None), (-1, Some(vec![7; 256]))],
                 unsigned_content: None,
-                filter: (0, vec![]),
+                filter: FilterMask::PASS_THROUGH,
                 chat_type: ChatTypeBound {
                     chat_type: 0,
                     name: literal("Steve"),
@@ -2737,7 +3558,7 @@ mod tests {
             Clientbound::SetEntityLink(SetEntityLink { source: 2, dest: 0 }),
             Clientbound::LevelParticles(LevelParticles {
                 particle: Particle {
-                    id: 21,
+                    id: 13,
                     data: Some(crate::entity_data::ParticleData::ColorScale(0xFF0000, 1.5)),
                 },
                 override_limiter: true,
@@ -2750,17 +3571,12 @@ mod tests {
             }),
             Clientbound::Explode(Explode {
                 center: [1.0, 2.0, 3.0],
-                radius: 4.0,
-                block_count: 12,
+                radius: 0.0,
+                block_count: 0,
                 knockback: Some([0.5, 0.1, 0.0]),
-                particle: Particle { id: 29, data: None },
+                particle: Particle { id: 22, data: None },
                 sound: (-1, Some(("minecraft:entity.generic.explode".into(), None))),
-                block_particles: vec![ExplosionParticle {
-                    particle: Particle { id: 69, data: None },
-                    scaling: 0.5,
-                    speed: 1.0,
-                    weight: 1,
-                }],
+                block_particles: Vec::new(),
                 play_sound: true,
             }),
             Clientbound::ProjectilePower(ProjectilePower { id: 4, power: 0.1 }),
@@ -2875,14 +3691,35 @@ mod tests {
     }
 
     #[test]
+    fn delete_chat_decodes_a_packed_signature() {
+        use crate::ids::play::clientbound::DELETE_CHAT;
+        // MessageSignature.Packed: id + 1, so 5 names cache slot 4...
+        assert_eq!(
+            Clientbound::decode(DELETE_CHAT, &[5]).unwrap(),
+            Clientbound::DeleteChat(DeleteChat {
+                signature: (4, None)
+            })
+        );
+        // ...and 0 carries the full 256-byte signature.
+        let mut full = vec![0];
+        full.extend([3; 256]);
+        assert_eq!(
+            Clientbound::decode(DELETE_CHAT, &full).unwrap(),
+            Clientbound::DeleteChat(DeleteChat {
+                signature: (-1, Some(vec![3; 256]))
+            })
+        );
+    }
+
+    #[test]
     fn serverbound_round_trips() {
         let packets = vec![
             Serverbound::PingRequest(crate::packets::status::Ping { time: -7 }),
             Serverbound::AcceptTeleportation(AcceptTeleportation {
                 id: 1,
-                x: 0.5,
-                y: 64.0,
-                z: 0.5,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
                 yaw: 0.0,
                 pitch: 0.0,
             }),
@@ -2949,7 +3786,7 @@ mod tests {
             }),
             Serverbound::PlayerInput(PlayerInput { flags: 0b0101_0001 }),
             Serverbound::PlayerLoaded(Empty),
-            Serverbound::Punch(Empty),
+            Serverbound::Punch(Swing { hand: 0 }),
             Serverbound::SetCarriedItem(SetCarriedItem { slot: 4 }),
             Serverbound::UseItemOn(UseItemOn {
                 hand: 0,
@@ -2962,6 +3799,7 @@ mod tests {
             }),
             Serverbound::Interact(Interact {
                 id: 9,
+                action: interact_action::INTERACT_AT,
                 hand: 0,
                 location: [0.25, 1.0, 0.0],
                 secondary: false,
@@ -2969,7 +3807,7 @@ mod tests {
         ];
         for p in packets {
             if let Serverbound::Interact(_) = &p {
-                // LpVec3 is lossy; check bytes instead.
+                // The location goes as floats: check it decodes.
                 let body = p.encode();
                 let mut r = Reader::new(&body);
                 let id = r.varint().unwrap();
@@ -3035,12 +3873,51 @@ mod tests {
     }
 
     #[test]
-    fn change_game_mode_uses_the_game_type_varint() {
-        for mode in 0..=3 {
-            let packet = Serverbound::ChangeGameMode(ChangeGameMode { mode });
-            assert_eq!(packet.encode(), vec![5, mode as u8]);
-            round_trip(packet, Serverbound::encode, Serverbound::decode);
-        }
+    fn debug_tag_queries_decode_as_their_packets() {
+        use crate::ids::play::{clientbound, serverbound};
+        // ServerboundBlockEntityTagQueryPacket: VarInt transaction, BlockPos.
+        let pos = [3, 64, -2];
+        let mut body = vec![7];
+        body.extend_from_slice(&crate::buf::pack_block_pos(pos).to_be_bytes());
+        let packet = Serverbound::decode(serverbound::BLOCK_ENTITY_TAG_QUERY, &body).unwrap();
+        assert_eq!(
+            packet,
+            Serverbound::BlockEntityTagQuery(BlockEntityTagQuery {
+                transaction: 7,
+                pos
+            })
+        );
+        round_trip(packet, Serverbound::encode, Serverbound::decode);
+        // ServerboundEntityTagQueryPacket: VarInt transaction, VarInt entity id.
+        let packet = Serverbound::decode(serverbound::ENTITY_TAG_QUERY, &[0, 42]).unwrap();
+        assert_eq!(
+            packet,
+            Serverbound::EntityTagQuery(EntityTagQuery {
+                transaction: 0,
+                entity: 42
+            })
+        );
+        round_trip(packet, Serverbound::encode, Serverbound::decode);
+        // ClientboundTagQueryPacket: VarInt transaction, then the nullable
+        // compound of FriendlyByteBuf.writeNbt (a bare End tag for null).
+        let packet = Clientbound::decode(clientbound::TAG_QUERY, &[1, 0]).unwrap();
+        assert_eq!(
+            packet,
+            Clientbound::TagQuery(TagQuery {
+                transaction: 1,
+                tag: Tag::End
+            })
+        );
+        let mut items = horizon_world::nbt::Compound::new();
+        items.insert("Lock".into(), Tag::String("key".into()));
+        round_trip(
+            Clientbound::TagQuery(TagQuery {
+                transaction: 2,
+                tag: Tag::Compound(items),
+            }),
+            Clientbound::encode,
+            Clientbound::decode,
+        );
     }
 
     #[test]
@@ -3062,12 +3939,148 @@ mod tests {
     }
 
     #[test]
+    fn player_look_at_round_trips() {
+        let at_point = PlayerLookAt {
+            from: 1,
+            target: [1.5, 64.0, -2.25],
+            entity: None,
+        };
+        let at_entity = PlayerLookAt {
+            from: 0,
+            target: [0.0, 70.0, 0.0],
+            entity: Some(LookAtEntity { id: 42, anchor: 1 }),
+        };
+        for p in [at_point, at_entity] {
+            let bytes = Clientbound::PlayerLookAt(p.clone()).encode();
+            // 1 id byte, 1 anchor, 3 doubles, the flag; the entity adds 2 VarInts.
+            let len = 1 + 1 + 24 + 1 + if p.entity.is_some() { 2 } else { 0 };
+            assert_eq!(bytes.len(), len);
+            assert_eq!(
+                Clientbound::decode(crate::ids::play::clientbound::PLAYER_LOOK_AT, &bytes[1..])
+                    .unwrap(),
+                Clientbound::PlayerLookAt(p)
+            );
+        }
+    }
+
+    #[test]
+    fn post_effects_round_trips() {
+        // 1.21.5 has no ClientboundPostEffectsPacket: Horizon keeps it as an absent id.
+        if crate::ids::play::clientbound::POST_EFFECTS < 0 {
+            return;
+        }
+        let p = PostEffects {
+            effects: vec!["minecraft:invert".into(), "pack:glow".into()],
+        };
+        let bytes = Clientbound::PostEffects(p.clone()).encode();
+        assert_eq!(
+            Clientbound::decode(crate::ids::play::clientbound::POST_EFFECTS, &bytes[1..]).unwrap(),
+            Clientbound::PostEffects(p)
+        );
+        // The empty list the server sends on join.
+        assert_eq!(
+            Clientbound::decode(crate::ids::play::clientbound::POST_EFFECTS, &[0]).unwrap(),
+            Clientbound::PostEffects(PostEffects {
+                effects: Vec::new()
+            })
+        );
+    }
+
+    /// ClientboundChunksBiomesPacket is read, not passed through as an
+    /// unknown packet: one column (1, -2) with two bytes of biomes.
+    #[test]
+    fn chunks_biomes_is_a_known_packet() {
+        let id = crate::ids::play::clientbound::CHUNKS_BIOMES;
+        let payload = [1, 0xFF, 0xFF, 0xFF, 0xFE, 0, 0, 0, 1, 2, 5, 6];
+        let p = Clientbound::decode(id, &payload).unwrap();
+        assert!(!matches!(p, Clientbound::Unknown(..)), "{p:?}");
+        assert_eq!(p.encode()[1..], payload);
+        // Cut short, it is an error rather than a packet.
+        assert!(Clientbound::decode(id, &payload[..10]).is_err());
+    }
+
+    /// ClientboundChunksBiomesPacket.STREAM_CODEC: a list of (ChunkPos as
+    /// one long, x low and z high; `byteArray(2097152)`), the bytes being
+    /// each section's biome container (`ChunkBiomeData.extractChunkData`).
+    #[test]
+    fn chunks_biomes_wire_and_biomes() {
+        let p = Clientbound::ChunksBiomes(ChunksBiomes {
+            chunks: vec![ChunkBiomeData {
+                pos: [1, -2],
+                buffer: vec![5, 6],
+            }],
+        });
+        let bytes = p.encode();
+        assert_eq!(
+            bytes,
+            [
+                crate::ids::play::clientbound::CHUNKS_BIOMES as u8,
+                1,
+                0xFF,
+                0xFF,
+                0xFF,
+                0xFE,
+                0,
+                0,
+                0,
+                1,
+                2,
+                5,
+                6
+            ]
+        );
+        assert_eq!(
+            Clientbound::decode(bytes[0].into(), &bytes[1..]).unwrap(),
+            p
+        );
+        use crate::chunk::{Paletted, Strategy};
+        let sections = [
+            Paletted::from_values(&[3; 64], Strategy::Biomes, 6),
+            Paletted::from_values(
+                &(0..64).map(|i| i % 5).collect::<Vec<_>>(),
+                Strategy::Biomes,
+                6,
+            ),
+        ];
+        let data = ChunkBiomeData::from_biomes([4, 4], &sections);
+        assert_eq!(data.biomes(2, 6).unwrap(), sections);
+    }
+
+    /// ClientboundSetCameraPacket: one VarInt, the camera entity's id.
+    #[test]
+    fn set_camera_is_the_camera_entity_id() {
+        // 300 as a VarInt: 0xAC 0x02.
+        let p =
+            Clientbound::decode(crate::ids::play::clientbound::SET_CAMERA, &[0xAC, 0x02]).unwrap();
+        assert!(!matches!(p, Clientbound::Unknown(..)), "{p:?}");
+        assert!(format!("{p:?}").contains("camera_id: 300"), "{p:?}");
+        assert_eq!(p.encode()[1..], [0xAC, 0x02]);
+    }
+
+    /// ServerboundSpectatorActionPacket: `OPTIONAL_VAR_INT`, the clicked
+    /// entity's id plus one, or 0 for a click on nothing.
+    #[test]
+    fn spectator_action_is_an_optional_entity_id() {
+        let id = crate::ids::play::serverbound::SPECTATOR_ACTION;
+        // 1.21.5 has no ServerboundSpectatorActionPacket (a spectator's click is an attack).
+        if id < 0 {
+            return;
+        }
+        for (bytes, shown) in [([8u8], "Some(7)"), ([0u8], "None")] {
+            let p = Serverbound::decode(id, &bytes).unwrap();
+            assert!(!matches!(p, Serverbound::Unknown(..)), "{p:?}");
+            assert!(format!("{p:?}").contains(shown), "{p:?}");
+            assert_eq!(p.encode()[1..], bytes);
+        }
+    }
+
+    #[test]
     fn unknown_packets_keep_their_payload() {
         let p =
-            Clientbound::decode(crate::ids::play::clientbound::PLAYER_LOOK_AT, &[1, 2, 3]).unwrap();
+            Clientbound::decode(crate::ids::play::clientbound::DEBUG_SAMPLE, &[1, 2, 3]).unwrap();
         assert_eq!(
             p,
-            Clientbound::Unknown(crate::ids::play::clientbound::PLAYER_LOOK_AT, vec![1, 2, 3])
+            Clientbound::Unknown(crate::ids::play::clientbound::DEBUG_SAMPLE, vec![1, 2, 3])
         );
         assert_eq!(p.encode()[1..], [1, 2, 3]);
     }
@@ -3087,16 +4100,16 @@ mod tests {
             }],
         });
         let body = p.encode();
-        // The packet id (134) is a two-byte VarInt.
-        let mut expected = vec![134, 1, 5, 1, 1];
+        // The packet id (124) is a one-byte VarInt.
+        let mut expected = vec![124, 5, 1, 1];
         expected.extend(0.0f64.to_be_bytes());
         expected.extend([1, 22]);
         expected.extend(b"minecraft:armor.helmet");
         expected.extend(3.0f64.to_be_bytes());
         expected.push(0);
         assert_eq!(body, expected);
-        assert_eq!(crate::ids::play::clientbound::UPDATE_ATTRIBUTES, 134);
-        assert_eq!(Clientbound::decode(134, &body[2..]).unwrap(), p);
+        assert_eq!(crate::ids::play::clientbound::UPDATE_ATTRIBUTES, 124);
+        assert_eq!(Clientbound::decode(124, &body[1..]).unwrap(), p);
     }
 
     #[test]
@@ -3203,20 +4216,8 @@ mod tests {
         );
     }
 
-    /// A registry entry is its id + 1, the dialog itself a 0 then its NBT.
     #[test]
-    fn dialogs_round_trip() {
-        let notice = Tag::compound([("type", Tag::String("minecraft:notice".into()))]);
-        for dialog in [DialogHolder::Registry(3), DialogHolder::Direct(notice)] {
-            crate::packets::round_trip(
-                Clientbound::ShowDialog(ShowDialog { dialog }),
-                Clientbound::encode,
-                Clientbound::decode,
-            );
-        }
-        let mut w = Writer::new();
-        DialogHolder::write(&DialogHolder::Registry(3), &mut w);
-        assert_eq!(w.data, [4]);
+    fn custom_click_action_round_trips() {
         crate::packets::round_trip(
             Serverbound::CustomClickAction(CustomClickAction {
                 id: "minecraft:custom".into(),
@@ -3225,5 +4226,244 @@ mod tests {
             Serverbound::encode,
             Serverbound::decode,
         );
+    }
+
+    #[test]
+    fn set_command_minecart_writes_entity_command_then_track_output() {
+        let packet = SetCommandMinecart {
+            entity: 300,
+            command: "say hi".into(),
+            track_output: true,
+        };
+        round_trip(
+            Serverbound::SetCommandMinecart(packet.clone()),
+            Serverbound::encode,
+            Serverbound::decode,
+        );
+        // ServerboundSetCommandMinecartPacket.write: VarInt, UTF, boolean.
+        let mut w = Writer::new();
+        SetCommandMinecart::write(&packet, &mut w);
+        assert_eq!(
+            w.data,
+            [0xAC, 0x02, 6, b's', b'a', b'y', b' ', b'h', b'i', 1]
+        );
+    }
+
+    #[test]
+    fn set_structure_block_round_trips_and_clamps_like_vanilla() {
+        let packet = SetStructureBlock {
+            pos: [-3, 70, 12],
+            update_type: 1,
+            mode: 0,
+            name: "minecraft:house".into(),
+            offset: [-48, 1, 48],
+            size: [0, 48, 5],
+            mirror: 2,
+            rotation: 3,
+            data: "meta".into(),
+            ignore_entities: true,
+            strict: false,
+            show_air: true,
+            show_bounding_box: true,
+            integrity: 0.5,
+            seed: -7,
+        };
+        round_trip(
+            Serverbound::SetStructureBlock(packet.clone()),
+            Serverbound::encode,
+            Serverbound::decode,
+        );
+        // The flag byte: ignoreEntities 1, showAir 2, showBoundingBox 4, strict 8.
+        let mut w = Writer::new();
+        SetStructureBlock::write(&packet, &mut w);
+        assert_eq!(*w.data.last().unwrap(), 1 | 2 | 4);
+        // Offsets clamp to +-48, sizes to 0..=48 and the integrity to 0..=1.
+        let wild = SetStructureBlock {
+            offset: [-100, 100, 0],
+            size: [-5, 100, 7],
+            integrity: 4.0,
+            ..packet
+        };
+        let mut w = Writer::new();
+        SetStructureBlock::write(&wild, &mut w);
+        let read = SetStructureBlock::read(&mut Reader::new(&w.data)).unwrap();
+        assert_eq!(read.offset, [-48, 48, 0]);
+        assert_eq!(read.size, [0, 48, 7]);
+        assert_eq!(read.integrity, 1.0);
+    }
+
+    #[test]
+    fn test_instance_packets_round_trip() {
+        let data = TestInstanceData {
+            test: Some("minecraft:always_pass".into()),
+            size: [3, 4, 5],
+            rotation: 2,
+            ignore_entities: true,
+            status: 1,
+            error_message: Some(Tag::String("bad".into())),
+        };
+        round_trip(
+            Serverbound::TestInstanceBlockAction(TestInstanceBlockAction {
+                pos: [1, 2, 3],
+                action: 6,
+                data: data.clone(),
+            }),
+            Serverbound::encode,
+            Serverbound::decode,
+        );
+        let empty = TestInstanceData {
+            test: None,
+            error_message: None,
+            ..data
+        };
+        let mut w = Writer::new();
+        TestInstanceData::write(&empty, &mut w);
+        // Absent test, three sizes, rotation, flag, status, absent error.
+        assert_eq!(w.data, [0, 3, 4, 5, 2, 1, 1, 0]);
+        round_trip(
+            Clientbound::TestInstanceBlockStatus(TestInstanceBlockStatus {
+                status: Tag::String("ok".into()),
+                size: Some([1, 2, 3]),
+            }),
+            Clientbound::encode,
+            Clientbound::decode,
+        );
+    }
+
+    #[test]
+    fn game_test_highlight_pos_round_trips() {
+        round_trip(
+            Clientbound::GameTestHighlightPos(GameTestHighlightPos {
+                absolute: [10, -64, 30],
+                relative: [1, 2, 3],
+            }),
+            Clientbound::encode,
+            Clientbound::decode,
+        );
+    }
+
+    #[test]
+    fn set_test_block_round_trips() {
+        round_trip(
+            Serverbound::SetTestBlock(SetTestBlock {
+                pos: [1, 2, 3],
+                mode: 3,
+                message: "passed".into(),
+            }),
+            Serverbound::encode,
+            Serverbound::decode,
+        );
+    }
+
+    /// 1.21.5's ClientboundSetTimePacket: `Long` game time, `Long` day time, `Boolean`
+    /// tickDayTime, read as the one clock 26.x would send.
+    #[test]
+    fn set_time_is_the_day_time_and_whether_it_ticks() {
+        let payload = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x0f, // game_time 13071
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x76, // day_time 66678
+            0x01, // doDaylightCycle
+        ];
+        let decoded =
+            Clientbound::decode(crate::ids::play::clientbound::SET_TIME, &payload).unwrap();
+        let Clientbound::SetTime(t) = decoded.clone() else {
+            panic!("expected SetTime")
+        };
+        assert_eq!(t.game_time, 13071);
+        assert_eq!(t.clocks.len(), 1);
+        assert_eq!((t.clocks[0].clock, t.clocks[0].total_ticks), (0, 66678));
+        assert_eq!(t.clocks[0].rate, 1.0);
+        assert_eq!(decoded.encode()[1..], payload);
+    }
+
+    #[test]
+    fn jigsaw_packets_round_trip() {
+        round_trip(
+            Serverbound::SetJigsawBlock(SetJigsawBlock {
+                pos: [4, -60, 9],
+                name: "minecraft:bottom".into(),
+                target: "minecraft:top".into(),
+                pool: "minecraft:village/plains/houses".into(),
+                final_state: "minecraft:oak_planks".into(),
+                joint: "aligned".into(),
+                selection_priority: 3,
+                placement_priority: -2,
+            }),
+            Serverbound::encode,
+            Serverbound::decode,
+        );
+        round_trip(
+            Serverbound::JigsawGenerate(JigsawGenerate {
+                pos: [0, 64, 0],
+                levels: 20,
+                keep_jigsaws: true,
+            }),
+            Serverbound::encode,
+            Serverbound::decode,
+        );
+    }
+
+    #[test]
+    fn filter_mask_applies_and_formats_like_vanilla() {
+        assert_eq!(
+            FilterMask::PASS_THROUGH.apply("hello"),
+            Some("hello".to_owned())
+        );
+        assert_eq!(FilterMask::FULLY_FILTERED.apply("hello"), None);
+        let mut mask = FilterMask::partial(Vec::new());
+        mask.set_filtered(1);
+        mask.set_filtered(2);
+        mask.set_filtered(4);
+        assert_eq!(mask.apply("abcde"), Some("a##d#".to_owned()));
+        // The wire form keeps the BitSet only for partially filtered masks.
+        let mut w = Writer::new();
+        FilterMask::write(&mask, &mut w);
+        assert_eq!(FilterMask::read(&mut Reader::new(&w.data)).unwrap(), mask);
+
+        let component = mask.apply_with_formatting("abcde").unwrap();
+        let extra = match component.get("extra") {
+            Some(Tag::List(parts)) => parts,
+            _ => panic!("expected extra parts"),
+        };
+        assert_eq!(
+            extra,
+            &vec![
+                Tag::String("a".into()),
+                Tag::compound([
+                    ("text", Tag::String("##".into())),
+                    ("color", Tag::String("dark_gray".into())),
+                    (
+                        "hover_event",
+                        Tag::compound([
+                            ("action", Tag::String("show_text".into())),
+                            (
+                                "value",
+                                Tag::compound([("translate", Tag::String("chat.filtered".into()))]),
+                            ),
+                        ]),
+                    ),
+                ]),
+                Tag::String("d".into()),
+                Tag::compound([
+                    ("text", Tag::String("#".into())),
+                    ("color", Tag::String("dark_gray".into())),
+                    (
+                        "hover_event",
+                        Tag::compound([
+                            ("action", Tag::String("show_text".into())),
+                            (
+                                "value",
+                                Tag::compound([("translate", Tag::String("chat.filtered".into()))]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ]
+        );
+        assert_eq!(
+            FilterMask::PASS_THROUGH.apply_with_formatting("hi"),
+            Some(Tag::String("hi".into()))
+        );
+        assert_eq!(FilterMask::FULLY_FILTERED.apply_with_formatting("hi"), None);
     }
 }

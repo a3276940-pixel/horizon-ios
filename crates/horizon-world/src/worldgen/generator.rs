@@ -19,22 +19,28 @@ use super::{
     biome_source::{BiomeSourceCatalog, ResolvedBiomeSource},
     biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
     carver::{CarverCatalog, WorldCarver, generate_carving_mask},
-    carving::{CarvingBlocks, apply_carving_mask},
-    climate::{ClimateSampler, decode_parameter, quantize},
+    carving::{CarvingBlocks, apply_carving_mask_shared},
+    climate::{ClimateSampler, decode_parameter, decode_parameter_point, quantize},
     decode_noise,
     density::DensityRegistry,
     generator_structures::Starts,
     material_condition::{
-        MaterialConditionRegistry, MaterialConditions, MaterialDensitySources, MaterialRule,
-        MaterialRuleError, MaterialRuleLibrary, MaterialSurfaceQueries,
+        CompiledSurfaceRule, MaterialConditionRegistry, MaterialConditions, MaterialDensitySources,
+        MaterialRule, MaterialRuleError, MaterialRuleLibrary, MaterialSurfaceQueries,
     },
     material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
-    material_stage::{SurfaceInputs, TopMaterialInputs, build_surface},
+    material_stage::{SurfaceInputs, TopMaterialInputs, build_surface_shared},
     material_surface::{ClayBandBlocks, MaterialSurface},
+    ore_veinifier::{OreVeinifier, VeinBlocks},
+    overrides::{self, WorldgenOverrides},
     router::{NoiseRouter, RouterField, RouterSamplers},
+    settings::NoiseSettings,
     spawn_finder::{SpawnTargetPoint, find_spawn_position},
     tags::TagDefinitions,
-    terrain::{PreLightChunkStage, TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise},
+    terrain::{
+        PreLightChunkStage, TerrainAquifer, TerrainBlockStates, TerrainChunk, TerrainVeinifier,
+        fill_noise_cells_with_veinifier,
+    },
 };
 use crate::{
     heightmap::{HeightmapState, HeightmapType},
@@ -42,13 +48,14 @@ use crate::{
 };
 use horizon_core::{
     biome::{BiomeZoom, obfuscate_seed},
-    density::{DensitySampler, SamplerContext},
-    noise::{DensityVolume, Noise},
+    density::{ConstantSampler, DensitySampler, NoiseSource, SampleError, SamplerContext},
+    noise::{DensityVolume, v1215::NormalNoise},
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, PositionalRandom, RandomSource, XoroshiroRandom},
 };
 use serde_json::Value;
 use std::{
+    any::Any,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
     path::Path,
@@ -95,6 +102,68 @@ fn stage<E: std::fmt::Display>(name: &'static str) -> impl FnOnce(E) -> Generato
 }
 fn resource(message: impl Into<String>) -> GeneratorError {
     GeneratorError::Resource(message.into())
+}
+/// One `spawn_target` entry. Native 1.21.5 settings use `Climate.ParameterPoint`
+/// objects (`temperature`, `humidity`, `continentalness`, `erosion`, `depth`,
+/// `weirdness`, `offset`); prepared 26.3 settings map named density functions to
+/// intervals. A native point samples the router's climate fields and fixes depth
+/// to 0, as `Climate$SpawnFinder.getSpawnPositionAndFitness` does.
+fn spawn_target_point(
+    point: &Value,
+    router: &RouterSamplers,
+    library: &mut MaterialRuleLibrary,
+) -> Result<SpawnTargetPoint, GeneratorError> {
+    let Value::Object(fields) = point else {
+        return Err(resource("spawn_target point"));
+    };
+    let native = fields.iter().any(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "temperature"
+                | "humidity"
+                | "continentalness"
+                | "erosion"
+                | "depth"
+                | "weirdness"
+                | "offset"
+        )
+    });
+    if native {
+        let decoded = decode_parameter_point(&point.to_string())
+            .map_err(|e| resource(format!("spawn_target point: {e}")))?;
+        let samplers = [
+            Some(router.get(RouterField::Temperature).clone()),
+            Some(router.get(RouterField::Vegetation).clone()),
+            Some(router.get(RouterField::Continents).clone()),
+            Some(router.get(RouterField::Erosion).clone()),
+            // `getSpawnPositionAndFitness` replaces the sampled depth with 0.
+            None,
+            Some(router.get(RouterField::Ridges).clone()),
+        ];
+        let parameters = samplers
+            .into_iter()
+            .zip(decoded.coordinates)
+            .map(|(sampler, parameter)| (sampler, parameter))
+            .collect();
+        Ok(SpawnTargetPoint {
+            parameters,
+            offset: decoded.offset,
+        })
+    } else {
+        let parameters = fields
+            .iter()
+            .map(|(name, interval)| {
+                Ok((
+                    Some(library.named_density(name)?),
+                    decode_parameter(&interval.to_string())?,
+                ))
+            })
+            .collect::<Result<_, GeneratorError>>()?;
+        Ok(SpawnTargetPoint {
+            parameters,
+            offset: 0,
+        })
+    }
 }
 
 /// Heightmap-relevant block behavior, one entry per registry state.
@@ -168,6 +237,14 @@ pub struct GeneratorData {
     settings: BTreeMap<String, String>,
     presets: BTreeMap<String, String>,
     world_presets: BTreeMap<String, String>,
+    /// Data packs' level stems (`dimension/<id>.json`), by dimension id:
+    /// they replace the world preset's.
+    dimensions: BTreeMap<String, String>,
+    /// Data packs' dimension types (`dimension_type/<id>.json`), by id:
+    /// they replace the vanilla ones' build ranges.
+    dimension_types: BTreeMap<String, String>,
+    /// What loading the data packs' entries left out, for the log.
+    warnings: Vec<String>,
     conditions: MaterialConditionRegistry,
     source_catalog: BiomeSourceCatalog,
     biome_names: Vec<Arc<str>>,
@@ -176,7 +253,14 @@ pub struct GeneratorData {
     temperatures: Vec<BiomeTemperatureSettings>,
     biome_carvers: Vec<Vec<Arc<WorldCarver>>>,
     carving_blocks: CarvingBlocks,
+    /// 1.21.5's carving rules (blocks carved, carved air) by BiomeId, as indices into
+    /// `carving_variants`.
+    biome_carving: Vec<Option<usize>>,
+    carving_variants: Vec<CarvingBlocks>,
     pub(super) block_tags: BTreeMap<String, Vec<String>>,
+    /// `block_tags` bound to block states, once for the feature bindings of
+    /// decoration, structures and live features (`feature_block_bindings`).
+    bound_block_tags: std::sync::OnceLock<super::block_feature::BoundBlockTags>,
     pub(super) biome_tags: BTreeMap<String, Vec<String>>,
     pub(super) feature_resources: Option<FeatureResources>,
     /// Templates, processor lists and per-state template transforms.
@@ -191,6 +275,13 @@ pub struct GeneratorData {
     /// Placed-feature decoration by biome source (see `decoration_for`),
     /// most recent last.
     decorations: Mutex<Vec<(String, DecorationSlot)>>,
+    /// What `BlendingData` asks of the blocks of an old chunk, by state.
+    old_chunk_facts: OnceLock<OldChunkFacts>,
+}
+/// `BlendingData.isGround` and `SURFACE_BLOCKS`, by block state id.
+struct OldChunkFacts {
+    ground: Vec<bool>,
+    surface: Vec<bool>,
 }
 type RingCacheEntry = ((i64, String), Arc<OnceLock<super::structure::start::Rings>>);
 /// Generators whose ring positions are kept: the dimensions of a few worlds.
@@ -200,35 +291,67 @@ type DecorationSlot =
 /// Biome sources whose decoration is kept: the three dimensions and a spare.
 const DECORATION_CACHE_LIMIT: usize = 4;
 type Bundle = BTreeMap<String, String>;
-fn read_bundle(dir: &Path, name: &str) -> Result<Bundle, GeneratorError> {
+/// The bundle `name` with the data packs' entries over it.
+fn read_bundle(
+    dir: &Path,
+    overrides: &WorldgenOverrides,
+    name: &str,
+) -> Result<Bundle, GeneratorError> {
     let path = dir.join(format!("{name}.json"));
     let text =
         fs::read_to_string(&path).map_err(|e| resource(format!("{}: {e}", path.display())))?;
-    Ok(serde_json::from_str(&text)?)
+    Ok(overrides.apply(name, serde_json::from_str(&text)?))
 }
-fn read_optional_bundle(dir: &Path, name: &str) -> Result<Option<Bundle>, GeneratorError> {
+fn read_optional_bundle(
+    dir: &Path,
+    overrides: &WorldgenOverrides,
+    name: &str,
+) -> Result<Option<Bundle>, GeneratorError> {
     if dir.join(format!("{name}.json")).exists() {
-        read_bundle(dir, name).map(Some)
+        read_bundle(dir, overrides, name).map(Some)
     } else {
         Ok(None)
     }
 }
+/// The tags of the bundle `name`, the data packs' tag files after the
+/// prepared ones. A tag naming what is not there fails on its own, as
+/// vanilla's TagLoader leaves it out. Without packs the prepared tags must
+/// all resolve; with them (a pack's tag can also break a prepared tag that
+/// includes it), each failed tag goes into `dropped` for the log.
 fn build_tags(
     raw: &Bundle,
+    overrides: &WorldgenOverrides,
+    name: &str,
+    dropped: &mut Vec<String>,
     known: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, Vec<String>>, GeneratorError> {
     let mut definitions = TagDefinitions::default();
     for (name, json) in raw {
         definitions.apply_json(name, "vanilla", json)?;
     }
+    for (id, pack, json) in overrides.tags(name) {
+        definitions
+            .apply_json(id, pack, json)
+            .map_err(|e| resource(format!("{pack}: tag {id}: {e}")))?;
+    }
     let built = definitions
         .build(|id, _| known(id).then(|| id.to_owned()))
         .map_err(|e| resource(format!("tags: {e:?}")))?;
-    if !built.missing.is_empty() {
+    if overrides.tags(name).next().is_none() && !built.missing.is_empty() {
         return Err(resource(format!(
             "unresolved tag entries in {:?}",
             built.missing.keys().collect::<Vec<_>>()
         )));
+    }
+    for (tag, entries) in &built.missing {
+        dropped.push(format!(
+            "{name}: tag {tag} names what is missing: {}",
+            entries
+                .iter()
+                .map(|e| format!("{:?} ({})", e.entry, e.source))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     Ok(built.tags)
 }
@@ -304,16 +427,29 @@ impl GeneratorData {
     /// block behavior files in `blocks/` (see `generator_blocks`). Integer block properties are derived from
     /// the registry: properties whose every value is a decimal integer.
     pub fn load(dir: &Path, registry: &'static BlockRegistry) -> Result<Arc<Self>, GeneratorError> {
+        Self::load_with(dir, registry, &WorldgenOverrides::default())
+    }
+    /// `load` with a world's data packs over the bundles (see `overrides`).
+    pub fn load_with(
+        dir: &Path,
+        registry: &'static BlockRegistry,
+        ov: &WorldgenOverrides,
+    ) -> Result<Arc<Self>, GeneratorError> {
+        let mut warnings = Vec::new();
         let flags: Vec<(bool, bool)> =
             serde_json::from_str(&fs::read_to_string(dir.join("block_flags.json"))?)?;
         if flags.len() != registry.len() {
             return Err(resource("block_flags.json does not match the registry"));
         }
-        let block_tags = build_tags(&read_bundle(dir, "block_tags")?, |id| {
-            registry.default_state(id).is_some()
-        })?;
-        let fluid_tags = match read_optional_bundle(dir, "fluid_tags")? {
-            Some(raw) => build_tags(&raw, |id| {
+        let block_tags = build_tags(
+            &read_bundle(dir, ov, "block_tags")?,
+            ov,
+            "block_tags",
+            &mut warnings,
+            |id| registry.default_state(id).is_some(),
+        )?;
+        let fluid_tags = match read_optional_bundle(dir, ov, "fluid_tags")? {
+            Some(raw) => build_tags(&raw, ov, "fluid_tags", &mut warnings, |id| {
                 matches!(
                     id,
                     "minecraft:water"
@@ -334,7 +470,7 @@ impl GeneratorData {
             move || super::generator_blocks::BlockBehavior::load(&dir, registry, &tags, &fluids)
         })?;
         let structures = loading({
-            let (dir, tags) = (dir.to_owned(), block_tags.clone());
+            let (dir, tags, ov) = (dir.to_owned(), block_tags.clone(), ov.clone());
             move || -> Result<_, GeneratorError> {
                 let Ok(json) = fs::read_to_string(dir.join("blocks/structure-blocks.json")) else {
                     return Ok(None);
@@ -343,7 +479,7 @@ impl GeneratorData {
                     registry,
                     super::structure::StateTransforms::from_json(&json, registry.len())?,
                     &dir.join("structure"),
-                    read_optional_bundle(&dir, "processor_lists")?.unwrap_or_default(),
+                    read_optional_bundle(&dir, &ov, "processor_lists")?.unwrap_or_default(),
                     &tags,
                 ))))
             }
@@ -393,17 +529,21 @@ impl GeneratorData {
             .into_iter()
             .filter_map(|(key, integer)| integer.then_some(key))
             .collect();
-        let biomes = read_bundle(dir, "biomes")?;
-        let biome_tags = build_tags(&read_bundle(dir, "biome_tags")?, |id| {
-            biomes.contains_key(id)
-        })?;
+        let biomes = read_bundle(dir, ov, "biomes")?;
+        let biome_tags = build_tags(
+            &read_bundle(dir, ov, "biome_tags")?,
+            ov,
+            "biome_tags",
+            &mut warnings,
+            |id| biomes.contains_key(id),
+        )?;
         let biome_set = biomes.keys().cloned().collect::<BTreeSet<_>>();
         let conditions = MaterialConditionRegistry::from_json_with_biome_tags(
-            &read_bundle(dir, "conditions")?,
+            &read_bundle(dir, ov, "conditions")?,
             &biome_set,
             &biome_tags,
         )?;
-        let mut presets = read_optional_bundle(dir, "presets")?.unwrap_or_default();
+        let mut presets = read_optional_bundle(dir, ov, "presets")?.unwrap_or_default();
         let reports = dir.join("biome_parameters");
         if reports.is_dir() {
             for entry in fs::read_dir(&reports)? {
@@ -422,18 +562,26 @@ impl GeneratorData {
         }
         let source_catalog =
             BiomeSourceCatalog::new(&biome_set, &biome_tags, &presets.keys().cloned().collect())?;
-        let carvers = CarverCatalog::from_json(&read_bundle(dir, "carvers")?)?;
+        let carvers = CarverCatalog::from_json(&read_bundle(dir, ov, "carvers")?)?;
         let mut biome_names = Vec::new();
         let mut biome_ids = BTreeMap::new();
         let mut biome_json = Vec::new();
         let mut temperatures = Vec::new();
         let mut biome_carvers = Vec::new();
+        let mut rules = Vec::<super::carver::CarveRule>::new();
+        let mut biome_carving = Vec::new();
         for (name, json) in &biomes {
             biome_ids.insert(name.clone(), BiomeId(biome_names.len() as u32));
             biome_names.push(Arc::<str>::from(name.as_str()));
             temperatures.push(BiomeTemperatureSettings::from_json(json)?);
             let value: Value = serde_json::from_str(json)?;
             biome_carvers.push(carvers.decode_set(&value["carvers"].to_string())?);
+            biome_carving.push(carvers.rule(&value["carvers"].to_string())?.map(|rule| {
+                rules.iter().position(|r| *r == rule).unwrap_or_else(|| {
+                    rules.push(rule);
+                    rules.len() - 1
+                })
+            }));
             biome_json.push(json.clone());
         }
         let carving_blocks = CarvingBlocks::from_registry(
@@ -444,25 +592,51 @@ impl GeneratorData {
                 .collect(),
         )
         .map_err(|e| resource(format!("carving blocks: {e}")))?;
+        let mut carving_variants = Vec::new();
+        for rule in &rules {
+            let replaceable: BTreeSet<&str> = match rule.replaceable.strip_prefix('#') {
+                Some(tag) => tag_set(tag)?,
+                None => BTreeSet::from([rule.replaceable.as_str()]),
+            };
+            let uncarvable = (0..registry.len())
+                .filter_map(|i| registry.state(BlockStateId(i as u32)))
+                .map(|state| state.name.as_str())
+                .filter(|name| !replaceable.contains(name))
+                .map(str::to_owned)
+                .collect();
+            let mut blocks = CarvingBlocks::from_registry(registry, &uncarvable)
+                .map_err(|e| resource(format!("carving blocks: {e}")))?;
+            if rule.cave_air {
+                let state = |name| {
+                    registry
+                        .default_state(name)
+                        .ok_or_else(|| resource(format!("carving block {name}")))
+                };
+                blocks =
+                    blocks.with_carved_air(state("minecraft:air")?, state("minecraft:cave_air")?);
+            }
+            carving_variants.push(blocks);
+        }
         let feature_resources = match (
-            read_optional_bundle(dir, "features")?,
-            read_optional_bundle(dir, "placed_features")?,
+            read_optional_bundle(dir, ov, "features")?,
+            read_optional_bundle(dir, ov, "placed_features")?,
         ) {
             (Some(features), Some(placed)) => Some(FeatureResources {
                 features,
                 placed,
-                feature_tags: read_optional_bundle(dir, "feature_tags")?.unwrap_or_default(),
+                feature_tags: read_optional_bundle(dir, ov, "feature_tags")?.unwrap_or_default(),
                 blocks: joined(blocks)?,
                 fluid_tags,
-                state_providers: read_optional_bundle(dir, "state_providers")?.unwrap_or_default(),
+                state_providers: read_optional_bundle(dir, ov, "state_providers")?
+                    .unwrap_or_default(),
             }),
             _ => None,
         };
         let structures = joined(structures)?;
         let structure_resources = match (
-            read_optional_bundle(dir, "structures")?,
-            read_optional_bundle(dir, "structure_sets")?,
-            read_optional_bundle(dir, "template_pools")?,
+            read_optional_bundle(dir, ov, "structures")?,
+            read_optional_bundle(dir, ov, "structure_sets")?,
+            read_optional_bundle(dir, ov, "template_pools")?,
         ) {
             (Some(structures), Some(sets), Some(pools)) => Some(StructureBundles {
                 structures,
@@ -472,6 +646,11 @@ impl GeneratorData {
             _ => None,
         };
         let behaviours = joined(behaviours);
+        let noises = read_bundle(dir, ov, "noises")?;
+        let densities = read_bundle(dir, ov, "densities")?;
+        let mut rules = read_bundle(dir, ov, "rules")?;
+        let mut settings = read_bundle(dir, ov, "settings")?;
+        overrides::adapt_native_settings(&mut settings, &mut rules).map_err(resource)?;
         Ok(Arc::new(Self {
             behaviours,
             structure_resources,
@@ -479,11 +658,14 @@ impl GeneratorData {
             registry,
             states: GenBlockStates(states.into()),
             integers,
-            noises: read_bundle(dir, "noises")?,
-            densities: read_bundle(dir, "densities")?,
-            rules: read_bundle(dir, "rules")?,
-            settings: read_bundle(dir, "settings")?,
-            world_presets: read_bundle(dir, "world_presets")?,
+            noises,
+            densities,
+            rules,
+            settings,
+            world_presets: read_bundle(dir, ov, "world_presets")?,
+            dimensions: ov.apply(overrides::DIMENSIONS, BTreeMap::new()),
+            dimension_types: ov.apply(overrides::DIMENSION_TYPES, BTreeMap::new()),
+            warnings,
             presets,
             conditions,
             source_catalog,
@@ -493,11 +675,15 @@ impl GeneratorData {
             temperatures,
             biome_carvers,
             carving_blocks,
+            biome_carving,
+            carving_variants,
             block_tags,
             biome_tags,
             feature_resources,
             ring_cache: Mutex::new(Vec::new()),
             decorations: Mutex::new(Vec::new()),
+            old_chunk_facts: OnceLock::new(),
+            bound_block_tags: std::sync::OnceLock::new(),
         }))
     }
     /// The concentric ring positions (strongholds) of the generator for
@@ -577,6 +763,11 @@ impl GeneratorData {
     pub fn registry(&self) -> &'static BlockRegistry {
         self.registry
     }
+    /// What loading the data packs' entries left out (tags naming what is
+    /// missing), for the log.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
     pub fn block_states(&self) -> &GenBlockStates {
         &self.states
     }
@@ -598,6 +789,83 @@ impl GeneratorData {
     pub fn biome_names(&self) -> &[Arc<str>] {
         &self.biome_names
     }
+    fn old_chunk_facts(&self) -> &OldChunkFacts {
+        self.old_chunk_facts.get_or_init(|| {
+            let members = |tag: &str| -> std::collections::HashSet<&str> {
+                self.block_tags
+                    .get(tag)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect()
+            };
+            let (leaves, logs) = (members("minecraft:leaves"), members("minecraft:logs"));
+            let collision = self
+                .feature_resources
+                .as_ref()
+                .and_then(|resources| resources.blocks.as_ref())
+                .map(|blocks| &blocks.collision);
+            let surface_names = [
+                "minecraft:podzol",
+                "minecraft:gravel",
+                "minecraft:grass_block",
+                "minecraft:stone",
+                "minecraft:coarse_dirt",
+                "minecraft:sand",
+                "minecraft:red_sand",
+                "minecraft:mycelium",
+                "minecraft:snow_block",
+                "minecraft:terracotta",
+                "minecraft:dirt",
+            ];
+            let (mut ground, mut surface) = (Vec::new(), Vec::new());
+            for index in 0..self.registry.len() {
+                let id = BlockStateId(index as u32);
+                let name = self.registry.state(id).map_or("", |s| s.name.as_str());
+                surface.push(surface_names.contains(&name));
+                // An empty collision shape: air, the liquids (no entity stands
+                // on them), powder snow and the like; and leaves, logs and
+                // huge mushrooms, which `isGround` leaves out.
+                let excluded = self.states.get(id).air
+                    || leaves.contains(name)
+                    || logs.contains(name)
+                    || matches!(
+                        name,
+                        "minecraft:brown_mushroom_block"
+                            | "minecraft:red_mushroom_block"
+                            | "minecraft:water"
+                            | "minecraft:lava"
+                            | "minecraft:powder_snow"
+                    );
+                ground.push(
+                    !excluded
+                        && match collision {
+                            Some(registry) => registry
+                                .collision_block(id)
+                                .map_or(true, |block| !block.empty_shape),
+                            None => self.states.get(id).motion,
+                        },
+                );
+            }
+            OldChunkFacts { ground, surface }
+        })
+    }
+    /// `BlendingData.isGround` of a block state of an old chunk.
+    pub fn is_old_chunk_ground(&self, state: BlockStateId) -> bool {
+        self.old_chunk_facts()
+            .ground
+            .get(state.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+    /// Whether the block state is one of `BlendingData.SURFACE_BLOCKS`.
+    pub fn is_old_chunk_surface(&self, state: BlockStateId) -> bool {
+        self.old_chunk_facts()
+            .surface
+            .get(state.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
     pub fn biome_name(&self, id: BiomeId) -> &str {
         &self.biome_names[id.0 as usize]
     }
@@ -611,6 +879,21 @@ impl GeneratorData {
     }
     pub(super) fn integers(&self) -> &BTreeSet<(String, String)> {
         &self.integers
+    }
+    /// Feature block bindings over this data's blocks and block tags. The tags'
+    /// state sets are bound once and shared: each binding held 5 MB of them.
+    pub(super) fn feature_block_bindings(
+        &self,
+    ) -> Result<super::block_feature::FeatureBlockBindings<'static>, DecodeError> {
+        use super::block_feature::FeatureBlockBindings;
+        let bound = match self.bound_block_tags.get() {
+            Some(bound) => bound.clone(),
+            None => {
+                let bound = FeatureBlockBindings::bind_tags(self.registry, &self.block_tags)?;
+                self.bound_block_tags.get_or_init(|| bound).clone()
+            }
+        };
+        FeatureBlockBindings::with_bound_tags(self.registry, self.integers.clone(), bound)
     }
 }
 
@@ -637,6 +920,24 @@ pub struct ProtoChunk {
     pub entities: Vec<crate::nbt::Compound>,
 }
 impl ProtoChunk {
+    /// Its own heap bytes by part (`horizon-ctl memory`): packed blocks,
+    /// section palettes and lists, heightmaps, other terrain data, biomes,
+    /// and the box with its structure lists (the starts it shares not counted).
+    pub fn heap_bytes(&self) -> [usize; 6] {
+        let [storage, lists, heightmaps, other] = self.terrain.heap_bytes();
+        [
+            storage,
+            lists,
+            heightmaps,
+            other,
+            self.biomes.heap_bytes(),
+            std::mem::size_of::<Self>()
+                + self.block_entities.capacity()
+                    * std::mem::size_of::<([i32; 3], crate::nbt::Compound)>()
+                + self.structure_starts.capacity() * std::mem::size_of::<usize>()
+                + self.entities.capacity() * std::mem::size_of::<crate::nbt::Compound>(),
+        ]
+    }
     pub fn position(&self) -> ChunkPos {
         self.terrain.position()
     }
@@ -700,12 +1001,183 @@ impl ProtoChunk {
     }
 }
 
-/// Build range (minimum Y, height) of the vanilla dimension types.
-fn dimension_type_height(name: &str) -> Option<(i32, i32)> {
+/// 1.21.5 `NoiseChunk.preliminarySurfaceLevel(x, z)`: snap to the quart block
+/// coordinate, cache by that column, then scan from `minY + height` down to
+/// `minY` in `cellHeight` steps for the first
+/// `initialDensityWithoutJaggedness.compute(SinglePointContext) > 0.390625`,
+/// answering `Integer.MAX_VALUE` when none matches.
+#[derive(Debug)]
+struct PreliminarySurfaceSampler {
+    density: Arc<dyn DensitySampler>,
+    min_y: i32,
+    height: i32,
+    cell_height: i32,
+    cache: Mutex<HashMap<(i32, i32), i32>>,
+}
+impl PreliminarySurfaceSampler {
+    fn new(density: Arc<dyn DensitySampler>, min_y: i32, height: i32, cell_height: i32) -> Self {
+        Self {
+            density,
+            min_y,
+            height,
+            cell_height,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+    fn level(&self, context: &mut SamplerContext, x: i32, z: i32) -> Result<i32, SampleError> {
+        let qx = (x >> 2) << 2;
+        let qz = (z >> 2) << 2;
+        if let Some(level) = self.cache.lock().unwrap().get(&(qx, qz)) {
+            return Ok(*level);
+        }
+        let mut y = self.min_y.wrapping_add(self.height);
+        let mut level = i32::MAX;
+        while y >= self.min_y {
+            if self.density.sample_value(context, [qx, y, qz])? > 0.390625 {
+                level = y;
+                break;
+            }
+            y = y.wrapping_sub(self.cell_height);
+            if self.cell_height <= 0 {
+                break;
+            }
+        }
+        self.cache.lock().unwrap().insert((qx, qz), level);
+        Ok(level)
+    }
+}
+impl DensitySampler for PreliminarySurfaceSampler {
+    fn sample_value(
+        &self,
+        context: &mut SamplerContext,
+        position: [i32; 3],
+    ) -> Result<f64, SampleError> {
+        Ok(f64::from(self.level(context, position[0], position[2])?))
+    }
+}
+/// Extract 26.3's prepared `find_top_surface` initial-density child:
+/// `add(left = initialDensityWithoutJaggedness, right = -0.390625)`. Returns
+/// the child's JSON and the find-top-surface cell height (quart-aligned cells).
+fn prepared_preliminary_density(text: &str) -> Option<(String, i32)> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("minecraft:find_top_surface") {
+        return None;
+    }
+    let cell_height = value.get("cell_height").and_then(Value::as_i64)? as i32;
+    let density = value.get("density")?;
+    if density.get("type").and_then(Value::as_str) != Some("minecraft:add") {
+        return None;
+    }
+    if density.get("right").and_then(Value::as_f64) != Some(-0.390625) {
+        return None;
+    }
+    let left = density.get("left")?;
+    Some((left.to_string(), cell_height))
+}
+
+/// Numeric corrections from prepared 26.3 density/number data to the exact
+/// double values 1.21.5 uses. 26.3 serialized many 1.21.5 Java float/double
+/// literals as shortened decimals (some f32-rounded, some exact-decimal where
+/// 1.21.5 promotes a float literal). Names are the prepared density registry
+/// keys; values are the corresponding 1.21.5 native doubles.
+fn density_constant_patches(name: &str) -> Option<&'static [(f64, f64)]> {
+    const OFFSET: &[(f64, f64)] = &[(-0.50375, -0.5037500262260437)];
+    const RIDGES_FOLDED: &[(f64, f64)] = &[
+        (-0.6666667, -0.6666666666666666),
+        (-0.33333334, -0.3333333333333333),
+    ];
+    const SPAGHETTI_THICKNESS: &[(f64, f64)] = &[(-0.34999996, -0.35000000000000003)];
+    const NOODLE: &[(f64, f64)] = &[(-0.075, -0.07500000000000001)];
+    const ENTRANCES: &[(f64, f64)] = &[(-0.011500001, -0.011499999999999996)];
+    // 1.21.5 OreVeinifier's float literals promoted to double: 0.4F, -0.4F,
+    // 0.6F, -0.3F, 0.08F, 0.7F.
+    const ORE_VEIN: &[(f64, f64)] = &[
+        (0.4, 0.4000000059604645),
+        (-0.4, -0.4000000059604645),
+        (0.6, 0.6000000238418579),
+        (-0.3, -0.30000001192092896),
+        (0.08, 0.07999999821186066),
+        (0.7, 0.699999988079071),
+    ];
     match name {
-        "minecraft:overworld" | "minecraft:overworld_caves" => Some((-64, 384)),
-        "minecraft:the_nether" | "minecraft:the_end" => Some((0, 256)),
+        "minecraft:overworld/offset"
+        | "minecraft:overworld_amplified/offset"
+        | "minecraft:overworld_large_biomes/offset" => Some(OFFSET),
+        "minecraft:overworld/ridges_folded" => Some(RIDGES_FOLDED),
+        "minecraft:overworld/caves/spaghetti_2d_thickness_modulator" => Some(SPAGHETTI_THICKNESS),
+        "minecraft:overworld/caves/noodle" => Some(NOODLE),
+        "minecraft:overworld/caves/entrances" => Some(ENTRANCES),
+        name if name.starts_with("minecraft:overworld/ore_vein/") => Some(ORE_VEIN),
         _ => None,
+    }
+}
+fn replace_density_constants(value: &mut Value, patches: &[(f64, f64)]) -> bool {
+    match value {
+        Value::Number(number) => {
+            let Some(current) = number.as_f64() else {
+                return false;
+            };
+            if let Some((_, target)) = patches.iter().find(|(from, _)| *from == current) {
+                *number = serde_json::Number::from_f64(*target).expect("finite constant");
+                return true;
+            }
+            false
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= replace_density_constants(item, patches);
+            }
+            changed
+        }
+        Value::Object(fields) => {
+            let mut changed = false;
+            for value in fields.values_mut() {
+                changed |= replace_density_constants(value, patches);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+fn patch_prepared_density(name: &str, text: &str) -> Option<String> {
+    let patches = density_constant_patches(name)?;
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    let mut changed = replace_density_constants(&mut value, patches);
+    // 1.21.5 OreVeinifier's y bounds are inclusive (`maxY - y >= 0`), while
+    // the 26.3 rewrite's outer y range_choice excluded maxY: iron maxY -8 is
+    // the exclusive bound -7, copper maxY 50 is the exclusive bound 51.
+    let iron = name == "minecraft:overworld/ore_vein/iron_density";
+    let copper = name == "minecraft:overworld/ore_vein/copper_density";
+    if (iron || copper)
+        && let Value::Object(fields) = &mut value
+    {
+        if let Some((_, max)) = fields
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == "max_exclusive")
+        {
+            let (old, new) = if iron { (-8.0, -7.0) } else { (50.0, 51.0) };
+            if max.as_f64() == Some(old) {
+                *max = serde_json::Number::from_f64(new)
+                    .expect("finite constant")
+                    .into();
+                changed = true;
+            }
+        }
+    }
+    changed
+        .then(|| serde_json::to_string(&value).ok())
+        .flatten()
+}
+/// Deep-dark thresholds in 1.21.5 `OverworldBiomeBuilder.isDeepDarkRegion` are
+/// the float literals -0.225F and 0.9F promoted to double.
+fn patch_prepared_aquifers(settings: &mut Value) {
+    const DEEP_DARK: &[(f64, f64)] = &[(-0.225, -0.22499999403953552), (0.9, 0.8999999761581421)];
+    if let Some(exclusion) = settings
+        .get_mut("aquifers")
+        .and_then(|aquifers| aquifers.get_mut("exclusion"))
+    {
+        replace_density_constants(exclusion, DEEP_DARK);
     }
 }
 
@@ -722,6 +1194,11 @@ struct Settings {
     default_block: BlockStateId,
     default_fluid: BlockStateId,
     legacy: bool,
+    /// 1.21.5 noise settings block cell sizes (`4 * size_horizontal` and
+    /// `4 * size_vertical`), used for `NoiseBasedChunkGenerator.doFill` write
+    /// order; prepared settings without the size fields use 1 and 2.
+    cell_width: i32,
+    cell_height: i32,
 }
 
 /// The seed-bound pipeline for one random-source kind.
@@ -731,40 +1208,98 @@ struct Pipeline<R: RandomSource> {
     settings: Settings,
     root: R::Positional,
     router: RouterSamplers,
+    /// 1.21.5 `OreVeinifier` for settings with `ore_veins_enabled` (native 1.21.5 data).
+    veinifier: Option<OreVeinifier<R::Positional>>,
     climate: ClimateSampler,
     aquifer: Option<[Arc<dyn DensitySampler>; 6]>,
     rule: MaterialRule,
-    preliminary: Arc<dyn DensitySampler>,
+    /// 1.21.5 `initialDensityWithoutJaggedness` plus the noise settings that
+    /// define each chunk's preliminary-surface scan.
+    preliminary_density: Arc<dyn DensitySampler>,
+    preliminary_min_y: i32,
+    preliminary_height: i32,
+    preliminary_cell_height: i32,
     source: ResolvedBiomeSource,
     surface: MaterialSurface<R::Positional>,
-    noises: BTreeMap<String, Arc<dyn Noise>>,
+    noises: BTreeMap<String, Arc<dyn NoiseSource>>,
     extensions: MaterialExtensions<R::Positional>,
     picker: GlobalFluidPicker,
     zoom: BiomeZoom,
     biome_cache: BiomeCache,
     biome_work: ChunkWork,
     carver_cache: Mutex<HashMap<(i32, i32), BiomeId>>,
+    /// The dimension's 1.21.5 carving rule (an index of `GeneratorData::carving_variants`).
+    carving: Option<usize>,
     pub(super) decoration: Option<Arc<super::generator_decoration::Decoration>>,
     pub(super) structures: Option<super::generator_structures::StructureState>,
+    /// Definitions for explicit placement when automatic structure starts are off.
+    manual_structures: std::sync::OnceLock<Option<super::generator_structures::StructureState>>,
     /// The noise settings' `spawn_target` points.
     spawn_target: Vec<SpawnTargetPoint>,
+    /// The chunks an older version generated, which new chunks blend with.
+    old_world: std::sync::OnceLock<Arc<dyn super::blending::OldWorld>>,
     spawn_position: std::sync::OnceLock<[i32; 2]>,
+    /// A superflat world: its layers stand where the noise terrain would.
+    flat: Option<FlatLayers>,
+}
+/// `FlatLevelGeneratorSettings.getLayers` as `FlatLevelSource` reads them: the states from the
+/// level's minimum Y up, with the layers `adjustGenerationSettings` replaced by `null`
+/// (not opaque to `MOTION_BLOCKING`: a feature fills them later) marked.
+struct FlatLayers {
+    min_y: i32,
+    states: Vec<BlockStateId>,
+    /// `layers.get(i) == null`: `getBaseHeight` skips it, `getBaseColumn` reads it as air, and
+    /// `buildTerrain` leaves it for the `FillLayerFeature` that runs after the structures.
+    null: Vec<bool>,
+}
+/// A superflat world's generator settings (`FlatLevelGeneratorSettings`).
+#[derive(Clone, Debug)]
+pub struct FlatSettings {
+    /// The layers, bottom up: block id and height.
+    pub layers: Vec<(String, i32)>,
+    /// The biome the whole world is.
+    pub biome: String,
+    /// `structure_overrides`: the structure sets that may generate (all of them when `None`).
+    pub structure_overrides: Option<Vec<String>>,
+    /// `features`: the biome's own placed features decorate the world.
+    pub features: bool,
+    /// `lakes`: the lava lakes (`createLakesList`) take the biome's lakes step.
+    pub lakes: bool,
 }
 const CACHE_LIMIT: usize = 16384;
+/// What a generator's shared caches hold ([`OverworldGenerator::cache_census`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheCensus {
+    /// Chunks in the biome cache, and their bytes.
+    pub biome_chunks: usize,
+    pub biome_bytes: usize,
+    /// Carver origins whose biome is cached.
+    pub carver_entries: usize,
+    /// Chunks in the structure start cache, and how many of them hold starts.
+    pub start_chunks: usize,
+    pub start_lists: usize,
+}
 /// Coordinates only equal missing neighbour keys. Weak entries retain no
 /// computed values across eviction or explicit invalidation. Only one work
 /// lock may be held at a time; finish shared prerequisites before acquiring it.
-pub(super) struct ChunkWork(Mutex<HashMap<(i32, i32), std::sync::Weak<Mutex<()>>>>);
+/// Sharded by key: every worker asks for the locks of the same neighbourhoods.
+pub(super) struct ChunkWork(Box<[Mutex<HashMap<(i32, i32), std::sync::Weak<Mutex<()>>>>]>);
+const WORK_SHARDS: usize = 64;
+/// The shard of `key` among `shards` (a power of two).
+pub(super) fn shard_of(key: (i32, i32), shards: usize) -> usize {
+    let hash = (key.0 as u32).wrapping_mul(0x9E37_79B9) ^ (key.1 as u32).wrapping_mul(0x85EB_CA6B);
+    (hash >> (32 - shards.trailing_zeros())) as usize
+}
 impl ChunkWork {
     pub(super) fn new() -> Self {
-        Self(Mutex::new(HashMap::new()))
+        Self((0..WORK_SHARDS).map(|_| Mutex::default()).collect())
     }
     pub(super) fn at(&self, key: (i32, i32)) -> Arc<Mutex<()>> {
-        let mut work = self.0.lock().unwrap();
+        let mut work = self.0[shard_of(key, WORK_SHARDS)].lock().unwrap();
         if let Some(lock) = work.get(&key).and_then(std::sync::Weak::upgrade) {
             return lock;
         }
-        if work.len() >= 4096 {
+        if work.len() >= 4096 / WORK_SHARDS {
             // Keep every active builder/waiter on its original lock, including
             // when the result cache was cleared while it was in flight.
             work.retain(|_, lock| lock.strong_count() > 0);
@@ -803,10 +1338,21 @@ fn state(registry: &BlockRegistry, raw: &Value) -> Result<BlockStateId, Generato
     }
 }
 
-impl<R: RandomSource> Pipeline<R>
+impl<R: RandomSource + 'static> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
 {
+    /// One chunk's shared `NoiseChunk.preliminarySurfaceLevel` cache: the
+    /// aquifer and the surface/carving material contexts of that chunk share
+    /// this sampler, just as they share one vanilla `NoiseChunk`.
+    fn preliminary_sampler(&self) -> Arc<dyn DensitySampler> {
+        Arc::new(PreliminarySurfaceSampler::new(
+            self.preliminary_density.clone(),
+            self.preliminary_min_y,
+            self.preliminary_height,
+            self.preliminary_cell_height,
+        ))
+    }
     fn new(
         data: Arc<GeneratorData>,
         seed: i64,
@@ -816,6 +1362,9 @@ where
         with_structures: bool,
         level: Option<(i32, i32)>,
     ) -> Result<Self, GeneratorError> {
+        let mut settings_json = settings_json.clone();
+        patch_prepared_aquifers(&mut settings_json);
+        let settings_json = &settings_json;
         let registry = data.registry;
         let noise = &settings_json["noise"];
         let min_y = noise["min_y"]
@@ -841,11 +1390,52 @@ where
             legacy: settings_json["legacy_random_source"]
                 .as_bool()
                 .unwrap_or(false),
+            cell_width: noise
+                .get("size_horizontal")
+                .and_then(Value::as_i64)
+                .map_or(4, |size| (size as i32).wrapping_mul(4)),
+            cell_height: noise
+                .get("size_vertical")
+                .and_then(Value::as_i64)
+                .map_or(8, |size| (size as i32).wrapping_mul(4)),
         };
         let root = random.fork_positional();
         let codec = crate::registry::BlockStateJsonCodec::new(registry, data.integers.clone())
             .map_err(|e| resource(e.to_string()))?;
-        let mut densities = DensityRegistry::from_json(&data.noises, &data.densities)?;
+        let native_preliminary = settings_json
+            .get("noise_router")
+            .and_then(|router| router.get("initial_density_without_jaggedness"))
+            .is_some();
+        let mut density_json = data.densities.clone();
+        for (name, text) in density_json.iter_mut() {
+            if let Some(patched) = patch_prepared_density(name, text) {
+                *text = patched;
+            }
+        }
+        let mut prepared_density_root: Option<String> = None;
+        let mut preliminary_cell_height = settings_json
+            .get("noise")
+            .and_then(|noise| noise.get("size_vertical"))
+            .and_then(Value::as_i64)
+            .map(|size| (size as i32).wrapping_mul(4));
+        if !native_preliminary
+            && let Some(surface) = settings_json
+                .get("noise_router")
+                .and_then(|router| router.get("chunk_surface_level"))
+                .and_then(Value::as_str)
+            && let Some(prefix) = surface.strip_suffix("/chunk_surface_level")
+        {
+            let name = format!("{prefix}/preliminary_surface_level");
+            if let Some(text) = density_json.get(&name)
+                && let Some((density, cell_height)) = prepared_preliminary_density(text)
+            {
+                density_json.insert("horizon:preliminary_surface_density".to_owned(), density);
+                prepared_density_root = Some("horizon:preliminary_surface_density".to_owned());
+                preliminary_cell_height = Some(cell_height);
+            }
+        }
+        let preliminary_cell_height = preliminary_cell_height.unwrap_or(8).max(1);
+        let mut densities = DensityRegistry::from_json(&data.noises, &density_json)?;
         let router =
             NoiseRouter::from_json(&settings_json["noise_router"].to_string(), &mut densities)?;
         let aquifers = settings_json
@@ -853,6 +1443,36 @@ where
             .filter(|v| !v.is_null())
             .map(|v| AquiferConfig::from_json(&v.to_string(), &mut densities))
             .transpose()?;
+        // 1.21.5 applies ore veins during noise fill when the settings enable them: decode the
+        // router's three vein densities into the same registry (native settings only; prepared
+        // 26.3 settings have no `ore_veins_enabled` and keep their material-rule veins).
+        let ore_veins = settings_json
+            .get("ore_veins_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let vein_roots = if ore_veins {
+            let router_json = settings_json
+                .get("noise_router")
+                .ok_or_else(|| resource("noise_router"))?;
+            let mut roots = Vec::with_capacity(3);
+            for field in ["vein_toggle", "vein_ridged", "vein_gap"] {
+                let value = router_json
+                    .get(field)
+                    .ok_or_else(|| resource(format!("noise_router.{field}")))?;
+                roots.push(value.to_string());
+            }
+            let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+            let ids = densities.decode_functions(&roots)?;
+            Some([ids[0], ids[1], ids[2]])
+        } else {
+            None
+        };
+        // Native 1.21.5 `interpolated` markers are pass-through in the raw density codec; in a
+        // `NoiseChunk` every such node is a block interpolator over the settings' noise cells.
+        if settings.cell_width <= 0 || settings.cell_height <= 0 {
+            return Err(resource("noise cell size"));
+        }
+        densities.resolve_interpolated_markers(settings.cell_width, settings.cell_height);
         let mut library = MaterialRuleLibrary::from_json(
             &data.rules,
             &data.conditions,
@@ -866,30 +1486,41 @@ where
             .map(|config| library.compile_aquifer(config))
             .transpose()?
             .map(|samplers| AquiferField::ALL.map(|field| samplers.get(field).clone()));
+        let veinifier = match vein_roots {
+            Some([toggle, ridged, gap]) => {
+                let blocks = VeinBlocks::from_registry(registry).map_err(resource)?;
+                let toggle = library.function_sampler(toggle)?;
+                let ridged = library.function_sampler(ridged)?;
+                let gap = library.function_sampler(gap)?;
+                let mut ore_random = root.from_hash_of("minecraft:ore");
+                Some(OreVeinifier::new(
+                    toggle,
+                    ridged,
+                    gap,
+                    ore_random.fork_positional(),
+                    blocks,
+                ))
+            }
+            None => None,
+        };
         let rule_name = settings_json["material_rule"]
             .as_str()
             .ok_or_else(|| resource("material_rule"))?;
         let rule = library.rule(rule_name)?;
-        let preliminary = router.get(RouterField::ChunkSurfaceLevel).clone();
+        let preliminary_density: Arc<dyn DensitySampler> = if native_preliminary {
+            router.get(RouterField::ChunkSurfaceLevel).clone()
+        } else if let Some(root) = &prepared_density_root {
+            library.named_density(root)?
+        } else {
+            // 1.21.5's settings with `initial_density_without_jaggedness = 0.0`
+            // scan to Integer.MAX_VALUE.
+            Arc::new(ConstantSampler(0.0))
+        };
         let spawn_target = match settings_json.get("spawn_target") {
             Some(Value::Array(points)) => points
                 .iter()
-                .map(|point| {
-                    let Value::Object(fields) = point else {
-                        return Err(resource("spawn_target point"));
-                    };
-                    let parameters = fields
-                        .iter()
-                        .map(|(name, interval)| {
-                            Ok((
-                                library.named_density(name)?,
-                                decode_parameter(&interval.to_string())?,
-                            ))
-                        })
-                        .collect::<Result<_, GeneratorError>>()?;
-                    Ok(SpawnTargetPoint { parameters })
-                })
-                .collect::<Result<_, GeneratorError>>()?,
+                .map(|point| spawn_target_point(point, &router, &mut library))
+                .collect::<Result<Vec<_>, GeneratorError>>()?,
             _ => Vec::new(),
         };
         let source_json = generator["biome_source"].to_string();
@@ -898,17 +1529,29 @@ where
             .decode(&source_json)?
             .resolve(&data.presets)
             .map_err(|e| resource(format!("biome source: {e}")))?;
+        // Every biome of a dimension carves the same blocks (1.21.5's carvers of the overworld
+        // and of the nether each share one rule).
+        let mut carving = None;
+        for name in source.possible_biomes() {
+            let Some(id) = data.biome_id(name) else {
+                continue;
+            };
+            if let Some(rule) = data.biome_carving[id.0 as usize] {
+                if carving.is_some_and(|c| c != rule) {
+                    return Err(resource("a dimension's biomes carve different blocks"));
+                }
+                carving = Some(rule);
+            }
+        }
         let climate = router.climate_sampler();
-        let mut noises = BTreeMap::new();
+        let mut noises: BTreeMap<String, Arc<dyn NoiseSource>> = BTreeMap::new();
         for (name, json) in &data.noises {
-            let noise: Arc<dyn Noise> = Arc::new(
-                decode_noise(json)?
-                    .create(&mut root.from_hash_of(name))
-                    .map_err(DecodeError::from)?,
-            );
+            let mut source = root.from_hash_of(name);
+            let noise: Arc<dyn NoiseSource> =
+                Arc::new(NormalNoise::create(&mut source, decode_noise(json)?));
             noises.insert(name.clone(), noise);
         }
-        let noise = |name: &str| -> Result<Arc<dyn Noise>, GeneratorError> {
+        let noise = |name: &str| -> Result<Arc<dyn NoiseSource>, GeneratorError> {
             noises
                 .get(name)
                 .cloned()
@@ -957,10 +1600,14 @@ where
             settings,
             root,
             router,
+            veinifier,
             climate,
             aquifer,
             rule,
-            preliminary,
+            preliminary_density,
+            preliminary_min_y: min_y,
+            preliminary_height: height,
+            preliminary_cell_height,
             source,
             surface,
             noises,
@@ -969,10 +1616,14 @@ where
             biome_cache: Mutex::new(HashMap::new()),
             biome_work: ChunkWork::new(),
             carver_cache: Mutex::new(HashMap::new()),
+            carving,
             decoration: None,
             structures: None,
+            manual_structures: std::sync::OnceLock::new(),
             spawn_target,
+            old_world: std::sync::OnceLock::new(),
             spawn_position: std::sync::OnceLock::new(),
+            flat: None,
         };
         pipeline.decoration = pipeline
             .data
@@ -987,28 +1638,126 @@ where
             let rings = pipeline.data.rings_for(seed, generator);
             pipeline.structures =
                 super::generator_structures::StructureState::new(&pipeline.data, &possible, rings)?;
+            if let Some(state) = pipeline.structures.as_mut() {
+                state.fixed_biome = generator["biome_source"]["type"] == "minecraft:fixed";
+            }
+            // ChunkGenerator.createState reads getOrigin: a noise generator
+            // answers the chunk of its NoiseSpawnFinder position, others
+            // chunk 0 0. Only a dimension-origin structure set reads it.
+            if pipeline
+                .structures
+                .as_ref()
+                .is_some_and(|state| state.needs_dimension_origin())
+                && let Ok([x, z]) = pipeline.spawn_column()
+            {
+                let origin = ChunkPos::new(x >> 4, z >> 4);
+                if let Some(state) = pipeline.structures.as_mut() {
+                    state.set_dimension_origin(origin);
+                }
+            }
         }
         Ok(pipeline)
     }
+    /// `NoiseBasedChunkGenerator.getOrigin`'s spawn column: the
+    /// NoiseSpawnFinder position, or 0 0 when the noise settings have no
+    /// spawn target (`ChunkGenerator.getOrigin`). Cached.
+    fn spawn_column(&self) -> Result<[i32; 2], GeneratorError> {
+        if let Some(position) = self.spawn_position.get() {
+            return Ok(*position);
+        }
+        // ChunkGenerator.getOrigin is 0 0 without a spawn target.
+        let position = if self.spawn_target.is_empty() {
+            [0, 0]
+        } else {
+            find_spawn_position(&self.spawn_target, &mut SamplerContext::cached())
+                .map_err(|e| GeneratorError::Stage("spawn search", e.to_string()))?
+        };
+        Ok(*self.spawn_position.get_or_init(|| position))
+    }
+    /// Manual placement reads the registry without enabling the automatic
+    /// structure state, its placement sets, starts or locate searches.
+    fn placement_structures(&self) -> Option<&super::generator_structures::StructureState> {
+        self.structures.as_ref().or_else(|| {
+            self.manual_structures
+                .get_or_init(|| {
+                    super::generator_structures::StructureState::new(
+                        &self.data,
+                        &BTreeSet::new(),
+                        Arc::new(std::sync::OnceLock::new()),
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .as_ref()
+        })
+    }
     fn generation(&self) -> WorldGenerationContext {
+        // `new WorldGenerationContext(generator, level)`: the larger minimum Y and the smaller
+        // height of the generator and the level (`FlatLevelSource`: 0 and 384).
+        if self.flat.is_some() {
+            return WorldGenerationContext::new(
+                self.settings.level_min_y.max(0),
+                self.settings.level_height.min(384),
+                self.settings.sea_level,
+            );
+        }
         WorldGenerationContext::new(
             self.settings.noise_min_y,
             self.settings.noise_height,
             self.settings.sea_level,
         )
     }
+    /// `Blender.of(region)` for the chunk at `pos`.
+    fn blender_at(&self, pos: ChunkPos) -> Arc<super::blending::Blender> {
+        // `SharedConstants.DEBUG_DISABLE_BLENDING`.
+        static DISABLED: OnceLock<bool> = OnceLock::new();
+        if *DISABLED.get_or_init(|| std::env::var_os("HORIZON_DISABLE_BLENDING").is_some()) {
+            return Arc::new(super::blending::Blender::empty());
+        }
+        Arc::new(match self.old_world.get() {
+            Some(world) => super::blending::Blender::of(world.as_ref(), pos),
+            None => super::blending::Blender::empty(),
+        })
+    }
     fn biome_chunk(
         &self,
         worker: &mut WorkerState,
         pos: ChunkPos,
     ) -> Result<Arc<BiomeChunk<BiomeId>>, GeneratorError> {
+        self.biome_chunk_or_busy(worker, pos, true)
+            .map(|chunk| chunk.expect("waited for the builder"))
+    }
+    /// The chunk's biomes, built here if no other thread is building them.
+    /// With `wait` false, None when another thread is building them now.
+    fn biome_chunk_or_busy(
+        &self,
+        worker: &mut WorkerState,
+        pos: ChunkPos,
+        wait: bool,
+    ) -> Result<Option<Arc<BiomeChunk<BiomeId>>>, GeneratorError> {
         if let Some(chunk) = self.biome_cache.lock().unwrap().get(&(pos.x, pos.z)) {
-            return Ok(chunk.clone());
+            return Ok(Some(chunk.clone()));
+        }
+        // An old chunk keeps the biomes it was saved with.
+        if let Some(old) = self
+            .old_world
+            .get()
+            .and_then(|world| world.old_biomes(pos.x, pos.z))
+        {
+            return Ok(Some(old));
         }
         let work = self.biome_work.at((pos.x, pos.z));
-        let _work = work.lock().unwrap();
+        let _work = if wait {
+            work.lock().unwrap()
+        } else {
+            match work.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+            }
+        };
         if let Some(chunk) = self.biome_cache.lock().unwrap().get(&(pos.x, pos.z)) {
-            return Ok(chunk.clone());
+            return Ok(Some(chunk.clone()));
         }
         let (min, height) = (self.settings.level_min_y, self.settings.level_height);
         let mut chunk = BiomeChunk::new(pos, min, height, BiomeId(0)).map_err(stage("biomes"))?;
@@ -1029,12 +1778,29 @@ where
             )
             .map_err(stage("biomes"))?;
         let ids = &self.data.biome_ids;
+        let blender = self.blender_at(pos);
+        // Names point into the source's parameter list: neighbouring quarts
+        // mostly resolve to the same entry, so skip the map lookup for it.
+        let mut last: Option<(*const str, BiomeId)> = None;
         chunk
-            .fill(min, min + height - 1, |quart| {
-                resolver
+            .fill(min, min + height - 1, |quart| -> Result<BiomeId, String> {
+                // `Blender.getBiomeResolver`: an old chunk's biome near it.
+                if !blender.is_empty()
+                    && let Some(old) = blender.blend_biome(quart[0], quart[1], quart[2])
+                {
+                    return Ok(old);
+                }
+                let name = resolver
                     .sample_prepared(context, volume.as_ref(), quart)
-                    .map_err(|e| e.to_string())
-                    .and_then(|name| ids.get(name).copied().ok_or_else(|| name.to_owned()))
+                    .map_err(|e| e.to_string())?;
+                if let Some((pointer, id)) = last {
+                    if std::ptr::eq(pointer, name) {
+                        return Ok(id);
+                    }
+                }
+                let id = ids.get(name).copied().ok_or_else(|| name.to_owned())?;
+                last = Some((name as *const str, id));
+                Ok(id)
             })
             .map_err(stage("biomes"))?;
         let chunk = Arc::new(chunk);
@@ -1043,7 +1809,7 @@ where
             cache.clear();
         }
         cache.insert((pos.x, pos.z), chunk.clone());
-        Ok(chunk)
+        Ok(Some(chunk))
     }
     fn carver_biome(&self, worker: &mut WorkerState, origin: ChunkPos) -> Result<BiomeId, String> {
         let key = (origin.x, origin.z);
@@ -1144,28 +1910,55 @@ where
         );
         let mut clock = std::time::Instant::now();
         let mut neighbors = Vec::with_capacity(9);
-        let mut possible = BTreeSet::new();
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let chunk = self.biome_chunk(
-                    worker,
-                    ChunkPos::new(pos.x.wrapping_add(dx), pos.z.wrapping_add(dz)),
-                )?;
+        // The biome ids present, as a bitset: ascending like a sorted set.
+        let mut seen: Vec<u64> = Vec::new();
+        // Build the neighbours no other thread is building first, then wait
+        // for the rest (each is built once, by whichever thread gets it).
+        let around =
+            |i: i32| ChunkPos::new(pos.x.wrapping_add(i % 3 - 1), pos.z.wrapping_add(i / 3 - 1));
+        let mut ready: [Option<Arc<BiomeChunk<BiomeId>>>; 9] = Default::default();
+        for (i, slot) in ready.iter_mut().enumerate() {
+            *slot = self.biome_chunk_or_busy(worker, around(i as i32), false)?;
+        }
+        for (i, slot) in ready.iter_mut().enumerate() {
+            let chunk = match slot.take() {
+                Some(chunk) => chunk,
+                None => self.biome_chunk(worker, around(i as i32))?,
+            };
+            {
                 let mut section = 0;
+                let mut last = None;
                 while let Some(biomes) = chunk.section(section) {
-                    possible.extend(biomes.iter().copied());
+                    for &id in biomes {
+                        if last == Some(id) {
+                            continue;
+                        }
+                        last = Some(id);
+                        let word = id.0 as usize / 64;
+                        if seen.len() <= word {
+                            seen.resize(word + 1, 0);
+                        }
+                        seen[word] |= 1 << (id.0 % 64);
+                    }
                     section += 1;
                 }
                 neighbors.push((*chunk).clone());
             }
         }
+        let possible = seen.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut bits = bits;
+            std::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let bit = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    BiomeId(word as u32 * 64 + bit)
+                })
+            })
+        });
         let center = neighbors[4].clone();
         let biomes =
             BiomeRegion::new(neighbors, obfuscate_seed(self.seed)).map_err(stage("biomes"))?;
-        let possible = possible
-            .into_iter()
-            .map(|id| data.biome_name(id).to_owned())
-            .collect();
+        let possible = possible.map(|id| data.biome_name(id).to_owned()).collect();
         worker.timings.biomes += lap(&mut clock);
         let mut chunk = TerrainChunk::new(
             pos,
@@ -1176,7 +1969,7 @@ where
         )
         .map_err(stage("noise"))?;
         chunk.set_generation_stage(PreLightChunkStage::Biomes);
-        let (references, own_starts) = match &self.structures {
+        let (references, mut own_starts) = match &self.structures {
             Some(structures) => {
                 let mut queries = StructureQueries {
                     pipeline: self,
@@ -1190,61 +1983,150 @@ where
             }
             None => (Vec::new(), Starts::default()),
         };
-        if let Some(beard) = self
-            .structures
-            .as_ref()
-            .and_then(|s| s.beardifier(&references, pos))
-        {
-            *context = std::mem::take(context).with_world_fields(
-                horizon_core::density::WorldFields::default().with_field(
-                    horizon_core::density::WorldField::Beardifier,
-                    Arc::new(beard),
-                ),
+        if chunk.below_zero_retrogen().is_some() {
+            own_starts = Arc::new(
+                own_starts
+                    .iter()
+                    .filter(|start| chunk.accepts_structure_start(start))
+                    .cloned()
+                    .collect(),
             );
         }
-        worker.timings.structures += lap(&mut clock);
+        // `FlatLevelSource.buildTerrain`: the layers, and nothing else (no noise, surface or carvers).
+        if let Some(flat) = &self.flat {
+            for (i, &state) in flat.states.iter().enumerate() {
+                let y = flat.min_y + i as i32;
+                if y >= self.settings.level_min_y + self.settings.level_height {
+                    break;
+                }
+                if flat.null[i] || data.states.get(state).is_air() {
+                    continue;
+                }
+                for z in 0..16 {
+                    for x in 0..16 {
+                        chunk
+                            .set_block_raw(
+                                pos.x.wrapping_shl(4) + x,
+                                y,
+                                pos.z.wrapping_shl(4) + z,
+                                state,
+                            )
+                            .map_err(stage("flat"))?;
+                    }
+                }
+            }
+            chunk
+                .prime_heightmaps(&[
+                    HeightmapType::WorldSurfaceWg,
+                    HeightmapType::OceanFloorWg,
+                    HeightmapType::MotionBlocking,
+                    HeightmapType::MotionBlockingNoLeaves,
+                    HeightmapType::OceanFloor,
+                    HeightmapType::WorldSurface,
+                ])
+                .map_err(stage("heightmaps"))?;
+            chunk.set_generation_stage(PreLightChunkStage::Terrain);
+            return Ok(ProtoChunk {
+                terrain: chunk,
+                biomes: center,
+                data: data.clone(),
+                decorated: false,
+                block_entities: Vec::new(),
+                structure_starts: references,
+                own_starts,
+                entities: Vec::new(),
+            });
+        }
         let volume = DensityVolume::new(
             [16, height, 16],
             [pos.x.wrapping_shl(4), min, pos.z.wrapping_shl(4)],
             [1; 3],
         )
         .map_err(stage("noise"))?;
+        let preliminary = self.preliminary_sampler();
+        let blender = self.blender_at(pos);
+        let beard = self
+            .structures
+            .as_ref()
+            .and_then(|s| s.beardifier(&references, pos));
+        if beard.is_some() || !blender.is_empty() {
+            let mut fields = horizon_core::density::WorldFields::default();
+            if let Some(beard) = beard {
+                fields = fields.with_field(
+                    horizon_core::density::WorldField::Beardifier,
+                    Arc::new(beard),
+                );
+            }
+            if !blender.is_empty() {
+                let buffer = Arc::new(blender.output_buffer(volume));
+                for (field, offset) in [
+                    (horizon_core::density::WorldField::BlendAlpha, false),
+                    (horizon_core::density::WorldField::BlendOffset, true),
+                ] {
+                    fields = fields.with_field(
+                        field,
+                        Arc::new(super::blending::BlendFieldSampler {
+                            buffer: buffer.clone(),
+                            offset,
+                        }),
+                    );
+                }
+                fields = fields.with_blender(blender.clone());
+            }
+            *context = std::mem::take(context).with_world_fields(fields);
+        }
+        worker.timings.structures += lap(&mut clock);
         worker.timings.noise += lap(&mut clock);
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
-            Some(samplers) => Box::new(
-                NoiseBasedAquifer::new(
-                    AquiferSamplers::new(samplers.clone()),
-                    self.picker,
-                    self.root
-                        .from_hash_of("minecraft:aquifer")
-                        .fork_positional(),
-                    RegistryAquiferBlockStates::new(data.registry).map_err(stage("aquifer"))?,
-                    volume,
-                    context,
+            Some(samplers) => {
+                let mut fields = samplers.clone();
+                fields[AquiferField::SurfaceLevel as usize] = preliminary.clone();
+                Box::new(
+                    NoiseBasedAquifer::new_chunk(
+                        AquiferSamplers::new(fields),
+                        self.picker,
+                        self.root
+                            .from_hash_of("minecraft:aquifer")
+                            .fork_positional(),
+                        RegistryAquiferBlockStates::new(data.registry).map_err(stage("aquifer"))?,
+                        pos,
+                        self.settings.noise_min_y,
+                        self.settings.noise_height,
+                    )
+                    .map_err(stage("aquifer"))?,
                 )
-                .map_err(stage("aquifer"))?,
-            ),
+            }
             None => Box::new(DisabledAquifer::new(
                 self.picker,
                 data.registry.default_state("minecraft:air").unwrap(),
             )),
         };
         worker.timings.noise += lap(&mut clock);
-        fill_noise(
+        fill_noise_cells_with_veinifier(
             &mut chunk,
             volume,
             self.router.get(RouterField::FinalDensity).as_ref(),
             context,
             aquifer.as_mut(),
             self.settings.default_block,
+            self.settings.cell_width,
+            self.settings.cell_height,
+            self.veinifier.as_ref().map(|v| v as &dyn TerrainVeinifier),
         )
         .map_err(stage("noise"))?;
         let generation = self.generation();
         worker.timings.noise += lap(&mut clock);
+        // The surface rule, compiled by this worker's first chunk.
+        let mut shared = worker
+            .surface_rule
+            .take()
+            .and_then(|cache| cache.downcast::<CompiledSurfaceRule<R>>().ok())
+            .map(|cache| *cache);
         if !self.identity_end_surface(pos) {
-            build_surface(
+            build_surface_shared(
                 &mut chunk,
-                self.rule.clone(),
+                &self.rule,
+                &mut shared,
                 SurfaceInputs::<R, _> {
                     generation,
                     noise_volume: volume,
@@ -1260,10 +2142,11 @@ where
                         )),
                         possible: Some(possible),
                     },
-                    preliminary_surface: self.preliminary.clone(),
+                    preliminary_surface: preliminary.clone(),
                     density_context: context,
                     write_min_y: min,
                     write_max_y: min + height - 1,
+                    legacy: self.settings.legacy,
                 },
                 &self.extensions,
             )
@@ -1283,10 +2166,11 @@ where
                 self.router.get(RouterField::Erosion).as_ref(),
             );
             let mut biome_context = SamplerContext::default();
-            apply_carving_mask(
+            apply_carving_mask_shared(
                 &mut chunk,
                 &mask,
-                self.rule.clone(),
+                &self.rule,
+                &mut shared,
                 TopMaterialInputs::<R, _> {
                     generation,
                     root: self.root.clone(),
@@ -1297,15 +2181,17 @@ where
                         uniform_biomes: None,
                         possible: None,
                     },
-                    preliminary_surface: self.preliminary.clone(),
+                    preliminary_surface: preliminary.clone(),
                     density_context: context,
                 },
                 aquifer.as_mut(),
-                &data.carving_blocks,
-                |_| true,
+                self.carving
+                    .map_or(&data.carving_blocks, |i| &data.carving_variants[i]),
+                |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
             )
             .map_err(stage("carvers"))?;
         }
+        worker.surface_rule = shared.map(|rule| Box::new(rule) as Box<dyn Any + Send>);
         worker.timings.carvers += lap(&mut clock);
         chunk
             .prime_heightmaps(&[
@@ -1334,10 +2220,30 @@ impl<R: RandomSource> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
 {
+    /// WorldGenRegion's level random, positioned at the center chunk.
+    fn region_random_at(&self, center: ChunkPos) -> R {
+        self.root
+            .from_hash_of("minecraft:worldgen_region_random")
+            .fork_positional()
+            .at(BlockPos::new(
+                center.x.wrapping_shl(4),
+                0,
+                center.z.wrapping_shl(4),
+            ))
+    }
+    /// The Y range `getBaseHeight` and `getBaseColumn` answer for: the noise's, or a superflat
+    /// world's whole level (its layers are not bound by any noise settings).
+    fn column_range(&self) -> (i32, i32) {
+        if self.flat.is_some() {
+            (self.settings.level_min_y, self.settings.level_height)
+        } else {
+            (self.settings.noise_min_y, self.settings.noise_height)
+        }
+    }
     /// ChunkGenerator.getBaseHeight: the first free Y above the noise column
     /// (with aquifers, without terrain adaptation) for a heightmap type.
     fn base_height(&self, x: i32, z: i32, kind: HeightmapType) -> i32 {
-        let min = self.settings.noise_min_y;
+        let (min, _) = self.column_range();
         let mut found = min;
         self.noise_column(x, z, &mut |y, state| {
             if kind.is_opaque(self.data.states.get(state)) {
@@ -1355,7 +2261,7 @@ where
     }
     /// One noise-column pass, as opacities for each heightmap kind.
     fn base_columns(&self, x: i32, z: i32, kinds: &[HeightmapType]) -> Vec<Vec<bool>> {
-        let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
+        let (min, height) = self.column_range();
         let mut columns = vec![vec![false; height as usize]; kinds.len()];
         self.noise_column(x, z, &mut |y, state| {
             let state = self.data.states.get(state);
@@ -1371,7 +2277,7 @@ where
     /// are never cobwebs or bamboo saplings).
     fn noise_blocks(&self, x: i32, z: i32) -> super::structure::start::NoiseColumn {
         use super::structure::start::{NoiseBlock, NoiseColumn};
-        let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
+        let (min, height) = self.column_range();
         let mut blocks = vec![NoiseBlock::Air; height as usize];
         let registry = self.data.registry;
         self.noise_column(x, z, &mut |y, state| {
@@ -1392,30 +2298,62 @@ where
     }
     /// iterateNoiseColumn from the top down until `visit` returns true.
     fn noise_column(&self, x: i32, z: i32, visit: &mut dyn FnMut(i32, BlockStateId) -> bool) {
+        // `FlatLevelSource.getBaseHeight` and `getBaseColumn`: the layers, and air above them.
+        if let Some(flat) = &self.flat {
+            let air = self.data.registry.default_state("minecraft:air");
+            let top = self.settings.level_min_y + self.settings.level_height;
+            for y in (self.settings.level_min_y..top).rev() {
+                let i = (y - flat.min_y) as usize;
+                let state = match flat.states.get(i) {
+                    Some(&state) if !flat.null[i] => state,
+                    _ => match air {
+                        Some(air) => air,
+                        None => return,
+                    },
+                };
+                if visit(y, state) {
+                    return;
+                }
+            }
+            return;
+        }
         let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
         let Ok(volume) = DensityVolume::new([1, height, 1], [x, min, z], [1; 3]) else {
             return;
         };
         let mut context = SamplerContext::cached();
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
-            Some(samplers) => match RegistryAquiferBlockStates::new(self.data.registry)
-                .ok()
-                .and_then(|blocks| {
-                    NoiseBasedAquifer::new(
-                        AquiferSamplers::new(samplers.clone()),
-                        self.picker,
-                        self.root
-                            .from_hash_of("minecraft:aquifer")
-                            .fork_positional(),
-                        blocks,
-                        volume,
-                        &mut context,
-                    )
+            Some(samplers) => {
+                // Native 1.21.5 settings synthesize `aquifers.surface_level`
+                // as a 0.0 placeholder; every aquifer site must use the
+                // column's preliminary surface instead, as `generate` does.
+                let mut fields = samplers.clone();
+                fields[AquiferField::SurfaceLevel as usize] =
+                    Arc::new(PreliminarySurfaceSampler::new(
+                        self.preliminary_density.clone(),
+                        self.preliminary_min_y,
+                        self.preliminary_height,
+                        self.preliminary_cell_height,
+                    ));
+                match RegistryAquiferBlockStates::new(self.data.registry)
                     .ok()
-                }) {
-                Some(aquifer) => Box::new(aquifer),
-                None => return,
-            },
+                    .and_then(|blocks| {
+                        NoiseBasedAquifer::new(
+                            AquiferSamplers::new(fields),
+                            self.picker,
+                            self.root
+                                .from_hash_of("minecraft:aquifer")
+                                .fork_positional(),
+                            blocks,
+                            volume,
+                            &mut context,
+                        )
+                        .ok()
+                    }) {
+                    Some(aquifer) => Box::new(aquifer),
+                    None => return,
+                }
+            }
             None => Box::new(DisabledAquifer::new(
                 self.picker,
                 self.data.registry.default_state("minecraft:air").unwrap(),
@@ -1474,23 +2412,66 @@ where
         self.worker.heights.insert((x, z, kind as u8), h);
         h
     }
+    /// JigsawPlacement.couldStructureExistInColumn: one resolver for the
+    /// column (createResolverForChunk, a bulk climate volume of 1 x n x 1
+    /// quarts, as the biome stage samples a chunk), then each quart from the
+    /// bottom. One volume costs about what a few single climate samples do;
+    /// a column without a valid biome took one sample per quart (~500 in To
+    /// The Max).
     fn column_has_valid_biome(&mut self, x: i32, z: i32, min_y: i32, max_y: i32) -> bool {
-        use super::structure::start::StartContext;
-        ((min_y >> 2)..=(max_y >> 2)).any(|qy| {
-            let id = self.noise_biome([x >> 2, qy, z >> 2]);
+        let (qx, qz, qmin, qmax) = (x >> 2, z >> 2, min_y >> 2, max_y >> 2);
+        if qmin > qmax {
+            return false;
+        }
+        let pipeline = self.pipeline;
+        let mut resolver = pipeline.source.resolver(
+            &pipeline.climate,
+            pipeline.router.get(RouterField::Erosion).as_ref(),
+        );
+        let context = &mut self.worker.biome_context;
+        let volume = resolver
+            .prepare_volume(context, [qx, qmin, qz], [1, qmax - qmin + 1, 1])
+            .ok()
+            .flatten();
+        (qmin..=qmax).any(|qy| {
+            let id = resolver
+                .sample_prepared(context, volume.as_ref(), [qx, qy, qz])
+                .ok()
+                .and_then(|name| pipeline.data.biome_id(name))
+                .unwrap_or(BiomeId(0));
             self.valid.contains(&id)
         })
     }
 }
-impl<R: RandomSource> super::structure::start::StartContext for StructureQueries<'_, R>
+impl<R: RandomSource + 'static> super::structure::start::StartContext for StructureQueries<'_, R>
 where
     R::Positional: Clone + Send + Sync,
 {
+    fn is_old_chunk(&self, chunk: ChunkPos) -> bool {
+        self.pipeline
+            .old_world
+            .get()
+            .is_some_and(|world| world.is_old_chunk(chunk.x, chunk.z))
+    }
+    fn saved_starts(&self, chunk: ChunkPos) -> Vec<super::blending::SavedStart> {
+        self.pipeline
+            .old_world
+            .get()
+            .map(|world| world.saved_starts(chunk.x, chunk.z))
+            .unwrap_or_default()
+    }
     fn seed(&self) -> i64 {
         self.pipeline.seed
     }
     fn sea_level(&self) -> i32 {
         self.pipeline.settings.sea_level
+    }
+    fn generator_min_y(&self) -> i32 {
+        if self.pipeline.flat.is_some() {
+            0
+        } else {
+            self.pipeline.settings.noise_min_y
+        }
     }
     fn base_column(&mut self, x: i32, z: i32, kind: HeightmapType) -> Vec<bool> {
         self.pipeline.base_column(x, z, kind)
@@ -1510,7 +2491,15 @@ where
         self.pipeline.generation()
     }
     fn noise_biome(&mut self, quart: [i32; 3]) -> BiomeId {
-        self.noise_biomes(&[quart])[0]
+        if let Some(&id) = self.worker.structure_biomes.get(&quart) {
+            return id;
+        }
+        let id = self.noise_biomes(&[quart])[0];
+        if self.worker.structure_biomes.len() >= 1 << 16 {
+            self.worker.structure_biomes.clear();
+        }
+        self.worker.structure_biomes.insert(quart, id);
+        id
     }
     fn noise_biomes(&mut self, quarts: &[[i32; 3]]) -> Vec<BiomeId> {
         let mut resolver = self.pipeline.source.resolver(
@@ -1528,8 +2517,15 @@ where
             })
             .collect()
     }
-    fn set_valid_biomes(&mut self, biomes: &BTreeSet<BiomeId>) {
-        self.valid = biomes.clone();
+    /// `None` is `/place structure`'s `biome -> true`: every biome the bundle
+    /// knows counts as valid.
+    fn set_valid_biomes(&mut self, biomes: Option<&BTreeSet<BiomeId>>) {
+        self.valid = match biomes {
+            Some(biomes) => biomes.clone(),
+            None => (0..self.pipeline.data.biome_names().len() as u32)
+                .map(BiomeId)
+                .collect(),
+        };
     }
 }
 
@@ -1539,13 +2535,76 @@ enum Biomes<'a, 'b> {
         &'a mut super::biome_source::BiomeSourceResolver<'b>,
         &'a mut SamplerContext,
     ),
+    /// A resolver whose answers are kept per quart: far sampling paints eight
+    /// depths of every column, and neighbouring columns share quarts, so most
+    /// queries repeat one (each is a full climate sample and parameter search).
+    Memo(
+        &'a mut super::biome_source::BiomeSourceResolver<'b>,
+        &'a mut SamplerContext,
+        &'a mut BiomeMemo,
+    ),
 }
-// Lazy equality proofs for the eight quart corners of a block-biome cell.
-// Adjacent blocks share these candidates even though their zoom distances differ.
+/// Resolved biomes by quart (`Biomes::Memo`).
+struct BiomeMemo {
+    biomes: HashMap<[i32; 3], BiomeId>,
+    /// Quarts per side of the columns sharing one biome, the first one asked
+    /// (its surface's); 0 for one per quart. Far cells wider than a quart
+    /// don't show a biome change a few blocks down, and climate changes over
+    /// hundreds of blocks: a far tile shares one per 4x4 of its columns, in
+    /// cells up to 64 blocks wide.
+    /// (Painting asks through the biome zoom, which strays into neighbouring
+    /// quarts: per quart, those strays were most of the climate samples.)
+    cell: i32,
+}
+/// The biome at `quart`, resolved once per quart (`Biomes::Memo`).
+fn memo_biome(
+    data: &GeneratorData,
+    resolver: &mut super::biome_source::BiomeSourceResolver<'_>,
+    context: &mut SamplerContext,
+    memo: &mut BiomeMemo,
+    quart: [i32; 3],
+) -> Result<BiomeId, MaterialRuleError> {
+    let key = if memo.cell > 0 {
+        [
+            quart[0].div_euclid(memo.cell),
+            0,
+            quart[2].div_euclid(memo.cell),
+        ]
+    } else {
+        quart
+    };
+    if let Some(&id) = memo.biomes.get(&key) {
+        return Ok(id);
+    }
+    let name = resolver
+        .sample(context, quart)
+        .map_err(|_| MaterialRuleError::BiomeQueryFailed)?;
+    let id = data.biome_id(name).ok_or(MaterialRuleError::MissingBiome)?;
+    memo.biomes.insert(key, id);
+    Ok(id)
+}
+// Per quart cell of a block-biome lookup: a lazy equality proof for its
+// eight corners, or (when they differ) their jitter and biomes, so the blocks
+// of the cell only redo the distance comparison.
+#[derive(Clone, Copy, PartialEq)]
+enum SurfaceCell {
+    Unknown,
+    /// A corner lookup failed: only the original lookup may report errors.
+    Lookup,
+    Uniform(BiomeId),
+    Mixed(u32),
+}
+struct MixedCell {
+    jitter: [[f64; 3]; 8],
+    biomes: [BiomeId; 8],
+}
 struct UniformSurfaceBiomes {
     origin: [i32; 3],
     height: i32,
-    cells: Vec<Option<Option<BiomeId>>>,
+    cells: Vec<SurfaceCell>,
+    mixed: Vec<MixedCell>,
+    /// The cell of the previous lookup (columns are walked down in y).
+    last: ([i32; 3], SurfaceCell),
 }
 impl UniformSurfaceBiomes {
     fn new(pos: ChunkPos, min_y: i32, height: i32) -> Self {
@@ -1557,43 +2616,63 @@ impl UniformSurfaceBiomes {
                 pos.z.wrapping_shl(4).wrapping_sub(2) >> 2,
             ],
             height,
-            cells: vec![None; 25 * height as usize],
+            cells: vec![SurfaceCell::Unknown; 25 * height as usize],
+            mixed: Vec::new(),
+            last: ([0; 3], SurfaceCell::Unknown),
         }
     }
+    #[inline]
     fn get(&mut self, region: &BiomeRegion<BiomeId>, p: BlockPos) -> Option<BiomeId> {
         let base = [p.x, p.y, p.z].map(|v| v.wrapping_sub(2) >> 2);
+        let cell = if self.last.0 == base && self.last.1 != SurfaceCell::Unknown {
+            self.last.1
+        } else {
+            let cell = self.cell(region, base);
+            self.last = (base, cell);
+            cell
+        };
+        match cell {
+            SurfaceCell::Uniform(id) => Some(id),
+            SurfaceCell::Mixed(index) => {
+                let mixed = &self.mixed[index as usize];
+                Some(mixed.biomes[BiomeZoom::select_corner(p, &mixed.jitter)])
+            }
+            SurfaceCell::Unknown | SurfaceCell::Lookup => None,
+        }
+    }
+    fn cell(&mut self, region: &BiomeRegion<BiomeId>, base: [i32; 3]) -> SurfaceCell {
         let d: [i32; 3] = std::array::from_fn(|i| base[i].wrapping_sub(self.origin[i]));
         if !(0..5).contains(&d[0]) || !(0..self.height).contains(&d[1]) || !(0..5).contains(&d[2]) {
-            return None;
+            return SurfaceCell::Lookup;
         }
         let slot = &mut self.cells[((d[0] * 5 + d[2]) * self.height + d[1]) as usize];
-        if let Some(value) = slot {
-            return *value;
+        if *slot != SurfaceCell::Unknown {
+            return *slot;
         }
-        let value = (|| {
-            // These are immutable stored lookups. A missing candidate prevents
-            // the shortcut; only the original selected lookup may report errors.
-            let first = *region.noise_biome(base).ok()?;
-            for x in 0..2 {
-                for y in 0..2 {
-                    for z in 0..2 {
-                        if *region
-                            .noise_biome([
-                                base[0].wrapping_add(x),
-                                base[1].wrapping_add(y),
-                                base[2].wrapping_add(z),
-                            ])
-                            .ok()?
-                            != first
-                        {
-                            return None;
-                        }
-                    }
+        // These are immutable stored lookups, in quart_at_block's corner order.
+        let mut biomes = [BiomeId(0); 8];
+        for (corner, biome) in biomes.iter_mut().enumerate() {
+            let offsets = [(corner >> 2) & 1, (corner >> 1) & 1, corner & 1];
+            match region.noise_biome(std::array::from_fn(|i| {
+                base[i].wrapping_add(offsets[i] as i32)
+            })) {
+                Ok(id) => *biome = *id,
+                Err(_) => {
+                    *slot = SurfaceCell::Lookup;
+                    return SurfaceCell::Lookup;
                 }
             }
-            Some(first)
-        })();
-        *slot = Some(value);
+        }
+        let value = if biomes.iter().all(|id| *id == biomes[0]) {
+            SurfaceCell::Uniform(biomes[0])
+        } else {
+            self.mixed.push(MixedCell {
+                jitter: region.zoom().corner_jitter(base),
+                biomes,
+            });
+            SurfaceCell::Mixed(self.mixed.len() as u32 - 1)
+        };
+        *slot = value;
         value
     }
 }
@@ -1629,7 +2708,7 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
             .band([p.x, p.y, p.z])
             .ok_or(MaterialRuleError::InvalidBandIndex)
     }
-    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn Noise>, DecodeError> {
+    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn NoiseSource>, DecodeError> {
         self.pipeline
             .noises
             .get(&super::tags::identifier(name)?)
@@ -1640,6 +2719,14 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
         self.possible.clone()
     }
     fn biome(&mut self, p: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
+        Ok(self
+            .biome_id(p)?
+            .map(|id| self.pipeline.data.biome_names[id as usize].clone()))
+    }
+    fn biome_index(&self, name: &str) -> Option<Option<u32>> {
+        Some(self.pipeline.data.biome_id(name).map(|id| id.0))
+    }
+    fn biome_id(&mut self, p: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
         let data = &self.pipeline.data;
         let id = match &mut self.biome {
             Biomes::Region(region) => match self
@@ -1658,8 +2745,15 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
                     .map_err(|_| MaterialRuleError::BiomeQueryFailed)?;
                 data.biome_id(name).ok_or(MaterialRuleError::MissingBiome)?
             }
+            Biomes::Memo(resolver, context, memo) => memo_biome(
+                data,
+                resolver,
+                context,
+                memo,
+                self.pipeline.zoom.quart_at_block(p),
+            )?,
         };
-        Ok(Some(data.biome_names[id.0 as usize].clone()))
+        Ok(Some(id.0))
     }
     fn cold_enough_to_snow(
         &mut self,
@@ -1710,11 +2804,18 @@ pub(super) struct WorkerState {
     /// Seed/dimension-bound lookups avoid the shared mutex for overlapping
     /// carver neighborhoods. Bounded independently of the shared cache.
     carver_biomes: HashMap<(i32, i32), BiomeId>,
+    /// Noise biomes asked one at a time by structure placement checks
+    /// (`StartContext::noise_biome`): several structures test the same
+    /// quarts, column checks whole columns, and each is a full climate sample.
+    structure_biomes: HashMap<[i32; 3], BiomeId>,
     timings: StageTimings,
     heights: HashMap<(i32, i32, u8), i32>,
     /// Decorate with structure pieces only (for structure parity checks).
     pub(super) structures_only: bool,
     pub(super) structure_mobs: Option<Arc<dyn StructureMobs>>,
+    /// The world's surface rule compiled once for this worker's chunks: a
+    /// `CompiledSurfaceRule` of the pipeline's random.
+    surface_rule: Option<Box<dyn Any + Send>>,
 }
 /// `Mob.finalizeSpawn(level, difficulty, STRUCTURE, null)` of the entities a
 /// structure places with finalizeEntities, run by the game, which owns mobs.
@@ -1744,7 +2845,17 @@ trait SeededPipeline: Send + Sync {
         region: &mut [ProtoChunk; 9],
     ) -> Result<DecorateStats, GeneratorError>;
     fn data(&self) -> &Arc<GeneratorData>;
+    /// What the shared caches hold, for `horizon-ctl memory`.
+    fn cache_census(&self) -> CacheCensus {
+        CacheCensus::default()
+    }
+    /// Empty the caches that only spare work ([`OverworldGenerator::release_caches`]).
+    fn release_caches(&self) {}
+    /// The exact `end_island_decorated` origins in a chunk, without terrain.
+    fn end_island_origins(&self, chunk: ChunkPos) -> Vec<[i32; 3]>;
     fn sea_level(&self) -> i32;
+    /// The level's build range (minimum Y, height).
+    fn level(&self) -> (i32, i32);
     fn surface_sample(
         &self,
         worker: &mut WorkerState,
@@ -1759,12 +2870,21 @@ trait SeededPipeline: Send + Sync {
         z: i32,
         width: i32,
         side: usize,
+        approximate: bool,
     ) -> Result<Vec<LodColumn>, GeneratorError>;
     fn structure_starts(
         &self,
         worker: &mut WorkerState,
         pos: ChunkPos,
     ) -> Vec<Arc<super::structure::start::StructureStart>>;
+    /// `Structure.generate` for one structure in one chunk (`/place
+    /// structure`), outside any structure set's placement.
+    fn structure_start(
+        &self,
+        worker: &mut WorkerState,
+        structure: &str,
+        chunk: ChunkPos,
+    ) -> Option<Arc<super::structure::start::StructureStart>>;
     fn unsupported_features(&self) -> Vec<(String, String)>;
     fn use_saved_start(
         &self,
@@ -1775,14 +2895,30 @@ trait SeededPipeline: Send + Sync {
     ) -> Result<(), String>;
     fn forget_structure_starts(&self);
     fn ring_positions(&self, worker: &mut WorkerState, set: &str) -> Option<Vec<ChunkPos>>;
+    /// The structures whose random-spread set may start in `chunk`, each with whether a
+    /// search's start check lets it start there.
+    #[cfg(test)]
+    fn may_start_answers(
+        &self,
+        _worker: &mut WorkerState,
+        _chunk: ChunkPos,
+    ) -> Vec<(String, bool)> {
+        Vec::new()
+    }
     fn spawn_position(&self) -> Result<[i32; 2], GeneratorError>;
+    fn region_random(&self, center: ChunkPos) -> Box<dyn super::structure::legacy::PieceRandom>;
     fn locate(
         &self,
         worker: &mut WorkerState,
         names: &[String],
         from: [i32; 3],
         radius: i32,
+        skip: &dyn Fn(&str, ChunkPos) -> bool,
     ) -> Option<(String, [i32; 3])>;
+    /// The chunks an older version generated, for `Blender.of`.
+    fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>);
+    /// `NoiseBasedChunkGenerator.addDebugScreenInfo` and the biome source's `addDebugInfo`.
+    fn debug_screen_lines(&self, feet: [i32; 3]) -> Vec<String>;
     fn find_closest_biome(
         &self,
         worker: &mut WorkerState,
@@ -1814,17 +2950,7 @@ where
     ) -> Result<DecorateStats, GeneratorError> {
         match &self.decoration {
             Some(decoration) => {
-                let center = region[4].position();
-                // WorldGenRegion's level random, positioned at the center chunk.
-                let mut random = self
-                    .root
-                    .from_hash_of("minecraft:worldgen_region_random")
-                    .fork_positional()
-                    .at(BlockPos::new(
-                        center.x.wrapping_shl(4),
-                        0,
-                        center.z.wrapping_shl(4),
-                    ));
+                let mut random = self.region_random_at(region[4].position());
                 decoration.decorate(
                     &self.data,
                     self.seed,
@@ -1841,8 +2967,49 @@ where
     fn data(&self) -> &Arc<GeneratorData> {
         &self.data
     }
+    fn release_caches(&self) {
+        // Taken out under the lock, dropped after it.
+        let biomes = std::mem::take(&mut *self.biome_cache.lock().unwrap());
+        let carvers = std::mem::take(&mut *self.carver_cache.lock().unwrap());
+        drop((biomes, carvers));
+    }
+    fn cache_census(&self) -> CacheCensus {
+        let biomes = self.biome_cache.lock().unwrap();
+        let (start_chunks, start_lists) = self
+            .structures
+            .as_ref()
+            .map_or((0, 0), |s| s.start_census());
+        CacheCensus {
+            biome_chunks: biomes.len(),
+            biome_bytes: biomes
+                .values()
+                .map(|b| std::mem::size_of::<BiomeChunk<BiomeId>>() + b.heap_bytes())
+                .sum::<usize>()
+                + biomes.capacity() * std::mem::size_of::<((i32, i32), usize)>(),
+            carver_entries: self.carver_cache.lock().unwrap().len(),
+            start_chunks,
+            start_lists,
+        }
+    }
+    fn end_island_origins(&self, chunk: ChunkPos) -> Vec<[i32; 3]> {
+        let Some(decoration) = &self.decoration else {
+            return Vec::new();
+        };
+        let mut resolver = self.source.resolver(
+            &self.climate,
+            self.router.get(RouterField::Erosion).as_ref(),
+        );
+        let mut context = SamplerContext::cached();
+        decoration.origins(self.seed, chunk, |position| {
+            let quart = [position[0] >> 2, position[1] >> 2, position[2] >> 2];
+            resolver.sample(&mut context, quart).ok() == Some("minecraft:small_end_islands")
+        })
+    }
     fn sea_level(&self) -> i32 {
         self.settings.sea_level
+    }
+    fn level(&self) -> (i32, i32) {
+        (self.settings.level_min_y, self.settings.level_height)
     }
     fn structure_starts(
         &self,
@@ -1862,6 +3029,24 @@ where
                 .to_vec(),
             None => Vec::new(),
         }
+    }
+    fn structure_start(
+        &self,
+        worker: &mut WorkerState,
+        structure: &str,
+        chunk: ChunkPos,
+    ) -> Option<Arc<super::structure::start::StructureStart>> {
+        self.placement_structures()?
+            .structure_start(
+                &mut StructureQueries {
+                    pipeline: self,
+                    worker,
+                    valid: BTreeSet::new(),
+                },
+                structure,
+                chunk,
+            )
+            .map(Arc::new)
     }
     fn unsupported_features(&self) -> Vec<(String, String)> {
         self.decoration
@@ -1889,6 +3074,20 @@ where
             structures.forget_starts();
         }
     }
+    #[cfg(test)]
+    fn may_start_answers(&self, worker: &mut WorkerState, chunk: ChunkPos) -> Vec<(String, bool)> {
+        match &self.structures {
+            Some(structures) => structures.may_start_answers(
+                &mut StructureQueries {
+                    pipeline: self,
+                    worker,
+                    valid: BTreeSet::new(),
+                },
+                chunk,
+            ),
+            None => Vec::new(),
+        }
+    }
     fn ring_positions(&self, worker: &mut WorkerState, set: &str) -> Option<Vec<ChunkPos>> {
         self.structures.as_ref()?.ring_positions(
             &mut StructureQueries {
@@ -1899,18 +3098,11 @@ where
             set,
         )
     }
+    fn region_random(&self, center: ChunkPos) -> Box<dyn super::structure::legacy::PieceRandom> {
+        Box::new(self.region_random_at(center))
+    }
     fn spawn_position(&self) -> Result<[i32; 2], GeneratorError> {
-        if let Some(position) = self.spawn_position.get() {
-            return Ok(*position);
-        }
-        // ChunkGenerator.getOrigin is 0 0 without a spawn target.
-        let position = if self.spawn_target.is_empty() {
-            [0, 0]
-        } else {
-            find_spawn_position(&self.spawn_target, &mut SamplerContext::cached())
-                .map_err(|e| GeneratorError::Stage("spawn search", e.to_string()))?
-        };
-        Ok(*self.spawn_position.get_or_init(|| position))
+        self.spawn_column()
     }
     fn locate(
         &self,
@@ -1918,6 +3110,7 @@ where
         names: &[String],
         from: [i32; 3],
         radius: i32,
+        skip: &dyn Fn(&str, ChunkPos) -> bool,
     ) -> Option<(String, [i32; 3])> {
         self.structures.as_ref()?.locate(
             &mut StructureQueries {
@@ -1928,7 +3121,53 @@ where
             names,
             from,
             radius,
+            skip,
         )
+    }
+    fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>) {
+        let _ = self.old_world.set(world);
+    }
+    /// `NoiseBasedChunkGenerator.addDebugScreenInfo`: the router's functions at `feet`
+    /// (nothing for a superflat world), then `MultiNoiseBiomeSource.addDebugInfo`: the
+    /// climate bands at the feet's quart (only a multi-noise source adds it).
+    fn debug_screen_lines(&self, feet: [i32; 3]) -> Vec<String> {
+        use super::debug_screen::{RouterSample, biome_builder_line, noise_router_line};
+        let mut lines = Vec::new();
+        if self.flat.is_some() {
+            return lines;
+        }
+        let mut context = SamplerContext::cached();
+        let mut sample =
+            |field: RouterField| self.router.get(field).sample_value(&mut context, feet).ok();
+        if let (Some(t), Some(v), Some(c), Some(e), Some(d), Some(w), Some(n)) = (
+            sample(RouterField::Temperature),
+            sample(RouterField::Vegetation),
+            sample(RouterField::Continents),
+            sample(RouterField::Erosion),
+            sample(RouterField::Depth),
+            sample(RouterField::Ridges),
+            sample(RouterField::FinalDensity),
+        ) {
+            lines.push(noise_router_line(&RouterSample {
+                temperature: t,
+                vegetation: v,
+                continents: c,
+                erosion: e,
+                depth: d,
+                ridges: w,
+                initial_density_without_jaggedness: None,
+                final_density: n,
+            }));
+        }
+        if matches!(self.source, ResolvedBiomeSource::MultiNoise(_)) {
+            // QuartPos.fromBlock.
+            let quart = feet.map(|v| v >> 2);
+            let mut context = SamplerContext::cached();
+            if let Ok(target) = self.climate.sample(&mut context, quart) {
+                lines.push(biome_builder_line(target));
+            }
+        }
+        lines
     }
     fn find_closest_biome(
         &self,
@@ -2018,6 +3257,20 @@ where
         };
         self.noise_column(x, z, &mut visit);
         let (height, state) = top?;
+        // A superflat surface is its top layer, with its one biome.
+        if self.flat.is_some() {
+            let biome = self
+                .source
+                .possible_biomes()
+                .into_iter()
+                .find_map(|name| self.data.biome_id(name))?;
+            return Some(SurfaceSample {
+                height,
+                state,
+                water,
+                biome,
+            });
+        }
         let y = height - 1;
         let position = BlockPos::new(x, y, z);
         let mut resolver = self.source.resolver(
@@ -2041,7 +3294,7 @@ where
         let sources = MaterialDensitySources::new(
             queries,
             volume,
-            self.preliminary.clone(),
+            self.preliminary_sampler(),
             SamplerContext::default(),
         )
         .ok()?;
@@ -2078,24 +3331,109 @@ where
         z: i32,
         width: i32,
         side: usize,
+        approximate: bool,
     ) -> Result<Vec<LodColumn>, GeneratorError> {
         if width <= 0 || side == 0 || side > 64 {
             return Err(resource("far sample dimensions"));
         }
+        // A superflat world's columns are its layers: the surface sample, and its spans.
+        if self.flat.is_some() {
+            let mut columns = Vec::with_capacity(side * side);
+            for dz in 0..side {
+                for dx in 0..side {
+                    let (wx, wz) = (x + dx as i32 * width, z + dz as i32 * width);
+                    let mut spans = Vec::new();
+                    let sample =
+                        SeededPipeline::surface_sample(self, worker, wx, wz, Some(&mut spans));
+                    columns.push((sample, spans));
+                }
+            }
+            return Ok(columns);
+        }
         let mut geometry = Vec::with_capacity(side * side);
-        let mut context = SamplerContext::sparse();
+        // The coarse and band passes below share the 2D (x/z-only) parts.
+        let mut context = if approximate {
+            SamplerContext::sparse().with_planes()
+        } else {
+            SamplerContext::sparse()
+        };
         let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
         let step_xz = width.max(4);
         let ox = x.div_euclid(4) * 4;
         let oz = z.div_euclid(4) * 4;
         let nx = ((x - ox + (side as i32 - 1) * width + step_xz - 1) / step_xz) + 1;
         let nz = ((z - oz + (side as i32 - 1) * width + step_xz - 1) / step_xz) + 1;
-        let ny = (height + 7) / 8 + 1;
-        let volume = DensityVolume::new([nx, ny, nz], [ox, min, oz], [step_xz, 8, step_xz])
+        // Reduced far detail: how many blocks down surface rules paint a far
+        // column. Vanilla's rules reach eight blocks (dirt under grass, sand
+        // under a beach, powder snow over a peak), but a tile this wide draws
+        // at most a block or two of each column's vertical face, so painting
+        // the six below it is work no view resolves. Depth 1 is always painted,
+        // so the surface the tile shows -- its height, its top state, its
+        // biome -- is exactly what Full detail gives; only the interior of a
+        // span, seen on a cliff, loses its vanilla material. Narrow tiles keep
+        // all eight: their faces are tall enough in view to show them.
+        let material_depth = if approximate && width >= 16 { 2 } else { 8 };
+        // Approximate: cells many blocks wide keep their interpolated shape on
+        // a coarser vertical lattice, for a fraction of the density work.
+        let step_y = match width {
+            _ if !approximate => 8,
+            ..32 => 8,
+            32..128 => 16,
+            _ => 32,
+        };
+        let final_density = self.router.get(RouterField::FinalDensity);
+        // Approximate: far tiles show the surface, so find its band on a
+        // coarse lattice (its points are the fine lattice's), then sample the
+        // fine lattice only inside it. Most of a tall world's column is sky or
+        // deep rock. Parts thinner than the coarse step above an air sample
+        // (floating islands, overhang lips) can be missed; below the band, a
+        // column is one span of the default block.
+        let (band_min, band_max) = if approximate {
+            const COARSE: i32 = 64;
+            let coarse_layers = (height + COARSE - 1) / COARSE + 1;
+            let coarse = DensityVolume::new(
+                [nx, coarse_layers, nz],
+                [ox, min, oz],
+                [step_xz, COARSE, step_xz],
+            )
             .map_err(stage("far density"))?;
+            let mut coarse_densities = vec![0.; coarse.size()];
+            final_density
+                .sample_volume(&mut context, &mut coarse_densities, coarse)
+                .map_err(stage("far density"))?;
+            let (mut lowest, mut highest) = (i32::MAX, i32::MIN);
+            for iz in 0..nz as usize {
+                for ix in 0..nx as usize {
+                    let solid = (0..coarse_layers as usize)
+                        .rev()
+                        .find(|&iy| coarse_densities[coarse.index([ix, iy, iz]).unwrap()] > 0.);
+                    if let Some(iy) = solid {
+                        let y = min + iy as i32 * COARSE;
+                        lowest = lowest.min(y - COARSE);
+                        highest = highest.max(y + 2 * COARSE);
+                    }
+                }
+            }
+            if lowest > highest {
+                (min, min + height)
+            } else {
+                let lowest = lowest.max(min);
+                (
+                    min + (lowest - min) / step_y * step_y,
+                    highest
+                        .max(self.settings.sea_level + COARSE)
+                        .min(min + height),
+                )
+            }
+        } else {
+            (min, min + height)
+        };
+        let ny = (band_max - band_min + step_y - 1) / step_y + 1;
+        let volume =
+            DensityVolume::new([nx, ny, nz], [ox, band_min, oz], [step_xz, step_y, step_xz])
+                .map_err(stage("far density"))?;
         let mut densities = vec![0.; volume.size()];
-        self.router
-            .get(RouterField::FinalDensity)
+        final_density
             .sample_volume(&mut context, &mut densities, volume)
             .map_err(stage("far density"))?;
         let aquifer = DisabledAquifer::new(
@@ -2104,8 +3442,8 @@ where
         );
         // Interpolate the supplied lattice, never the physical bounding volume.
         let value = |wx: i32, iy: usize, wz: i32| {
-            let rx = (wx - ox) as f32 / step_xz as f32;
-            let rz = (wz - oz) as f32 / step_xz as f32;
+            let rx = (wx - ox) as f64 / step_xz as f64;
+            let rz = (wz - oz) as f64 / step_xz as f64;
             let ix = rx.floor() as usize;
             let iz = rz.floor() as usize;
             let at = |dx: usize, dz: usize| {
@@ -2117,11 +3455,11 @@ where
                     ])
                     .unwrap()]
             };
-            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
             mix(
-                mix(at(0, 0), at(1, 0), rx - ix as f32),
-                mix(at(0, 1), at(1, 1), rx - ix as f32),
-                rz - iz as f32,
+                mix(at(0, 0), at(1, 0), rx - ix as f64),
+                mix(at(0, 1), at(1, 1), rx - ix as f64),
+                rz - iz as f64,
             )
         };
         let mut profile = vec![0.; ny as usize];
@@ -2130,6 +3468,16 @@ where
             self.router.get(RouterField::Erosion).as_ref(),
         );
         let mut biome_context = SamplerContext::cached();
+        let mut biome_memo = BiomeMemo {
+            biomes: HashMap::new(),
+            // Columns `width` blocks apart are width / 4 quarts apart; cells
+            // stop at 64 blocks (wider ones moved a third of level 6's biomes).
+            cell: if approximate && width >= 4 {
+                width.min(16)
+            } else {
+                0
+            },
+        };
         for dz in 0..side {
             for dx in 0..side {
                 let (wx, wz) = (x + dx as i32 * width, z + dz as i32 * width);
@@ -2141,12 +3489,12 @@ where
                 for (iy, density) in profile.iter_mut().enumerate() {
                     *density = value(wx, iy, wz);
                 }
-                for y in (min..min + height).rev() {
-                    let iy = (y - min) as usize / 8;
-                    let alpha = ((y - min) % 8) as f32 / 8.;
+                for y in (band_min..band_max).rev() {
+                    let iy = ((y - band_min) / step_y) as usize;
+                    let alpha = ((y - band_min) % step_y) as f64 / step_y as f64;
                     let density = profile[iy] + (profile[iy + 1] - profile[iy]) * alpha;
                     let state = aquifer
-                        .compute_substance([wx, y, wz], f64::from(density))
+                        .compute_substance([wx, y, wz], density)
                         .unwrap_or(self.settings.default_block);
                     let properties = self.data.states.get(state);
                     if !properties.is_air() {
@@ -2174,16 +3522,27 @@ where
                         }
                     }
                 }
+                if band_min > min {
+                    let fill = self.settings.default_block;
+                    if top.is_some() && !complete {
+                        below += band_min - min;
+                    }
+                    match spans.last_mut() {
+                        Some((low, _, state)) if *low == band_min && *state == fill => *low = min,
+                        _ => spans.push((min, band_min, fill)),
+                    }
+                }
+                // Void cells still need a biome: the End's small islands are
+                // features over the void, and their biome is 2D there.
                 let biome = if let Some((height, _)) = top {
-                    let name = resolver
-                        .sample(
-                            &mut biome_context,
-                            self.zoom.quart_at_block(BlockPos::new(wx, height - 1, wz)),
-                        )
-                        .map_err(stage("far biome"))?;
-                    self.data
-                        .biome_id(name)
-                        .ok_or_else(|| resource("far biome"))?
+                    memo_biome(
+                        &self.data,
+                        &mut resolver,
+                        &mut biome_context,
+                        &mut biome_memo,
+                        self.zoom.quart_at_block(BlockPos::new(wx, height - 1, wz)),
+                    )
+                    .map_err(stage("far biome"))?
                 } else {
                     BiomeId(0)
                 };
@@ -2201,14 +3560,14 @@ where
         let queries = SurfaceQueries {
             pipeline: self,
             temperatures: &mut worker.temperatures,
-            biome: Biomes::Resolver(&mut resolver, &mut biome_context),
+            biome: Biomes::Memo(&mut resolver, &mut biome_context, &mut biome_memo),
             uniform_biomes: None,
             possible: None,
         };
         let sources = MaterialDensitySources::new(
             queries,
             volume,
-            self.preliminary.clone(),
+            self.preliminary_sampler(),
             SamplerContext::cached(),
         )
         .map_err(stage("far material"))?;
@@ -2228,7 +3587,7 @@ where
                 continue;
             };
             material.update_xz(wx, wz, 0, 0);
-            for depth in 1..=below.min(8) {
+            for depth in 1..=below.min(material_depth) {
                 let y = height - depth;
                 material.update_y(
                     depth,
@@ -2298,7 +3657,7 @@ where
         // waterlogging applied. The pieces draw from the GenerationContext's
         // random, seeded from the level seed and the position's chunk, not
         // from the level random.
-        let structures = self.structures.as_ref()?;
+        let structures = self.placement_structures()?;
         let mut random = horizon_core::random::WorldgenRandom::new(LegacyRandom::new(0));
         random.set_large_feature_seed(self.seed, query.position[0] >> 4, query.position[2] >> 4);
         let aliases = BTreeMap::new();
@@ -2417,14 +3776,35 @@ pub struct DecorateStats {
     pub failed: usize,
     /// Identifiers of skipped or failed roots, for diagnostics.
     pub skipped: BTreeSet<String>,
+    /// The first error of each failed root.
+    pub errors: BTreeMap<String, String>,
 }
 
 /// A seed-bound generator for one dimension, shareable across worker threads.
 #[derive(Clone)]
 pub struct OverworldGenerator {
     pipeline: Arc<dyn SeededPipeline>,
+    /// The noise range the settings asked for and the build height's part
+    /// of it that generates, when they differ.
+    noise_clamped: Option<(NoiseSettings, NoiseSettings)>,
 }
 impl OverworldGenerator {
+    /// What the shared caches hold, for `horizon-ctl memory`.
+    pub fn cache_census(&self) -> CacheCensus {
+        self.pipeline.cache_census()
+    }
+    /// Empty the chunk biome and carver biome caches, while nothing generates:
+    /// they keep every chunk generated (up to 16384, 6 KB each) and only spare
+    /// computing a chunk's biomes again. The biomes come out the same: the
+    /// caches are emptied whole at their limit too.
+    pub fn release_caches(&self) {
+        self.pipeline.release_caches();
+    }
+    /// The chunks an older version generated, which new chunks blend with
+    /// (`Blender.of`); set once, before chunks are generated.
+    pub fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>) {
+        self.pipeline.set_old_world(world);
+    }
     /// The `minecraft:overworld` dimension of the `minecraft:normal` world preset.
     pub fn new(data: Arc<GeneratorData>, seed: i64) -> Result<Self, GeneratorError> {
         Self::for_dimension(data, seed, "minecraft:normal", "minecraft:overworld")
@@ -2442,6 +3822,111 @@ impl OverworldGenerator {
         dimension: &str,
     ) -> Result<Self, GeneratorError> {
         Self::build(data, seed, preset, dimension, true)
+    }
+    /// A superflat overworld (`FlatLevelSource`): the layers where the terrain would be, a
+    /// fixed biome, and the structure sets `structure_overrides` allows (every one when it
+    /// names none) generating on the flat ground, with or without structures.
+    pub fn flat(
+        data: Arc<GeneratorData>,
+        seed: i64,
+        flat: &FlatSettings,
+        structures: bool,
+    ) -> Result<Self, GeneratorError> {
+        let registry = data.registry;
+        let (level_min_y, level_height) = overrides::LevelHeight::of_type(
+            &Value::from("minecraft:overworld"),
+            &data.dimension_types,
+        )
+        .map_or((-64, 384), |h| (h.min_y, h.height));
+        // The overworld's own noise settings give the level its sea level and the rest of
+        // the generator its data; no noise is ever sampled.
+        let settings_json: Value = serde_json::from_str(
+            data.settings
+                .get("minecraft:overworld")
+                .ok_or_else(|| resource("missing noise settings minecraft:overworld"))?,
+        )?;
+        // `Biome.CODEC.lenientOptionalFieldOf("biome")`: an unknown biome is Plains.
+        let biome = if data.biome_id(&flat.biome).is_some() {
+            flat.biome.as_str()
+        } else {
+            "minecraft:plains"
+        };
+        let generator = serde_json::json!({
+            "type": "minecraft:noise",
+            "settings": "minecraft:overworld",
+            "biome_source": { "type": "minecraft:fixed", "biome": biome },
+            "structure_overrides": flat.structure_overrides,
+        });
+        let mut pipeline = Pipeline::new(
+            data.clone(),
+            seed,
+            XoroshiroRandom::new(seed),
+            &generator,
+            &settings_json,
+            structures,
+            Some((level_min_y, level_height)),
+        )?;
+        let mut states = Vec::new();
+        let mut null = Vec::new();
+        for (block, height) in &flat.layers {
+            let id = registry
+                .default_state(block)
+                .ok_or_else(|| resource(format!("missing block {block}")))?;
+            // `adjustGenerationSettings`: a layer that is not opaque to MOTION_BLOCKING is
+            // `null` in the layers `FlatLevelSource` reads.
+            let hole = !HeightmapType::MotionBlocking.is_opaque(data.states.get(id));
+            for _ in 0..(*height).max(0) {
+                states.push(id);
+                null.push(hole);
+            }
+        }
+        // `updateLayers`: `voidGen` when every layer is air (no layers at all, too).
+        let air = registry.default_state("minecraft:air");
+        let void_gen = states.iter().all(|&id| Some(id) == air);
+        states.truncate(level_height.max(0) as usize);
+        null.truncate(states.len());
+        // `FlatLevelSource.getSeaLevel`; its minimum Y and depth are in `generation`.
+        pipeline.settings.sea_level = -63;
+        let top_layers: Vec<(i32, BlockStateId)> = null
+            .iter()
+            .zip(&states)
+            .enumerate()
+            .filter(|(_, (hole, _))| **hole)
+            .map(|(i, (_, &state))| (level_min_y + i as i32, state))
+            .collect();
+        pipeline.flat = Some(FlatLayers {
+            min_y: level_min_y,
+            states,
+            null,
+        });
+        // `FlatLevelSource` decorates with `adjustGenerationSettings` of the biome.
+        let adjust = super::generator_decoration::FlatDecoration::new(
+            flat.features,
+            flat.lakes,
+            void_gen,
+            biome == "minecraft:the_void",
+        );
+        pipeline.decoration = super::generator_decoration::Decoration::new_with(
+            &data,
+            &pipeline.source,
+            Some(adjust),
+        )?
+        .map(|mut decoration| {
+            decoration.top_layers = top_layers;
+            Arc::new(decoration)
+        });
+        if let (Some(state), Some(only)) = (pipeline.structures.as_mut(), &flat.structure_overrides)
+        {
+            state.restrict_to(only);
+        }
+        // `ChunkGeneratorStructureState.createForFlat`: the stronghold rings use seed 0.
+        if let Some(state) = pipeline.structures.as_mut() {
+            state.ring_seed = Some(0);
+        }
+        Ok(Self {
+            pipeline: Arc::new(pipeline),
+            noise_clamped: None,
+        })
     }
     /// A dimension of a world preset, with or without structures (the
     /// world's `generate_structures`: without, no starts, terrain adaptation,
@@ -2462,19 +3947,39 @@ impl OverworldGenerator {
         dimension: &str,
         with_structures: bool,
     ) -> Result<Self, GeneratorError> {
-        let preset_json: Value = serde_json::from_str(
-            data.world_presets
-                .get(preset)
-                .ok_or_else(|| resource(format!("missing world preset {preset}")))?,
-        )?;
-        let generator = preset_json["dimensions"][dimension]["generator"].clone();
-        let level = preset_json["dimensions"][dimension]["type"]
-            .as_str()
-            .and_then(dimension_type_height);
+        Self::for_world_with_settings(data, seed, preset, dimension, with_structures, None)
+    }
+    /// A saved level stem supplies the generator and dimension type when no data
+    /// pack replaces that dimension. Worlds without one use the preset's stem.
+    pub fn for_world_with_settings(
+        data: Arc<GeneratorData>,
+        seed: i64,
+        preset: &str,
+        dimension: &str,
+        with_structures: bool,
+        saved_stem: Option<&Value>,
+    ) -> Result<Self, GeneratorError> {
+        let stem = if let Some(json) = data.dimensions.get(dimension) {
+            serde_json::from_str(json)?
+        } else if let Some(stem) = saved_stem {
+            stem.clone()
+        } else {
+            let preset_json: Value = serde_json::from_str(
+                data.world_presets
+                    .get(preset)
+                    .ok_or_else(|| resource(format!("missing world preset {preset}")))?,
+            )?;
+            preset_json["dimensions"][dimension].clone()
+        };
+        let generator = stem["generator"].clone();
+        // The level's build range: its dimension type's, a data pack's
+        // over the vanilla one.
+        let level = overrides::LevelHeight::of_type(&stem["type"], &data.dimension_types)
+            .map(|h| (h.min_y, h.height));
         if generator["type"].as_str() != Some("minecraft:noise") {
             return Err(resource(format!("{dimension} is not a noise generator")));
         }
-        let settings_json: Value = match &generator["settings"] {
+        let mut settings_json: Value = match &generator["settings"] {
             Value::String(name) => serde_json::from_str(
                 data.settings
                     .get(name)
@@ -2482,6 +3987,24 @@ impl OverworldGenerator {
             )?,
             inline => inline.clone(),
         };
+        // NoiseSettings.clampToHeightAccessor: noise past the build height
+        // (a data pack's taller terrain over a dimension type it left as it
+        // was) fills only the part inside it.
+        let mut noise_clamped = None;
+        if let Some((level_min_y, level_height)) = level
+            && let (Some(min_y), Some(height)) = (
+                settings_json["noise"]["min_y"].as_i64(),
+                settings_json["noise"]["height"].as_i64(),
+            )
+        {
+            let noise = NoiseSettings::new(min_y as i32, height as i32);
+            let clamped = noise.clamp_to_height(level_min_y, level_height);
+            if clamped != noise {
+                settings_json["noise"]["min_y"] = clamped.min_y.into();
+                settings_json["noise"]["height"] = clamped.height.into();
+                noise_clamped = Some((noise, clamped));
+            }
+        }
         let pipeline: Arc<dyn SeededPipeline> = if settings_json["legacy_random_source"]
             .as_bool()
             .unwrap_or(false)
@@ -2506,13 +4029,29 @@ impl OverworldGenerator {
                 level,
             )?)
         };
-        Ok(Self { pipeline })
+        Ok(Self {
+            pipeline,
+            noise_clamped,
+        })
     }
     pub fn data(&self) -> &Arc<GeneratorData> {
         self.pipeline.data()
     }
+    /// The noise range the noise settings asked for and the part of it
+    /// inside the dimension's build height, when the settings reach past it.
+    pub fn noise_clamped(&self) -> Option<(NoiseSettings, NoiseSettings)> {
+        self.noise_clamped
+    }
+    /// The exact `end_island_decorated` origins in a chunk, without terrain.
+    pub fn end_island_origins(&self, chunk: ChunkPos) -> Vec<[i32; 3]> {
+        self.pipeline.end_island_origins(chunk)
+    }
     pub fn sea_level(&self) -> i32 {
         self.pipeline.sea_level()
+    }
+    /// The dimension's build range (minimum Y, height): what its chunks span.
+    pub fn level(&self) -> (i32, i32) {
+        self.pipeline.level()
     }
     /// Placed features of this dimension's biomes that decoration skips because
     /// their algorithm or bindings are not implemented, with the decode error.
@@ -2529,6 +4068,19 @@ impl OverworldGenerator {
     pub fn spawn_position(&self) -> Result<[i32; 2], GeneratorError> {
         self.pipeline.spawn_position()
     }
+    /// A new `WorldGenRegion` random centred on the chunk: what its generation
+    /// steps draw from (`level.getRandom()`).
+    pub fn region_random(
+        &self,
+        center: ChunkPos,
+    ) -> Box<dyn super::structure::legacy::PieceRandom> {
+        self.pipeline.region_random(center)
+    }
+    /// F3's generator lines at the feet (`addDebugScreenInfo`, `addDebugInfo`).
+    /// It reads the pipeline's samplers only, so it needs no worker.
+    pub fn debug_screen_lines(&self, feet: [i32; 3]) -> Vec<String> {
+        self.pipeline.debug_screen_lines(feet)
+    }
     /// Create per-thread state. Workers are cheap; keep one per thread.
     pub fn worker(&self) -> GeneratorWorker {
         let data = self.pipeline.data();
@@ -2544,10 +4096,12 @@ impl OverworldGenerator {
                 biome_context: SamplerContext::cached(),
                 carver_context: SamplerContext::default(),
                 carver_biomes: HashMap::new(),
+                structure_biomes: HashMap::new(),
                 timings: StageTimings::default(),
                 structures_only: false,
                 structure_mobs: None,
                 heights: HashMap::new(),
+                surface_rule: None,
             },
         }
     }
@@ -2601,21 +4155,43 @@ impl GeneratorWorker {
         from: [i32; 3],
         radius: i32,
     ) -> Option<(String, [i32; 3])> {
-        self.pipeline.locate(&mut self.state, names, from, radius)
+        self.locate_skipping(names, from, radius, &|_, _| false)
+    }
+    /// `ChunkGenerator.findNearestMapStructure`: like `locate`, past the
+    /// starts `skip` says can't be referenced again (an explorer map that
+    /// skips known structures).
+    pub fn locate_skipping(
+        &mut self,
+        names: &[String],
+        from: [i32; 3],
+        radius: i32,
+        skip: &dyn Fn(&str, ChunkPos) -> bool,
+    ) -> Option<(String, [i32; 3])> {
+        self.pipeline
+            .locate(&mut self.state, names, from, radius, skip)
     }
     /// Direct far sampling: work scales with rendered vertical resolution,
     /// without allocating chunks, carving masks or propagated aquifers.
+    /// `approximate` (Reduced far detail) trades the exact tile for speed in
+    /// wide cells: one biome per 4x4 columns, a coarser vertical lattice, and
+    /// density only around the surface.
     pub fn lod_grid(
         &mut self,
         x: i32,
         z: i32,
         width: i32,
         side: usize,
+        approximate: bool,
     ) -> Result<Vec<LodColumn>, GeneratorError> {
-        self.pipeline.lod_grid(&mut self.state, x, z, width, side)
+        self.pipeline
+            .lod_grid(&mut self.state, x, z, width, side, approximate)
     }
     pub fn noise_biomes(&mut self, quarts: &[[i32; 3]]) -> Vec<Option<String>> {
         self.pipeline.noise_biomes(&mut self.state, quarts)
+    }
+    /// F3's generator lines at the feet (`addDebugScreenInfo`, `addDebugInfo`).
+    pub fn debug_screen_lines(&self, feet: [i32; 3]) -> Vec<String> {
+        self.pipeline.debug_screen_lines(feet)
     }
     /// `BiomeSource.findClosestBiome3d`: the first sampled position whose
     /// noise biome passes `allowed`, spiralling out from the origin.
@@ -2639,6 +4215,16 @@ impl GeneratorWorker {
     ) -> Vec<Arc<super::structure::start::StructureStart>> {
         self.pipeline.structure_starts(&mut self.state, pos)
     }
+    /// `Structure.generate` for `/place structure`: the start `structure`
+    /// builds in `chunk`, whatever its placement set says about that chunk.
+    pub fn structure_start(
+        &mut self,
+        structure: &str,
+        chunk: ChunkPos,
+    ) -> Option<Arc<super::structure::start::StructureStart>> {
+        self.pipeline
+            .structure_start(&mut self.state, structure, chunk)
+    }
     /// Puts a saved start of `structure` (its pieces as a save lists them, in
     /// JSON) in `chunk`, in place of the one generation builds there, until
     /// the starts are forgotten. Harnesses place another game's layout.
@@ -2654,6 +4240,10 @@ impl GeneratorWorker {
     /// fresh starts, as in a new level that has not loaded the old chunks.
     pub fn forget_structure_starts(&mut self) {
         self.pipeline.forget_structure_starts();
+    }
+    #[cfg(test)]
+    fn may_start_answers(&mut self, chunk: ChunkPos) -> Vec<(String, bool)> {
+        self.pipeline.may_start_answers(&mut self.state, chunk)
     }
     pub fn stage_timings(&self) -> StageTimings {
         self.state.timings
@@ -2676,17 +4266,106 @@ impl GeneratorWorker {
     pub fn set_structure_mobs(&mut self, mobs: Arc<dyn StructureMobs>) {
         self.state.structure_mobs = Some(mobs);
     }
+    /// Give back the density scratch buffers and the lookup caches, which only
+    /// speed up the next chunks (a generating worker holds megabytes of them).
+    /// Results do not change: they are made again on demand.
+    pub fn release(&mut self) {
+        let state = &mut self.state;
+        for context in [
+            &mut state.terrain_context,
+            &mut state.biome_context,
+            &mut state.carver_context,
+        ] {
+            context.clear_scratch();
+        }
+        state.carver_biomes = HashMap::new();
+        state.structure_biomes = HashMap::new();
+        state.heights = HashMap::new();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn pack_tags_join_the_prepared_ones_and_broken_ones_are_dropped() {
+        let raw = Bundle::from([(
+            "minecraft:hill".to_owned(),
+            r#"{"values":["minecraft:a"]}"#.to_owned(),
+        )]);
+        let known = |id: &str| id != "minecraft:gone";
+        let mut ov = WorldgenOverrides::default();
+        ov.add_tag(
+            "biome_tags",
+            "minecraft:hill",
+            "file/p",
+            r#"{"values":["minecraft:b"]}"#.into(),
+        );
+        ov.add_tag(
+            "biome_tags",
+            "p:broken",
+            "file/p",
+            r#"{"values":["minecraft:gone"]}"#.into(),
+        );
+        let mut dropped = Vec::new();
+        let tags = build_tags(&raw, &ov, "biome_tags", &mut dropped, known).unwrap();
+        assert_eq!(tags["minecraft:hill"], ["minecraft:a", "minecraft:b"]);
+        assert!(!tags.contains_key("p:broken"));
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].contains("p:broken"));
+        // Without packs the prepared tags must all resolve.
+        let broken = Bundle::from([(
+            "p:broken".to_owned(),
+            r#"{"values":["minecraft:gone"]}"#.to_owned(),
+        )]);
+        let none = WorldgenOverrides::default();
+        assert!(build_tags(&broken, &none, "biome_tags", &mut dropped, known).is_err());
+    }
+    #[test]
+    fn a_pack_level_stem_names_taller_noise_which_clamps_to_the_build_height() {
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
+            });
+        if !root.join("worldgen/world_presets.json").exists() {
+            eprintln!("skipping: no worldgen bundle at {}", root.display());
+            return;
+        }
+        let registry = Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
+        let dir = root.join("worldgen");
+        let vanilla = GeneratorData::load(&dir, registry).unwrap();
+        let mut settings: Value =
+            serde_json::from_str(&vanilla.settings["minecraft:overworld"]).unwrap();
+        settings["noise"]["height"] = 2096.into();
+        let preset: Value =
+            serde_json::from_str(&vanilla.world_presets["minecraft:normal"]).unwrap();
+        let mut stem = preset["dimensions"]["minecraft:overworld"].clone();
+        stem["generator"]["settings"] = "horizon:tall".into();
+        let mut ov = WorldgenOverrides::default();
+        ov.set("settings", "horizon:tall", settings.to_string());
+        ov.set(
+            overrides::DIMENSIONS,
+            "minecraft:overworld",
+            stem.to_string(),
+        );
+        let packed = GeneratorData::load_with(&dir, registry, &ov).unwrap();
+        assert!(packed.warnings().is_empty(), "{:?}", packed.warnings());
+        let (asked, kept) = OverworldGenerator::new(packed, 0)
+            .unwrap()
+            .noise_clamped()
+            .expect("the pack's noise reaches past the build height");
+        assert_eq!((asked.min_y, asked.height), (-64, 2096));
+        assert_eq!((kept.min_y, kept.height), (-64, 384));
+        let plain = OverworldGenerator::new(vanilla, 0).unwrap();
+        assert!(plain.noise_clamped().is_none());
+    }
+    #[test]
     fn end_identity_surface_matches_normal_surface_and_rejects_custom_rules() {
         let root = std::env::var_os("HORIZON_TEST_RESOURCES")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
             });
         if !root.join("worldgen/world_presets.json").exists() {
             eprintln!("skipping: no worldgen bundle at {}", root.display());
@@ -2867,13 +4546,76 @@ mod tests {
         assert!(successes > 0 && failures > 0);
     }
 
+    /// Reduced far detail paints only the top two blocks of a wide column
+    /// (`material_depth`). Vanilla's surface rules reach eight blocks down, so
+    /// Full detail layers dirt under grass; a tile 256 blocks across draws at
+    /// most a block or two of each column's face, so Reduced leaves the rest as
+    /// the default block. The second half of this test samples the same tile at
+    /// Full detail to prove the first half is discriminating, not vacuous.
+    #[test]
+    fn reduced_far_detail_paints_only_the_top_of_a_wide_column() {
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
+            });
+        if !root.join("worldgen/world_presets.json").exists() {
+            eprintln!("skipping: no worldgen bundle at {}", root.display());
+            return;
+        }
+        let registry: &'static BlockRegistry = Box::leak(Box::new(
+            crate::level::data::load_registry(&root).expect("registry"),
+        ));
+        let data = GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data");
+        let generator = OverworldGenerator::without_structures(data, 1234).expect("generator");
+        let mut worker = generator.worker();
+        // The block a column holds at `y`, where its spans cover it.
+        let at = |spans: &[(i32, i32, BlockStateId)], y: i32| {
+            spans
+                .iter()
+                .find(|&&(low, high, _)| low <= y && y < high)
+                .map(|&(_, _, state)| state)
+        };
+        // Two depths inside the eight vanilla rules reach, both below the two
+        // Reduced keeps. Only columns whose spans cover both are compared, so a
+        // cave or an overhang between them is never read as a painted layer.
+        let layered = |grid: &[LodColumn]| {
+            let mut compared = 0;
+            let mut differing = 0;
+            for (surface, spans) in grid {
+                let Some(surface) = surface else { continue };
+                let (Some(shallow), Some(deep)) =
+                    (at(spans, surface.height - 4), at(spans, surface.height - 8))
+                else {
+                    continue;
+                };
+                compared += 1;
+                differing += usize::from(shallow != deep);
+            }
+            (compared, differing)
+        };
+        // 16 columns 16 blocks apart: a level 4 tile, which the gate covers.
+        let (compared, differing) = layered(&worker.lod_grid(0, 0, 16, 16, true).expect("reduced"));
+        assert!(compared > 64, "only {compared} columns to compare");
+        assert_eq!(
+            differing, 0,
+            "{differing} of {compared} reduced columns still carry a painted layer below depth 2"
+        );
+        let (compared, differing) = layered(&worker.lod_grid(0, 0, 16, 16, false).expect("full"));
+        assert!(compared > 64, "only {compared} columns to compare");
+        assert!(
+            differing > 0,
+            "Full detail painted no layer below depth 2 either, so the check above proves nothing"
+        );
+    }
     #[test]
     fn far_surface_matches_undecorated_land_and_keeps_end_void() {
         let root = std::env::var_os("HORIZON_TEST_RESOURCES")
             .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
             });
         if !root.join("worldgen/world_presets.json").exists() {
             eprintln!("skipping: no worldgen bundle at {}", root.display());
@@ -2926,7 +4668,7 @@ mod tests {
         }
         let dense_time = started.elapsed();
         let started = std::time::Instant::now();
-        let direct = worker.lod_grid(-1024, 0, 32, 8).unwrap();
+        let direct = worker.lod_grid(-1024, 0, 32, 8, false).unwrap();
         for z in 0..8 {
             for x in 0..8 {
                 let wx = -1024 + x * 32;
@@ -2961,7 +4703,11 @@ mod tests {
         let (surface, spans) = worker.surface_column(256, 0);
         assert!(surface.is_none());
         assert!(spans.is_empty());
-        let (surface, spans) = worker.lod_grid(256, 0, 32, 1).unwrap().pop().unwrap();
+        let (surface, spans) = worker
+            .lod_grid(256, 0, 32, 1, false)
+            .unwrap()
+            .pop()
+            .unwrap();
         assert!(
             surface.is_none() && spans.is_empty(),
             "direct sampling retains End void"
@@ -2973,7 +4719,7 @@ mod tests {
         let root = std::env::var_os("HORIZON_RESOURCES")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
             });
         if !root.join("worldgen/world_presets.json").exists() {
             eprintln!("skipping: no worldgen bundle at {}", root.display());
@@ -3024,7 +4770,7 @@ mod tests {
         let root = std::env::var_os("HORIZON_RESOURCES")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
             });
         if !root.join("worldgen/world_presets.json").exists() {
             eprintln!("skipping: no worldgen bundle at {}", root.display());
@@ -3034,6 +4780,323 @@ mod tests {
             crate::level::data::load_registry(&root).expect("registry"),
         ));
         Some(GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data"))
+    }
+
+    /// Loads every native 1.21.5 noise settings file through `GeneratorData::load` and
+    /// `Pipeline::new`: inline surface rules adapt against the empty rules/conditions bundles,
+    /// aquifers/ore veins/spawn targets come from the native fields, and noise cell sizes set
+    /// the interpolation and preliminary-surface cadence.
+    #[test]
+    fn all_native_1_21_5_settings_load_and_pin_cell_and_router_features() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        assert_eq!(data.rules.len(), 7, "one adapted surface rule per settings file");
+        assert_eq!(data.conditions.entries().count(), 0);
+        let normal: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        // (name, preset generator, legacy random, aquifers, ore veins, spawn targets,
+        //  cell width, cell height, preliminary cell height)
+        let cases: [(&str, Option<(&str, &str)>, bool, bool, bool, usize, i32, i32, i32); 7] = [
+            ("overworld", Some(("minecraft:normal", "minecraft:overworld")), false, true, true, 2, 4, 8, 8),
+            ("large_biomes", Some(("minecraft:large_biomes", "minecraft:overworld")), false, true, true, 2, 4, 8, 8),
+            ("amplified", Some(("minecraft:amplified", "minecraft:overworld")), false, true, true, 2, 4, 8, 8),
+            ("nether", Some(("minecraft:normal", "minecraft:the_nether")), true, false, false, 0, 4, 8, 8),
+            ("end", Some(("minecraft:normal", "minecraft:the_end")), true, false, false, 0, 8, 4, 4),
+            ("caves", None, true, false, false, 0, 4, 8, 8),
+            ("floating_islands", None, true, false, false, 0, 8, 4, 4),
+        ];
+        fn check<R: RandomSource + 'static>(
+            pipeline: &Pipeline<R>,
+            aquifers: bool,
+            veins: bool,
+            spawn_targets: usize,
+            cell_width: i32,
+            cell_height: i32,
+            preliminary_cell_height: i32,
+            name: &str,
+        ) where
+            R::Positional: Clone + Send + Sync,
+        {
+            assert_eq!(pipeline.aquifer.is_some(), aquifers, "{name} aquifers");
+            assert_eq!(pipeline.veinifier.is_some(), veins, "{name} ore veins");
+            assert_eq!(pipeline.settings.cell_width, cell_width, "{name} cell width");
+            assert_eq!(pipeline.settings.cell_height, cell_height, "{name} cell height");
+            assert_eq!(
+                pipeline.preliminary_cell_height, preliminary_cell_height,
+                "{name} preliminary cell height"
+            );
+            assert_eq!(pipeline.spawn_target.len(), spawn_targets, "{name} spawn targets");
+            for point in &pipeline.spawn_target {
+                assert_eq!(point.parameters.len(), 6, "{name} spawn point axes");
+                // Climate$SpawnFinder fixes depth to 0 instead of sampling router.depth.
+                assert!(point.parameters[4].0.is_none(), "{name} depth target");
+                assert!(
+                    point.parameters.iter().enumerate().all(|(i, (s, _))| (i == 4) != s.is_some()),
+                    "{name} spawn point samplers"
+                );
+                assert_eq!(point.offset, 0, "{name} spawn offset");
+            }
+        }
+        for (name, preset, legacy, aquifers, veins, spawn_targets, cell_width, cell_height, preliminary_cell_height) in cases {
+            let id = format!("minecraft:{name}");
+            let settings_json: Value = serde_json::from_str(&data.settings[&id]).unwrap();
+            // The runtime adaptation replaced the inline surface rule with a named rule.
+            assert!(settings_json.get("surface_rule").is_none(), "{name}");
+            assert!(
+                settings_json["material_rule"]
+                    .as_str()
+                    .is_some_and(|rule| rule.starts_with("horizon:pack_surface/")),
+                "{name} material_rule"
+            );
+            let generator = match preset {
+                Some((preset, dimension)) => {
+                    let data: Value = serde_json::from_str(&data.world_presets[preset]).unwrap();
+                    data["dimensions"][dimension]["generator"].clone()
+                }
+                None => {
+                    let mut generator = normal["dimensions"]["minecraft:overworld"]["generator"].clone();
+                    generator["settings"] = Value::String(id.clone());
+                    generator
+                }
+            };
+            if legacy {
+                let pipeline = Pipeline::new(
+                    data.clone(),
+                    123,
+                    LegacyRandom::new(123),
+                    &generator,
+                    &settings_json,
+                    false,
+                    None,
+                )
+                .unwrap();
+                check(
+                    &pipeline,
+                    aquifers,
+                    veins,
+                    spawn_targets,
+                    cell_width,
+                    cell_height,
+                    preliminary_cell_height,
+                    name,
+                );
+            } else {
+                let pipeline = Pipeline::new(
+                    data.clone(),
+                    123,
+                    XoroshiroRandom::new(123),
+                    &generator,
+                    &settings_json,
+                    false,
+                    None,
+                )
+                .unwrap();
+                check(
+                    &pipeline,
+                    aquifers,
+                    veins,
+                    spawn_targets,
+                    cell_width,
+                    cell_height,
+                    preliminary_cell_height,
+                    name,
+                );
+            }
+        }
+    }
+
+    /// 1.21.5 `NoiseChunk` adds the Beardifier marker to the router's
+    /// `final_density` (`DensityFunctions.add(router.finalDensity(),
+    /// BeardifierMarker.INSTANCE)`). Native settings omit that add, so adapting
+    /// them must supply it; otherwise structure pieces (e.g. trial chambers)
+    /// would not shape terrain and their surroundings stay water or air.
+    #[test]
+    fn native_final_density_includes_the_beardifier() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        let generator_json = &preset["dimensions"]["minecraft:overworld"]["generator"];
+        let settings: Value = serde_json::from_str(
+            &data.settings[generator_json["settings"].as_str().unwrap()],
+        )
+        .unwrap();
+        let pipeline = Pipeline::new(
+            data,
+            12345,
+            XoroshiroRandom::new(12345),
+            generator_json,
+            &settings,
+            false,
+            Some((-64, 384)),
+        )
+        .unwrap();
+        let final_density = pipeline.router.get(RouterField::FinalDensity);
+        let position = [1822, -20, -4833];
+        let mut plain = horizon_core::density::SamplerContext::default();
+        let without = final_density
+            .sample_value(&mut plain, position)
+            .unwrap();
+        let fields = horizon_core::density::WorldFields::default().with_field(
+            horizon_core::density::WorldField::Beardifier,
+            Arc::new(horizon_core::density::ConstantSampler(42.0)),
+        );
+        let mut bearded = horizon_core::density::SamplerContext::default().with_world_fields(fields);
+        let with_beard = final_density
+            .sample_value(&mut bearded, position)
+            .unwrap();
+        assert_eq!(with_beard, without + 42.0);
+    }
+
+    /// Native 1.21.5 settings only carry the 0.0 placeholder for
+    /// `aquifers.surface_level`; height queries (`noise_column`, used by
+    /// structure starts and placement) must still use the column's
+    /// preliminary surface, as chunk generation does. With a preliminary
+    /// surface of 320 and floodedness 0, a fluid query at y=40 is dry air;
+    /// reading the 0.0 placeholder would take the above-surface shortcut and
+    /// answer water.
+    #[test]
+    fn height_queries_use_the_preliminary_surface_for_aquifers() {
+        let root = std::env::var_os("HORIZON_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
+            });
+        if !root.join("worldgen/world_presets.json").exists() {
+            eprintln!("skipping: no worldgen bundle at {}", root.display());
+            return;
+        }
+        let registry: &'static BlockRegistry = Box::leak(Box::new(
+            crate::level::data::load_registry(&root).expect("registry"),
+        ));
+        let settings = serde_json::json!({
+            "aquifers_enabled": true,
+            "ore_veins_enabled": false,
+            "disable_mob_generation": true,
+            "legacy_random_source": false,
+            "sea_level": 63,
+            "default_block": "minecraft:stone",
+            "default_fluid": "minecraft:water",
+            "spawn_target": [],
+            "noise": {"min_y": -64, "height": 384, "size_horizontal": 1, "size_vertical": 2},
+            "noise_router": {
+                "temperature": 0.0,
+                "vegetation": 0.0,
+                "continents": 0.0,
+                "erosion": 1.0,
+                "depth": 1.0,
+                "ridges": 0.0,
+                "barrier": 0.0,
+                "fluid_level_floodedness": 0.0,
+                "fluid_level_spread": 0.0,
+                "lava": 0.0,
+                "final_density": -1.0,
+                "initial_density_without_jaggedness": 1.0,
+                "vein_toggle": 0.0,
+                "vein_ridged": 0.0,
+                "vein_gap": 0.0
+            },
+            "surface_rule": {"type": "minecraft:block", "result_state": "minecraft:stone"}
+        });
+        let mut overrides = WorldgenOverrides::default();
+        overrides.set("settings", "minecraft:overworld", settings.to_string());
+        let data = GeneratorData::load_with(&root.join("worldgen"), registry, &overrides)
+            .expect("worldgen data");
+        let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        let generator_json = &preset["dimensions"]["minecraft:overworld"]["generator"];
+        let settings: Value = serde_json::from_str(&data.settings["minecraft:overworld"]).unwrap();
+        let pipeline = Pipeline::new(
+            data,
+            12345,
+            XoroshiroRandom::new(12345),
+            generator_json,
+            &settings,
+            false,
+            Some((-64, 384)),
+        )
+        .unwrap();
+        // preliminary_surface_level scans from min_y + height = 320 and the
+        // constant initial density 1.0 exceeds 0.390625 there.
+        let mut context = horizon_core::density::SamplerContext::default();
+        let preliminary = pipeline
+            .preliminary_sampler()
+            .sample_value(&mut context, [0, 0, 0])
+            .unwrap();
+        assert_eq!(preliminary, 320.0);
+        let column = pipeline.noise_blocks(0, 0);
+        assert_eq!(
+            column.get(40),
+            super::super::structure::start::NoiseBlock::Air
+        );
+    }
+
+    /// A superflat world decorates with what `adjustGenerationSettings` keeps of its biome
+    /// (26.3 bytecode): the lava lakes of `createLakesList` in the lakes step (0 and 1) when
+    /// `lakes` is on; the biome's own features with `features` on, but those of the two
+    /// structure steps (plains' monster rooms are underground structures); nothing of the
+    /// biome when every layer is air, unless the biome is the_void.
+    #[test]
+    fn a_superflat_world_keeps_what_adjust_generation_settings_keeps() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        use super::super::generator_decoration::{Decoration, FlatDecoration};
+        let plains = ResolvedBiomeSource::Fixed(super::super::biome_source::FixedBiomeSource {
+            biome: "minecraft:plains".into(),
+        });
+        let kept = |layer: &str, features, lakes, name: &str| {
+            let void_gen = layer == "minecraft:air";
+            let adjust = FlatDecoration::new(features, lakes, void_gen, false);
+            let decoration = Decoration::new_with(&data, &plains, Some(adjust))
+                .unwrap()
+                .expect("decoration");
+            decoration.seed(name).map(|(_, index, step)| (index, step))
+        };
+        let grass = "minecraft:grass_block";
+        // The Overworld preset: lakes and features.
+        assert_eq!(
+            kept(grass, true, true, "minecraft:lake_lava_underground"),
+            Some((0, 1))
+        );
+        assert_eq!(
+            kept(grass, true, true, "minecraft:lake_lava_surface"),
+            Some((1, 1))
+        );
+        assert_eq!(
+            kept(grass, true, true, "minecraft:trees_plains").map(|s| s.1),
+            Some(9)
+        );
+        assert_eq!(
+            kept(grass, true, true, "minecraft:freeze_top_layer").map(|s| s.1),
+            Some(10)
+        );
+        assert_eq!(kept(grass, true, true, "minecraft:monster_room"), None);
+        // Lakes alone: no tree, no flower, no ore.
+        assert_eq!(
+            kept(grass, false, true, "minecraft:lake_lava_surface"),
+            Some((1, 1))
+        );
+        assert_eq!(kept(grass, false, true, "minecraft:trees_plains"), None);
+        assert_eq!(kept(grass, false, true, "minecraft:ore_iron_upper"), None);
+        // Features alone: plains' own lakes step stays.
+        assert_eq!(
+            kept(grass, true, false, "minecraft:lake_lava_surface").map(|s| s.1),
+            Some(1)
+        );
+        assert_eq!(
+            kept(grass, true, false, "minecraft:ore_iron_upper").map(|s| s.1),
+            Some(6)
+        );
+        // Neither: the steps run for structures, with no feature in them.
+        assert_eq!(
+            kept(grass, false, false, "minecraft:lake_lava_surface"),
+            None
+        );
+        // Every layer air (`voidGen`) and a biome other than the_void: no biome features.
+        assert_eq!(
+            kept("minecraft:air", true, false, "minecraft:trees_plains"),
+            None
+        );
     }
 
     /// Seed 1234's strongholds where vanilla 26.3 puts them
@@ -3113,6 +5176,44 @@ mod tests {
         worker.forget_structure_starts();
         let after: Vec<_> = chunks.iter().map(|&c| summary(&mut worker, c)).collect();
         assert_eq!(before, after);
+    }
+
+    /// A map's structure search skips a chunk's starts when no wanted structure's start
+    /// piece and biome fit there (#8669). Over the candidate chunks of every random-spread
+    /// set around the camp TiesB2007's map went looking from, a skipped structure is never
+    /// one the chunk's full starts hold, and some are skipped.
+    #[test]
+    fn may_start_never_skips_a_start_the_chunk_holds() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        let generator = OverworldGenerator::new(data, -3292718948513116954).expect("generator");
+        let mut worker = generator.worker();
+        let (mut held, mut skipped) = (0, 0);
+        for x in 212..332 {
+            for z in -481..-361 {
+                let chunk = ChunkPos::new(x, z);
+                let checks = worker.may_start_answers(chunk);
+                if checks.is_empty() {
+                    continue;
+                }
+                let starts: Vec<String> = (worker.structure_starts(chunk).iter())
+                    .map(|s| s.name.clone())
+                    .collect();
+                for (name, may_start) in checks {
+                    if starts.contains(&name) {
+                        assert!(
+                            may_start,
+                            "{name} starts in {chunk:?}, but its check skips it"
+                        );
+                        held += 1;
+                    } else if !may_start {
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+        assert!(held > 0 && skipped > 0, "held {held}, skipped {skipped}");
     }
 
     /// Generators of one seed and dimension share their ring positions;
@@ -3218,7 +5319,13 @@ mod tests {
         for x in 1..8192 {
             drop(work.at((x, 1)));
         }
-        assert!(work.0.lock().unwrap().len() <= 4096);
+        assert!(
+            work.0
+                .iter()
+                .map(|s| s.lock().unwrap().len())
+                .sum::<usize>()
+                <= 4096
+        );
         assert!(Arc::ptr_eq(&same, &work.at((0, 0))));
         let weak = Arc::downgrade(&first);
         drop(held);
@@ -3226,6 +5333,82 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let next = work.at((0, 0));
         assert_eq!(Arc::strong_count(&next), 1);
+    }
+
+    /// Emptying the shared caches (every worker idle) changes no chunk: the
+    /// chunks generated after it have the same blocks and biomes.
+    #[test]
+    fn released_caches_generate_the_same_chunks() {
+        let root = std::env::var_os("HORIZON_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
+            });
+        if !root.join("worldgen/world_presets.json").exists() {
+            eprintln!("skipping: no worldgen bundle at {}", root.display());
+            return;
+        }
+        let registry = Box::leak(Box::new(
+            crate::level::data::load_registry(&root).expect("registry"),
+        ));
+        let data = GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data");
+        let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        let generator_json = &preset["dimensions"]["minecraft:overworld"]["generator"];
+        let settings: Value =
+            serde_json::from_str(&data.settings[generator_json["settings"].as_str().unwrap()])
+                .unwrap();
+        let generator = OverworldGenerator {
+            pipeline: Arc::new(
+                Pipeline::new(
+                    data,
+                    12345,
+                    XoroshiroRandom::new(12345),
+                    generator_json,
+                    &settings,
+                    true,
+                    Some((-64, 384)),
+                )
+                .expect("pipeline"),
+            ),
+            noise_clamped: None,
+        };
+        let contents = |chunk: &ProtoChunk| {
+            let (x0, z0) = (chunk.position().x * 16, chunk.position().z * 16);
+            let mut out = Vec::new();
+            for y in (-64..320).step_by(3) {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        out.push(chunk.block(x0 + x, y, z0 + z).0);
+                        out.push(chunk.biome_id_at(x0 + x, y, z0 + z).0);
+                    }
+                }
+            }
+            out
+        };
+        let mut worker = generator.worker();
+        let chunks = [
+            ChunkPos::new(11, -11),
+            ChunkPos::new(12, -11),
+            ChunkPos::new(-3, 7),
+        ];
+        let before: Vec<_> = chunks
+            .iter()
+            .map(|&p| contents(&worker.generate_proto(p).unwrap()))
+            .collect();
+        assert!(generator.cache_census().biome_chunks > 0);
+        generator.release_caches();
+        worker.release();
+        let census = generator.cache_census();
+        assert_eq!((census.biome_chunks, census.carver_entries), (0, 0));
+        // The other way round, so a neighbour's biomes come from the cache
+        // where they were made before, and the reverse.
+        for (&p, before) in chunks.iter().zip(&before).rev() {
+            assert_eq!(
+                &contents(&worker.generate_proto(p).unwrap()),
+                before,
+                "chunk {p:?}"
+            );
+        }
     }
 
     /// Equal concurrent misses share one biome volume and the same mutable
@@ -3236,7 +5419,7 @@ mod tests {
         let root = std::env::var_os("HORIZON_RESOURCES")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
             });
         if !root.join("worldgen/world_presets.json").exists() {
             eprintln!("skipping: no worldgen bundle at {}", root.display());
@@ -3265,6 +5448,7 @@ mod tests {
         );
         let generator = OverworldGenerator {
             pipeline: pipeline.clone(),
+            noise_clamped: None,
         };
         let barrier = std::sync::Barrier::new(6);
         let pos = ChunkPos::new(11, -11); // ancient city for this seed
@@ -3321,5 +5505,409 @@ mod tests {
         for (first, hit) in fresh.iter().zip(&again) {
             assert!(Arc::ptr_eq(first, hit));
         }
+    }
+
+    /// The resources the worldgen tests read.
+    fn test_root() -> std::path::PathBuf {
+        std::env::var_os("HORIZON_TEST_RESOURCES")
+            .or_else(|| std::env::var_os("HORIZON_RESOURCES"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
+            })
+    }
+    /// The block registry the worldgen bundle needs. `GeneratorData` keeps it
+    /// for as long as the generator lives, so it is shared, not freed.
+    static TEST_REGISTRY: std::sync::LazyLock<BlockRegistry> = std::sync::LazyLock::new(|| {
+        crate::level::data::load_registry(&test_root()).expect("registry")
+    });
+
+    /// The world presets with their own noise settings generate the terrain
+    /// those settings describe: the amplified and large-biome presets are not
+    /// the overworld's terrain under another name.
+    #[test]
+    fn world_presets_use_their_own_noise_settings() {
+        let root = test_root();
+        if !root.join("worldgen/world_presets.json").exists() {
+            eprintln!("skipping: no worldgen bundle at {}", root.display());
+            return;
+        }
+        let data =
+            GeneratorData::load(&root.join("worldgen"), &TEST_REGISTRY).expect("worldgen data");
+        let surface = |preset: &str| {
+            let generator = OverworldGenerator::for_world(
+                data.clone(),
+                1234,
+                preset,
+                "minecraft:overworld",
+                false,
+            )
+            .expect("generator");
+            let mut worker = generator.worker();
+            (0..32)
+                .map(|i| {
+                    worker
+                        .surface_sample(i * 137, i * 91)
+                        .expect("surface")
+                        .height
+                })
+                .collect::<Vec<_>>()
+        };
+        let normal = surface("minecraft:normal");
+        assert!(normal.iter().all(|height| (0..384).contains(height)));
+        assert_ne!(normal, surface("minecraft:amplified"));
+        assert_ne!(normal, surface("minecraft:large_biomes"));
+    }
+
+    struct ProbeSurface {
+        sampler: Arc<dyn DensitySampler>,
+        context: SamplerContext,
+        depth: Arc<std::sync::atomic::AtomicI32>,
+    }
+    impl MaterialSurfaceQueries for ProbeSurface {
+        fn preliminary_surface(&mut self, position: BlockPos) -> Result<f64, MaterialRuleError> {
+            self.sampler
+                .sample_value(&mut self.context, [position.x, 0, position.z])
+                .map_err(|_| MaterialRuleError::MissingDensityProvider)
+        }
+        fn surface_depth(&mut self, _: i32, _: i32) -> i32 {
+            self.depth.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn surface_secondary(&mut self, _: i32, _: i32) -> f64 {
+            0.0
+        }
+    }
+    trait Probe {
+        fn pre(&self, x: i32, z: i32) -> i32;
+        fn min_surface(&self, x: i32, z: i32, depth: i32) -> i32;
+    }
+    impl<R> Probe for Pipeline<R>
+    where
+        R: RandomSource + 'static,
+        R::Positional: Clone + Send + Sync + 'static,
+    {
+        fn pre(&self, x: i32, z: i32) -> i32 {
+            self.preliminary_sampler()
+                .sample_value(&mut SamplerContext::cached(), [x, 0, z])
+                .unwrap() as i32
+        }
+        fn min_surface(&self, x: i32, z: i32, depth: i32) -> i32 {
+            let surface = ProbeSurface {
+                sampler: self.preliminary_sampler(),
+                context: SamplerContext::cached(),
+                depth: Arc::new(std::sync::atomic::AtomicI32::new(depth)),
+            };
+            let mut material =
+                MaterialConditions::<R, _>::new(self.generation(), self.root.clone(), surface);
+            material.update_xz(x, z, 0, 0);
+            material.minimum_surface_level().unwrap()
+        }
+    }
+    fn probe_pipeline(
+        data: &Arc<GeneratorData>,
+        generator: &Value,
+        settings: &Value,
+        seed: i64,
+    ) -> Box<dyn Probe> {
+        if settings["legacy_random_source"].as_bool().unwrap_or(false) {
+            Box::new(
+                Pipeline::new(
+                    data.clone(),
+                    seed,
+                    LegacyRandom::new(seed),
+                    generator,
+                    settings,
+                    false,
+                    None,
+                )
+                .unwrap(),
+            )
+        } else {
+            Box::new(
+                Pipeline::new(
+                    data.clone(),
+                    seed,
+                    XoroshiroRandom::new(seed),
+                    generator,
+                    settings,
+                    false,
+                    None,
+                )
+                .unwrap(),
+            )
+        }
+    }
+
+    /// Values computed by the 1.21.5 Java classes from the jar's native noise
+    /// settings and density functions (`NoiseChunk.preliminarySurfaceLevel`
+    /// and `SurfaceRules.Context.getMinSurfaceLevel`), for chunks at the
+    /// origin, negative coordinates and the +-30M border. Each entry is the
+    /// preliminary level at the chunk-relative column offsets
+    /// (0,0), (3,4), (15,15), (-1,-1), (16,16).
+    #[test]
+    fn preliminary_surface_matches_1_21_5_oracle() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        let generator = preset["dimensions"]["minecraft:overworld"]["generator"].clone();
+        let pre_cases: &[(&str, i64, i32, i32, [i32; 5])] = &[
+            ("minecraft:overworld", 12345, 0, 0, [32, 32, 32, 32, 32]),
+            ("minecraft:overworld", 12345, -1, -3, [32, 32, 32, 32, 32]),
+            (
+                "minecraft:overworld",
+                12345,
+                1875000,
+                -1875000,
+                [56, 56, 56, 56, 48],
+            ),
+            ("minecraft:overworld", 0, 0, 0, [40, 48, 48, 48, 48]),
+            ("minecraft:overworld", 0, -1, -3, [48, 48, 48, 48, 48]),
+            (
+                "minecraft:overworld",
+                0,
+                1875000,
+                -1875000,
+                [56, 56, 56, 56, 56],
+            ),
+            ("minecraft:amplified", 12345, 0, 0, [32, 32, 32, 32, 32]),
+            (
+                "minecraft:amplified",
+                12345,
+                1875000,
+                -1875000,
+                [-24, -32, -32, -32, -32],
+            ),
+            ("minecraft:amplified", 0, 0, 0, [-8, 0, 8, 0, 8]),
+            ("minecraft:amplified", 0, -1, -3, [-16, -16, -16, -16, -24]),
+            ("minecraft:large_biomes", 12345, 0, 0, [24, 24, 24, 24, 24]),
+            (
+                "minecraft:large_biomes",
+                0,
+                1875000,
+                -1875000,
+                [32, 32, 32, 32, 32],
+            ),
+            ("minecraft:caves", 12345, 0, 0, [i32::MAX; 5]),
+            ("minecraft:nether", 0, -1, -3, [i32::MAX; 5]),
+            ("minecraft:end", 12345, 1875000, -1875000, [i32::MAX; 5]),
+            ("minecraft:floating_islands", 0, 0, 0, [i32::MAX; 5]),
+        ];
+        let offsets = [(0, 0), (3, 4), (15, 15), (-1, -1), (16, 16)];
+        for &(name, seed, cx, cz, expected) in pre_cases {
+            let settings: Value = serde_json::from_str(&data.settings[name]).unwrap();
+            let probe = probe_pipeline(&data, &generator, &settings, seed);
+            let base_x = cx << 4;
+            let base_z = cz << 4;
+            let actual: Vec<i32> = offsets
+                .iter()
+                .map(|&(dx, dz)| probe.pre(base_x + dx, base_z + dz))
+                .collect();
+            assert_eq!(actual, expected, "{name} seed {seed} chunk {cx} {cz}");
+        }
+        // getMinSurfaceLevel at (chunk-relative point, depth):
+        // (0,0,0), (1,7,3), (15,15,8), (-1,-1,12), (16,16,-5).
+        let min_points = [
+            (0, 0, 0),
+            (1, 7, 3),
+            (15, 15, 8),
+            (-1, -1, 12),
+            (16, 16, -5),
+        ];
+        let min_cases: &[(&str, [i32; 5])] = &[
+            ("minecraft:overworld", [24, 27, 32, 36, 19]),
+            ("minecraft:amplified", [24, 27, 32, 36, 19]),
+            ("minecraft:large_biomes", [16, 19, 24, 28, 11]),
+            (
+                "minecraft:caves",
+                [2147483639, 2147483642, 2147483647, -2147483645, 2147483634],
+            ),
+            (
+                "minecraft:nether",
+                [2147483639, 2147483642, 2147483647, -2147483645, 2147483634],
+            ),
+        ];
+        for &(name, expected) in min_cases {
+            let settings: Value = serde_json::from_str(&data.settings[name]).unwrap();
+            let probe = probe_pipeline(&data, &generator, &settings, 12345);
+            for (i, &(x, z, depth)) in min_points.iter().enumerate() {
+                assert_eq!(
+                    probe.min_surface(x, z, depth),
+                    expected[i],
+                    "{name} point ({x},{z}) depth {depth}"
+                );
+            }
+        }
+        // Non-16-aligned columns interpolate the four corners and add depth - 8.
+        let settings: Value = serde_json::from_str(&data.settings["minecraft:overworld"]).unwrap();
+        let probe = probe_pipeline(&data, &generator, &settings, 12345);
+        assert_eq!(probe.min_surface(1, 7, 3), 27);
+        assert_eq!(probe.min_surface(15, 15, 8), 32);
+    }
+
+    #[derive(Debug)]
+    struct ScanDensity {
+        calls: Mutex<Vec<[i32; 3]>>,
+        accept_y: i32,
+        value: f64,
+        fail_once: std::sync::atomic::AtomicBool,
+    }
+    impl DensitySampler for ScanDensity {
+        fn sample_value(
+            &self,
+            _: &mut SamplerContext,
+            position: [i32; 3],
+        ) -> Result<f64, SampleError> {
+            self.calls.lock().unwrap().push(position);
+            if self
+                .fail_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(SampleError::ZeroGradientPeriod);
+            }
+            Ok(if position[1] == self.accept_y {
+                self.value
+            } else {
+                0.0
+            })
+        }
+    }
+    fn scan_density(accept_y: i32, value: f64) -> Arc<ScanDensity> {
+        Arc::new(ScanDensity {
+            calls: Mutex::new(Vec::new()),
+            accept_y,
+            value,
+            fail_once: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    #[test]
+    fn preliminary_surface_scan_snaps_caches_steps_and_thresholds() {
+        let density = scan_density(-56, f64::from_bits(0.390625f64.to_bits() + 1));
+        let scanner = PreliminarySurfaceSampler::new(density.clone(), -64, 24, 8);
+        let mut context = SamplerContext::cached();
+        assert_eq!(scanner.level(&mut context, -1, 3).unwrap(), -56);
+        assert_eq!(
+            *density.calls.lock().unwrap(),
+            vec![[-4, -40, 0], [-4, -48, 0], [-4, -56, 0]]
+        );
+        // Adjacent columns in the same quart cell reuse the cached level.
+        assert_eq!(scanner.level(&mut context, -2, 2).unwrap(), -56);
+        assert_eq!(density.calls.lock().unwrap().len(), 3);
+
+        // The threshold is strictly greater than 0.390625; a full scan with no
+        // hit answers Integer.MAX_VALUE, scanning down to minY inclusive.
+        let exact = scan_density(-64, 0.390625);
+        let scanner = PreliminarySurfaceSampler::new(exact.clone(), -64, 24, 8);
+        assert_eq!(scanner.level(&mut context, 0, 0).unwrap(), i32::MAX);
+        assert_eq!(
+            *exact.calls.lock().unwrap(),
+            vec![[0, -40, 0], [0, -48, 0], [0, -56, 0], [0, -64, 0]]
+        );
+
+        // Sampling failures propagate and are not cached.
+        let failing = scan_density(-48, 1.0);
+        failing
+            .fail_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let scanner = PreliminarySurfaceSampler::new(failing.clone(), -64, 24, 8);
+        assert!(scanner.level(&mut context, 7, 9).is_err());
+        assert_eq!(scanner.level(&mut context, 7, 9).unwrap(), -48);
+    }
+
+    #[test]
+    fn prepared_preliminary_density_extracts_the_initial_density_child() {
+        let (density, cell) = prepared_preliminary_density(
+            r#"{"type":"minecraft:find_top_surface","cell_height":8,"density":{"type":"minecraft:add","left":{"type":"minecraft:constant","argument":1.0},"right":-0.390625}}"#,
+        )
+        .unwrap();
+        assert_eq!(cell, 8);
+        assert!(density.contains("minecraft:constant"));
+        assert!(
+            prepared_preliminary_density(
+                r#"{"type":"minecraft:find_top_surface","cell_height":8,"density":{"type":"minecraft:add","left":1.0,"right":-0.3}}"#,
+            )
+            .is_none()
+        );
+        assert!(prepared_preliminary_density(r#"{"type":"minecraft:add"}"#).is_none());
+    }
+
+    #[test]
+    fn prepared_constant_patches_use_1_21_5_native_doubles() {
+        let patched = patch_prepared_density(
+            "minecraft:overworld/ridges_folded",
+            r#"{"a":-0.6666667,"b":-0.33333334,"keep":0.08}"#,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(
+            value["a"].as_f64().unwrap().to_bits(),
+            (-0.6666666666666666f64).to_bits()
+        );
+        assert_eq!(
+            value["b"].as_f64().unwrap().to_bits(),
+            (-0.3333333333333333f64).to_bits()
+        );
+        assert_eq!(value["keep"].as_f64().unwrap(), 0.08);
+        // Same literal in another density function stays untouched.
+        assert!(
+            patch_prepared_density("minecraft:overworld/caves/spaghetti_2d", r#"{"left":0.08}"#,)
+                .is_none()
+        );
+        let ore = patch_prepared_density(
+            "minecraft:overworld/ore_vein/mask",
+            r#"{"min":-0.4,"max":0.4,"left":0.08,"keep":1000000.0}"#,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&ore).unwrap();
+        assert_eq!(
+            value["min"].as_f64().unwrap().to_bits(),
+            (-0.4000000059604645f64).to_bits()
+        );
+        assert_eq!(
+            value["max"].as_f64().unwrap().to_bits(),
+            (0.4000000059604645f64).to_bits()
+        );
+        assert_eq!(
+            value["left"].as_f64().unwrap().to_bits(),
+            (0.07999999821186066f64).to_bits()
+        );
+        assert_eq!(value["keep"].as_f64().unwrap(), 1000000.0);
+        for (name, old, new) in [
+            ("minecraft:overworld/ore_vein/iron_density", -8.0, -7.0),
+            ("minecraft:overworld/ore_vein/copper_density", 50.0, 51.0),
+        ] {
+            let text = format!(
+                r#"{{"type":"minecraft:range_choice","input":"minecraft:y","min_inclusive":0.0,"max_exclusive":{old},"inner":{{"left":{old}}}}}"#
+            );
+            let patched = patch_prepared_density(name, &text).unwrap();
+            let value: Value = serde_json::from_str(&patched).unwrap();
+            assert_eq!(value["max_exclusive"].as_f64().unwrap(), new, "{name}");
+            assert_eq!(value["inner"]["left"].as_f64().unwrap(), old, "{name}");
+        }
+
+        let mut settings: Value = serde_json::from_str(
+            r#"{"aquifers":{"exclusion":{"left":{"left":-0.225,"right":0.9},"keep":1.0},"barrier":0.9}}"#,
+        )
+        .unwrap();
+        patch_prepared_aquifers(&mut settings);
+        assert_eq!(
+            settings["aquifers"]["exclusion"]["left"]["left"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            (-0.22499999403953552f64).to_bits()
+        );
+        assert_eq!(
+            settings["aquifers"]["exclusion"]["left"]["right"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            (0.8999999761581421f64).to_bits()
+        );
+        assert_eq!(
+            settings["aquifers"]["exclusion"]["keep"].as_f64().unwrap(),
+            1.0
+        );
+        assert_eq!(settings["aquifers"]["barrier"].as_f64().unwrap(), 0.9);
     }
 }

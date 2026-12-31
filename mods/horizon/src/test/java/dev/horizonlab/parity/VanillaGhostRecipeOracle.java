@@ -12,7 +12,7 @@ import net.minecraft.client.gui.screens.recipebook.FurnaceRecipeBookComponent;
 import net.minecraft.client.gui.screens.recipebook.GhostSlots;
 import net.minecraft.client.gui.screens.recipebook.RecipeBookComponent;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.context.ContextMap;
@@ -53,7 +53,7 @@ public final class VanillaGhostRecipeOracle {
         RecipeManager recipes = new RecipeManager(ParityData.lookup);
         recipes.finalizeRecipeLoading(FeatureFlags.VANILLA_SET);
         VanillaMenuOracle.recipes = recipes;
-        ContextMap context = ContextMap.builder().set(SlotDisplayContext.REGISTRIES, ParityData.access).buildAndValidate(SlotDisplayContext.CONTEXT);
+        ContextMap context = new ContextMap.Builder().withParameter(SlotDisplayContext.REGISTRIES, ParityData.lookup).withOptionalParameter(SlotDisplayContext.FUEL_VALUES, net.minecraft.world.level.block.entity.FuelValues.vanillaBurnTimes(ParityData.lookup, FeatureFlags.VANILLA_SET)).create(SlotDisplayContext.CONTEXT);
         Field ghostField = GhostSlots.class.getDeclaredField("ingredients");
         ghostField.setAccessible(true);
         Field menuField = RecipeBookComponent.class.getDeclaredField("menu");
@@ -84,7 +84,7 @@ public final class VanillaGhostRecipeOracle {
                     fill.setAccessible(true);
                     int grid = kind.equals("inventory") ? 2 : 3;
                     List<RecipeDisplayEntry> displays = new ArrayList<>();
-                    recipes.listDisplaysForRecipe(ResourceKey.create(Registries.RECIPE, Identifier.parse(f.get("recipe").getAsString())), displays::add);
+                    recipes.listDisplaysForRecipe(ResourceKey.create(Registries.RECIPE, ResourceLocation.parse(f.get("recipe").getAsString())), displays::add);
                     StringBuilder result = new StringBuilder();
                     for (RecipeDisplayEntry entry : displays) {
                         RecipeDisplay display = entry.display();

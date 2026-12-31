@@ -1,13 +1,15 @@
-//! The pause menu (PauseScreen) and death screen (DeathScreen) layouts.
+//! The pause menu (PauseScreen, with its FeedbackSubScreen) and death screen
+//! (DeathScreen) layouts.
 use super::{Game, Screen};
 use horizon_client::{
     Result,
-    command::args::GameMode,
     confirm_screen::Confirm,
     hud::{HudBatch, rgba},
     text::{self, Text},
     ui,
+    widgets::{self, ScreenInfo},
 };
+use winit::keyboard::KeyCode;
 
 impl Screen {
     /// Screen.extractBackground for non-isInGameUi screens, and
@@ -19,18 +21,19 @@ impl Screen {
             | Self::Stats
             | Self::Advancements
             | Self::WorldOptions
-            | Self::Friends
+            | Self::Social
             | Self::ServerLinks
             | Self::ConfirmLink
-            | Self::DialogWarning
-            | Self::Mod => true,
+            | Self::ConfirmLockDifficulty => true,
             Self::Playing
             | Self::GameModeSwitcher
             | Self::Chat
             | Self::Creative
             | Self::Inventory
             | Self::Dead
-            | Self::CommandBlock => false,
+            | Self::CommandBlock
+            | Self::BlockEditor
+            | Self::Mod => false,
             // WinScreen.extractBackground: the poem fills the screen with the End portal, the
             // credits alone blur. Game::menu_blur knows which one rolls.
             Self::Win => false,
@@ -38,41 +41,54 @@ impl Screen {
     }
 }
 
-/// PauseScreen buttons: (x, y, width, label key, action id, active).
-/// `links`: the `minecraft:server_links` dialog's button, which the
-/// `pause_screen_additions` tag (empty in vanilla) falls back to when the
-/// server sent links — a full-width row that pushes the last two rows down.
-/// https://mcsrc.dev/2/26.3/net/minecraft/client/gui/screens/PauseScreen
+/// The pause menu grid's origin: GridLayout of two 98px columns (padding 4),
+/// aligned at (0.5, 0.25). An extra row holds the split screen guest settings.
+fn pause_grid(w: f32, h: f32, extra_rows: u8) -> (f32, f32) {
+    let (grid_w, grid_h) = (212.0, 166.0 + 24.0 * f32::from(extra_rows));
+    (((w - grid_w) * 0.5).floor(), ((h - grid_h) * 0.25).floor())
+}
+
+const SPLIT_SETTINGS: &str = "horizon.pages.split_settings";
+type PauseButton = (f32, f32, f32, &'static str, u8, bool);
+
+/// PauseScreen.createPauseMenu (1.21.5): (x, y, width, label key, action id,
+/// active). `links`: the server sent links, so row three is Feedback... and
+/// Server Links instead of Give Feedback and Report Bugs. `share_lan`: a
+/// singleplayer world not yet published, with Open to LAN where any other game
+/// has Player Reporting. `split`: Horizon's split screen settings row.
+/// https://mcsrc.dev/2/1.21.5/net/minecraft/client/gui/screens/PauseScreen
 fn pause_buttons(
     w: f32,
     h: f32,
     remote: bool,
     links: bool,
-) -> Vec<(f32, f32, f32, &'static str, u8, bool)> {
-    // GridLayout of two 98px columns (padding 4), aligned at (0.5, 0.25).
-    let (grid_w, grid_h) = (212.0, 166.0 + if links { 24.0 } else { 0.0 });
-    let x0 = ((w - grid_w) * 0.5).floor();
-    let y0 = ((h - grid_h) * 0.25).floor();
-    let down = if links { 24.0 } else { 0.0 };
+    share_lan: bool,
+    split: bool,
+) -> Vec<PauseButton> {
+    let (x0, y0) = pause_grid(w, h, u8::from(split));
+    let down = if split { 24.0 } else { 0.0 };
     let mut v = vec![
         (x0 + 4.0, y0 + 50.0, 204.0, "menu.returnToGame", 0, true),
         (x0 + 4.0, y0 + 74.0, 98.0, "gui.advancements", 4, true),
         (x0 + 110.0, y0 + 74.0, 98.0, "gui.stats", 3, true),
     ];
     if links {
-        // CommonDialogData.computeExternalTitle of Dialogs.SERVER_LINKS.
-        v.push((x0 + 4.0, y0 + 122.0, 204.0, "menu.server_links", 11, true));
+        v.push((x0 + 4.0, y0 + 98.0, 98.0, "menu.feedback", 16, true));
+        v.push((x0 + 110.0, y0 + 98.0, 98.0, "menu.server_links", 11, true));
+    } else {
+        v.extend(feedback_buttons(x0, y0 + 98.0));
     }
+    if split {
+        v.push((x0 + 4.0, y0 + 122.0, 204.0, SPLIT_SETTINGS, 30, true));
+    }
+    let (key, id) = if share_lan {
+        ("menu.shareToLan", 9)
+    } else {
+        ("menu.playerReporting", 15)
+    };
     v.extend([
         (x0 + 4.0, y0 + 122.0 + down, 98.0, "menu.options", 1, true),
-        (
-            x0 + 110.0,
-            y0 + 122.0 + down,
-            98.0,
-            "options.worldOptions.button",
-            9,
-            true,
-        ),
+        (x0 + 110.0, y0 + 122.0 + down, 98.0, key, id, true),
         (
             x0 + 4.0,
             y0 + 146.0 + down,
@@ -88,20 +104,40 @@ fn pause_buttons(
     ]);
     v
 }
-
-/// The icon row: report bugs, feedback, friends, player reporting.
-/// `FRIENDS_ICON` (vanilla's `CommonButtons.friends`) opens Horizon's
-/// Play with Friends; the others stay inactive.
-const FRIENDS_ICON: usize = 2;
-fn pause_icons(w: f32, h: f32, links: bool) -> [(f32, f32, &'static str); 4] {
-    let x0 = ((w - 212.0) * 0.5).floor() + 60.0;
-    let y = ((h - 166.0 - if links { 24.0 } else { 0.0 }) * 0.25).floor() + 98.0;
+/// PauseScreen.addFeedbackButtons in a row at `y`: Give Feedback, then Report
+/// Bugs (`active = !isSideSeries()`, and 1.21.5 is the main series).
+fn feedback_buttons(x0: f32, y: f32) -> [PauseButton; 2] {
     [
-        (x0, y, "gui/sprites/pause_menu/bug"),
-        (x0 + 24.0, y, "gui/sprites/pause_menu/social_interactions"),
-        (x0 + 48.0, y, "gui/sprites/friends/friends"),
-        (x0 + 72.0, y, "gui/sprites/pause_menu/player_reporting"),
+        (x0 + 4.0, y, 98.0, "menu.sendFeedback", 13, true),
+        (x0 + 110.0, y, 98.0, "menu.reportBugs", 12, true),
     ]
+}
+/// PauseScreen.FeedbackSubScreen: a HeaderAndFooterLayout (33 pixels above and
+/// below) with the title, the feedback buttons' grid centred in the contents and
+/// Back (200 wide) centred in the footer.
+fn feedback_screen_buttons(w: f32, h: f32) -> Vec<PauseButton> {
+    let x0 = ((w - 212.0) * 0.5).floor();
+    let grid_top = 33.0 + ((h - 66.0 - 24.0) * 0.5).floor();
+    let mut v = feedback_buttons(x0, grid_top + 4.0).to_vec();
+    v.push((
+        ((w - 200.0) * 0.5).floor(),
+        h - 33.0 + 6.0,
+        200.0,
+        "gui.back",
+        17,
+        true,
+    ));
+    v
+}
+/// `CommonLinks.SNAPSHOT_BUGS_FEEDBACK`, behind `PauseScreen.REPORT_BUGS`.
+const BUGS_LINK: &str = "https://aka.ms/snapshotbugs?ref=game";
+/// `CommonLinks.RELEASE_FEEDBACK` / `SNAPSHOT_FEEDBACK`, by `WorldVersion.isStable()`.
+fn feedback_link() -> &'static str {
+    if horizon_core::version::STABLE {
+        "https://aka.ms/javafeedback?ref=game"
+    } else {
+        "https://aka.ms/snapshotfeedback?ref=game"
+    }
 }
 /// DeathScreen.init: a hardcore player can only spectate.
 /// `DeathScreen.TitleConfirmScreen`: its title and the yes and no labels.
@@ -118,14 +154,12 @@ fn death_buttons(w: f32, h: f32, hardcore: bool) -> [(f32, f32, &'static str, u8
     } else {
         "deathScreen.respawn"
     };
+    // DeathScreen.init: `width / 2 - 100`, `height / 4 + 72` and `+ 96`, in
+    // int GUI pixels.
+    let (x, y) = ((w.ceil() / 2.0).floor() - 100.0, (h.ceil() / 4.0).floor());
     [
-        (w / 2.0 - 100.0, h / 4.0 + 72.0, respawn, 0),
-        (
-            w / 2.0 - 100.0,
-            h / 4.0 + 96.0,
-            "deathScreen.titleScreen",
-            1,
-        ),
+        (x, y + 72.0, respawn, 0),
+        (x, y + 96.0, "deathScreen.titleScreen", 1),
     ]
 }
 impl Game<'_> {
@@ -133,123 +167,199 @@ impl Game<'_> {
     pub(super) fn external_server(&self) -> bool {
         self.remote.is_some() && self.integrated.is_none()
     }
+    /// `hasSingleplayerServer() && !getSingleplayerServer().isPublished()`.
+    fn pause_offers_lan(&self) -> bool {
+        !self.external_server() && !self.options.split_guest && self.lan_port().is_none()
+    }
+    fn pause_menu_buttons(&self, w: f32, h: f32) -> Vec<PauseButton> {
+        if self.pause_feedback {
+            return feedback_screen_buttons(w, h);
+        }
+        pause_buttons(
+            w,
+            h,
+            self.external_server(),
+            !self.server_links().is_empty(),
+            self.pause_offers_lan(),
+            self.options.split_guest || self.split_hud.menu,
+        )
+    }
     pub(super) fn draw_pause_menu(&mut self, batch: &mut HudBatch) {
-        let friends = self.friends_view().shown;
-        let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
+        let buttons = self.pause_menu_buttons(w, h);
+        let atlas = &self.gui.atlas;
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
-        let title = Text::translate("menu.game", &[]);
+        // PauseScreen's title at 40; FeedbackSubScreen's in its 33 pixel header.
+        let (key, title_y) = if self.pause_feedback {
+            ("menu.feedback.title", 12.0)
+        } else {
+            ("menu.game", 40.0)
+        };
+        let title = Text::translate(key, &[]);
+        widgets::begin_screen(|| {
+            ScreenInfo::new(
+                if self.pause_feedback {
+                    "feedback"
+                } else {
+                    "pause"
+                },
+                title.plain(),
+            )
+        });
         let tw = atlas.font.width_text(&title);
         batch.text_styled(
             atlas,
             &title,
             ((w - tw) / 2.0).floor(),
-            40.0,
+            title_y,
             u32::MAX,
             true,
         );
-        let links = !self.server_links().is_empty();
-        let mut tooltip = None;
-        for (x, y, bw, key, id, active) in pause_buttons(w, h, self.external_server(), links) {
-            let hover = active && ui::hovered(self.cursor, x, y, bw, 20.0);
-            ui::button(
-                batch,
-                atlas,
-                x,
-                y,
-                bw,
-                20.0,
-                &Text::translate(key, &[]),
-                active,
-                hover,
-            );
-            // PauseScreen's customAdditions button: CUSTOM_OPTIONS_TOOLTIP.
-            if id == 11 && hover {
-                tooltip = Some(Text::translate("menu.custom_options.tooltip", &[]));
+        for (x, y, bw, key, id, active) in buttons {
+            let is_focused = self.pause_focus == Some(id);
+            let hover = active && (ui::hovered(self.cursor, x, y, bw, 20.0) || is_focused);
+            let label = if self.options.split_guest && key == "menu.disconnect" {
+                Text::translate("horizon.split.leave", &[])
+            } else {
+                Text::translate(key, &[])
+            };
+            let action = match id {
+                0 | 17 => Some(horizon_client::widgets::Action::Back),
+                2 => Some(horizon_client::widgets::Action::Exit),
+                _ => None,
+            };
+            if let Some(action) = action {
+                ui::action_button(batch, atlas, action, x, y, bw, 20.0, &label, active, hover);
+            } else {
+                ui::button(batch, atlas, x, y, bw, 20.0, &label, active, hover);
             }
-        }
-        for (i, (x, y, sprite)) in pause_icons(w, h, links).into_iter().enumerate() {
-            let active = i == FRIENDS_ICON && friends;
-            let hover = ui::hovered(self.cursor, x, y, 20.0, 20.0);
-            // The icon has no label: name it for controller focus and the
-            // control socket's widget tree.
-            if i == FRIENDS_ICON {
-                horizon_client::widgets::record(
-                    horizon_client::friends_screen::TITLE,
-                    [x, y, 20.0, 20.0],
-                    active,
-                );
-            }
-            ui::button(
-                batch,
-                atlas,
-                x,
-                y,
-                20.0,
-                20.0,
-                &Text::empty(),
-                active,
-                active && hover,
-            );
-            // SpriteIconButton.CenteredIcon: the 15x15 sprite at
-            // x + width / 2 - 15 / 2 in integer pixels, untinted even
-            // when the button is inactive.
-            batch.sprite_scaled(atlas, sprite, x + 3.0, y + 3.0, 15.0, 15.0, u32::MAX);
-            if i == FRIENDS_ICON && hover {
-                tooltip = Some(Text::literal(horizon_client::friends_screen::TITLE));
-            }
-        }
-        // SpriteIconButton.withTootip: the label as a tooltip.
-        if let Some(tip) = tooltip {
-            let lines: Vec<Text> = atlas
-                .font
-                .split_lines(&tip, batch.width)
-                .into_iter()
-                .map(|(line, _)| line)
-                .collect();
-            ui::tooltip(batch, atlas, &lines, self.cursor);
         }
     }
-    pub(super) fn pause_click(&mut self) -> Result<()> {
-        let (w, h) = {
-            let size = self
-                .renderer
-                .as_ref()
-                .map_or([1, 1], |r| [r.config.width, r.config.height]);
-            let b = HudBatch::new(size);
-            (b.width, b.height)
-        };
-        let links = !self.server_links().is_empty();
-        let friends = pause_icons(w, h, links)[FRIENDS_ICON];
-        let hit = pause_buttons(w, h, self.external_server(), links)
-            .into_iter()
-            .find(|b| b.5 && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0))
-            .map(|b| b.4)
-            .or_else(|| {
-                (self.friends_view().shown
-                    && ui::hovered(self.cursor, friends.0, friends.1, 20.0, 20.0))
-                .then_some(10)
-            });
+    pub(super) fn execute_pause_action(&mut self, hit: u8) -> Result<()> {
         match hit {
-            Some(0) => {
+            0 => {
+                self.pause_focus = None;
                 self.screen = Screen::Playing;
                 self.capture(true);
             }
-            Some(1) => self.open_options(false),
-            Some(3) => self.open_stats(),
-            Some(4) => self.open_advancements(true),
-            Some(9) => self.open_world_options(),
-            Some(10) => self.screen = Screen::Friends,
-            // DialogConnectionAccess.openDialog(Dialogs.SERVER_LINKS).
-            Some(11) => {
+            1 => self.open_options(false),
+            3 => self.open_stats(),
+            4 => self.open_advancements(true),
+            // `new ShareToLanScreen(this)`.
+            9 => self.open_world_options(),
+            // `new ServerLinksScreen(this, links)`.
+            11 => {
                 self.links_ui.scroll = 0.0;
                 self.screen = Screen::ServerLinks;
             }
-            Some(2) => self.close_world()?,
+            // ConfirmLinkScreen.confirmLink(this, CommonLinks...) on the pause screen.
+            12 => self.confirm_trusted_link(BUGS_LINK, Screen::Paused),
+            13 => self.confirm_trusted_link(feedback_link(), Screen::Paused),
+            // PauseScreen: `new SocialInteractionsScreen(this)`.
+            15 => self.open_social(true),
+            // `new FeedbackSubScreen(this)`, and its Back.
+            16 | 17 => {
+                self.pause_feedback = hit == 16;
+                self.pause_focus = None;
+            }
+            30 => self.open_split_settings(),
+            2 => self.close_world()?,
             _ => {}
         }
-        if hit.is_some() {
+        Ok(())
+    }
+    fn pause_gui_size(&self) -> (f32, f32) {
+        let size = self
+            .renderer
+            .as_ref()
+            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+        let b = HudBatch::new(size);
+        (b.width, b.height)
+    }
+    pub(super) fn pause_click(&mut self) -> Result<()> {
+        let (w, h) = self.pause_gui_size();
+        let hit = self
+            .pause_menu_buttons(w, h)
+            .into_iter()
+            .find(|b| b.5 && ui::hovered(self.cursor, b.0, b.1, b.2, 20.0))
+            .map(|b| b.4);
+        if let Some(id) = hit {
+            self.pause_focus = Some(id);
             self.audio.play_button_click();
+            self.execute_pause_action(id)?;
+        }
+        Ok(())
+    }
+    pub(super) fn pause_key(&mut self, key: KeyCode) -> Result<()> {
+        let (w, h) = self.pause_gui_size();
+        let rects: Vec<(u8, f32, f32, f32)> = self
+            .pause_menu_buttons(w, h)
+            .into_iter()
+            .filter(|b| b.5)
+            .map(|b| (b.4, b.0, b.1, b.2))
+            .collect();
+        let active_ids: Vec<u8> = rects.iter().map(|r| r.0).collect();
+        if active_ids.is_empty() {
+            return Ok(());
+        }
+        match key {
+            KeyCode::Tab => {
+                let reverse = self.has_shift_down();
+                let pos = self
+                    .pause_focus
+                    .and_then(|cur| active_ids.iter().position(|&id| id == cur));
+                let n = active_ids.len();
+                let next = match (pos, reverse) {
+                    (None, false) => 0,
+                    (None, true) => n - 1,
+                    (Some(i), false) => (i + 1) % n,
+                    (Some(i), true) => (i + n - 1) % n,
+                };
+                self.pause_focus = Some(active_ids[next]);
+            }
+            KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                let cur_id = self.pause_focus.unwrap_or(0);
+                if let Some(cur) = rects.iter().find(|r| r.0 == cur_id) {
+                    let (cx, cy) = (cur.1 + cur.3 / 2.0, cur.2 + 10.0);
+                    let mut best: Option<(u8, f32)> = None;
+                    for r in &rects {
+                        if r.0 == cur_id {
+                            continue;
+                        }
+                        let (rx, ry) = (r.1 + r.3 / 2.0, r.2 + 10.0);
+                        let (dx, dy) = (rx - cx, ry - cy);
+                        let valid = match key {
+                            KeyCode::ArrowUp => dy < -4.0,
+                            KeyCode::ArrowDown => dy > 4.0,
+                            KeyCode::ArrowLeft => dx < -4.0,
+                            KeyCode::ArrowRight => dx > 4.0,
+                            _ => false,
+                        };
+                        if !valid {
+                            continue;
+                        }
+                        let dist = match key {
+                            KeyCode::ArrowUp | KeyCode::ArrowDown => dy.abs() + dx.abs() * 2.0,
+                            _ => dx.abs() + dy.abs() * 2.0,
+                        };
+                        if best.as_ref().is_none_or(|(_, d)| dist < *d) {
+                            best = Some((r.0, dist));
+                        }
+                    }
+                    if let Some((next_id, _)) = best {
+                        self.pause_focus = Some(next_id);
+                    }
+                } else {
+                    self.pause_focus = Some(active_ids[0]);
+                }
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
+                if let Some(hit) = self.pause_focus {
+                    self.audio.play_button_click();
+                    self.execute_pause_action(hit)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -280,8 +390,18 @@ impl Game<'_> {
         // screen over, on the same background.
         if let Some(opened) = self.ui.death_confirm {
             let (title, labels) = death_confirm_texts();
+            // ConfirmScreen.getNarrationMessage: its title and its (empty)
+            // message.
+            widgets::begin_screen(|| {
+                ScreenInfo::new(
+                    "death/confirm",
+                    widgets::join_for_narration(&[&title.plain(), ""]),
+                )
+            });
             let size = self.gui_size();
-            Confirm::new(&atlas.font, size, &title, &Text::literal("")).draw_active(
+            let mut confirm = Confirm::new(&atlas.font, size, &title, &Text::literal(""));
+            confirm.focus = self.death_focus.map(|f| f as usize);
+            confirm.draw_active(
                 batch,
                 atlas,
                 self.cursor,
@@ -296,6 +416,7 @@ impl Game<'_> {
             "deathScreen.title"
         };
         let title = Text::translate(title, &[]);
+        widgets::begin_screen(|| ScreenInfo::new("death", title.plain()));
         let tw = atlas.font.width_text(&title);
         ui::text_scaled(
             batch,
@@ -330,8 +451,9 @@ impl Game<'_> {
             .ui
             .died_at
             .is_none_or(|t| t.elapsed().as_millis() >= 1000);
-        for (x, y, key, _) in death_buttons(w, h, self.level.hardcore) {
-            let hover = active && ui::hovered(self.cursor, x, y, 200.0, 20.0);
+        for (x, y, key, id) in death_buttons(w, h, self.level.hardcore) {
+            let is_focused = self.death_focus == Some(id);
+            let hover = active && (ui::hovered(self.cursor, x, y, 200.0, 20.0) || is_focused);
             ui::button(
                 batch,
                 atlas,
@@ -348,53 +470,11 @@ impl Game<'_> {
     /// LocalPlayer.respawn: the player comes back (the death screen's
     /// button, or at once with `immediate_respawn`).
     pub(super) fn respawn_player(&mut self) -> Result<()> {
-        if self.remote.is_none() {
-            // PlayerList.respawn removes the dead player, and Player.remove's
-            // inventoryMenu.removed drops what the cursor held, whatever
-            // keep_inventory says (the 20-tick branch handles a later respawn).
-            if let Some(stack) = self.carried.take()
-                && let Some(eye) = self.eye_position()
-            {
-                self.throw_from_eyes(stack, eye, false);
-            }
-            let keep = self.ui.rules.bool("keep_inventory") || self.spectator();
-            self.experience.respawn(keep);
-            // The guests are sent the respawned host as a new entity, not the dead body.
-            if let Some(host) = self.lan.as_mut() {
-                let id = host.host_entity;
-                host.hub.respawned(id);
-            }
-            // Autosaves keep a login position; death must resolve the respawn point instead.
-            self.level.position = None;
-        }
-        if self.remote.is_some() {
-            self.ui.death_text = None;
-            self.toggles.respawn();
-            self.remote_respawn();
-        } else if self.respawn_config.is_some() {
-            // LocalPlayer.respawn: KeyMapping.resetToggleKeys.
-            self.toggles.respawn();
-            // PlayerList.respawn at the respawn anchor, once it is loaded.
-            self.begin_anchor_respawn()?;
-            self.screen = Screen::Playing;
-            self.ui.death_text = None;
-            self.spawn_player()?;
-            self.capture(true);
-        } else {
-            // LocalPlayer.respawn: KeyMapping.resetToggleKeys.
-            self.toggles.respawn();
-            self.respawn_out_of_end()?;
-            self.player = None;
-            self.screen = Screen::Playing;
-            self.ui.death_text = None;
-            self.spawn_player()?;
-            self.capture(true);
-        }
-        // ServerGamePacketListenerImpl.handleClientCommand: a hardcore world's
-        // respawned player only watches.
-        if self.remote.is_none() && self.level.hardcore {
-            self.set_mode(GameMode::Spectator);
-        }
+        self.death_focus = None;
+        self.ui.death_text = None;
+        // LocalPlayer.respawn: KeyMapping.resetToggleKeys.
+        self.toggles.respawn();
+        self.remote_respawn();
         Ok(())
     }
     pub(super) fn death_click(&mut self) -> Result<()> {
@@ -418,6 +498,7 @@ impl Game<'_> {
                 &Text::literal(""),
             );
             if let Some(yes) = confirm.answer_at(self.cursor) {
+                self.death_focus = Some(if yes { 0 } else { 1 });
                 self.death_confirm_answer(yes)?;
             }
             return Ok(());
@@ -431,6 +512,9 @@ impl Game<'_> {
             .into_iter()
             .find(|d| ui::hovered(self.cursor, d.0, d.1, 200.0, 20.0))
             .map(|d| d.3);
+        if let Some(id) = hit {
+            self.death_focus = Some(id);
+        }
         // handleExitToTitleScreen: outside hardcore, Title Screen asks first.
         if hit == Some(1) && !self.level.hardcore {
             self.ui.death_confirm = Some(std::time::Instant::now());
@@ -438,6 +522,81 @@ impl Game<'_> {
             return Ok(());
         }
         self.death_action(hit)
+    }
+    pub(super) fn death_key(&mut self, key: KeyCode) -> Result<()> {
+        if self
+            .ui
+            .died_at
+            .is_some_and(|t| t.elapsed().as_millis() < 1000)
+        {
+            return Ok(());
+        }
+        if let Some(opened) = self.ui.death_confirm {
+            if opened.elapsed().as_millis() < 1000 {
+                return Ok(());
+            }
+            match key {
+                KeyCode::Escape => {
+                    self.audio.play_button_click();
+                    self.death_confirm_answer(false)?;
+                }
+                KeyCode::Tab => {
+                    let reverse = self.has_shift_down();
+                    self.death_focus = match self.death_focus {
+                        Some(0) => Some(1),
+                        Some(1) => Some(0),
+                        _ => {
+                            if reverse {
+                                Some(1)
+                            } else {
+                                Some(0)
+                            }
+                        }
+                    };
+                }
+                KeyCode::ArrowLeft => self.death_focus = Some(0),
+                KeyCode::ArrowRight => self.death_focus = Some(1),
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
+                    let yes = self.death_focus != Some(1);
+                    self.audio.play_button_click();
+                    self.death_confirm_answer(yes)?;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        match key {
+            KeyCode::Tab => {
+                let reverse = self.has_shift_down();
+                self.death_focus = match self.death_focus {
+                    Some(0) => Some(1),
+                    Some(1) => Some(0),
+                    _ => {
+                        if reverse {
+                            Some(1)
+                        } else {
+                            Some(0)
+                        }
+                    }
+                };
+            }
+            KeyCode::ArrowUp => self.death_focus = Some(0),
+            KeyCode::ArrowDown => self.death_focus = Some(1),
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
+                let Some(hit) = self.death_focus else {
+                    return Ok(());
+                };
+                self.audio.play_button_click();
+                if hit == 1 && !self.level.hardcore {
+                    self.ui.death_confirm = Some(std::time::Instant::now());
+                    self.death_focus = Some(0);
+                    return Ok(());
+                }
+                self.death_action(Some(hit))?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
     /// The confirm screen's answer: yes leaves the world, no respawns
     /// (`DeathScreen.handleExitToTitleScreen`'s callback).
@@ -466,7 +625,16 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Screen, pause_buttons, pause_icons};
+    use super::{Screen, death_buttons, feedback_screen_buttons, pause_buttons};
+
+    #[test]
+    fn death_buttons_sit_on_whole_gui_pixels() {
+        // DeathScreen.init in ints: a 427x253 GUI (1709x1009 at scale 4) puts
+        // Respawn at (113, 63 + 72), not (113.5, 63.25 + 72).
+        let at = |w, h| death_buttons(w, h, false).map(|b| (b.0, b.1));
+        assert_eq!(at(427.0, 253.0), [(113.0, 135.0), (113.0, 159.0)]);
+        assert_eq!(at(320.0, 334.0), [(60.0, 155.0), (60.0, 179.0)]);
+    }
 
     #[test]
     fn menu_blur_matches_vanilla_screen_backgrounds() {
@@ -489,6 +657,7 @@ mod tests {
             Screen::Inventory,
             Screen::Dead,
             Screen::CommandBlock,
+            Screen::BlockEditor,
             Screen::Win,
         ] {
             assert!(!screen.blurs_background(true));
@@ -497,34 +666,75 @@ mod tests {
     }
 
     #[test]
-    fn pause_menu_uses_disconnect_for_servers_and_keeps_world_options() {
+    fn pause_menu_rows_follow_1_21_5() {
+        // A 427x240 GUI: the grid at ((427 - 212) / 2, (240 - 166) / 4) = (107, 18).
+        let b = pause_buttons(427.0, 240.0, false, false, true, false);
+        let row = |id: u8| {
+            let b = b.iter().find(|b| b.4 == id).unwrap();
+            (b.0, b.1, b.2, b.3)
+        };
+        assert_eq!(row(0), (111.0, 68.0, 204.0, "menu.returnToGame"));
+        assert_eq!(row(4), (111.0, 92.0, 98.0, "gui.advancements"));
+        assert_eq!(row(3), (217.0, 92.0, 98.0, "gui.stats"));
+        assert_eq!(row(13), (111.0, 116.0, 98.0, "menu.sendFeedback"));
+        assert_eq!(row(12), (217.0, 116.0, 98.0, "menu.reportBugs"));
+        assert_eq!(row(1), (111.0, 140.0, 98.0, "menu.options"));
+        assert_eq!(row(9), (217.0, 140.0, 98.0, "menu.shareToLan"));
+        assert_eq!(row(2), (111.0, 164.0, 204.0, "menu.returnToMenu"));
+        assert!(b.iter().all(|b| b.5));
+    }
+
+    #[test]
+    fn pause_menu_uses_disconnect_and_player_reporting_for_servers() {
         for (remote, label) in [(false, "menu.returnToMenu"), (true, "menu.disconnect")] {
-            let buttons = pause_buttons(427.0, 240.0, remote, false);
+            let buttons = pause_buttons(427.0, 240.0, remote, false, !remote, false);
             let quit = buttons.iter().find(|b| b.4 == 2).unwrap();
             assert_eq!(quit.3, label);
-            assert!(quit.5);
-            assert!(buttons.iter().any(|b| b.4 == 9 && b.5));
+            assert_eq!(buttons.iter().any(|b| b.4 == 9), !remote);
+            assert_eq!(buttons.iter().any(|b| b.4 == 15), remote);
         }
     }
 
     #[test]
-    fn server_links_adds_a_full_width_row_above_options() {
-        let with = pause_buttons(427.0, 240.0, true, true);
-        let without = pause_buttons(427.0, 240.0, true, false);
-        let links = with.iter().find(|b| b.4 == 11).unwrap();
-        assert_eq!(links.2, 204.0);
-        assert_eq!(links.3, "menu.server_links");
-        assert!(links.5);
-        // The icon row sits above it; Options and Disconnect move down 24.
-        let icons = pause_icons(427.0, 240.0, true);
-        let y0_icons = ((240.0f32 - 190.0) * 0.25).floor() + 98.0;
-        assert_eq!(icons[0].1, y0_icons);
-        assert!(links.1 > icons[0].1);
-        for b in &with {
-            if b.4 == 1 || b.4 == 9 || b.4 == 2 {
-                let same = without.iter().find(|o| o.4 == b.4).unwrap();
-                assert_eq!(b.1, same.1 + 24.0 - 6.0, "{}", b.3);
-            }
+    fn server_links_take_the_feedback_row() {
+        let with = pause_buttons(427.0, 240.0, true, true, false, false);
+        let without = pause_buttons(427.0, 240.0, true, false, false, false);
+        fn find(v: &[super::PauseButton], id: u8) -> Option<(f32, f32, &'static str)> {
+            v.iter().find(|b| b.4 == id).map(|b| (b.0, b.1, b.3))
+        }
+        assert_eq!(find(&with, 16), Some((111.0, 116.0, "menu.feedback")));
+        assert_eq!(find(&with, 11), Some((217.0, 116.0, "menu.server_links")));
+        assert_eq!(find(&with, 12), None);
+        assert_eq!(find(&without, 11), None);
+        // The rows below stay where they were.
+        for id in [1, 15, 2] {
+            assert_eq!(find(&with, id), find(&without, id));
+        }
+    }
+
+    #[test]
+    fn the_feedback_screen_centres_its_buttons() {
+        let b = feedback_screen_buttons(427.0, 240.0);
+        let at: Vec<_> = b.iter().map(|b| (b.0, b.1, b.4)).collect();
+        // Contents 33..207: the 24 high grid at 33 + (174 - 24) / 2 = 108.
+        assert_eq!(
+            at,
+            [(111.0, 112.0, 13), (217.0, 112.0, 12), (113.0, 213.0, 17)]
+        );
+    }
+
+    #[test]
+    fn split_settings_take_a_row_above_options() {
+        for links in [false, true] {
+            let buttons = pause_buttons(427.0, 300.0, true, links, false, true);
+            let split = buttons.iter().find(|b| b.4 == 30).unwrap();
+            let options = buttons.iter().find(|b| b.4 == 1).unwrap();
+            assert_eq!(options.1, split.1 + 24.0);
+            assert!(
+                !pause_buttons(427.0, 300.0, true, links, false, false)
+                    .iter()
+                    .any(|b| b.4 == 30)
+            );
         }
     }
 }

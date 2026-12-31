@@ -21,7 +21,7 @@ impl Tracker {
     }
 }
 fn effect_name(id: &str) -> Text {
-    Text::translate(&format!("effect.minecraft.{id}"), &[])
+    Text::translate(&brewing::description_id(id), &[])
 }
 impl Game<'_> {
     fn effect_arg(ctx: &Context) -> R<&'static brewing::EffectDef> {
@@ -61,8 +61,9 @@ impl Game<'_> {
             None if effect.instant => 1,
             None => 600,
         };
+        let targets = self.living_targets(ctx)?;
         let mut tracker = Tracker::default();
-        for t in self.living_targets(ctx)? {
+        for &t in &targets {
             let changed = match t {
                 Target::Player | Target::Guest(_) => {
                     let mut instance = EffectInstance::new(effect.id, duration, amplifier);
@@ -73,12 +74,12 @@ impl Game<'_> {
                 Target::Mob(id) => match self.mobs.iter_mut().find(|m| m.id == id) {
                     Some(m) => {
                         let name = namespaced(effect.id);
-                        m.add_effect(name, duration, amplifier);
-                        m.extra.hidden_effects.retain(|h| *h != name);
-                        if !particles {
-                            m.extra.hidden_effects.push(name);
-                        }
-                        true
+                        let new = !m.has_effect(name);
+                        // `new MobEffectInstance(effect, duration, amplifier, false, particles)`.
+                        let changed =
+                            m.add_effect_with(name, duration, amplifier, false, particles);
+                        self.mod_effect_added(name, Some(id as i32), amplifier, new);
+                        changed
                     }
                     None => false,
                 },
@@ -86,8 +87,12 @@ impl Game<'_> {
             };
             tracker.track(t, changed);
         }
-        let message = match tracker.changed.as_slice() {
-            [] => return Err(err("commands.effect.give.failed", &[])),
+        if tracker.total == 0 {
+            return Err(err("commands.effect.give.failed", &[]));
+        }
+        // EffectCommands.giveEffect picks single/multiple feedback by the
+        // selected target collection, not by the count that changed.
+        let message = match targets.as_slice() {
             [one] => Text::translate(
                 "commands.effect.give.success.single",
                 &[
@@ -115,8 +120,9 @@ impl Game<'_> {
         } else {
             None
         };
+        let targets = self.living_targets(ctx)?;
         let mut tracker = Tracker::default();
-        for t in self.living_targets(ctx)? {
+        for &t in &targets {
             let changed = match (t, effect) {
                 (Target::Player | Target::Guest(_), None) => self
                     .for_player(t, |g| {
@@ -144,6 +150,9 @@ impl Game<'_> {
                         m.extra
                             .hidden_effects
                             .retain(|h| left.iter().any(|x| x.0 == *h));
+                        m.extra
+                            .ambient_effects
+                            .retain(|h| left.iter().any(|x| x.0 == *h));
                         m.extra.effects.len() != before
                     }
                     None => false,
@@ -152,9 +161,20 @@ impl Game<'_> {
             };
             tracker.track(t, changed);
         }
-        let message = match (tracker.changed.as_slice(), effect) {
-            ([], None) => return Err(err("commands.effect.clear.everything.failed", &[])),
-            ([], Some(_)) => return Err(err("commands.effect.clear.specific.failed", &[])),
+        // EffectCommands.clearEffects/clearEffect: the error and return value
+        // use the count that changed, while the single/multiple feedback is
+        // chosen by the selected target collection (naming its first target).
+        if tracker.total == 0 {
+            return Err(err(
+                if effect.is_none() {
+                    "commands.effect.clear.everything.failed"
+                } else {
+                    "commands.effect.clear.specific.failed"
+                },
+                &[],
+            ));
+        }
+        let message = match (targets.as_slice(), effect) {
             ([one], None) => Text::translate(
                 "commands.effect.clear.everything.success.single",
                 &[self.target_name(*one)],
@@ -182,7 +202,7 @@ impl Game<'_> {
             return Ok(0);
         };
         let level = Self::int(ctx, "level").unwrap_or(1);
-        let enchantments = &self.res.stations().enchantments;
+        let enchantments = &self.stations().enchantments;
         let Some(def) = enchantments.get(&id) else {
             return Err(err(
                 "argument.resource.not_found",
@@ -208,8 +228,8 @@ impl Game<'_> {
                         }
                         continue;
                     };
-                    let e = &self.res.stations().enchantments;
-                    let compatible = e.can_enchant(self.res.items(), &id, &stack.item)
+                    let e = &self.stations().enchantments;
+                    let compatible = e.can_enchant(self.items(), &id, &stack.item)
                         && stack
                             .crafting_enchantments()
                             .iter()
@@ -223,10 +243,9 @@ impl Game<'_> {
                         // getHoverName().getString(): the custom or item name, no brackets.
                         return Err(err(
                             "commands.enchant.failed.incompatible",
-                            &[&stack.custom_name().map_or_else(
-                                || self.pack.names.item(&stack.item).to_string(),
-                                str::to_owned,
-                            )],
+                            &[&stack
+                                .custom_name()
+                                .unwrap_or_else(|| self.pack.names.item(&stack.item).to_string())],
                         ));
                     }
                 }

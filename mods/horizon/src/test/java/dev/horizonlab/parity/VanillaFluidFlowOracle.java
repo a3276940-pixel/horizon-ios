@@ -11,8 +11,8 @@ public final class VanillaFluidFlowOracle {
         int cell(BlockPos p){var v=f.getAsJsonObject("cells").get(pos(p));return v==null?f.get("default").getAsInt():v.getAsInt();}
     }
     static final class State extends BlockState {Data d;int id;
-        State(Block block){super(block,new net.minecraft.world.level.block.state.properties.Property<?>[0],new Comparable<?>[0]);}
-        @Override public boolean is(TagKey<Block> tag){if(tag!=BlockTags.BLOCKS_FLUID_FLOW)throw new AssertionError(tag);return d.f.getAsJsonArray("states").get(id).getAsJsonObject().get("blocks_flow").getAsBoolean();}
+        State(Block block){super(block,new it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap<>(),com.mojang.serialization.MapCodec.unit((BlockState)null));}
+        @Override public boolean blocksMotion(){return d.f.getAsJsonArray("states").get(id).getAsJsonObject().get("blocks_motion").getAsBoolean();}
         @Override public boolean isFaceSturdy(BlockGetter w,BlockPos p,Direction face){d.query("sturdy "+pos(p)+" "+face.getSerializedName());return (d.f.getAsJsonArray("states").get(id).getAsJsonObject().get("faces").getAsInt()&(1<<face.ordinal()))!=0;}
     }
     public static void main(String[] args)throws Exception{

@@ -39,8 +39,13 @@ fn resources(
     }
     let mut result = BTreeMap::new();
     for (name, json) in source {
+        // Accept raw 1.21.5 configured/placed resources alongside the
+        // prepared flat resource form the game's bundles contain.
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        super::features_1215::normalize_tree_value(&mut value)?;
+        let normalized = serde_json::to_string(&value)?;
         if result
-            .insert(identifier(name)?, serde_json::from_str(json)?)
+            .insert(identifier(name)?, RawValue::from_string(normalized)?)
             .is_some()
         {
             return Err(DecodeError::Field("duplicate feature resource"));
@@ -97,7 +102,9 @@ impl FeatureCatalog {
         json: &str,
         blocks: Option<&FeatureBlockBindings<'_>>,
     ) -> Result<FeatureDefinition, DecodeError> {
-        let value: Box<RawValue> = serde_json::from_str(json)?;
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        super::features_1215::normalize_tree_value(&mut value)?;
+        let value: Box<RawValue> = RawValue::from_string(serde_json::to_string(&value)?)?;
         let expanded = self.expand_feature(
             &value,
             0,
@@ -123,7 +130,9 @@ impl FeatureCatalog {
         json: &str,
         blocks: Option<&FeatureBlockBindings<'_>>,
     ) -> Result<PlacedFeatureDefinition, DecodeError> {
-        let value: Box<RawValue> = serde_json::from_str(json)?;
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        super::features_1215::normalize_tree_value(&mut value)?;
+        let value: Box<RawValue> = RawValue::from_string(serde_json::to_string(&value)?)?;
         let expanded = self.expand_placed(
             &value,
             0,
@@ -239,10 +248,20 @@ impl FeatureCatalog {
                     self.expand_placed(required(&object, "vegetation_feature")?, depth + 1, work)?;
                 object.insert("vegetation_feature".into(), raw(expanded)?);
             }
-            "minecraft:coral_tree" | "minecraft:coral_claw" | "minecraft:root_system" => {
+            "minecraft:root_system"
+            | "minecraft:random_patch"
+            | "minecraft:flower"
+            | "minecraft:no_bonemeal_flower" => {
                 let expanded =
                     self.expand_placed(required(&object, "feature")?, depth + 1, work)?;
                 object.insert("feature".into(), raw(expanded)?);
+            }
+            // 1.21.5's coral types have no feature.
+            "minecraft:coral_tree" | "minecraft:coral_claw" => {
+                if let Some(feature) = super::optional(&object, "feature") {
+                    let expanded = self.expand_placed(feature, depth + 1, work)?;
+                    object.insert("feature".into(), raw(expanded)?);
+                }
             }
             "minecraft:tree" => {
                 // PaleMossDecorator places the registry's pale_moss_patch by key.

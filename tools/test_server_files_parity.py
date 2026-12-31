@@ -185,6 +185,33 @@ def explain(build):
     return text
 
 
+# 1.21.5's DedicatedServerProperties has none of these 26.x keys, and its StoredUserList.add/remove return nothing: the
+# probe's printed property rows for them (not the stored file, which must not hold them) and the action results are
+# left out before comparing. The raw output stays in rust.raw.txt.
+ABSENT_1215 = ('management-server-', 'command-spam-threshold-seconds=', 'chat-spam-threshold-seconds=',
+               'status-heartbeat-interval=')
+VOID_ACTIONS = ('op', 'deop', 'white', 'unwhite', 'ban', 'pardon', 'banip', 'pardonip')
+
+
+def normalise_1215(path):
+    import re
+    text = path.read_text(encoding='utf-8')
+    path.with_suffix('.raw.txt').write_text(text, encoding='utf-8')
+    out, stored = [], False
+    for line in text.split(chr(10)):
+        if line.startswith('== '):
+            stored = False
+        elif line == 'stored:':
+            stored = True
+        if not stored and line.startswith(ABSENT_1215):
+            continue
+        match = re.fullmatch(r'action (\w+) (true|false)', line)
+        if match and match[1] in VOID_ACTIONS:
+            line = 'action ' + match[1]
+        out.append(line)
+    path.write_text(chr(10).join(out), encoding='utf-8')
+
+
 def main():
     lock, jars, libraries = base.verify_artifacts()
     build = lab.LOCAL / NAME
@@ -209,6 +236,7 @@ def main():
     oh.run_logged(['java', '-Xmx1g', '-Duser.timezone=UTC', '-Djava.awt.headless=true', '-cp',
                    str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaServerFilesOracle',
                    cases, build / 'server.txt'], build, 'server')
+    normalise_1215(build / 'rust.txt')
     try:
         matched = base.compare(build / 'server.txt', build / 'rust.txt')
     except AssertionError as error:

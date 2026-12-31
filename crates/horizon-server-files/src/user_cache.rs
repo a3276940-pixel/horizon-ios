@@ -8,6 +8,7 @@ use crate::{
     profiles::valid_player_name,
     user_lists::{NameAndId, format_date, parse_date},
 };
+use horizon_protocol::crypto::uuid_string;
 use std::{collections::HashMap, path::PathBuf};
 
 const MRU_LIMIT: usize = 1000;
@@ -132,6 +133,14 @@ impl UserCache {
         self.infos[index].user.clone()
     }
 
+    /// `get(UUID)`: the player with this id, if cached (expired or not, as vanilla's).
+    pub fn get_by_id(&mut self, id: u128) -> Option<NameAndId> {
+        let index = *self.by_uuid.get(&id)?;
+        self.operations += 1;
+        self.infos[index].last_access = self.operations;
+        Some(self.infos[index].user.clone())
+    }
+
     /// `get(String)`: the player with this name (any case). An expired entry is
     /// dropped; a name not cached is asked of `lookup` (the profile service,
     /// given the lower-case name) and, failing that, made an offline player
@@ -200,7 +209,9 @@ impl UserCache {
             .take(MRU_LIMIT)
             .map(|info| {
                 let mut o = Json::Object(Vec::new());
-                info.user.append_to(&mut o);
+                // writeGameProfile: name, uuid, expiresOn.
+                o.add("name", Json::String(info.user.name.clone()));
+                o.add("uuid", Json::String(uuid_string(info.user.id)));
                 o.add("expiresOn", Json::String(format_date(info.expires)));
                 o
             })
@@ -262,7 +273,7 @@ mod tests {
         assert_eq!(warnings, vec!["Failed to parse date soon".to_owned()]);
         assert_eq!(
             c.to_json(),
-            r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","expiresOn":"2099-01-01 00:00:00 +0000"},{"uuid":"61699b2e-d327-4a01-9f1e-0ea8c3f06bc6","name":"Alex","expiresOn":"2099-01-01 00:00:00 +0000"}]"#
+            r#"[{"name":"Notch","uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","expiresOn":"2099-01-01 00:00:00 +0000"},{"name":"Alex","uuid":"61699b2e-d327-4a01-9f1e-0ea8c3f06bc6","expiresOn":"2099-01-01 00:00:00 +0000"}]"#
         );
     }
 
@@ -277,6 +288,15 @@ mod tests {
         // A hit in any case, and it becomes the most recent.
         let notch = c.get_by_name_at("NOTCH", now, never).unwrap();
         assert_eq!(notch.name, "Notch");
+        // By id: what the cache holds, expired or not (vanilla's `get(UUID)` doesn't check).
+        assert_eq!(c.get_by_id(notch.id), Some(notch.clone()));
+        assert_eq!(
+            c.get_by_id(0x61699b2e_d327_4a01_9f1e_0ea8c3f06bc6)
+                .unwrap()
+                .name,
+            "Old"
+        );
+        assert_eq!(c.get_by_id(1), None);
         // Expired: dropped and looked up again, by its lower-case name.
         let mut asked = Vec::new();
         let old = c
@@ -305,6 +325,6 @@ mod tests {
             .map(|s| s.split('"').next().unwrap())
             .collect();
         assert_eq!(names, ["Steve", "a b", "old", "Notch"]);
-        assert!(json.contains(r#""name":"Steve","expiresOn":"2026-11-17 00:00:00 +0000"}"#));
+        assert!(json.contains(r#""name":"Steve","uuid":"00000000-0000-0000-0000-000000000007","expiresOn":"2026-11-17 00:00:00 +0000"}"#));
     }
 }

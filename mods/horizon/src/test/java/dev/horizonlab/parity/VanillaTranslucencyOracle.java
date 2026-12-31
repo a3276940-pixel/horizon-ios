@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no renderpearl.api.pipeline.IndexType, chunk.TranslucencyPointOfView, CompactVectorArray, writeSortedIndexBuffer or 26.3 VertexSorting; it only has SectionRenderDispatcher$TranslucencyPointOfView and old VertexSorting/buffer sorting code.
+ * 1.21.5 replacement plan: Retire; if translucency sorting parity is required, write a smaller 1.21.5 oracle around the actual SectionRenderDispatcher/VertexSorting entry points reachable headlessly and update translucency_fixture.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

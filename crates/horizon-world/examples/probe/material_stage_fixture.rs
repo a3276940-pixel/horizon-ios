@@ -3,8 +3,8 @@ use crate::support::common::tag;
 use horizon_core::{
     biome::{BiomeZoom, obfuscate_seed},
     carving::CarvingMask,
-    density::{ConstantSampler, SamplerContext},
-    noise::{DensityVolume, Noise},
+    density::{ConstantSampler, DensitySampler, NoiseSource, SampleError, SamplerContext},
+    noise::{v1215::NormalNoise, DensityVolume},
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, PositionalRandom, RandomSource, XoroshiroRandom},
 };
@@ -17,8 +17,8 @@ use horizon_world::{
         DecodeError,
         anchor::WorldGenerationContext,
         aquifer::{
-            AquiferConfig, AquiferError, DisabledAquifer, GlobalFluidPicker, NoiseBasedAquifer,
-            RegistryAquiferBlockStates,
+            AquiferConfig, AquiferError, AquiferField, AquiferSamplers, DisabledAquifer,
+            GlobalFluidPicker, NoiseBasedAquifer, RegistryAquiferBlockStates,
         },
         biome_chunk::BiomeChunk,
         biome_source::{BiomeSourceCatalog, BiomeSourceResolver},
@@ -36,7 +36,7 @@ use horizon_world::{
         material_surface::{ClayBandBlocks, MaterialSurface},
         router::{NoiseRouter, RouterField},
         tags::TagDefinitions,
-        terrain::{TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise},
+        terrain::{PreLightChunkStage, TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise_cells},
     },
 };
 use serde_json::Value;
@@ -103,7 +103,7 @@ impl<P: PositionalRandom> MaterialSurfaceQueries for Surface<P> {
     fn band(&mut self, p: BlockPos) -> Result<BlockStateId, MaterialRuleError> {
         self.noises.band(p)
     }
-    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn Noise>, DecodeError> {
+    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn NoiseSource>, DecodeError> {
         self.noises.bind_noise(name)
     }
     fn possible_biomes(&self) -> Option<BTreeSet<String>> {
@@ -171,7 +171,7 @@ struct Data {
     registry: BlockRegistry,
     integers: BTreeSet<(String, String)>,
     properties: Vec<State>,
-    carving_blocks: CarvingBlocks,
+    carve_variants: BTreeMap<String, CarvingBlocks>,
     biome_carvers: BTreeMap<String, Vec<Arc<WorldCarver>>>,
     conditions: MaterialConditionRegistry,
     noises: BTreeMap<String, String>,
@@ -222,6 +222,54 @@ fn biome_neighborhood(
     }
     Ok(Some(chunks))
 }
+#[derive(Debug)]
+struct ScanPreliminary {
+    density: Arc<dyn DensitySampler>,
+    min_y: i32,
+    height: i32,
+    cell_height: i32,
+    cache: Mutex<BTreeMap<(i32, i32), i32>>,
+}
+impl ScanPreliminary {
+    fn new(density: Arc<dyn DensitySampler>, min_y: i32, height: i32, cell_height: i32) -> Self {
+        Self {
+            density,
+            min_y,
+            height,
+            cell_height,
+            cache: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+impl DensitySampler for ScanPreliminary {
+    fn sample_value(
+        &self,
+        context: &mut SamplerContext,
+        position: [i32; 3],
+    ) -> Result<f64, SampleError> {
+        // 1.21.5 NoiseChunk.preliminarySurfaceLevel: quart-column cache then a
+        // cell-height scan for the first density > 0.390625.
+        let x = (position[0] >> 2) << 2;
+        let z = (position[2] >> 2) << 2;
+        if let Some(level) = self.cache.lock().unwrap().get(&(x, z)).copied() {
+            return Ok(f64::from(level));
+        }
+        let mut y = self.min_y.wrapping_add(self.height);
+        let mut level = i32::MAX;
+        while y >= self.min_y {
+            if self.density.sample_value(context, [x, y, z])? > 0.390625 {
+                level = y;
+                break;
+            }
+            y = y.wrapping_sub(self.cell_height);
+            if self.cell_height <= 0 {
+                break;
+            }
+        }
+        self.cache.lock().unwrap().insert((x, z), level);
+        Ok(f64::from(level))
+    }
+}
 fn fixture<R: RandomSource>(
     f: &Value,
     data: &Data,
@@ -237,7 +285,9 @@ where
     let codec = BlockStateJsonCodec::new(&data.registry, data.integers.clone())?;
     let mut densities = DensityRegistry::from_json(&data.noises, &data.densities)?;
     let router = f
-        .get("router")
+        .get("rust_router")
+        .or_else(|| f.get("router"))
+        .filter(|value| !value.is_null())
         .map(|value| NoiseRouter::from_json(&value.to_string(), &mut densities))
         .transpose()?;
     let aquifers = f
@@ -260,13 +310,24 @@ where
         .map(|value| library.compile_aquifer(value))
         .transpose()?;
     let rule = library.rule(f["rule"].as_str().unwrap())?;
-    let preliminary = if let Some(ref router) = router {
+    let preliminary_density: Arc<dyn DensitySampler> = if let Some(ref router) = router {
         router.get(RouterField::ChunkSurfaceLevel).clone()
     } else if let Some(name) = f["preliminary"].as_str() {
         library.named_density(name)?
     } else {
-        Arc::new(ConstantSampler(f["preliminary"].as_f64().unwrap() as f32))
+        Arc::new(ConstantSampler(f["preliminary"].as_f64().unwrap_or(0.0)))
     };
+    let cell_height = f
+        .get("noise_size_vertical")
+        .and_then(Value::as_i64)
+        .map(|v| (v as i32).wrapping_mul(4))
+        .unwrap_or(8);
+    let preliminary: Arc<dyn DensitySampler> = Arc::new(ScanPreliminary::new(
+        preliminary_density,
+        n(&f["noise_min"]),
+        n(&f["noise_height"]),
+        cell_height,
+    ));
     let source = f
         .get("biome_source_json")
         .map(|json| {
@@ -283,11 +344,12 @@ where
         )
     });
     let neighborhood = biome_neighborhood(f, biome_resolver.as_mut(), out)?;
-    let sampler = |name: &str| -> Result<Arc<dyn Noise>, DecodeError> {
+    let sampler = |name: &str| -> Result<Arc<dyn NoiseSource>, DecodeError> {
         let id = format!("minecraft:{name}");
-        Ok(Arc::new(
-            decode_noise(&data.noises[&id])?.create(&mut root.from_hash_of(&id))?,
-        ))
+        Ok(Arc::new(NormalNoise::create(
+            &mut root.from_hash_of(&id),
+            decode_noise(&data.noises[&id])?,
+        )))
     };
     let surface = MaterialSurface::new(
         root.clone(),
@@ -342,6 +404,7 @@ where
         &data.registry,
         Properties(&data.properties),
     )?;
+    chunk.set_generation_stage(PreLightChunkStage::Biomes);
     for span in f["initial"].as_array().unwrap() {
         for y in n(&span[1])..=n(&span[3]) {
             chunk.set_block_raw(
@@ -372,25 +435,50 @@ where
         air,
     );
     let mut aquifer: Box<dyn TerrainAquifer> = if let Some(samplers) = aquifers {
-        Box::new(NoiseBasedAquifer::new(
-            samplers,
-            picker,
-            root.from_hash_of("minecraft:aquifer").fork_positional(),
-            RegistryAquiferBlockStates::new(&data.registry)?,
-            volume,
-            &mut context,
-        )?)
+        if f.get("rust_router").is_some() || f.get("router").is_some() {
+            let mut fields: [Arc<dyn DensitySampler>; 6] =
+                std::array::from_fn(|i| samplers.get(AquiferField::ALL[i]).clone());
+            fields[AquiferField::SurfaceLevel as usize] = preliminary.clone();
+            Box::new(NoiseBasedAquifer::new_chunk(
+                AquiferSamplers::new(fields),
+                picker,
+                root.from_hash_of("minecraft:aquifer").fork_positional(),
+                RegistryAquiferBlockStates::new(&data.registry)?,
+                ChunkPos::new(cx, cz),
+                n(&f["noise_min"]),
+                n(&f["noise_height"]),
+            )?)
+        } else {
+            Box::new(NoiseBasedAquifer::new(
+                samplers,
+                picker,
+                root.from_hash_of("minecraft:aquifer").fork_positional(),
+                RegistryAquiferBlockStates::new(&data.registry)?,
+                volume,
+                &mut context,
+            )?)
+        }
     } else {
         Box::new(DisabledAquifer::new(picker, air))
     };
     if let Some(ref router) = router {
-        fill_noise(
+        let cell_width = f
+            .get("noise_size_horizontal")
+            .and_then(Value::as_i64)
+            .map_or(4, |v| (v as i32).wrapping_mul(4));
+        let cell_height = f
+            .get("noise_size_vertical")
+            .and_then(Value::as_i64)
+            .map_or(8, |v| (v as i32).wrapping_mul(4));
+        fill_noise_cells(
             &mut chunk,
             volume,
             router.get(RouterField::FinalDensity).as_ref(),
             &mut context,
             aquifer.as_mut(),
             BlockStateId(f["default"].as_u64().unwrap() as u32),
+            cell_width,
+            cell_height,
         )?;
         writeln!(out, "terrain {}", aquifer.should_schedule_fluid_update())?;
         dump(&mut chunk, height, out)?;
@@ -405,6 +493,7 @@ where
             density_context: &mut context,
             write_min_y: n(&f["write_min"]),
             write_max_y: n(&f["write_max"]),
+            legacy: f["legacy"].as_bool().unwrap(),
         };
         let result = build_surface(&mut chunk, rule.clone(), inputs, &extensions);
         for event in trace.lock().unwrap().drain(..) {
@@ -420,13 +509,25 @@ where
         }
         dump(&mut chunk, height, out)?;
     }
+    let write_min = n(&f["write_min"]);
+    let write_max = n(&f["write_max"]);
+    let carving_generation = WorldGenerationContext::new(
+        write_min.max(n(&f["noise_min"])),
+        (i64::from(write_max) - i64::from(write_min) + 1)
+            .min(i64::from(n(&f["noise_height"]))) as i32,
+        n(&f["sea"]),
+    );
+    let carving_blocks = data
+        .carve_variants
+        .get(f["carve_config"].as_str().unwrap_or("minecraft:cave"))
+        .ok_or("missing carving variant")?;
     for query in f["top_queries"].as_array().unwrap() {
         let position = BlockPos::new(n(&query[0]), n(&query[1]), n(&query[2]));
         let result = top_material(
             &mut chunk,
             rule.clone(),
             TopMaterialInputs::<R, _> {
-                generation: WorldGenerationContext::new(min, height, n(&f["sea"])),
+                generation: carving_generation,
                 root: root.clone(),
                 surface: &mut surface,
                 preliminary_surface: preliminary.clone(),
@@ -449,7 +550,7 @@ where
     }
     if let Some(resolver) = biome_resolver.as_mut() {
         let mut biome_context = SamplerContext::default();
-        let generation = WorldGenerationContext::new(min, height, n(&f["sea"]));
+        let generation = carving_generation;
         let generated =
             generate_carving_mask(seed, ChunkPos::new(cx, cz), generation, false, |origin| {
                 let quart = [
@@ -463,6 +564,15 @@ where
                     .map(Vec::as_slice)
                     .ok_or(MaterialRuleError::MissingBiome)
             })?;
+        // The oracle applies a generated mask in packed mask-run order (its
+        // split emulation of 1.21.5 applyCarvers), so pass a bare mask without
+        // the chronological carve groups production replay now uses.
+        let mut packed = CarvingMask::new(generated.min_y(), generated.max_y())?;
+        for column in generated.columns() {
+            for y in column.min_y..=column.max_y {
+                packed.carve(column.x, y, column.z)?;
+            }
+        }
         let mut traced = TracedAquifer {
             inner: aquifer.as_mut(),
             trace: trace.clone(),
@@ -472,7 +582,7 @@ where
         } else {
             apply_carving_mask(
                 &mut chunk,
-                &generated,
+                &packed,
                 rule.clone(),
                 TopMaterialInputs::<R, _> {
                     generation,
@@ -488,7 +598,7 @@ where
                     density_context: &mut context,
                 },
                 &mut traced,
-                &data.carving_blocks,
+                carving_blocks,
                 |_| true,
             )
         };
@@ -531,14 +641,14 @@ where
             &mask,
             rule.clone(),
             TopMaterialInputs::<R, _> {
-                generation: WorldGenerationContext::new(min, height, n(&f["sea"])),
+                generation: carving_generation,
                 root: root.clone(),
                 surface: &mut surface,
                 preliminary_surface: preliminary.clone(),
                 density_context: &mut context,
             },
             &mut traced,
-            &data.carving_blocks,
+            carving_blocks,
             |[x, y, z]| {
                 if mode == 0 {
                     return true;
@@ -603,7 +713,7 @@ impl<P: PositionalRandom> MaterialSurfaceQueries for CarverSurface<'_, '_, P> {
     fn band(&mut self, p: BlockPos) -> Result<BlockStateId, MaterialRuleError> {
         self.surface.band(p)
     }
-    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn Noise>, DecodeError> {
+    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn NoiseSource>, DecodeError> {
         self.surface.bind_noise(name)
     }
     fn biome(&mut self, p: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
@@ -784,14 +894,35 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         &biome_tags.tags,
         &presets.keys().cloned().collect(),
     )?;
-    let carving_blocks = CarvingBlocks::from_registry(
-        &registry,
-        &block_tags.tags["minecraft:uncarvable"]
-            .iter()
-            .cloned()
-            .collect(),
-    )?;
-    let carvers = CarverCatalog::from_json(&read("carvers")?)?;
+    let carver_definitions = read("carvers_prepared")?;
+    let carvers = CarverCatalog::from_json(&carver_definitions)?;
+    let mut carve_variants = BTreeMap::new();
+    for name in carver_definitions.keys() {
+        if let Some(rule) = carvers.rule(&format!("\"{name}\""))? {
+            let replaceable: BTreeSet<&str> = match rule.replaceable.strip_prefix('#') {
+                Some(tag) => block_tags
+                    .tags
+                    .get(tag)
+                    .map(|values| values.iter().map(String::as_str).collect())
+                    .unwrap_or_default(),
+                None => BTreeSet::from([rule.replaceable.as_str()]),
+            };
+            let uncarvable: BTreeSet<String> = (0..registry.len())
+                .filter_map(|index| registry.state(BlockStateId(index as u32)))
+                .map(|state| state.name.as_str())
+                .filter(|name| !replaceable.contains(name))
+                .map(str::to_owned)
+                .collect();
+            let mut blocks = CarvingBlocks::from_registry(&registry, &uncarvable)?;
+            if rule.cave_air {
+                blocks = blocks.with_carved_air(
+                    registry.default_state("minecraft:air").unwrap(),
+                    registry.default_state("minecraft:cave_air").unwrap(),
+                );
+            }
+            carve_variants.insert(name.clone(), blocks);
+        }
+    }
     let mut biome_carvers = BTreeMap::new();
     for (name, json) in &biomes {
         let value: Value = serde_json::from_str(json)?;
@@ -802,13 +933,13 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data = Data {
         biome_carvers,
-        carving_blocks,
+        carve_variants,
         registry,
         integers,
         properties,
         conditions,
         noises: read("noises")?,
-        densities: read("densities")?,
+        densities: read("densities_rust")?,
         rules: read("rules")?,
         presets,
         source_catalog,

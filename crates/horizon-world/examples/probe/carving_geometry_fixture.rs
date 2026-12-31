@@ -6,6 +6,7 @@ use horizon_core::{
 };
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Write},
     path::Path,
@@ -18,6 +19,7 @@ fn d(v: &Value) -> f64 {
 }
 struct Output<'a> {
     mask: &'a mut CarvingMask,
+    carved: &'a mut BTreeSet<[i32; 3]>,
     trace: &'a std::cell::RefCell<Vec<String>>,
     calls: i32,
     fail: i32,
@@ -31,12 +33,20 @@ impl CarverOutput for Output<'_> {
         self.mask.max_y()
     }
     fn carve(&mut self, x: i32, y: i32, z: i32) -> Result<(), ()> {
+        // 1.21.5 WorldCarver.carveEllipsoid skips a cell already marked in the
+        // shared CarvingMask (`!mask.get(x, y, z)`); the 26.3 CarverOutput
+        // interface had no such query, so mirror the mask here.
+        let cell = [x, y, z];
+        if self.carved.contains(&cell) {
+            return Ok(());
+        }
         self.trace.borrow_mut().push(format!("cell {x} {y} {z}"));
         let previous = self.calls;
         self.calls += 1;
         if previous == self.fail {
             return Err(());
         }
+        self.carved.insert(cell);
         self.mask.carve(x, y, z).unwrap();
         Ok(())
     }
@@ -49,10 +59,12 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let f: Value = serde_json::from_str(line)?;
         let chunk = ChunkPos::new(n(&f["chunk"][0]), n(&f["chunk"][1]));
         let mut mask = CarvingMask::new(n(&f["min"]), n(&f["max"]))?;
+        let mut carved = BTreeSet::new();
         for e in f["ellipsoids"].as_array().unwrap() {
             let trace = std::cell::RefCell::new(Vec::new());
             let mut output = Output {
                 mask: &mut mask,
+                carved: &mut carved,
                 trace: &trace,
                 calls: 0,
                 fail: n(&e["fail"]),

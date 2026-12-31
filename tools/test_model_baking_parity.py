@@ -65,6 +65,8 @@ def client_libraries():
         path=directory/'libraries/client'/relative
         if lab.digest(path,'sha1')!=artifact['sha1']: raise ValueError('Client dependency checksum changed: '+str(relative))
         libraries.append(path)
+    jsr=directory/'remap/jsr305-3.0.2.jar'  # 1.21.5: javax.annotation.Nullable, which javac needs
+    if jsr.is_file(): libraries.append(jsr)
     return libraries
 
 

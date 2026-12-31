@@ -15,15 +15,13 @@ import net.minecraft.server.level.ServerLevel;
  */
 public final class VanillaMobAttributesOracle {
     static final class Level extends ServerLevel {
-        Level() { super(null, null, null, null, null, null, false, 0L, java.util.List.of(), false); }
+        Level() { super(null, null, null, null, null, null, null, false, 0L, java.util.List.of(), false, null); }
         net.minecraft.server.MinecraftServer fake;
         @Override public net.minecraft.server.MinecraftServer getServer() { return fake; }
         net.minecraft.core.RegistryAccess registries;
         @Override public net.minecraft.core.RegistryAccess registryAccess() { return registries; }
         @Override public net.minecraft.world.Difficulty getDifficulty() { return net.minecraft.world.Difficulty.NORMAL; }
         @Override public long getGameTime() { return 0L; }
-        int next = 1;
-        @Override public int getNextEntityId() { return next++; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags(); }
     }
 
@@ -42,10 +40,6 @@ public final class VanillaMobAttributesOracle {
         xp.setAccessible(true);
         var ds = net.minecraft.server.dedicated.DedicatedServer.class;
         Object server = allocate.invoke(unsafe, ds);
-        Object subs = allocate.invoke(unsafe, net.minecraft.util.debug.ServerDebugSubscribers.class);
-        var sf = net.minecraft.server.MinecraftServer.class.getDeclaredField("debugSubscribers");
-        sf.setAccessible(true);
-        sf.set(server, subs);
         level.fake = (net.minecraft.server.MinecraftServer) server;
         var repo = net.minecraft.server.packs.repository.ServerPacksSource.createVanillaTrustedRepository();
         repo.reload();
@@ -53,8 +47,11 @@ public final class VanillaMobAttributesOracle {
         var resources = new net.minecraft.server.packs.resources.MultiPackResourceManager(net.minecraft.server.packs.PackType.SERVER_DATA, repo.openAllSelected());
         var layers = net.minecraft.server.RegistryLayer.createRegistryAccess();
         var staticTags = net.minecraft.tags.TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(net.minecraft.server.RegistryLayer.STATIC));
-        var context = net.minecraft.tags.TagLoader.buildUpdatedLookups(layers.getAccessForLoading(net.minecraft.server.RegistryLayer.WORLD), staticTags);
-        level.registries = net.minecraft.resources.RegistryDataLoader.load(resources, context, net.minecraft.resources.RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
+        var context = net.minecraft.tags.TagLoader.buildUpdatedLookups(layers.getAccessForLoading(net.minecraft.server.RegistryLayer.WORLDGEN), staticTags);
+        net.minecraft.core.RegistryAccess.Frozen worldgen = net.minecraft.resources.RegistryDataLoader.load(resources, context, net.minecraft.resources.RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dimensionContext = java.util.stream.Stream.concat(context.stream(), worldgen.listRegistries()).toList();
+        net.minecraft.core.RegistryAccess.Frozen dimensions = net.minecraft.resources.RegistryDataLoader.load(resources, dimensionContext, net.minecraft.resources.RegistryDataLoader.DIMENSION_REGISTRIES);
+        level.registries = layers.replaceFrom(net.minecraft.server.RegistryLayer.WORLDGEN, worldgen, dimensions).compositeAccess();
         try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[0])))) {
             for (var type : BuiltInRegistries.ENTITY_TYPE) {
                 String id = BuiltInRegistries.ENTITY_TYPE.getKey(type).toString();
@@ -74,14 +71,14 @@ public final class VanillaMobAttributesOracle {
                     sb.append("\tattrs");
                     for (var a : BuiltInRegistries.ATTRIBUTE.asHolderIdMap())
                         if (le.getAttributes().hasAttribute(a))
-                            sb.append(' ').append(a.unwrapKey().orElseThrow().identifier().getPath()).append('=').append(f(le.getAttributeValue(a)));
+                            sb.append(' ').append(a.unwrapKey().orElseThrow().location().getPath()).append('=').append(f(le.getAttributeValue(a)));
                     if (e instanceof AgeableMob am) {
                         try {
                             am.setBaby(true);
                             var b = am.getDimensions(Pose.STANDING);
                             sb.append("\tbaby ").append(f(b.width())).append(' ').append(f(b.height())).append(' ').append(f(b.eyeHeight()));
                         } catch (Throwable t) { sb.append("\tbaby FAIL ").append(t); }
-                    } else if (e instanceof net.minecraft.world.entity.monster.zombie.Zombie z) {
+                    } else if (e instanceof net.minecraft.world.entity.monster.Zombie z) {
                         z.setBaby(true);
                         var b = z.getDimensions(Pose.STANDING);
                         sb.append("\tbaby ").append(f(b.width())).append(' ').append(f(b.height())).append(' ').append(f(b.eyeHeight()));

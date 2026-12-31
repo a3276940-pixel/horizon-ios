@@ -18,10 +18,11 @@ public final class VanillaEntityCollisionOracle {
     }
     public static class Snapshot extends Marker {
         boolean spectator,collidable;int policy;Trace trace;
+        static Snapshot currentSource;
         public Snapshot(){super(null,null);}
         @Override public boolean isSpectator(){return spectator;}
-        @Override public boolean canBeCollidedWith(Entity source){trace.query("collidable "+getId()+" "+(source==null?-1:source.getId()));return collidable;}
-        @Override public boolean canCollideWith(Entity candidate){trace.query("collide "+getId()+" "+candidate.getId());return policy==0?super.canCollideWith(candidate):policy==1;}
+        @Override public boolean canBeCollidedWith(){Snapshot source=currentSource;trace.query("collidable "+getId()+" "+(source==null?-1:source.getId()));return collidable;}
+        @Override public boolean canCollideWith(Entity candidate){trace.query("collide "+getId()+" "+candidate.getId());if(policy!=0)return policy==1;Snapshot previous=currentSource;currentSource=this;try{return super.canCollideWith(candidate);}finally{currentSource=previous;}}
     }
     static AABB box(JsonElement value){var v=value.getAsJsonArray();double[] d=new double[6];for(int i=0;i<6;i++)d[i]=Double.longBitsToDouble(Long.parseUnsignedLong(v.get(i).getAsString(),16));return new AABB(d[0],d[1],d[2],d[3],d[4],d[5]);}
     @SuppressWarnings("unchecked")

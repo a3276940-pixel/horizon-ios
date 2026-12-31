@@ -16,8 +16,7 @@ import org.joml.*;
 /** Actual accessors/defaults and wire bytes, not a second implementation of their layout. */
 public final class VanillaTextDisplayOracle {
     static final class Level extends net.minecraft.server.level.ServerLevel {
-        Level() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
-        @Override public int getNextEntityId() { return 7; }
+        Level() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
         @Override public net.minecraft.core.RegistryAccess registryAccess() { return ParityData.access; }
     }
     static final String[] KEYS = {"interpolation_delay", "interpolation_duration", "teleport_duration",
@@ -38,7 +37,7 @@ public final class VanillaTextDisplayOracle {
         var out = new ArrayList<String>();
         for (String line : Files.readAllLines(Path.of(args[0]))) {
             JsonObject input = JsonParser.parseString(line).getAsJsonObject();
-            var type = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getValue(net.minecraft.resources.Identifier.parse("minecraft:text_display"));
+            var type = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getValue(net.minecraft.resources.ResourceLocation.parse("minecraft:text_display"));
             var display = new Display.TextDisplay(type, level);
             var state = new JsonObject();
             for (int i = 0; i < KEYS.length; i++) {

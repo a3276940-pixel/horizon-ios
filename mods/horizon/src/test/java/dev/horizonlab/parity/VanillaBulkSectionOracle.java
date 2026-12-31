@@ -32,16 +32,16 @@ public final class VanillaBulkSectionOracle {
         Path dir=Path.of(args[1]);
         Holder<Biome> biome=Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},Biomes.PLAINS);
         var ids=new IdMapper<Holder<Biome>>();ids.add(biome);
-        var factory=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,Strategy.createForBiomes(ids),biome,null);
+        var factory=Compat1215.plainsOnly();
         VanillaHeightmapOracle.bindTags(JsonParser.parseString(Files.readString(dir.resolve("tags.json"))).getAsJsonObject());
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt"),StandardCharsets.UTF_8))) {
             for(var line:Files.readAllLines(dir.resolve("inputs.txt"))) {
                 var f=JsonParser.parseString(line).getAsJsonObject();int minimum=f.get("min").getAsInt(),height=f.get("height").getAsInt();
-                var chunks=new TreeMap<ChunkPos,ProtoChunk>(Comparator.<ChunkPos>comparingInt(p->p.x()).thenComparingInt(p->p.z()));
+                var chunks=new TreeMap<ChunkPos,ProtoChunk>(Comparator.<ChunkPos>comparingInt(p->p.x).thenComparingInt(p->p.z));
                 for(var value:f.getAsJsonArray("chunks")) {
                     var p=value.getAsJsonArray();var cp=new ChunkPos(p.get(0).getAsInt(),p.get(1).getAsInt());
                     var chunk=new ProtoChunk(cp,UpgradeData.EMPTY,LevelHeightAccessor.create(minimum,height),factory,null);
-                    chunk.setPersistedStatus(ChunkStatus.TERRAIN);
+                    chunk.setPersistedStatus(ChunkStatus.CARVERS);
                     if(f.get("prime").getAsBoolean())Heightmap.primeHeightmaps(chunk,EnumSet.allOf(Heightmap.Types.class));
                     chunks.put(cp,chunk);
                 }
@@ -75,7 +75,7 @@ public final class VanillaBulkSectionOracle {
                     }
                 } finally {bulk.close();}
                 for(var entry:chunks.entrySet()) {
-                    var cp=entry.getKey();var chunk=entry.getValue();out.println("chunk "+cp.x()+" "+cp.z());
+                    var cp=entry.getKey();var chunk=entry.getValue();out.println("chunk "+cp.x+" "+cp.z);
                     for(var kind:Heightmap.Types.values()) {
                         if(chunk.hasPrimedHeightmap(kind)){out.println("map "+kind.name());for(long word:chunk.getOrCreateHeightmapUnprimed(kind).getRawData())out.println(Long.toUnsignedString(word,16));}
                         else out.println("missing "+kind.name());

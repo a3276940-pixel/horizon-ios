@@ -2,6 +2,7 @@ package dev.horizonlab.parity;
 
 import java.io.PrintWriter;
 import java.lang.reflect.*;
+import java.time.LocalDate;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -11,7 +12,7 @@ import net.minecraft.core.*;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
@@ -44,7 +45,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.entity.EntityTypeTest;
-import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructurePiece;
@@ -94,7 +94,7 @@ public final class VanillaFinalizeSpawnOracle {
     }
 
     static final class Lvl extends ServerLevel {
-        Lvl() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        Lvl() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
         RegistryAccess registries;
         net.minecraft.server.MinecraftServer fake;
         BlockState floor;
@@ -104,19 +104,19 @@ public final class VanillaFinalizeSpawnOracle {
         DimensionType dimensionType;
         ResourceKey<Level> dimensionKey;
         List<Entity> entities = new ArrayList<>();
-        net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
+        int moonPhase;
         BiomeManager biomeManager;
         WorldBorder border = new WorldBorder();
         GameRules rules;
         Structures structures;
         RandomSource levelRandom;
         long time;
-        int next = 1;
         @Override public net.minecraft.server.MinecraftServer getServer() { return fake; }
         @Override public RegistryAccess registryAccess() { return registries; }
         @Override public Difficulty getDifficulty() { return difficulty; }
         @Override public long getGameTime() { return time; }
-        @Override public int getNextEntityId() { return next++; }
+        @Override public long getDayTime() { return time; }
+        @Override public long dayTime() { return time; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags(); }
         @Override public BlockState getBlockState(BlockPos pos) {
             if (pos.getY() == floorY) return floor;
@@ -128,7 +128,6 @@ public final class VanillaFinalizeSpawnOracle {
         @Override public ResourceKey<Level> dimension() { return dimensionKey; }
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biome; }
         @Override public BiomeManager getBiomeManager() { return biomeManager; }
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() { return attributes; }
         @Override public WorldBorder getWorldBorder() { return border; }
         @Override public GameRules getGameRules() { return rules; }
         @Override public RandomSource getRandom() { return levelRandom; }
@@ -137,7 +136,8 @@ public final class VanillaFinalizeSpawnOracle {
         @Override public net.minecraft.server.ServerScoreboard getScoreboard() { return scoreboard; }
         @Override public net.minecraft.world.level.StructureManager structureManager() { return structures; }
         @Override public BlockGetter getChunkForCollisions(int chunkX, int chunkZ) { return this; }
-        @Override public boolean isSpawningMonsters() { return rules.get(GameRules.SPAWN_MOBS) && rules.get(GameRules.SPAWN_MONSTERS); }
+        @Override public float getMoonBrightness() { return DimensionType.MOON_BRIGHTNESS_PER_PHASE[moonPhase]; }
+        @Override public int getMoonPhase() { return moonPhase; }
         @Override public void playSeededSound(net.minecraft.world.entity.Entity except, double x, double y, double z, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) {}
         @Override public void playSeededSound(net.minecraft.world.entity.Entity except, net.minecraft.world.entity.Entity sourceEntity, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) {}
         @Override public void gameEvent(Holder<net.minecraft.world.level.gameevent.GameEvent> gameEvent, Vec3 position, net.minecraft.world.level.gameevent.GameEvent.Context context) {}
@@ -169,10 +169,10 @@ public final class VanillaFinalizeSpawnOracle {
         Lvl level;
         Structure structure;
         StructureStart start;
-        @Override public List<StructureStart> startsForStructure(int sectionX, int sectionZ, Predicate<Structure> matcher) {
+        @Override public List<StructureStart> startsForStructure(ChunkPos chunkPos, Predicate<Structure> matcher) {
             return start != null && matcher.test(structure) ? List.of(start) : List.of();
         }
-        @Override public List<StructureStart> startsForStructure(int sectionX, int sectionZ, Structure s) {
+        @Override public List<StructureStart> startsForStructure(SectionPos sectionPos, Structure s) {
             return start != null && s == structure ? List.of(start) : List.of();
         }
         @Override public RegistryAccess registryAccess() { return level.registries; }
@@ -216,7 +216,7 @@ public final class VanillaFinalizeSpawnOracle {
 
     static String hex(double v) { return Long.toHexString(Double.doubleToRawLongBits(v)); }
     static String hex(float v) { return Integer.toHexString(Float.floatToRawIntBits(v)); }
-    static String id(Holder<?> h) { return h.unwrapKey().map(k -> k.identifier().toString()).orElse("?"); }
+    static String id(Holder<?> h) { return h.unwrapKey().map(k -> k.location().toString()).orElse("?"); }
 
     static final EquipmentSlot[] SLOTS = {EquipmentSlot.MAINHAND, EquipmentSlot.OFFHAND, EquipmentSlot.FEET, EquipmentSlot.LEGS,
         EquipmentSlot.CHEST, EquipmentSlot.HEAD, EquipmentSlot.BODY, EquipmentSlot.SADDLE};
@@ -246,76 +246,70 @@ public final class VanillaFinalizeSpawnOracle {
             Map.entry("jump_strength", Attributes.JUMP_STRENGTH));
 
         static final List<Map.Entry<String, MemoryModuleType<?>>> MEMORIES = List.of(
-            Map.entry("long_jump_cooldown", MemoryModuleType.LONG_JUMP_COOLDOWN_TICKS), Map.entry("ram_cooldown", MemoryModuleType.RAM_COOLDOWN_TICKS),
-            Map.entry("attack_target_cooldown", MemoryModuleType.ATTACK_TARGET_COOLDOWN), Map.entry("hunted_recently", MemoryModuleType.HUNTED_RECENTLY),
+            Map.entry("long_jump_cooling_down", MemoryModuleType.LONG_JUMP_COOLDOWN_TICKS), Map.entry("ram_cooldown_ticks", MemoryModuleType.RAM_COOLDOWN_TICKS),
+            Map.entry("hunted_recently", MemoryModuleType.HUNTED_RECENTLY),
             Map.entry("dig_cooldown", MemoryModuleType.DIG_COOLDOWN), Map.entry("is_emerging", MemoryModuleType.IS_EMERGING),
             Map.entry("home", MemoryModuleType.HOME));
     }
 
     /** The species state finalizeSpawn sets. */
     static void variant(Entity e, List<String> v) {
-        if (e instanceof net.minecraft.world.entity.animal.pig.Pig p) {
+        if (e instanceof net.minecraft.world.entity.animal.Pig p) {
             v.add(id(p.getVariant()));
-            v.add(id((Holder<?>) data(p, p.getClass(), "DATA_SOUND_VARIANT_ID")));
-        } else if (e instanceof net.minecraft.world.entity.animal.cow.Cow c) {
+        } else if (e instanceof net.minecraft.world.entity.animal.Cow c) {
             v.add(id(c.getVariant()));
-            v.add(id((Holder<?>) data(c, net.minecraft.world.entity.animal.cow.Cow.class, "DATA_SOUND_VARIANT_ID")));
-        } else if (e instanceof net.minecraft.world.entity.animal.cow.MushroomCow m) {
+        } else if (e instanceof net.minecraft.world.entity.animal.MushroomCow m) {
             v.add(m.getVariant().getSerializedName());
-        } else if (e instanceof net.minecraft.world.entity.animal.chicken.Chicken c) {
+        } else if (e instanceof net.minecraft.world.entity.animal.Chicken c) {
             v.add(id(c.getVariant()));
-            v.add(id((Holder<?>) data(c, c.getClass(), "DATA_SOUND_VARIANT_ID")));
             v.add("jockey=" + c.isChickenJockey());
-        } else if (e instanceof net.minecraft.world.entity.animal.feline.Cat c) {
+        } else if (e instanceof net.minecraft.world.entity.animal.Cat c) {
             v.add(id(c.getVariant()));
-            v.add(id((Holder<?>) data(c, c.getClass(), "DATA_SOUND_VARIANT_ID")));
         } else if (e instanceof net.minecraft.world.entity.animal.wolf.Wolf w) {
             v.add(id((Holder<?>) call(w, net.minecraft.world.entity.animal.wolf.Wolf.class, "getVariant")));
             v.add(id((Holder<?>) data(w, w.getClass(), "DATA_SOUND_VARIANT_ID")));
         } else if (e instanceof net.minecraft.world.entity.animal.frog.Frog f) {
             v.add(id(f.getVariant()));
-        } else if (e instanceof net.minecraft.world.entity.animal.nautilus.ZombieNautilus n) {
-            v.add(id(n.getVariant()));
         } else if (e instanceof net.minecraft.world.entity.animal.sheep.Sheep s) {
             v.add(s.getColor().getSerializedName());
-        } else if (e instanceof net.minecraft.world.entity.animal.equine.Horse h) {
+        } else if (e instanceof net.minecraft.world.entity.animal.horse.Horse h) {
             v.add(h.getVariant().getSerializedName() + "/" + h.getMarkings().name().toLowerCase(Locale.ROOT));
-        } else if (e instanceof net.minecraft.world.entity.animal.equine.Llama l) {
+        } else if (e instanceof net.minecraft.world.entity.animal.horse.Llama l) {
             v.add(l.getVariant().getSerializedName() + "/" + l.getStrength());
-        } else if (e instanceof net.minecraft.world.entity.animal.equine.SkeletonHorse h) {
+        } else if (e instanceof net.minecraft.world.entity.animal.horse.SkeletonHorse h) {
             v.add("trap=" + h.isTrap());
-        } else if (e instanceof net.minecraft.world.entity.animal.fox.Fox f) {
+        } else if (e instanceof net.minecraft.world.entity.animal.Fox f) {
             v.add(f.getVariant().getSerializedName());
-        } else if (e instanceof net.minecraft.world.entity.animal.rabbit.Rabbit r) {
+        } else if (e instanceof net.minecraft.world.entity.animal.Rabbit r) {
             v.add(r.getVariant().getSerializedName());
-        } else if (e instanceof net.minecraft.world.entity.animal.parrot.Parrot p) {
+        } else if (e instanceof net.minecraft.world.entity.animal.Parrot p) {
             v.add(p.getVariant().getSerializedName());
         } else if (e instanceof net.minecraft.world.entity.animal.axolotl.Axolotl a) {
             v.add(a.getVariant().getSerializedName());
-        } else if (e instanceof net.minecraft.world.entity.animal.fish.TropicalFish f) {
-            v.add(String.valueOf(call(f, net.minecraft.world.entity.animal.fish.TropicalFish.class, "getPackedVariant")));
-        } else if (e instanceof net.minecraft.world.entity.animal.fish.Salmon s) {
+        } else if (e instanceof net.minecraft.world.entity.animal.TropicalFish f) {
+            v.add(String.valueOf(call(f, net.minecraft.world.entity.animal.TropicalFish.class, "getPackedVariant")));
+        } else if (e instanceof net.minecraft.world.entity.animal.Salmon s) {
             v.add(s.getVariant().getSerializedName());
-        } else if (e instanceof net.minecraft.world.entity.animal.panda.Panda p) {
+        } else if (e instanceof net.minecraft.world.entity.animal.Panda p) {
             v.add(p.getMainGene().getSerializedName() + "/" + p.getHiddenGene().getSerializedName());
         } else if (e instanceof net.minecraft.world.entity.animal.goat.Goat g) {
             v.add("scream=" + g.isScreamingGoat() + " horns=" + g.hasLeftHorn() + "," + g.hasRightHorn());
-        } else if (e instanceof net.minecraft.world.entity.monster.cubemob.AbstractCubeMob s) {
+        } else if (e instanceof net.minecraft.world.entity.monster.Slime s) {
             v.add("size=" + s.getSize());
-        } else if (e instanceof net.minecraft.world.entity.npc.villager.Villager vi) {
+        } else if (e instanceof net.minecraft.world.entity.npc.Villager vi) {
             v.add(id(vi.getVillagerData().type()) + "/" + id(vi.getVillagerData().profession()) + "/" + vi.getVillagerData().level());
-        } else if (e instanceof net.minecraft.world.entity.monster.zombie.ZombieVillager z) {
+        } else if (e instanceof net.minecraft.world.entity.monster.ZombieVillager z) {
             // The profession comes from the constructor's unseeded random.
             v.add(id(z.getVillagerData().type()) + "/" + z.getVillagerData().level());
         } else if (e instanceof net.minecraft.world.entity.monster.Phantom p) {
             v.add("size=" + p.getPhantomSize());
-        } else if (e instanceof net.minecraft.world.entity.animal.turtle.Turtle t) {
-            BlockPos h = (BlockPos) get(t, net.minecraft.world.entity.animal.turtle.Turtle.class, "homePos");
+        } else if (e instanceof net.minecraft.world.entity.animal.Turtle t) {
+            BlockPos h = (BlockPos) get(t, net.minecraft.world.entity.animal.Turtle.class, "homePos");
             v.add("home=" + (h == null ? "-" : h.getX() + "," + h.getY() + "," + h.getZ()));
-        } else if (e instanceof net.minecraft.world.entity.animal.dolphin.Dolphin d) {
+        } else if (e instanceof net.minecraft.world.entity.animal.Dolphin d) {
             v.add("air=" + d.getAirSupply());
         }
-        if (e instanceof net.minecraft.world.entity.monster.zombie.Zombie z) v.add("doors=" + z.canBreakDoors());
+        if (e instanceof net.minecraft.world.entity.monster.Zombie z) v.add("doors=" + z.canBreakDoors());
         if (e instanceof net.minecraft.world.entity.monster.PatrollingMonster p) v.add("leader=" + p.isPatrolLeader() + " patrolling=" + call(p, net.minecraft.world.entity.monster.PatrollingMonster.class, "isPatrolling"));
         if (e instanceof net.minecraft.world.entity.raid.Raider r) v.add("raid=" + r.canJoinRaid());
         if (e instanceof net.minecraft.world.entity.monster.Strider s) v.add("saddled=" + s.isSaddled());
@@ -394,6 +388,12 @@ public final class VanillaFinalizeSpawnOracle {
         return String.join(" ", t);
     }
 
+    /** 1.21.5's halloween date: October 31 (Zombie/AbstractSkeleton pumpkins). */
+    static boolean isHalloween() {
+        LocalDate today = LocalDate.now();
+        return today.getMonthValue() == 10 && today.getDayOfMonth() == 31;
+    }
+
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -403,41 +403,26 @@ public final class VanillaFinalizeSpawnOracle {
         allocate = unsafe.getClass().getMethod("allocateInstance", Class.class);
         putObject = unsafe.getClass().getMethod("putObject", Object.class, long.class, Object.class);
         objectFieldOffset = unsafe.getClass().getMethod("objectFieldOffset", Field.class);
-        var repo = ServerPacksSource.createVanillaTrustedRepository();
-        repo.reload();
-        repo.setSelected(List.of("vanilla"));
-        var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
-        var layers = RegistryLayer.createRegistryAccess();
-        var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        var worldLayers = layers.replaceFrom(RegistryLayer.WORLD, world);
-        var loaded = net.minecraft.server.ReloadableServerRegistries.reload(worldLayers, staticTags, resources, Runnable::run).join();
-        HolderLookup.Provider lookup = loaded.lookupWithUpdatedTags();
-        var components = BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup);
-        staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
-        RegistryAccess access = loaded.layers().compositeAccess();
+        ParityData.init();
+        RegistryAccess access = ParityData.access;
         var biomes = access.lookupOrThrow(Registries.BIOME);
         var dimensions = access.lookupOrThrow(Registries.DIMENSION_TYPE);
         var blockLookup = access.lookupOrThrow(Registries.BLOCK);
         var structureLookup = access.lookupOrThrow(Registries.STRUCTURE);
 
         var server = (net.minecraft.server.MinecraftServer) alloc(net.minecraft.server.dedicated.DedicatedServer.class);
-        put(server, net.minecraft.server.MinecraftServer.class, "debugSubscribers", alloc(net.minecraft.util.debug.ServerDebugSubscribers.class));
         Lvl level = (Lvl) alloc(Lvl.class);
         level.fake = server;
         put(level, ServerLevel.class, "server", server);
         level.registries = access;
-        // Level.playSound draws a sound seed before the (ignored) seeded sound.
-        put(level, net.minecraft.world.level.Level.class, "soundSeedGenerator", RandomSource.create(0L));
+        // Level.playSound draws a sound seed from the level's thread-safe random.
+        put(level, net.minecraft.world.level.Level.class, "threadSafeRandom", RandomSource.create(0L));
         level.entities = new ArrayList<>();
         level.scoreboard = new net.minecraft.server.ServerScoreboard(server);
         level.border = new WorldBorder();
         level.rules = new GameRules(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
         level.biomeManager = new BiomeManager((x, y, z) -> level.biome, 0L) {
             @Override public Holder<Biome> getBiome(BlockPos pos) { return level.biome; }
-            @Override public Holder<Biome> getBiome(int x, int y, int z) { return level.biome; }
         };
         Structures structures = (Structures) alloc(Structures.class);
         structures.level = level;
@@ -446,7 +431,7 @@ public final class VanillaFinalizeSpawnOracle {
 
         List<String> lines = Files.readAllLines(Path.of(args[0]));
         try (var w = new PrintWriter(Files.newBufferedWriter(Path.of(args[1]), StandardCharsets.UTF_8))) {
-            w.println("halloween " + net.minecraft.util.SpecialDates.isHalloween());
+            w.println("halloween " + isHalloween());
             for (String raw : lines) {
                 if (raw.isBlank()) continue;
                 Map<String, String> c = new LinkedHashMap<>();
@@ -455,17 +440,14 @@ public final class VanillaFinalizeSpawnOracle {
                     if (eq < 0) c.put("name", token); else c.put(token.substring(0, eq), token.substring(eq + 1));
                 }
                 try {
-                    level.dimensionKey = ResourceKey.create(Registries.DIMENSION, Identifier.parse(c.getOrDefault("dim", "minecraft:overworld")));
-                    level.dimensionType = dimensions.getOrThrow(ResourceKey.create(Registries.DIMENSION_TYPE, level.dimensionKey.identifier())).value();
-                    level.biome = biomes.getOrThrow(ResourceKey.create(Registries.BIOME, Identifier.parse(c.getOrDefault("biome", "minecraft:plains"))));
+                    level.dimensionKey = ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(c.getOrDefault("dim", "minecraft:overworld")));
+                    level.dimensionType = dimensions.getOrThrow(ResourceKey.create(Registries.DIMENSION_TYPE, level.dimensionKey.location())).value();
+                    level.biome = biomes.getOrThrow(ResourceKey.create(Registries.BIOME, ResourceLocation.parse(c.getOrDefault("biome", "minecraft:plains"))));
                     level.difficulty = Difficulty.byName(c.getOrDefault("difficulty", "normal"));
                     level.time = Long.parseLong(c.getOrDefault("time", "0"));
-                    level.rules.set(GameRules.SPAWN_MONSTERS, !c.getOrDefault("monsters", "1").equals("0"), null);
+                    level.rules.getRule(GameRules.RULE_DOMOBSPAWNING).set(!c.getOrDefault("monsters", "1").equals("0"), null);
                     int phase = Integer.parseInt(c.getOrDefault("phase", "0"));
-                    level.attributes = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().addStaticLayers(level)
-                        .addConstantLayer(net.minecraft.world.attribute.EnvironmentAttributeMap.builder()
-                            .set(net.minecraft.world.attribute.EnvironmentAttributes.MOON_PHASE, MoonPhase.values()[phase]).build())
-                        .build();
+                    level.moonPhase = phase;
                     String[] p = c.get("pos").split(",");
                     double x = Double.parseDouble(p[0]), y = Double.parseDouble(p[1]), z = Double.parseDouble(p[2]);
                     BlockPos block = BlockPos.containing(x, y, z);
@@ -474,7 +456,7 @@ public final class VanillaFinalizeSpawnOracle {
                     level.roofY = c.containsKey("roof") ? block.getY() + Integer.parseInt(c.get("roof")) : Integer.MIN_VALUE;
                     structures.start = null;
                     if (c.containsKey("structure")) {
-                        structures.structure = structureLookup.getValue(Identifier.parse(c.get("structure")));
+                        structures.structure = structureLookup.getValue(ResourceLocation.parse(c.get("structure")));
                         BoundingBox box = new BoundingBox(block.getX() - 8, block.getY() - 8, block.getZ() - 8, block.getX() + 8, block.getY() + 8, block.getZ() + 8);
                         structures.start = new StructureStart(structures.structure, new ChunkPos(block.getX() >> 4, block.getZ() >> 4), 0,
                             new PiecesContainer(List.of(new Piece(box))));
@@ -488,11 +470,11 @@ public final class VanillaFinalizeSpawnOracle {
                     // Chickens already standing by (zombie jockeys look for one).
                     int chickens = Integer.parseInt(c.getOrDefault("chickens", "0"));
                     for (int i = 0; i < chickens; i++) {
-                        Entity chicken = EntityTypes.CHICKEN.create(level, EntitySpawnReason.LOAD);
+                        Entity chicken = EntityType.CHICKEN.create(level, EntitySpawnReason.LOAD);
                         chicken.setPos(x + i, y, z);
                         level.entities.add(chicken);
                     }
-                    EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(c.get("type")));
+                    EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(ResourceLocation.parse(c.get("type")));
                     EntitySpawnReason reason = EntitySpawnReason.valueOf(c.getOrDefault("reason", "NATURAL"));
                     float moon = DimensionType.MOON_BRIGHTNESS_PER_PHASE[phase];
                     DifficultyInstance difficulty = new DifficultyInstance(level.difficulty, level.time, Long.parseLong(c.getOrDefault("inhabited", "0")), moon);

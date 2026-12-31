@@ -4,6 +4,7 @@ use super::{states::BlockId, update::NeighborUpdater};
 use crate::fluid::FluidKind;
 use horizon_core::{
     position::{BlockPos, ChunkPos},
+    random::{LegacyRandom, RandomSource, unique_seed},
     ticks::{
         ChunkTicks, LevelTicks, ScheduleResult, ScheduledTick, TickError, TickPriority, TickTypeId,
     },
@@ -21,6 +22,10 @@ pub struct Ticks {
     /// `Level.randValue`, the LCG behind `getBlockRandomPos`.
     pub random_tick_value: i32,
     pub(crate) updater: NeighborUpdater,
+    /// Alternate Current's `WireHandler` buffers for this level.
+    pub(crate) ac: super::redstone::alternate_current::State,
+    /// Carpet's `fastRedstoneDust` (`RedstoneWireTurbo`) buffers for this level.
+    pub(crate) wire_turbo: super::redstone::wire_turbo::State,
     /// `ComparatorBlockEntity.output` per comparator position (block-entity
     /// state owned by the level; persist it with the chunk if desired).
     pub comparator_outputs: std::collections::HashMap<BlockPos, i32>,
@@ -34,7 +39,6 @@ pub struct Ticks {
     /// (`PistonMovingBlockEntity.tick`'s `moveCollidedEntities` call). The
     /// caller moves entities by these; `Ticks` has no entities of its own.
     pub piston_pushes: Vec<(BlockPos, super::pistons::MovingPiston, f32)>,
-    pub(crate) next_block_entity_id: u64,
     /// `ServerLevel.blockEvents`, run by `Behaviours::run_block_events`.
     pub block_events: Vec<super::pistons::BlockEventData>,
     /// `ServerLevel.isHandlingTick` (true while scheduled ticks run).
@@ -58,8 +62,9 @@ impl Default for Ticks {
     }
 }
 impl Ticks {
-    /// `random_tick_seed` seeds `Level.randValue` (vanilla draws it from a
-    /// thread-local random at level construction).
+    /// An explicit `Level.randValue` for fixtures and tests. Vanilla draws it
+    /// from a fresh random at level construction; see
+    /// [`Ticks::from_construction_rng`].
     pub fn new(random_tick_seed: i32) -> Self {
         Self {
             blocks: LevelTicks::default(),
@@ -67,15 +72,27 @@ impl Ticks {
             sub_tick: 0,
             random_tick_value: random_tick_seed,
             updater: NeighborUpdater::default(),
+            ac: Default::default(),
+            wire_turbo: Default::default(),
             comparator_outputs: Default::default(),
             torch_toggles: Vec::new(),
             moving_pistons: Vec::new(),
             piston_pushes: Vec::new(),
-            next_block_entity_id: 0,
             block_events: Vec::new(),
             handling_tick: false,
             capture: None,
         }
+    }
+    /// `Level.<init>`: `randValue = RandomSource.create().nextInt()`, drawing
+    /// exactly one `next_int` from the construction RNG.
+    pub fn from_construction_rng(rng: &mut impl RandomSource) -> Self {
+        Self::new(rng.next_int())
+    }
+    /// A level's construction RNG: a fresh `RandomSource.create()` stream,
+    /// drawing `randValue` once.
+    pub fn unseeded() -> Self {
+        let mut rng = LegacyRandom::new(unique_seed());
+        Self::from_construction_rng(&mut rng)
     }
     /// Register a loaded chunk's saved block and fluid ticks.
     pub fn add_chunk(
@@ -86,6 +103,12 @@ impl Ticks {
     ) -> Result<(), TickError> {
         self.blocks.add_chunk(pos, blocks)?;
         self.fluids.add_chunk(pos, fluids)
+    }
+    /// A moving-piston block entity loaded with its chunk, as a new ticker.
+    pub fn load_moving_piston(&mut self, pos: BlockPos, mut piston: super::pistons::MovingPiston) {
+        self.moving_pistons.retain(|(p, _)| *p != pos);
+        piston.id = horizon_core::ticker_seq::next();
+        self.moving_pistons.push((pos, piston));
     }
     /// Register a chunk without saved ticks.
     pub fn add_empty_chunk(&mut self, pos: ChunkPos) -> Result<(), TickError> {
@@ -171,5 +194,28 @@ impl Ticks {
             y + ((value >> 16) & y_mask),
             z + ((value >> 8) & 15),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ticks;
+    use horizon_core::random::{LegacyRandom, RandomSource};
+
+    /// `Level.<init>`: `randValue = RandomSource.create().nextInt()`, a Java
+    /// random draw (the `new Random(0).nextInt()` oracle), consuming one draw.
+    #[test]
+    fn construction_rng_draws_vanilla_rand_value() {
+        let mut rng = LegacyRandom::new(0);
+        let ticks = Ticks::from_construction_rng(&mut rng);
+        assert_eq!(ticks.random_tick_value, -1_155_484_576);
+        assert_eq!(rng.next_int(), -723_955_400);
+    }
+
+    #[test]
+    fn unseeded_rand_values_are_independent() {
+        let a = Ticks::unseeded();
+        let b = Ticks::unseeded();
+        assert_ne!(a.random_tick_value, b.random_tick_value);
     }
 }

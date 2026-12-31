@@ -2,9 +2,11 @@
 use super::{BoundingBox, Mirror, Rotation, StateTransforms};
 use crate::{
     chunk::BlockState,
+    datafix::dynamic::{as_double, as_int},
     nbt::{Compound, Tag},
     registry::{BlockRegistry, BlockStateId},
 };
+use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +128,249 @@ pub(super) fn parse_state_string(registry: &BlockRegistry, text: &str) -> Option
             .insert(k.trim().to_owned(), v.trim().to_owned());
     }
     registry.resolve(&descriptor).ok()
+}
+
+/// `NbtUtils.packBlockState`: a 1.21.5 `{Name, Properties}` state tag as the
+/// `name{key:value,...}` form structure `.snbt` uses, properties sorted by key.
+pub fn pack_block_state(tag: &Compound) -> String {
+    let name = string(get(tag, "Name")).expect("packBlockState: Name");
+    let Some(Tag::Compound(properties)) = get(tag, "Properties") else {
+        return name;
+    };
+    let joined = properties
+        .iter()
+        .map(|(key, value)| {
+            let Tag::String(value) = value else {
+                panic!("packBlockState: property value is not a string");
+            };
+            format!("{}:{}", key.to_string_lossy(), value.to_string_lossy())
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{name}{{{joined}}}")
+}
+
+/// The `pos` list of a template block or entity; not a list counts as absent
+/// (`CompoundTag.getList("pos")`), which sorts last.
+fn pos_list(tag: &Tag) -> Option<&[Tag]> {
+    match tag.get("pos") {
+        Some(Tag::List(pos)) => Some(pos),
+        _ => None,
+    }
+}
+
+/// Java `Double.compare` for the entity position comparator.
+fn compare_doubles(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => a.total_cmp(&b),
+    }
+}
+
+/// `Comparator.comparing(..., Comparators.emptiesLast(YXZ_LISTTAG_*_COMPARATOR))`:
+/// lists sort by Y (index 1), X (index 0), then Z (index 2); a missing `pos`
+/// sorts after every present one.
+fn compare_positions(a: Option<&[Tag]>, b: Option<&[Tag]>, integer: bool) -> Ordering {
+    let (Some(a), Some(b)) = (a, b) else {
+        return match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(_), Some(_)) => unreachable!(),
+        };
+    };
+    for index in [1, 0, 2] {
+        let order = if integer {
+            as_int(a.get(index), 0).cmp(&as_int(b.get(index), 0))
+        } else {
+            compare_doubles(as_double(a.get(index), 0.0), as_double(b.get(index), 0.0))
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+/// `NbtUtils.packStructureTemplate`: the packed form structure `.snbt` uses:
+/// `palette` strings become `name{key:value}` list entries (and `palettes`
+/// maps each base-palette string to the same index in every palette), `blocks`
+/// moves to `data` sorted by Y, X, Z with each block's state as a palette
+/// string, and `entities` sort by Y, X, Z.
+pub fn pack_structure_template(mut tag: Compound) -> Compound {
+    let palettes = match get(&tag, "palettes") {
+        Some(Tag::List(list)) => Some(list.clone()),
+        _ => None,
+    };
+    let palette = match &palettes {
+        Some(palettes) => match palettes.first() {
+            Some(Tag::List(first)) => first.clone(),
+            _ => Vec::new(),
+        },
+        None => match get(&tag, "palette") {
+            Some(Tag::List(list)) => list.clone(),
+            _ => Vec::new(),
+        },
+    };
+    let packed_palette: Vec<Tag> = palette
+        .iter()
+        .filter_map(|entry| match entry {
+            Tag::Compound(compound) => {
+                Some(Tag::String(pack_block_state(compound).as_str().into()))
+            }
+            _ => None,
+        })
+        .collect();
+    let palette_string = |index: i32| -> String {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| packed_palette.get(index))
+            .and_then(|entry| match entry {
+                Tag::String(text) => Some(text.to_string_lossy()),
+                _ => None,
+            })
+            .expect("packStructureTemplate: palette index")
+    };
+    tag.insert("palette".into(), Tag::List(packed_palette.clone()));
+    if let Some(palettes) = palettes {
+        let mut packed = Vec::new();
+        for palette in palettes {
+            let Tag::List(entries) = palette else {
+                continue;
+            };
+            let mut map = Compound::new();
+            for index in 0..entries.len() {
+                let key = palette_string(index as i32);
+                let Tag::Compound(entry) = &entries[index] else {
+                    panic!("packStructureTemplate: palette entry is not a compound");
+                };
+                map.insert(
+                    key.as_str().into(),
+                    Tag::String(pack_block_state(entry).as_str().into()),
+                );
+            }
+            packed.push(Tag::Compound(map));
+        }
+        tag.insert("palettes".into(), Tag::List(packed));
+    }
+    if let Some(Tag::List(entities)) = get(&tag, "entities") {
+        let mut sorted: Vec<Tag> = entities
+            .iter()
+            .filter(|entity| matches!(entity, Tag::Compound(_)))
+            .cloned()
+            .collect();
+        sorted.sort_by(|a, b| compare_positions(pos_list(a), pos_list(b), false));
+        tag.insert("entities".into(), Tag::List(sorted));
+    }
+    let blocks = match get(&tag, "blocks") {
+        Some(Tag::List(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+    let mut data: Vec<Tag> = blocks
+        .into_iter()
+        .filter(|block| matches!(block, Tag::Compound(_)))
+        .collect();
+    data.sort_by(|a, b| compare_positions(pos_list(a), pos_list(b), true));
+    for block in &mut data {
+        let Tag::Compound(block) = block else {
+            unreachable!()
+        };
+        let state = palette_string(as_int(get(block, "state"), 0));
+        block.insert("state".into(), Tag::String(state.as_str().into()));
+    }
+    tag.insert("data".into(), Tag::List(data));
+    tag.remove(&crate::nbt::JavaString::from("blocks"));
+    tag
+}
+
+/// `StructureTemplate.fillFromWorld`'s result written by `StructureTemplate.save`:
+/// the blocks (positions relative to the box) sorted full blocks, then other
+/// blocks, then block entities, each by y, x, z, the palette in first-use
+/// order, the entities and the size, with the data version. The author is not
+/// part of the file.
+pub fn save_nbt(
+    registry: &BlockRegistry,
+    transforms: &StateTransforms,
+    size: [i32; 3],
+    blocks: Vec<BlockInfo>,
+    entities: &[EntityInfo],
+    data_version: i32,
+) -> Tag {
+    let mut lists: [Vec<BlockInfo>; 3] = Default::default();
+    for block in blocks {
+        let class = if block.nbt.is_some() {
+            2
+        } else if transforms.full_block(block.state) {
+            0
+        } else {
+            1
+        };
+        lists[class].push(block);
+    }
+    let mut ordered = Vec::new();
+    for mut list in lists {
+        list.sort_by_key(|b| (b.pos[1], b.pos[0], b.pos[2]));
+        ordered.extend(list);
+    }
+    let int_list = |v: [i32; 3]| Tag::List(v.iter().map(|i| Tag::Int(*i)).collect());
+    let mut palette: Vec<BlockStateId> = Vec::new();
+    let mut block_list = Vec::with_capacity(ordered.len());
+    for block in &ordered {
+        let index = palette
+            .iter()
+            .position(|s| *s == block.state)
+            .unwrap_or_else(|| {
+                palette.push(block.state);
+                palette.len() - 1
+            });
+        let mut tag = Compound::new();
+        tag.insert("pos".into(), int_list(block.pos));
+        tag.insert("state".into(), Tag::Int(index as i32));
+        if let Some(nbt) = &block.nbt {
+            tag.insert("nbt".into(), Tag::Compound(nbt.clone()));
+        }
+        block_list.push(Tag::Compound(tag));
+    }
+    // NbtUtils.writeBlockState: `id` and every property as a string.
+    let palette_list = palette
+        .iter()
+        .map(|id| {
+            let mut tag = Compound::new();
+            if let Some(state) = registry.state(*id) {
+                tag.insert("id".into(), Tag::String(state.name.as_str().into()));
+                if !state.properties.is_empty() {
+                    let mut properties = Compound::new();
+                    for (k, v) in &state.properties {
+                        properties.insert(k.as_str().into(), Tag::String(v.as_str().into()));
+                    }
+                    tag.insert("properties".into(), Tag::Compound(properties));
+                }
+            }
+            Tag::Compound(tag)
+        })
+        .collect();
+    let entity_list = entities
+        .iter()
+        .map(|e| {
+            let mut tag = Compound::new();
+            tag.insert(
+                "pos".into(),
+                Tag::List(e.pos.iter().map(|v| Tag::Double(v.to_bits())).collect()),
+            );
+            tag.insert("blockPos".into(), int_list(e.block_pos));
+            tag.insert("nbt".into(), Tag::Compound(e.nbt.clone()));
+            Tag::Compound(tag)
+        })
+        .collect();
+    let mut root = Compound::new();
+    root.insert("blocks".into(), Tag::List(block_list));
+    root.insert("palette".into(), Tag::List(palette_list));
+    root.insert("entities".into(), Tag::List(entity_list));
+    root.insert("size".into(), int_list(size));
+    root.insert("DataVersion".into(), Tag::Int(data_version));
+    Tag::Compound(root)
 }
 
 impl StructureTemplate {
@@ -369,5 +614,296 @@ impl StructureTemplate {
                 })
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    use horizon_core::version::DATA_VERSION;
+
+    fn registry() -> BlockRegistry {
+        let state = |name: &str| Tag::compound([("id", Tag::String(name.into()))]);
+        let tag = Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            (
+                "states",
+                Tag::List(vec![
+                    state("minecraft:air"),
+                    state("minecraft:stone"),
+                    state("minecraft:torch"),
+                ]),
+            ),
+            (
+                "defaults",
+                Tag::compound([
+                    ("minecraft:air", Tag::Int(0)),
+                    ("minecraft:stone", Tag::Int(1)),
+                    ("minecraft:torch", Tag::Int(2)),
+                ]),
+            ),
+        ]);
+        BlockRegistry::from_nbt(&tag).unwrap()
+    }
+
+    #[test]
+    fn save_orders_like_fill_from_world_and_reads_back() {
+        let registry = registry();
+        let transforms = StateTransforms::from_json(
+            r#"{"rotate":[[0,0,0],[1,1,1],[2,2,2]],"mirror":[[0,0],[1,1],[2,2]],
+                "full_block":[false,true,false],"loot_containers":[],"block_entities":{}}"#,
+            3,
+        )
+        .unwrap();
+        let block = |pos: [i32; 3], state: u32, nbt: bool| BlockInfo {
+            pos,
+            state: BlockStateId(state),
+            nbt: nbt.then(|| {
+                let mut c = Compound::new();
+                c.insert("id".into(), Tag::String("minecraft:chest".into()));
+                c
+            }),
+        };
+        let blocks = vec![
+            block([0, 1, 0], 2, false),
+            block([1, 0, 0], 1, false),
+            block([0, 0, 0], 1, false),
+            block([0, 0, 1], 2, true),
+        ];
+        let tag = save_nbt(&registry, &transforms, [2, 2, 2], blocks, &[], DATA_VERSION);
+        assert_eq!(tag.get("DataVersion"), Some(&Tag::Int(DATA_VERSION)));
+        assert_eq!(
+            tag.get("size"),
+            Some(&Tag::List(vec![Tag::Int(2), Tag::Int(2), Tag::Int(2)]))
+        );
+        let Some(Tag::List(palette)) = tag.get("palette") else {
+            panic!("palette")
+        };
+        // First use order: the stone full blocks come first.
+        assert_eq!(palette.len(), 2);
+        assert_eq!(
+            palette[0].get("id"),
+            Some(&Tag::String("minecraft:stone".into()))
+        );
+        let read = StructureTemplate::from_nbt(&tag, &registry, &transforms);
+        assert_eq!(read.size, [2, 2, 2]);
+        let blocks = read.palettes()[0].blocks();
+        let order: Vec<_> = blocks.iter().map(|b| b.pos).collect();
+        // Full blocks by y, x, z; then other blocks; block entities last.
+        assert_eq!(order, [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+        assert!(blocks[3].nbt.is_some());
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    fn state(name: &str, props: &[(&str, &str)]) -> Tag {
+        let mut tag = Compound::new();
+        tag.insert("Name".into(), Tag::String(name.into()));
+        if !props.is_empty() {
+            let mut properties = Compound::new();
+            for (key, value) in props {
+                properties.insert((*key).into(), Tag::String((*value).into()));
+            }
+            tag.insert("Properties".into(), Tag::Compound(properties));
+        }
+        Tag::Compound(tag)
+    }
+
+    fn block(pos: Option<[i32; 3]>, state: i32) -> Tag {
+        let mut tag = Compound::new();
+        if let Some(pos) = pos {
+            tag.insert(
+                "pos".into(),
+                Tag::List(pos.iter().map(|v| Tag::Int(*v)).collect()),
+            );
+        }
+        tag.insert("state".into(), Tag::Int(state));
+        Tag::Compound(tag)
+    }
+
+    #[test]
+    fn pack_block_state_writes_sorted_properties() {
+        let stairs = match state(
+            "minecraft:oak_stairs",
+            &[
+                ("waterlogged", "false"),
+                ("facing", "north"),
+                ("half", "bottom"),
+            ],
+        ) {
+            Tag::Compound(tag) => tag,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            pack_block_state(&stairs),
+            "minecraft:oak_stairs{facing:north,half:bottom,waterlogged:false}"
+        );
+        let plain = match state("minecraft:stone", &[]) {
+            Tag::Compound(tag) => tag,
+            _ => unreachable!(),
+        };
+        assert_eq!(pack_block_state(&plain), "minecraft:stone");
+        let mut empty_properties = plain.clone();
+        empty_properties.insert("Properties".into(), Tag::Compound(Compound::new()));
+        assert_eq!(pack_block_state(&empty_properties), "minecraft:stone{}");
+    }
+
+    #[test]
+    fn pack_structure_template_packs_palette_and_sorts_data_and_entities() {
+        let stone = state("minecraft:stone", &[]);
+        let stairs = state(
+            "minecraft:oak_stairs",
+            &[("half", "bottom"), ("facing", "north")],
+        );
+        let entity = |pos: Option<[f64; 3]>, id: i32| {
+            let mut tag = Compound::new();
+            if let Some(pos) = pos {
+                tag.insert(
+                    "pos".into(),
+                    Tag::List(pos.iter().map(|v| Tag::Double(v.to_bits())).collect()),
+                );
+            }
+            tag.insert("id".into(), Tag::Int(id));
+            Tag::Compound(tag)
+        };
+        let mut root = Compound::new();
+        root.insert(
+            "palette".into(),
+            Tag::List(vec![stone.clone(), stairs.clone()]),
+        );
+        root.insert(
+            "blocks".into(),
+            Tag::List(vec![
+                block(Some([1, 0, 0]), 0),
+                block(Some([0, 1, 0]), 1),
+                block(None, 1),
+                block(Some([0, 0, 0]), 0),
+                Tag::Int(7),
+            ]),
+        );
+        root.insert(
+            "entities".into(),
+            Tag::List(vec![
+                entity(Some([0.0, 1.0, 0.0]), 1),
+                entity(Some([1.0, 0.0, 0.0]), 2),
+                entity(None, 4),
+                entity(Some([0.0, 0.0, 1.0]), 3),
+            ]),
+        );
+        let packed = pack_structure_template(root);
+        assert_eq!(get(&packed, "blocks"), None);
+        assert_eq!(
+            get(&packed, "palette"),
+            Some(&Tag::List(vec![
+                Tag::String("minecraft:stone".into()),
+                Tag::String("minecraft:oak_stairs{facing:north,half:bottom}".into()),
+            ]))
+        );
+        let Some(Tag::List(data)) = get(&packed, "data") else {
+            panic!("data")
+        };
+        let positions: Vec<_> = data
+            .iter()
+            .map(|block| match block.get("pos") {
+                Some(Tag::List(pos)) => pos.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            vec![
+                vec![Tag::Int(0), Tag::Int(0), Tag::Int(0)],
+                vec![Tag::Int(1), Tag::Int(0), Tag::Int(0)],
+                vec![Tag::Int(0), Tag::Int(1), Tag::Int(0)],
+                Vec::new(),
+            ]
+        );
+        let states: Vec<_> = data
+            .iter()
+            .map(|block| block.get("state").cloned())
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                Some(Tag::String("minecraft:stone".into())),
+                Some(Tag::String("minecraft:stone".into())),
+                Some(Tag::String(
+                    "minecraft:oak_stairs{facing:north,half:bottom}".into()
+                )),
+                Some(Tag::String(
+                    "minecraft:oak_stairs{facing:north,half:bottom}".into()
+                )),
+            ]
+        );
+        let Some(Tag::List(entities)) = get(&packed, "entities") else {
+            panic!("entities")
+        };
+        let ids: Vec<_> = entities
+            .iter()
+            .map(|entity| entity.get("id").cloned())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                Some(Tag::Int(3)),
+                Some(Tag::Int(2)),
+                Some(Tag::Int(1)),
+                Some(Tag::Int(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn pack_structure_template_maps_multiple_palettes_by_index() {
+        let stone = state("minecraft:stone", &[]);
+        let north = state(
+            "minecraft:oak_stairs",
+            &[("facing", "north"), ("half", "bottom")],
+        );
+        let south = state(
+            "minecraft:oak_stairs",
+            &[("facing", "south"), ("half", "top")],
+        );
+        let mut root = Compound::new();
+        root.insert(
+            "palettes".into(),
+            Tag::List(vec![
+                Tag::List(vec![stone.clone(), north.clone()]),
+                Tag::List(vec![stone.clone(), south]),
+            ]),
+        );
+        root.insert("blocks".into(), Tag::List(vec![block(Some([0, 0, 0]), 1)]));
+        let packed = pack_structure_template(root);
+        // The palette strings come from the first palette; blocks resolve
+        // their state index against that same packed list.
+        let base_stairs = "minecraft:oak_stairs{facing:north,half:bottom}";
+        assert_eq!(
+            get(&packed, "palette"),
+            Some(&Tag::List(vec![
+                Tag::String("minecraft:stone".into()),
+                Tag::String(base_stairs.into()),
+            ]))
+        );
+        let Some(Tag::List(palettes)) = get(&packed, "palettes") else {
+            panic!("palettes")
+        };
+        assert_eq!(palettes.len(), 2);
+        assert_eq!(
+            palettes[0].get(base_stairs),
+            Some(&Tag::String(base_stairs.into()))
+        );
+        assert_eq!(
+            palettes[1].get(base_stairs),
+            Some(&Tag::String(
+                "minecraft:oak_stairs{facing:south,half:top}".into()
+            ))
+        );
+        let Some(Tag::List(data)) = get(&packed, "data") else {
+            panic!("data")
+        };
+        assert_eq!(data[0].get("state"), Some(&Tag::String(base_stairs.into())));
     }
 }

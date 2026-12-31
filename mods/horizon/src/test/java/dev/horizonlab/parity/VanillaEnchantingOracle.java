@@ -8,7 +8,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.RegistryLayer;
@@ -32,7 +32,7 @@ import net.minecraft.world.item.enchantment.EnchantmentInstance;
  */
 public final class VanillaEnchantingOracle {
     private static String name(EnchantmentInstance e) {
-        return e.enchantment().unwrapKey().get().identifier() + ":" + e.level();
+        return e.enchantment().unwrapKey().get().location() + ":" + e.level();
     }
 
     private static List<EnchantmentInstance> list(RandomSource random, int seed, int slot, int cost, ItemStack stack, HolderSet.Named<Enchantment> table) {
@@ -54,19 +54,19 @@ public final class VanillaEnchantingOracle {
         var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
         var layers = RegistryLayer.createRegistryAccess();
         var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
+        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLDGEN), staticTags);
+        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dimensionContext = java.util.stream.Stream.concat(context.stream(), world.listRegistries()).toList();
+        RegistryAccess.Frozen dimensions = RegistryDataLoader.load(resources, dimensionContext, RegistryDataLoader.DIMENSION_REGISTRIES);
         staticTags.forEach(Registry.PendingTags::apply);
-        RegistryAccess access = layers.replaceFrom(RegistryLayer.WORLD, world).compositeAccess();
-        // Bind default item components (enchantable values) as server reloads do.
-        BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(access).forEach(p -> p.apply());
+        RegistryAccess access = layers.replaceFrom(RegistryLayer.WORLDGEN, world, dimensions).compositeAccess();
         var table = world.lookupOrThrow(Registries.ENCHANTMENT).get(EnchantmentTags.IN_ENCHANTING_TABLE).orElseThrow();
         RandomSource random = RandomSource.create(0L);
         try (var w = new PrintWriter(Files.newBufferedWriter(out, StandardCharsets.UTF_8))) {
             for (String line : Files.readAllLines(in, StandardCharsets.UTF_8)) {
                 String[] f = line.split(" ");
                 int seed = Integer.parseInt(f[0]), bookcases = Integer.parseInt(f[1]);
-                ItemStack stack = new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.parse(f[2])));
+                ItemStack stack = new ItemStack(BuiltInRegistries.ITEM.getValue(ResourceLocation.parse(f[2])));
                 int[] costs = new int[3];
                 random.setSeed(seed);
                 for (int i = 0; i < 3; i++) {

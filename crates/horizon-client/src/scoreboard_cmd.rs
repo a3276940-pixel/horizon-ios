@@ -531,7 +531,7 @@ fn players(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
             if verb == "set" {
                 tracker.send(
                     env,
-                    false,
+                    true,
                     None,
                     |h, _| {
                         tr(
@@ -776,7 +776,7 @@ fn players(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
     }
 }
 
-/// `OperationArgument`: the new (target, source) values.
+/// `OperationArgument.getSimpleOperation`: the new (target, source) values.
 pub fn apply_operation(op: &str, a: i32, b: i32) -> CmdResult<(i32, i32)> {
     let div0 = || err("arguments.operation.div0", &[]);
     Ok(match op {
@@ -789,7 +789,7 @@ pub fn apply_operation(op: &str, a: i32, b: i32) -> CmdResult<(i32, i32)> {
                 return Err(div0());
             }
             (
-                a.wrapping_div(b) - i32::from((a % b != 0) && ((a < 0) != (b < 0))),
+                a.wrapping_div(b) - i32::from((a.wrapping_rem(b) != 0) && ((a < 0) != (b < 0))),
                 b,
             )
         }
@@ -797,7 +797,14 @@ pub fn apply_operation(op: &str, a: i32, b: i32) -> CmdResult<(i32, i32)> {
             if b == 0 {
                 return Err(div0());
             }
-            (a.wrapping_rem(b).wrapping_add(b).wrapping_rem(b), b)
+            let remainder = a.wrapping_rem(b);
+            // Floor remainder has the divisor's sign; only correct opposite signs.
+            let remainder = if remainder != 0 && ((remainder < 0) != (b < 0)) {
+                remainder + b
+            } else {
+                remainder
+            };
+            (remainder, b)
         }
         "<" => (a.min(b), b),
         ">" => (a.max(b), b),
@@ -934,12 +941,12 @@ fn team(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
             let members = holders(ctx, "members", env, true)?;
             let mut tracker = Tracker::default();
             for m in &members {
-                let left = env.sb_mut().remove_from_team(&m.name);
-                tracker.track(&env.named(&m.name), i32::from(left));
+                env.sb_mut().remove_from_team(&m.name);
+                tracker.mark(&env.named(&m.name));
             }
             tracker.send(
                 env,
-                false,
+                true,
                 None,
                 |h, _| {
                     tr(
@@ -974,22 +981,20 @@ fn team_modify(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
             let s = shown(env);
             env.feedback(tr("commands.team.option.name.success", &[s]));
         }
-        "team.modify.color" | "team.modify.color.reset" => {
-            let reset = id.ends_with("reset");
-            let value = (!reset).then(|| string(ctx, "value"));
+        "team.modify.color" => {
+            // TeamCommand.setColor (1.21.5): ColorArgument, `reset` included (no colour).
+            let given = string(ctx, "value");
+            let value = Some(given.clone()).filter(|c| c != "reset");
             let team = env.sb_mut().team_mut(&name).expect("checked");
             if team.color == value {
                 return Err(err("commands.team.option.color.unchanged", &[]));
             }
             team.color.clone_from(&value);
             let s = shown(env);
-            match value {
-                Some(c) => env.feedback(tr(
-                    "commands.team.option.color.success",
-                    &[s, Text::literal(c)],
-                )),
-                None => env.feedback(tr("commands.team.option.color.clear.success", &[s])),
-            }
+            env.feedback(tr(
+                "commands.team.option.color.success",
+                &[s, Text::literal(given)],
+            ));
         }
         "team.modify.friendlyfire" | "team.modify.seefriendlyinvisibles" => {
             let allowed = boolean(ctx, "allowed");
@@ -1134,3 +1139,22 @@ fn trigger(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
 #[cfg(test)]
 #[path = "scoreboard_cmd_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tracker_feedback_tests {
+    use super::*;
+
+    /// `scoreboard players set` reports the tracked holders even when the
+    /// assigned value, and so the total, is zero.
+    #[test]
+    fn set_uses_tracked_holders_for_zero() {
+        let mut tracker = Tracker::default();
+        tracker.track(&Holder::named("Steve"), 0);
+        let single = |h: &Holder, _: i32| Text::literal(format!("single {}", h.name));
+        let multiple = |n: usize, _: i32| Text::literal(format!("multiple {n}"));
+        let (message, total) = tracker.message(true, None, single, multiple).unwrap();
+        assert_eq!((message.plain(), total), ("single Steve".to_owned(), 0));
+        let (message, _) = tracker.message(false, None, single, multiple).unwrap();
+        assert_eq!(message.plain(), "multiple 0");
+    }
+}

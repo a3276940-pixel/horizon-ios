@@ -19,7 +19,7 @@ use crate::block_placement::BlockPlacementBindings;
 use horizon_core::random::RandomSource;
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
@@ -32,8 +32,9 @@ pub struct LiveFeatures {
     blocks: FeatureBlocks,
     configured: Cache<FeatureDefinition>,
     placed: Cache<PlacedFeatureDefinition>,
-    /// `BiomeGenerationSettings.getBoneMealFeatures` per biome, in vanilla order.
-    bone_meal: Vec<Vec<String>>,
+    /// Configured `minecraft:flower` features per biome, in vanilla order
+    /// (`BiomeGenerationSettings.getFlowerFeatures`).
+    flowers: Vec<Vec<String>>,
     /// Temperature settings per biome (`Biome.getTemperature`).
     temperatures: Vec<super::biome_temperature::BiomeTemperatureSettings>,
 }
@@ -103,10 +104,10 @@ impl LiveFeatures {
                 .collect(),
             &data.biome_tags,
         )?);
-        let mut bindings =
-            FeatureBlockBindings::with_tags(registry, data.integers().clone(), &data.block_tags)?
-                .with_fluid_tags(&resources.fluid_tags)?
-                .with_biomes(biomes.clone());
+        let mut bindings = data
+            .feature_block_bindings()?
+            .with_fluid_tags(&resources.fluid_tags)?
+            .with_biomes(biomes.clone());
         if let Some(structures) = &data.structures {
             bindings = bindings.with_structures(structures.clone());
         }
@@ -131,24 +132,11 @@ impl LiveFeatures {
                     )?,
                 )?;
         }
-        // Configured-feature tag membership (feature_tags names configured features).
-        let mut bone_meal_tag = BTreeSet::new();
-        if let Some(json) = resources
-            .feature_tags
-            .get("minecraft:can_spawn_from_bone_meal")
-        {
-            let value: Value = serde_json::from_str(json)?;
-            for entry in value["values"].as_array().into_iter().flatten() {
-                if let Some(name) = entry.as_str() {
-                    bone_meal_tag.insert(super::tags::identifier(name)?);
-                }
-            }
-        }
         let placed_tags = feature_tags
             .build(|name, _| resources.placed.contains_key(name).then(|| name.to_owned()))
             .map_err(|e| resource(format!("feature tags: {e:?}")))?
             .tags;
-        let mut bone_meal = Vec::with_capacity(data.biome_names().len());
+        let mut flowers = Vec::with_capacity(data.biome_names().len());
         for i in 0..data.biome_names().len() {
             let biome: Value = serde_json::from_str(data.biome_json(BiomeId(i as u32)))?;
             let mut list = Vec::new();
@@ -190,10 +178,24 @@ impl LiveFeatures {
                         }
                         inline => nested_features(inline, &resources.features, 0, &mut found),
                     }
-                    list.extend(found.into_iter().filter(|f| bone_meal_tag.contains(f)));
+                    for feature in found {
+                        let is_flower = resources
+                            .features
+                            .get(&feature)
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                            .and_then(|json| {
+                                json.get("type")
+                                    .and_then(Value::as_str)
+                                    .map(|kind| kind == "minecraft:flower")
+                            })
+                            .unwrap_or(false);
+                        if is_flower {
+                            list.push(feature);
+                        }
+                    }
                 }
             }
-            bone_meal.push(list);
+            flowers.push(list);
         }
         let temperatures = (0..data.biome_names().len())
             .map(|i| {
@@ -210,11 +212,21 @@ impl LiveFeatures {
             blocks: FeatureBlocks::from_registry(registry)?,
             configured: Mutex::new(HashMap::new()),
             placed: Mutex::new(HashMap::new()),
-            bone_meal,
+            flowers,
         }))
     }
     pub fn data(&self) -> &Arc<GeneratorData> {
         &self.data
+    }
+    /// The structure templates and processor lists of this bundle, for the
+    /// pieces a level places live (`/place structure`).
+    pub(crate) fn structures(&self) -> Option<&super::structure::StructureResources> {
+        self.bindings.structures.as_deref()
+    }
+    /// `BlockState.isSolidRender` facts, which legacy structure pieces ask of
+    /// the blocks around them.
+    pub(crate) fn tree_blocks(&self) -> Option<Arc<super::tree_blocks::TreeBlocks>> {
+        self.bindings.tree_blocks().ok()
     }
     pub fn biome_id(&self, name: &str) -> Option<BiomeId> {
         self.data.biome_id(name)
@@ -224,6 +236,10 @@ impl LiveFeatures {
     pub fn configured_json(&self, name: &str) -> Option<Value> {
         let resources = self.data.feature_resources.as_ref()?;
         serde_json::from_str(resources.features.get(name)?).ok()
+    }
+    /// The structure templates and processor lists features place from.
+    pub fn structure_resources(&self) -> Option<Arc<super::structure::StructureResources>> {
+        self.bindings.structures.clone()
     }
     pub fn configured(&self, name: &str) -> Option<Arc<FeatureDefinition>> {
         let mut cache = self.configured.lock().unwrap();
@@ -324,10 +340,37 @@ impl LiveFeatures {
     pub fn block_tag_entries(&self, tag: &str) -> &[String] {
         self.data.block_tags.get(tag).map_or(&[], Vec::as_slice)
     }
-    /// `BiomeGenerationSettings.getBoneMealFeatures` of a biome.
-    pub fn bone_meal_features(&self, biome: BiomeId) -> &[String] {
-        self.bone_meal
+    /// `BiomeGenerationSettings.getFlowerFeatures` of a biome: configured
+    /// features of type `minecraft:flower`, in biome feature order.
+    pub fn flower_features(&self, biome: BiomeId) -> &[String] {
+        self.flowers
             .get(biome.0 as usize)
             .map_or(&[], Vec::as_slice)
+    }
+    /// `RandomPatchConfiguration.feature()` of a `minecraft:flower` configured
+    /// feature: places that inner placed feature at `origin`.
+    pub fn place_flower<W: FeatureWorld + PlacementContext>(
+        &self,
+        name: &str,
+        world: &mut W,
+        random: &mut impl RandomSource,
+        origin: [i32; 3],
+    ) -> bool
+    where
+        W::Error: std::fmt::Display,
+    {
+        let Some(feature) = self.configured(name) else {
+            return false;
+        };
+        let FeatureDefinition::RandomPatch { feature, .. } = &*feature else {
+            return false;
+        };
+        match feature.place(world, random, origin, self.blocks) {
+            Ok(placed) => placed,
+            Err(e) => {
+                eprintln!("Horizon: placing flower {name} failed: {e}");
+                false
+            }
+        }
     }
 }

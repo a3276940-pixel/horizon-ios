@@ -22,7 +22,8 @@ import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.login.LoginProtocols;
 import net.minecraft.network.protocol.status.StatusProtocols;
 import net.minecraft.world.level.chunk.LevelChunkSection;
-import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.core.Registry;
+import net.minecraft.world.level.biome.Biome;
 
 /**
  * Checks a capture written by tools/net_capture.py against vanilla's own
@@ -31,7 +32,8 @@ import net.minecraft.world.level.chunk.PalettedContainerFactory;
  * its whole payload, and encode back to the same bytes, so the bytes are
  * exactly what vanilla would have written for that packet. Chunk data is
  * decoded section by section and the stored block counts are checked
- * against a recount. Prints one line per packet:
+ * against a recount (1.21.5's wire header is one nonEmptyBlockCount short;
+ * it sends no fluid count, so only the block count is compared). Prints one line per packet:
  *   conn dir state name ok|ERROR|REENCODE|SECTIONS detail
  * and a summary per packet type at the end.
  */
@@ -41,11 +43,9 @@ public final class VanillaPacketCodecOracle {
         Path capture = Path.of(args[0]);
         boolean verbose = args.length > 2 && args[2].equals("--verbose");
         var play = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(ParityData.access));
-        var factory = PalettedContainerFactory.create(ParityData.access);
+        Registry<Biome> biomes = ParityData.access.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
         Field nonEmpty = LevelChunkSection.class.getDeclaredField("nonEmptyBlockCount");
-        Field fluids = LevelChunkSection.class.getDeclaredField("fluidCount");
         nonEmpty.setAccessible(true);
-        fluids.setAccessible(true);
         Map<String, int[]> totals = new TreeMap<>();
         int failures = 0;
         try (BufferedReader in = Files.newBufferedReader(capture);
@@ -98,7 +98,7 @@ public final class VanillaPacketCodecOracle {
                             verdict = "REENCODE";
                             detail = firstDifference(framed, encoded) + " " + abbreviate(packet.toString());
                         } else if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
-                            String problem = checkSections(chunk, factory, nonEmpty, fluids);
+                            String problem = checkSections(chunk, biomes, nonEmpty);
                             verdict = problem == null ? "ok" : "SECTIONS";
                             detail = problem == null ? "" : problem;
                         } else {
@@ -127,26 +127,24 @@ public final class VanillaPacketCodecOracle {
         System.exit(failures == 0 ? 0 : 1);
     }
 
-    static String checkSections(ClientboundLevelChunkWithLightPacket chunk, PalettedContainerFactory factory,
-                                Field nonEmpty, Field fluids) throws Exception {
-        FriendlyByteBuf buf = chunk.chunkData().getReadBuffer();
+    static String checkSections(ClientboundLevelChunkWithLightPacket chunk, Registry<Biome> biomes,
+                                Field nonEmpty) throws Exception {
+        FriendlyByteBuf buf = chunk.getChunkData().getReadBuffer();
         int index = 0;
         while (buf.isReadable()) {
             int start = buf.readerIndex();
             short storedBlocks = buf.getShort(start);
-            short storedFluids = buf.getShort(start + 2);
-            LevelChunkSection section = new LevelChunkSection(factory);
+            LevelChunkSection section = new LevelChunkSection(biomes);
             section.read(buf);
             section.recalcBlockCounts();
             int blocks = (short) (int) nonEmpty.get(section);
-            int fluidCount = (short) (int) fluids.get(section);
-            if (blocks != storedBlocks || fluidCount != storedFluids) {
-                return "section " + index + " of " + chunk.x() + "," + chunk.z() + " stores " + storedBlocks + " blocks/"
-                    + storedFluids + " fluids, recount " + blocks + "/" + fluidCount;
+            if (blocks != storedBlocks) {
+                return "section " + index + " of " + chunk.getX() + "," + chunk.getZ() + " stores " + storedBlocks
+                    + " blocks, recount " + blocks;
             }
             index++;
         }
-        if (index != 24 && index != 16) return index + " sections in " + chunk.x() + "," + chunk.z();
+        if (index != 24 && index != 16) return index + " sections in " + chunk.getX() + "," + chunk.getZ();
         return null;
     }
 

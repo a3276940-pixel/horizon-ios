@@ -1,7 +1,5 @@
 package dev.horizonlab.parity;
 
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
@@ -10,16 +8,16 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import net.minecraft.client.renderer.texture.MipmapGenerator;
-import net.minecraft.client.renderer.texture.MipmapStrategy;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 
 /**
- * Vanilla's sprite mip levels for tools/test_mipmap_parity.py. The first
+ * 1.21.5 vanilla's sprite mip levels for tools/test_mipmap_parity.py. The first
  * input line is the resources root; each further line is a sprite
- * (`minecraft:block/cactus_side`). The oracle reads its PNG and the `texture`
- * section of its .mcmeta (mipmap_strategy, alpha_cutoff_bias), as
- * SpriteContents does, and prints every level MipmapGenerator.generateMipLevels
- * makes (down to 1x1) as RGBA hex rows.
+ * (`minecraft:block/cactus_side`). The oracle reads its PNG and prints every
+ * level 1.21.5 MipmapGenerator.generateMipLevels (alpha blend with the cutout
+ * cutoff, gamma blend when the sprite has no transparent pixel) makes down to
+ * 1x1 as RGBA hex rows. 1.21.5 has no per-sprite mipmap_strategy or
+ * alpha_cutoff_bias metadata; those 26.3 .mcmeta fields are ignored.
  */
 public final class VanillaMipmapOracle {
     public static void main(String[] args) throws Exception {
@@ -27,26 +25,14 @@ public final class VanillaMipmapOracle {
         Path root = Path.of(lines.get(0));
         try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Path.of(args[1]), StandardCharsets.UTF_8))) {
             for (String name : lines.subList(1, lines.size())) {
-                Identifier id = Identifier.parse(name);
+                ResourceLocation id = ResourceLocation.parse(name);
                 Path png = root.resolve("assets/" + id.getNamespace() + "/textures/" + id.getPath() + ".png");
-                Path meta = png.resolveSibling(png.getFileName() + ".mcmeta");
-                MipmapStrategy strategy = MipmapStrategy.AUTO;
-                float bias = 0.0F;
-                if (Files.isRegularFile(meta)) {
-                    JsonObject json = JsonParser.parseString(Files.readString(meta)).getAsJsonObject();
-                    if (json.has("texture")) {
-                        JsonObject texture = json.getAsJsonObject("texture");
-                        if (texture.has("mipmap_strategy"))
-                            strategy = MipmapStrategy.valueOf(texture.get("mipmap_strategy").getAsString().toUpperCase(Locale.ROOT));
-                        if (texture.has("alpha_cutoff_bias")) bias = texture.get("alpha_cutoff_bias").getAsFloat();
-                    }
-                }
                 NativeImage image;
                 try (var in = Files.newInputStream(png)) {
                     image = NativeImage.read(in);
                 }
                 int levels = Integer.numberOfTrailingZeros(Math.min(image.getWidth(), image.getHeight()));
-                NativeImage[] mips = MipmapGenerator.generateMipLevels(id, new NativeImage[] {image}, levels, strategy, bias, image.computeTransparency());
+                NativeImage[] mips = MipmapGenerator.generateMipLevels(new NativeImage[] {image}, levels);
                 out.println("== " + name);
                 for (NativeImage mip : mips) {
                     StringBuilder line = new StringBuilder(mip.getWidth() + "x" + mip.getHeight());

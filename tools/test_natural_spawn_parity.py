@@ -81,7 +81,7 @@ OVERWORLD = {
 OCEANS = ['minecraft:ocean', 'minecraft:deep_ocean', 'minecraft:warm_ocean', 'minecraft:lukewarm_ocean',
           'minecraft:deep_lukewarm_ocean', 'minecraft:cold_ocean', 'minecraft:deep_cold_ocean',
           'minecraft:frozen_ocean', 'minecraft:deep_frozen_ocean', 'minecraft:river', 'minecraft:frozen_river']
-CAVES = ['minecraft:lush_caves', 'minecraft:dripstone_caves', 'minecraft:deep_dark', 'minecraft:sulfur_caves']
+CAVES = ['minecraft:lush_caves', 'minecraft:dripstone_caves', 'minecraft:deep_dark']
 NETHER = {
     'minecraft:nether_wastes': 'minecraft:netherrack',
     'minecraft:crimson_forest': 'minecraft:crimson_nylium',
@@ -93,7 +93,7 @@ END = ['minecraft:the_end', 'minecraft:end_highlands', 'minecraft:end_midlands',
        'minecraft:end_barrens']
 MOBS = {
     'monster': ['zombie', 'skeleton', 'creeper', 'spider', 'enderman', 'witch', 'slime', 'drowned', 'husk', 'stray',
-                'zombie_villager', 'cave_spider', 'bogged', 'parched'],
+                'zombie_villager', 'cave_spider', 'bogged'],
     'creature': ['cow', 'pig', 'sheep', 'chicken', 'horse', 'rabbit', 'wolf', 'fox', 'llama', 'polar_bear', 'goat',
                  'strider'],
     'ambient': ['bat'],
@@ -413,7 +413,7 @@ def common(w, rng, seed):
             w.kv['slime'] = rng.choice([0.0, 0.125, 0.25, 0.5])
     w.kv['difficulty'] = rng.choice(['normal', 'normal', 'hard', 'easy', 'peaceful'])
     if rng.random() < 0.15:
-        w.kv['respawn'] = f'{rng.randrange(-20, 36)},{w.surface},{rng.randrange(-20, 36)}/{w.kv["dim"]}'
+        w.kv['respawn'] = f'{rng.randrange(-20, 36)},{w.surface},{rng.randrange(-20, 36)}/{rng.choice(["minecraft:overworld", w.kv["dim"]])}'
     if rng.random() < 0.2:
         w.kv['unloaded'] = ';'.join(f'{rng.choice([-1, 0, 1])},{rng.choice([-1, 0, 1])}' for _ in range(rng.randrange(1, 5)))
 
@@ -481,7 +481,7 @@ def corpus():
         ('minecraft:badlands', False, 'surface', 'creature'), ('minecraft:warm_ocean', True, 'water', 'water_ambient'),
         ('minecraft:lukewarm_ocean', True, 'water', 'water_creature'), ('minecraft:deep_ocean', True, 'water', 'monster'),
         ('minecraft:frozen_ocean', True, 'water', 'creature'), ('minecraft:lush_caves', None, 'cave', 'axolotls'),
-        ('minecraft:sulfur_caves', None, 'cave', 'monster'), ('minecraft:dripstone_caves', None, 'cave', 'monster'),
+        ('minecraft:deep_dark', None, 'cave', 'monster'), ('minecraft:dripstone_caves', None, 'cave', 'monster'),
         ('minecraft:crimson_forest', 'nether', 'surface', 'monster'), ('slime', None, 'cave', 'monster'),
         ('minecraft:river', True, 'water', 'monster'),
     ]
@@ -567,12 +567,14 @@ def main():
             base.run(list(map(str, command)), stdout=log, stderr=subprocess.STDOUT)
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath', str(lab.ROOT / 'mods/horizon/src/test/java'),
          '-cp', str(jars['server']) + os.pathsep + deps, '-d', classes, oracle], 'compile-java')
-    run(['java', '-Xmx3G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
-         'dev.horizonlab.parity.VanillaNaturalSpawnOracle', inputs, build / 'server.txt'], 'server')
-    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--example', 'client_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast/examples/client_probe'
-    run([binary, 'natural_spawn_fixture', resources, inputs, build / 'rust.txt'], 'rust')
+    base.run_logged_parallel(build, [
+        ('server', ['java', '-Xmx3G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
+                    'dev.horizonlab.parity.VanillaNaturalSpawnOracle', inputs, build / 'server.txt']),
+        ('rust', [binary, 'natural_spawn_fixture', resources, inputs, build / 'rust.txt']),
+    ])
     vanilla = (build / 'server.txt').read_text().splitlines()
     errors = [l for l in vanilla if ' error ' in l]
     if errors:

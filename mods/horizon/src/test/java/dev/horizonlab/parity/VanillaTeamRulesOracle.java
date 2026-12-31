@@ -10,18 +10,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Gui;
-import net.minecraft.client.gui.Hud;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.entity.LivingEntityRenderer;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySelector;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.monster.zombie.Zombie;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.scores.*;
 
@@ -48,13 +46,18 @@ public final class VanillaTeamRulesOracle {
         f.set(target, value);
     }
 
-    static final class Stub extends Zombie {
+    static final class Stub extends Player {
         PlayerTeam team;
         boolean pushable, spectator, invisible, discrete, vehicle;
         Level home;
 
         Stub() {
-            super((Level) null);
+            super(null, null, 0F, null);
+        }
+
+        @Override
+        public net.minecraft.world.level.GameType gameMode() {
+            return net.minecraft.world.level.GameType.SURVIVAL;
         }
 
         @Override
@@ -98,7 +101,7 @@ public final class VanillaTeamRulesOracle {
         boolean spectator;
 
         Viewer() {
-            super(null, null, null, null, null, null, false, null, null);
+            super(null, null, null, null, null, false, false);
         }
 
         @Override
@@ -120,7 +123,7 @@ public final class VanillaTeamRulesOracle {
 
     static final class Concrete extends Renderer {
         @Override
-        public Identifier getTextureLocation(final LivingEntityRenderState state) {
+        public ResourceLocation getTextureLocation(final LivingEntityRenderState state) {
             return null;
         }
 
@@ -185,16 +188,15 @@ public final class VanillaTeamRulesOracle {
                 GameRenderer gameRenderer = alloc(GameRenderer.class);
                 put(gameRenderer, GameRenderer.class, "mainCamera", camera);
                 put(mc, Minecraft.class, "gameRenderer", gameRenderer);
-                Hud hud = alloc(Hud.class);
-                put(hud, Hud.class, "isHidden", c.get("hud_hidden").getAsBoolean());
-                Gui gui = alloc(Gui.class);
-                put(gui, Gui.class, "hud", hud);
-                put(mc, Minecraft.class, "gui", gui);
+                put(mc, Minecraft.class, "cameraEntity", c.get("camera_is_entity").getAsBoolean() ? other : viewer);
+                net.minecraft.client.Options options = alloc(net.minecraft.client.Options.class);
+                put(options, net.minecraft.client.Options.class, "hideGui", c.get("hud_hidden").getAsBoolean());
+                put(mc, Minecraft.class, "options", options);
                 put(null, Minecraft.class, "instance", mc);
                 JsonObject r = new JsonObject();
                 r.add("case", c.get("case"));
                 try {
-                    r.addProperty("damage", own.doTeamsAllowDamage(other));
+                    r.addProperty("damage", own.canHarmPlayer(other));
                     r.addProperty("allied", own.isAlliedTo((Entity) other));
                     r.addProperty("pushes", EntitySelector.pushableBy(own).test(other));
                     r.addProperty("invisible", other.isInvisibleTo(viewer));

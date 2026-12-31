@@ -57,10 +57,6 @@ impl ClimbingWorld for World<'_> {
         self.query("in-state")?;
         Ok(BlockStateId(self.op["state"].as_u64().unwrap() as u32))
     }
-    fn is_fall_flying(&mut self) -> io::Result<bool> {
-        self.query("gliding")?;
-        Ok(self.op["gliding"].as_bool().unwrap())
-    }
     fn block_state(&mut self, p: BlockPos) -> io::Result<BlockStateId> {
         self.query(format!("below {}", text(p)))?;
         Ok(BlockStateId(self.op["below"].as_u64().unwrap() as u32))
@@ -93,26 +89,23 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|i| registry.state(BlockStateId(i as u32)).unwrap().name.clone())
         .collect();
     let trapdoors = names("trapdoors");
-    let climb = [names("climbable"), BTreeSet::new(), all.clone()];
-    let glide = [names("glide_through"), BTreeSet::new(), all];
+    let climb = [names("climbable"), BTreeSet::new(), all];
     let mut bindings = Vec::new();
     for c in &climb {
-        for g in &glide {
-            bindings.push(ClimbingRegistry::new(&registry, &trapdoors, c, g)?);
-        }
+        bindings.push(ClimbingRegistry::new(&registry, &trapdoors, c)?);
     }
     let invalid = BTreeSet::from(["horizon:missing".to_owned()]);
-    assert!(ClimbingRegistry::new(&registry, &invalid, &climb[0], &glide[0]).is_err());
-    assert!(ClimbingRegistry::new(&registry, &trapdoors, &invalid, &glide[0]).is_err());
-    assert!(ClimbingRegistry::new(&registry, &trapdoors, &climb[0], &invalid).is_err());
+    assert!(ClimbingRegistry::new(&registry, &invalid, &climb[0]).is_err());
+    assert!(ClimbingRegistry::new(&registry, &trapdoors, &invalid).is_err());
+    // A tagged block that is not a trapdoor (stone has no `open`) is not an error: vanilla tests
+    // `instanceof TrapDoorBlock`, so it is just not one.
     assert!(
         ClimbingRegistry::new(
             &registry,
             &BTreeSet::from(["minecraft:stone".to_owned()]),
-            &climb[0],
-            &glide[0]
+            &climb[0]
         )
-        .is_err()
+        .is_ok()
     );
     assert!(
         bindings[0]
@@ -124,8 +117,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     for line in fs::read_to_string(dir.join("inputs.txt"))?.lines() {
         let f: Value = serde_json::from_str(line)?;
         let mut last = Some(BlockPos::new(7, 8, 9));
-        let binding = &bindings[f["climb_tags"].as_u64().unwrap() as usize * 3
-            + f["glide_tags"].as_u64().unwrap() as usize];
+        let binding = &bindings[f["climb_tags"].as_u64().unwrap() as usize];
         for op in f["ops"].as_array().unwrap() {
             let mut w = World {
                 op,

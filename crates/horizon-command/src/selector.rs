@@ -45,7 +45,6 @@ const SELECTOR_KINDS: [(&str, &str); 6] = [
 struct InvertableSet {
     /// 0 none, 1 single, 2 multiple.
     state: u8,
-    tags: Vec<String>,
 }
 impl InvertableSet {
     fn can_parse_positive(&self) -> bool {
@@ -53,12 +52,6 @@ impl InvertableSet {
     }
     fn can_parse_negative(&self) -> bool {
         self.state != 1
-    }
-    fn can_parse_any_tag(&self) -> bool {
-        self.can_parse_negative()
-    }
-    fn can_parse_tag(&self, tag: &str) -> bool {
-        self.can_parse_any_tag() && !self.tags.iter().any(|t| t == tag)
     }
     fn can_parse_any(&self) -> bool {
         self.state != 1
@@ -72,10 +65,6 @@ impl InvertableSet {
     }
     fn mark_element(&mut self, inverted: bool) {
         self.state = if inverted { 2 } else { 1 };
-    }
-    fn mark_tag(&mut self, tag: String) {
-        self.state = 2;
-        self.tags.push(tag);
     }
 }
 
@@ -113,7 +102,10 @@ pub struct SelectorParser<'r, 'a> {
     sorted: bool,
     gamemode_option: InvertableSet,
     team_option: InvertableSet,
-    type_option: InvertableSet,
+    /// `EntitySelectorParser.isTypeLimited` (equivalent to `type != null`).
+    type_limited: bool,
+    /// `type` started with `!`; a later positive type is inapplicable.
+    type_inverse: bool,
     scores_option: bool,
     advancements_option: bool,
 }
@@ -172,7 +164,8 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
             sorted: false,
             gamemode_option: InvertableSet::default(),
             team_option: InvertableSet::default(),
-            type_option: InvertableSet::default(),
+            type_limited: false,
+            type_inverse: false,
             scores_option: false,
             advancements_option: false,
         }
@@ -252,6 +245,10 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
                 ));
             }
         }
+        if matches!(kind, 'a' | 'p' | 'r') {
+            self.type_limited = true;
+            self.type_inverse = false;
+        }
         self.sugg = Sugg::OpenOptions;
         if self.reader.can_read() && self.reader.peek() == '[' {
             self.reader.skip();
@@ -267,10 +264,11 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
         }
         let start = self.reader.cursor;
         let name = self.reader.read_string()?;
+        // A UUID selects by entityUUID alone: findEntities looks a
+        // playerName up first, among the players only.
         if let Some(uuid) = java_uuid(&name) {
             self.s.uuid = Some(uuid);
             self.s.include_entities = true;
-            self.s.player_name = Some(name);
         } else {
             if name.is_empty() || name.encode_utf16().count() > 16 {
                 self.reader.cursor = start;
@@ -305,7 +303,7 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
             "sort" => !self.current_entity && !self.sorted,
             "gamemode" => self.gamemode_option.can_parse_any(),
             "team" => self.team_option.can_parse_any(),
-            "type" => self.type_option.can_parse_any(),
+            "type" => !self.type_limited,
             "scores" => !self.scores_option,
             "advancements" => !self.advancements_option,
             _ => true,
@@ -317,31 +315,30 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
         self.reader.skip_whitespace();
         while self.reader.can_read() && self.reader.peek() != ']' {
             self.reader.skip_whitespace();
-            let start = self.reader.cursor;
+            let key_start = self.reader.cursor;
             let key = self.reader.read_string()?;
             if !OPTIONS.contains(&key.as_str()) {
-                return Err(rollback(
-                    self.reader,
-                    start,
+                self.reader.cursor = key_start;
+                return Err(CommandError::tr_at(
                     "argument.entity.options.unknown",
                     &[&key],
+                    self.reader,
                 ));
             }
             if !self.can_use(&key) {
-                return Err(rollback(
-                    self.reader,
-                    start,
+                return Err(CommandError::tr_at(
                     "argument.entity.options.inapplicable",
                     &[&key],
+                    self.reader,
                 ));
             }
             self.reader.skip_whitespace();
             if !self.reader.can_read() || self.reader.peek() != '=' {
-                return Err(rollback(
-                    self.reader,
-                    start,
+                self.reader.cursor = key_start;
+                return Err(CommandError::tr_at(
                     "argument.entity.options.valueless",
                     &[&key],
+                    self.reader,
                 ));
             }
             self.reader.skip();
@@ -524,17 +521,8 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
                 self.gamemode_option.mark_element(inverted);
             }
             "team" => {
-                let start = self.reader.cursor;
                 let inverted = self.should_invert();
                 let name = self.reader.read_unquoted_string().to_owned();
-                if !self.team_option.can_parse_element(inverted) {
-                    return Err(rollback(
-                        self.reader,
-                        start,
-                        "argument.entity.options.inapplicable",
-                        &[&"team"],
-                    ));
-                }
                 self.s.teams.push((name, inverted));
                 self.team_option.mark_element(inverted);
             }
@@ -542,35 +530,21 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
                 self.sugg = Sugg::Type;
                 let start = self.reader.cursor;
                 let inverted = self.should_invert();
+                if self.type_inverse && !inverted {
+                    self.reader.cursor = start;
+                    return Err(CommandError::tr_at(
+                        "argument.entity.options.inapplicable",
+                        &[&"type"],
+                        self.reader,
+                    ));
+                }
+                if inverted {
+                    self.type_inverse = true;
+                }
                 if self.is_tag() {
-                    if !self.type_option.can_parse_any_tag() {
-                        return Err(rollback(
-                            self.reader,
-                            start,
-                            "argument.entity.options.inapplicable",
-                            &[&"type"],
-                        ));
-                    }
                     let id = read_identifier(self.reader)?;
-                    if !self.type_option.can_parse_tag(&id) {
-                        return Err(rollback(
-                            self.reader,
-                            start,
-                            "argument.entity.options.inapplicable",
-                            &[&"type"],
-                        ));
-                    }
                     self.s.types.push((format!("#{id}"), inverted));
-                    self.type_option.mark_tag(id);
                 } else {
-                    if !self.type_option.can_parse_element(inverted) {
-                        return Err(rollback(
-                            self.reader,
-                            start,
-                            "argument.entity.options.inapplicable",
-                            &[&"type"],
-                        ));
-                    }
                     let id = read_identifier(self.reader)?;
                     let types = self.reg.ids("minecraft:entity_type");
                     if !types.is_empty() && !types.contains(&id) {
@@ -587,9 +561,9 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
                     if !inverted {
                         // limitToType replaces the player type of @a/@p/@r.
                         self.s.types.retain(|(t, n)| *n || t.starts_with('#'));
+                        self.type_limited = true;
                     }
                     self.s.types.push((id, inverted));
-                    self.type_option.mark_element(inverted);
                 }
             }
             "tag" => {
@@ -753,26 +727,13 @@ impl<'r, 'a> SelectorParser<'r, 'a> {
                 }
             }
             Sugg::Type => {
-                let state = &self.type_option;
                 let types = self.reg.ids("minecraft:entity_type");
-                if state.can_parse_negative() {
-                    suggest_resources(&mut b, types, "!");
-                }
-                if state.can_parse_positive() {
+                let tags: Vec<String> = self.reg.tags("minecraft:entity_type").to_vec();
+                suggest_resources(&mut b, types, "!");
+                suggest_resources(&mut b, &tags, "!#");
+                if !self.type_inverse {
                     suggest_resources(&mut b, types, "");
-                }
-                if state.can_parse_any_tag() {
-                    let tags: Vec<String> = self
-                        .reg
-                        .tags("minecraft:entity_type")
-                        .iter()
-                        .filter(|t| state.can_parse_tag(t))
-                        .cloned()
-                        .collect();
-                    if !tags.is_empty() {
-                        suggest_resources(&mut b, &tags, "#");
-                        suggest_resources(&mut b, &tags, "!#");
-                    }
+                    suggest_resources(&mut b, &tags, "#");
                 }
             }
         }

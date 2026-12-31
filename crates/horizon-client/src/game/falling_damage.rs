@@ -1,23 +1,215 @@
-//! Landing impacts for falling blocks, before their placement/drop decision.
+//! Landing impacts for falling blocks, before their placement/drop decision,
+//! and `Block.fallOn` for them.
 use super::{FallingBlock, Game, Landing};
-use horizon_client::{falling_block, items::ItemStack};
-use horizon_core::{geometry::Vec3, position::BlockPos, random::RandomSource};
-use horizon_world::level::LevelEvent;
+use horizon_client::falling_block;
+use horizon_core::{
+    geometry::{Aabb, Vec3, VoxelShape},
+    position::BlockPos,
+    random::RandomSource,
+};
+use horizon_world::{
+    block_entity_push::BlockPushWorld,
+    block_landing::{
+        BlockLandingWorld, DamageSourceOwner, LandingDamage, LandingEntityKind, LandingEvent,
+        LandingSound,
+    },
+    entity_obstruction::EntityIdentity,
+    level::LevelEvent,
+    registry::BlockStateId,
+};
+
+/// An entity that isn't living, landing (`Entity.checkFallDamage` -> `Block.fallOn`).
+/// Only farmland (the level random's draw), honey (the slide sound and entity
+/// event 54) and the fall-damage calls reach one: it writes no block.
+struct NonLivingLanding<'g, 'a> {
+    game: &'g mut Game<'a>,
+    id: u32,
+    at: Vec3,
+    bounds: Aabb,
+    /// What `causeFallDamage` was called with: a falling block hurts by it.
+    fall_damage: Option<f64>,
+}
+impl BlockPushWorld for NonLivingLanding<'_, '_> {
+    type Error = String;
+    fn collision_shape(&mut self, state: BlockStateId, p: BlockPos) -> Result<VoxelShape, String> {
+        let mut scene = horizon_client::collisions::SceneCollisions {
+            world: &self.game.world,
+            binding: self.game.collision,
+            subject: None,
+        };
+        self.game
+            .collision
+            .collision_shape(&mut scene, state, [p.x, p.y, p.z])
+            .map_err(|e| e.to_string())
+    }
+    fn entities(&mut self, _: Aabb) -> Result<Vec<EntityIdentity>, String> {
+        Ok(Vec::new())
+    }
+    fn entity_bounds(&self, _: EntityIdentity) -> Aabb {
+        self.bounds
+    }
+    fn teleport_relative(&mut self, _: EntityIdentity, _: Vec3) -> Result<(), String> {
+        Ok(())
+    }
+}
+impl BlockLandingWorld for NonLivingLanding<'_, '_> {
+    type DamageSource = ();
+    type Sound = Option<&'static str>;
+    fn is_server_level(&self) -> bool {
+        true
+    }
+    fn is_client_side(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    // `level.getRandom()`.
+    fn random_float(&mut self) -> Result<f32, String> {
+        Ok(self.game.world.random.next_float())
+    }
+    fn random_int(&mut self, bound: i32) -> Result<i32, String> {
+        self.game
+            .world
+            .random
+            .next_int_bound(bound)
+            .map_err(|e| e.to_string())
+    }
+    fn mob_griefing(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn entity_dimensions(&self) -> (f32, f32) {
+        let size = self
+            .bounds
+            .max_position()
+            .subtract(self.bounds.min_position());
+        (size.x as f32, size.y as f32)
+    }
+    fn suppressing_bounce(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn damage_source(&mut self, _: DamageSourceOwner, _: LandingDamage) -> Result<(), String> {
+        Ok(())
+    }
+    // `Entity.causeFallDamage` is false for all of these; a falling block's
+    // override hurts what it lands in (the caller does, by this distance).
+    fn cause_fall_damage(&mut self, distance: f64, _: f32, _: ()) -> Result<bool, String> {
+        self.fall_damage = Some(distance);
+        Ok(false)
+    }
+    fn known_sound(&self, sound: LandingSound) -> Option<&'static str> {
+        match sound {
+            LandingSound::HoneySlide => Some("minecraft:block.honey_block.slide"),
+            LandingSound::HoneyFall => Some("minecraft:block.honey_block.fall"),
+            LandingSound::TurtleEggBreak => Some("minecraft:entity.turtle.egg_break"),
+            LandingSound::ShelfMushroomBounce => None,
+        }
+    }
+    fn living_fall_sound(&mut self, _: bool) -> Result<Option<&'static str>, String> {
+        Ok(None)
+    }
+    // `Entity.playSound`: none from a silent entity.
+    fn entity_sound(
+        &mut self,
+        sound: Option<&'static str>,
+        volume: f32,
+        pitch: f32,
+    ) -> Result<(), String> {
+        let silent = self
+            .game
+            .persist
+            .raw
+            .get(&self.id)
+            .is_some_and(|tag| horizon_client::entity_nbt::flag(tag, "Silent"));
+        if let Some(name) = sound
+            && !silent
+        {
+            let at = [self.at.x, self.at.y, self.at.z];
+            self.game.audio.play(name, Some(at), volume, pitch);
+        }
+        Ok(())
+    }
+    fn block_sound(
+        &mut self,
+        _: BlockPos,
+        _: Option<&'static str>,
+        _: f32,
+        _: f32,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    // `Level.broadcastEntityEvent`.
+    fn broadcast_entity_event(&mut self, event: u8) -> Result<(), String> {
+        let at = [self.at.x, self.at.y, self.at.z];
+        self.game.lan_entity_event(self.id as i32, event as i8, at);
+        Ok(())
+    }
+    fn destroy_block(&mut self, _: BlockPos, _: bool) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn set_block(&mut self, _: BlockPos, _: BlockStateId, _: u32) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn block_event(
+        &mut self,
+        _: LandingEvent,
+        _: BlockPos,
+        _: BlockStateId,
+        _: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn level_event(&mut self, _: i32, _: BlockPos, _: i32) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 impl Game<'_> {
-    pub(super) fn finish_falling_block(&mut self, mut block: FallingBlock, pos: [i32; 3]) {
+    /// `Block.fallOn` for entity `id`, which isn't living, landing at `at`
+    /// (its box `bounds`) after falling `fall`, on the block under it
+    /// (`getOnPosLegacy`). Returns the distance it called `causeFallDamage`
+    /// with: none on powder snow, the fall plus 2.5 on a stalagmite's tip,
+    /// half on a bed. A client runs none of it.
+    pub(super) fn non_living_fall_on(
+        &mut self,
+        id: u32,
+        at: Vec3,
+        bounds: Aabb,
+        fall: f64,
+    ) -> Option<f64> {
+        if self.remote.is_some() || self.options.execution_role.is_client() {
+            return None;
+        }
+        let pos = BlockPos::new(
+            at.x.floor() as i32,
+            (at.y - 0.2).floor() as i32,
+            at.z.floor() as i32,
+        );
+        let state = self.world.block(pos.x, pos.y, pos.z);
+        let motion = self.motion;
+        let mut landing = NonLivingLanding {
+            game: self,
+            id,
+            at,
+            bounds,
+            fall_damage: None,
+        };
+        if let Err(e) =
+            motion
+                .landing
+                .fall_on(&mut landing, state, pos, LandingEntityKind::Other, fall)
+        {
+            log::warn!("Horizon: fallOn: {e}");
+        }
+        landing.fall_damage
+    }
+    /// `FallingBlockEntity.causeFallDamage`: impact damage and anvil wear,
+    /// before block effects and portal handling can transfer the entity.
+    pub(super) fn falling_block_impact(&mut self, block: &mut FallingBlock, distance: f64) {
         let name = self.res.facts().get(block.state).name.clone();
         let anvil = name.ends_with("anvil");
         let stalactite = matches!(
             &*name,
             "minecraft:pointed_dripstone" | "minecraft:sulfur_spike"
         );
-        let sound_event = match &*name {
-            "minecraft:pointed_dripstone" => Some(1045),
-            "minecraft:sulfur_spike" => Some(1052),
-            _ => None,
-        };
-        if let Some(impact) = block.damage.impact(block.fall_distance) {
+        if let Some(impact) = block.damage.impact(distance) {
             if impact.amount > 0.0 {
                 let mob_kind = if stalactite {
                     horizon_client::mobs::DamageKind::FallingStalactite
@@ -79,16 +271,25 @@ impl Game<'_> {
                 }
             }
         }
+    }
+
+    /// `FallingBlockEntity.tick`: finish a landing, including the placed block
+    /// entity and the carried `TileEntityData` applied through loadWithComponents.
+    pub(super) fn finish_falling_block(&mut self, block: FallingBlock, pos: [i32; 3]) {
+        let name = self.res.facts().get(block.state).name.clone();
+        let anvil = name.ends_with("anvil");
+        // Fallable.onBrokenAfterFall: the anvil's, the pointed dripstone's and
+        // the sulfur spike's level event.
+        let sound_event = match &*name {
+            "minecraft:pointed_dripstone" => Some(1045),
+            "minecraft:sulfur_spike" => Some(1052),
+            _ if anvil => Some(1029),
+            _ => None,
+        };
         if block.damage.cancel_drop {
             if let Some(id) = sound_event {
                 self.level_events.push(LevelEvent::LevelEvent {
                     id,
-                    pos: BlockPos::new(pos[0], pos[1], pos[2]),
-                    data: 0,
-                });
-            } else if anvil {
-                self.level_events.push(LevelEvent::LevelEvent {
-                    id: 1029,
                     pos: BlockPos::new(pos[0], pos[1], pos[2]),
                     data: 0,
                 });
@@ -123,6 +324,43 @@ impl Game<'_> {
                 false,
             )
         });
+        if let Landing::Placed(state) = landing {
+            let name = self.res.facts().get(state).name.clone();
+            // LevelChunk.setBlockState creates the new block entity even when
+            // the falling entity has no supplied data.
+            if let Some(entity) = self.new_block_entity(&name) {
+                let key = (pos[0], pos[1], pos[2]);
+                let mut tag = horizon_client::save::encode_block_entity(key, &entity, &name);
+                self.world.block_entities.insert(key, entity);
+                // FallingBlockEntity.tick copies each supplied field over the
+                // new block entity's saved defaults before loadWithComponents.
+                if let Some(horizon_world::nbt::Tag::Compound(carried)) = block
+                    .saved
+                    .as_ref()
+                    .and_then(|saved| saved.1.get("TileEntityData"))
+                    && let horizon_world::nbt::Tag::Compound(fields) = &mut tag
+                {
+                    fields.extend(carried.clone());
+                    self.load_block_entity_nbt(pos, &horizon_client::snbt::to_snbt(&tag));
+                }
+            }
+        }
+        // FallingBlockEntity.tick: the players tracking the entity are told to
+        // show the block for a moment, after the block update.
+        if let Landing::Placed(state) = landing
+            && block.id != 0
+            && let Some(host) = &self.lan
+        {
+            host.hub.send_to_tracking(
+                block.id as i32,
+                &horizon_protocol::packets::play::Clientbound::AddTransientBlock(
+                    horizon_protocol::packets::play::AddTransientBlock {
+                        pos,
+                        state: state.0 as i32,
+                    },
+                ),
+            );
+        }
         if matches!(landing, Landing::Broken)
             && block.drop_item
             && self.ui.rules.bool("entity_drops")
@@ -134,18 +372,9 @@ impl Game<'_> {
                     data: 0,
                 });
             }
-            let item = self.res.facts().get(block.state).item.clone();
-            if &*item != "minecraft:air" {
-                self.pop_resource(
-                    pos,
-                    ItemStack {
-                        item,
-                        count: 1,
-                        damage: 0,
-                        extra: None,
-                    },
-                );
-            }
+            // FallingBlockEntity.tick: spawnAtLocation, from where the entity
+            // came to rest (on top of a turtle egg, not inside its cell).
+            self.drop_falling_block(block.state, block.position);
         }
     }
     fn falling_hurt_player(&mut self, position: Vec3, amount: f32, kind: &str) {
@@ -157,15 +386,85 @@ impl Game<'_> {
         }) {
             return;
         }
+        let original = amount;
         let amount = if self.armor[0].is_some() {
             amount * 0.75
         } else {
             amount
         };
-        if let Some(p) = self.player.as_mut()
-            && let Some(id) = self.motion.health.damage.id(kind)
-        {
-            let _ = p.hurt(&self.motion.health, self.world.health_rules, id, amount);
+        let hurt = match (self.player.as_mut(), self.health_resources.damage.id(kind)) {
+            (Some(p), Some(id)) => p
+                .hurt(&self.health_resources, self.world.health_rules, id, amount)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if hurt {
+            // LivingEntity.hurtServer: ENTITY_HURT_PLAYER, the falling block
+            // (`DamageSources.fallingBlock(this)` and the like) being both the
+            // causing and the direct entity.
+            let block = horizon_client::advancements::EntityView {
+                kind: "minecraft:falling_block".into(),
+                position: [position.x, position.y, position.z],
+                ..Default::default()
+            };
+            self.trigger_entity_hurt_player(&horizon_client::advancements::DamageView {
+                kind: kind.to_owned(),
+                direct: Some(block.clone()),
+                is_direct: true,
+                source: Some(block),
+                original,
+                actual: amount,
+                blocked: false,
+            });
         }
+    }
+}
+
+#[cfg(test)]
+mod fall_on_tests {
+    use super::super::native_machines::tests::server_game;
+    use super::*;
+
+    /// A box 0.98 wide standing at `at`, as a falling block's is.
+    fn landing(game: &mut Game<'_>, block: &str, fall: f64) -> Option<f64> {
+        let state = game
+            .pack
+            .assets
+            .registry
+            .default_state(block)
+            .expect("a vanilla block");
+        game.world.set(10, 65, 8, state).unwrap();
+        let at = Vec3::new(10.5, 66.0, 8.5);
+        game.non_living_fall_on(7, at, falling_block::bounds(at), fall)
+    }
+
+    /// `Block.fallOn` for a falling block: farmland draws one float from the
+    /// level's random, hay passes the fall on, a bed halves it and powder snow
+    /// takes none of it.
+    #[test]
+    fn a_falling_block_runs_the_fall_on_of_what_it_lands_on() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut game = server_game();
+        let before = game.world.random.clone();
+        let mut expected = before.clone();
+        expected.next_float();
+        assert_eq!(landing(&mut game, "minecraft:farmland", 3.0), Some(3.0));
+        assert_eq!(
+            format!("{:?}", game.world.random),
+            format!("{expected:?}"),
+            "farmland draws once, the entity is not living"
+        );
+        let before = game.world.random.clone();
+        assert_eq!(landing(&mut game, "minecraft:stone", 3.0), Some(3.0));
+        assert_eq!(landing(&mut game, "minecraft:hay_block", 3.0), Some(3.0));
+        assert_eq!(landing(&mut game, "minecraft:white_bed", 4.0), Some(2.0));
+        assert_eq!(landing(&mut game, "minecraft:powder_snow", 4.0), None);
+        assert_eq!(
+            format!("{:?}", game.world.random),
+            format!("{before:?}"),
+            "no other draws"
+        );
     }
 }

@@ -153,10 +153,14 @@ def main():
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'release/examples' / ('world_probe.exe' if os.name == 'nt' else 'world_probe')
-    run([binary, 'piston_push_fixture', build], 'rust')
+    base.run_logged_parallel(build, [
+        ('rust', [binary, 'piston_push_fixture', build]),
+        *((side + '-' + side, ['java', '-Xmx512M', '-cp', os.pathsep.join([str(classes), str(jars[side]), dependency_path]),
+                               'dev.horizonlab.parity.VanillaPistonPushOracle', side, build])
+          for side in jars),
+    ])
     references = []
     for side, jar in jars.items():
-        java(side, side, build)
         reference = build / f'{side}.txt'
         matched = base.compare(reference, build / 'rust.txt')
         references.append({'side': side, 'jar_sha256': lab.digest(jar, 'sha256'),

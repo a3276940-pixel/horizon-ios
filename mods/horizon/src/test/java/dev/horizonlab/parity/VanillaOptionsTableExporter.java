@@ -51,13 +51,6 @@ public final class VanillaOptionsTableExporter {
                         }
                         out.println("enum " + name + " " + sb);
                     }
-                    if (vs instanceof OptionInstance.SliderableEnum<?> en) {
-                        StringBuilder sb = new StringBuilder();
-                        for (Object v : en.values()) {
-                            sb.append(gson.toJson(((com.mojang.serialization.Codec<Object>) en.codec()).encodeStart(JsonOps.INSTANCE, v).result().orElse(null))).append(',');
-                        }
-                        out.println("enum " + name + " " + sb);
-                    }
                     out.println("option " + name + " " + vs.getClass().getSimpleName() + " " + describe(vs) + " => " + gson.toJson(encoded));
                     return null;
                 }

@@ -6,7 +6,7 @@ import java.nio.file.*;
 import java.util.*;
 import net.minecraft.core.*;
 import net.minecraft.world.entity.*;
-import net.minecraft.world.entity.monster.zombie.Zombie;
+import net.minecraft.world.entity.monster.Zombie;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.piston.*;
 import net.minecraft.world.phys.*;

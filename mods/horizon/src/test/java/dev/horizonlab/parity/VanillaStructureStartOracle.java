@@ -42,13 +42,15 @@ public final class VanillaStructureStartOracle {
         var resources=new MultiPackResourceManager(PackType.SERVER_DATA,repo.openAllSelected());
         var layers=RegistryLayer.createRegistryAccess();
         var staticTags=TagLoader.loadTagsForExistingRegistries(resources,layers.getLayer(RegistryLayer.STATIC));
-        var context=TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD),staticTags);
-        RegistryAccess.Frozen world=RegistryDataLoader.load(resources,context,RegistryDataLoader.WORLD_REGISTRIES,Runnable::run).join();
+        var context=TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLDGEN),staticTags);
+        RegistryAccess.Frozen world=RegistryDataLoader.load(resources,context,RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dimensionContext=java.util.stream.Stream.concat(context.stream(),world.listRegistries()).toList();
+        RegistryAccess.Frozen dimensions=RegistryDataLoader.load(resources,dimensionContext,RegistryDataLoader.DIMENSION_REGISTRIES);
         staticTags.forEach(Registry.PendingTags::apply);
-        RegistryAccess access=layers.replaceFrom(RegistryLayer.WORLD,world).compositeAccess();
+        RegistryAccess access=layers.replaceFrom(RegistryLayer.WORLDGEN,world,dimensions).compositeAccess();
         String dimension=System.getenv().getOrDefault("HORIZON_DIMENSION","overworld");
         var settings=world.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(switch(dimension){case "the_nether"->NoiseGeneratorSettings.NETHER;case "the_end"->NoiseGeneratorSettings.END;default->NoiseGeneratorSettings.OVERWORLD;});
-        var randomState=RandomState.create(world.lookupOrThrow(Registries.NOISE),seed,settings.value());
+        var randomState=RandomState.create(settings.value(),world.lookupOrThrow(Registries.NOISE),seed);
         var presets=world.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
         net.minecraft.world.level.biome.BiomeSource biomeSource=switch(dimension){
             case "the_nether"->MultiNoiseBiomeSource.createFromPreset(presets.getOrThrow(MultiNoiseBiomeSourceParameterLists.NETHER));
@@ -56,24 +58,23 @@ public final class VanillaStructureStartOracle {
             default->MultiNoiseBiomeSource.createFromPreset(presets.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));};
         var levelKey=switch(dimension){case "the_nether"->Level.NETHER;case "the_end"->Level.END;default->Level.OVERWORLD;};
         var generator=new NoiseBasedChunkGenerator(biomeSource,settings);
-        var state=ChunkGeneratorStructureState.createForNormal(randomState,seed,new ChunkPos(0,0),biomeSource,world.lookupOrThrow(Registries.STRUCTURE_SET));
+        var state=ChunkGeneratorStructureState.createForNormal(randomState,seed,biomeSource,world.lookupOrThrow(Registries.STRUCTURE_SET));
         Path tmp=Files.createTempDirectory("horizon-structures");
         var storage=LevelStorageSource.createDefault(tmp).createAccess("oracle");
         var templates=new StructureTemplateManager(resources,storage,DataFixers.getDataFixer(),BuiltInRegistries.BLOCK);
         LevelHeightAccessor height=dimension.equals("overworld")?LevelHeightAccessor.create(-64,384):LevelHeightAccessor.create(0,256);
-        var climate=randomState.createClimateSampler(net.minecraft.world.level.levelgen.densityfunction.SamplerContext.builder().enableCaches().build());
+        var climate=randomState.sampler();
         var structures=world.lookupOrThrow(Registries.STRUCTURE);
         try(var w=new PrintWriter(Files.newBufferedWriter(out,StandardCharsets.UTF_8))) {
-            structures.listElements().forEach(h->w.println("registry "+h.key().identifier()+" "+h.value().step().ordinal()));
+            structures.listElements().forEach(h->w.println("registry "+h.key().location()+" "+h.value().step().ordinal()));
             if(System.getenv("HORIZON_RINGS")!=null)for(var set:state.possibleStructureSets())
                 if(set.value().placement() instanceof net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement rings)
-                    for(var p:state.getRingPositionsFor(rings))w.println("ring "+set.unwrapKey().get().identifier()+" "+p.x()+" "+p.z());
+                    for(var p:state.getRingPositionsFor(rings))w.println("ring "+set.unwrapKey().get().location()+" "+p.x+" "+p.z);
             if(System.getenv("HORIZON_HEIGHTS")!=null)for(String p:System.getenv("HORIZON_HEIGHTS").split(";")){
                 String[] xz=p.split(",");int x=Integer.parseInt(xz[0]),z=Integer.parseInt(xz[1]);
                 int floor=generator.getBaseHeight(x,z,Heightmap.Types.OCEAN_FLOOR_WG,height,randomState),surface=generator.getBaseHeight(x,z,Heightmap.Types.WORLD_SURFACE_WG,height,randomState);
-                var resolver=biomeSource.createResolver(climate);
                 StringBuilder biomes=new StringBuilder();
-                for(int qy=(floor-12)>>2;qy<=(floor+8)>>2;qy++)biomes.append(" "+qy+":"+resolver.getNoiseBiome(x>>2,qy,z>>2).unwrapKey().get().identifier().getPath());
+                for(int qy=(floor-12)>>2;qy<=(floor+8)>>2;qy++)biomes.append(" "+qy+":"+biomeSource.getNoiseBiome(x>>2,qy,z>>2,climate).unwrapKey().get().location().getPath());
                 w.println("height "+x+" "+z+" "+floor+" "+surface+biomes);
             }
             // HORIZON_CHUNKS="cx,cz;cx,cz": only these chunks, instead of the rectangle.
@@ -87,7 +88,7 @@ public final class VanillaStructureStartOracle {
                 for(var set:state.possibleStructureSets()) {
                     var placement=set.value().placement();var entries=set.value().structures();
                     if(!placement.isStructureChunk(state,cx,cz))continue;
-                    if(System.getenv("HORIZON_PLACED")!=null)w.println("placed "+cx+" "+cz+" "+set.unwrapKey().get().identifier());
+                    if(System.getenv("HORIZON_PLACED")!=null)w.println("placed "+cx+" "+cz+" "+set.unwrapKey().get().location());
                     var options=new ArrayList<>(entries);
                     WorldgenRandom random=new WorldgenRandom(new LegacyRandomSource(0L));random.setLargeFeatureSeed(seed,cx,cz);
                     int total=0;for(var o:options)total+=o.weight();
@@ -96,17 +97,17 @@ public final class VanillaStructureStartOracle {
                         if(entries.size()==1){selected=options.get(0);}
                         else{int choice=random.nextInt(total);for(var o:options){choice-=o.weight();if(choice<0)break;index++;}selected=options.get(index);}
                         var structure=selected.structure();
-                        StructureStart start=structure.value().generate(structure,levelKey,access,generator,biomeSource,climate,randomState,templates,seed,pos,0,height,structure.value().biomes()::contains);
+                        StructureStart start=structure.value().generate(structure,levelKey,access,generator,biomeSource,randomState,templates,seed,pos,0,height,structure.value().biomes()::contains);
                         if(System.getenv("HORIZON_PLACED")!=null){
-                            w.println("generate "+structure.unwrapKey().get().identifier()+" "+start.isValid());
-                            var ctx=new Structure.GenerationContext(access,generator,biomeSource,climate,randomState,templates,seed,pos,height,structure.value().biomes()::contains);
+                            w.println("generate "+structure.unwrapKey().get().location()+" "+start.isValid());
+                            var ctx=new Structure.GenerationContext(access,generator,biomeSource,randomState,templates,seed,pos,height,structure.value().biomes()::contains);
                             try{var m=Structure.class.getDeclaredMethod("findGenerationPoint",Structure.GenerationContext.class);m.setAccessible(true);
                             var stub=(java.util.Optional<?>)m.invoke(structure.value(),ctx);
-                            stub.ifPresent(st->{var sp=((Structure.GenerationStub)st).position();w.println("stub "+sp+" "+ctx.biomeResolver().getNoiseBiome(sp.getX()>>2,sp.getY()>>2,sp.getZ()>>2).unwrapKey().get().identifier());});}catch(Exception e){w.println("err "+e);}
+                            stub.ifPresent(st->{var sp=((Structure.GenerationStub)st).position();w.println("stub "+sp+" "+ctx.biomeSource().getNoiseBiome(sp.getX()>>2,sp.getY()>>2,sp.getZ()>>2,climate).unwrapKey().get().location());});}catch(Exception e){w.println("err "+e);}
                         }
                         if(start.isValid()) {
                             var b=start.getBoundingBox();
-                            w.println("start "+cx+" "+cz+" "+structure.unwrapKey().get().identifier()+" "+b.minX()+" "+b.minY()+" "+b.minZ()+" "+b.maxX()+" "+b.maxY()+" "+b.maxZ()+" "+start.getPieces().size());
+                            w.println("start "+cx+" "+cz+" "+structure.unwrapKey().get().location()+" "+b.minX()+" "+b.minY()+" "+b.minZ()+" "+b.maxX()+" "+b.maxY()+" "+b.maxZ()+" "+start.getPieces().size());
                             for(var piece:start.getPieces()) {
                                 var pb=piece.getBoundingBox();
                                 String extra="";

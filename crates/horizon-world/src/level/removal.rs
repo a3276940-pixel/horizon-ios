@@ -89,6 +89,11 @@ pub fn drop_item_stack<R: RandomSource>(random: &mut R, pos: BlockPos, count: u3
         let piece = (random.next_int_bound(21).unwrap_or(0) + 10) as u32;
         let piece = piece.min(left);
         left -= piece;
+        // `new ItemEntity(level, x, y, z, stack.split(..))`: 1.21.5 draws the
+        // constructor's unused motion from the level random before the
+        // explicit setDeltaMovement below.
+        let _ = random.next_double();
+        let _ = random.next_double();
         let deviation = 0.114_850_001_711_398_36;
         let motion = [
             random.triangle(0.0, deviation),
@@ -160,4 +165,39 @@ pub fn orb_value(value: u32) -> u32 {
         .into_iter()
         .find(|&v| value >= v)
         .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_core::random::LegacyRandom;
+
+    #[test]
+    fn drop_item_stack_draws_the_item_entity_constructor_motion() {
+        let mut r = LegacyRandom::new(123_456_789);
+        let out = drop_item_stack(&mut r, BlockPos::new(0, 64, 0), 5);
+        assert_eq!(out.len(), 1);
+        let piece = &out[0];
+        assert_eq!(piece.count, 5);
+        // java.util.Random(123456789), Containers.dropItemStack with count 5:
+        // the split nextInt, the ItemEntity constructor's two nextDouble calls,
+        // then the three triangular motions.
+        assert_eq!(
+            piece.pos.map(f64::to_bits),
+            [
+                0x3fe3_efd9_a094_743e,
+                0x4050_15ef_0607_0ef6,
+                0x3fda_be8b_2a99_6276
+            ]
+        );
+        assert_eq!(
+            piece.motion.map(f64::to_bits),
+            [
+                0x3fab_e4b6_a0ac_b979,
+                0x3fce_e647_5927_4df9,
+                0x3f8f_3b37_9473_1245
+            ]
+        );
+        assert_eq!(r.next_long(), 7_536_127_893_887_180_290);
+    }
 }

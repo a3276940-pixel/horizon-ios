@@ -1,6 +1,6 @@
 //! Player statistics (`ServerStatsCounter`): the custom counters, blocks
 //! mined, items used/crafted/broken/picked up/dropped and mobs killed or
-//! killed by, saved to `players/stats/<uuid>.json`, plus the phantom
+//! killed by, saved to `stats/<uuid>.json`, plus the phantom
 //! spawner that reads the time since rest (`PhantomSpawner`).
 use super::{Dim, Game};
 use horizon_core::geometry::Vec3;
@@ -80,6 +80,11 @@ impl Stats {
         self.events
             .push((format!("minecraft:{ty}"), key.to_owned(), None));
     }
+    /// `ServerPlayer.die`'s `resetStat` of `TIME_SINCE_DEATH` and `TIME_SINCE_REST`.
+    pub(super) fn reset_death_timers(&mut self) {
+        self.reset("custom", "minecraft:time_since_death");
+        self.reset("custom", "minecraft:time_since_rest");
+    }
     pub(super) fn custom(&mut self, key: &str, n: i32) {
         namespaced(key, |key| self.add("custom", key, n));
     }
@@ -109,7 +114,7 @@ impl Stats {
             loaded: true,
             ..Self::default()
         };
-        let Some(json) = std::fs::read_to_string(path)
+        let Some(json) = horizon_world::ram_files::read_string(path)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         else {
@@ -130,8 +135,9 @@ impl Stats {
         }
         stats
     }
-    /// `ServerStatsCounter.save`.
-    pub(super) fn write(&self, path: &Path) {
+    /// `ServerStatsCounter.toJson`: what `write` puts in the file, and what a
+    /// hand-over's record carries (`player-export`).
+    pub(super) fn to_json(&self) -> serde_json::Value {
         let stats: serde_json::Map<String, serde_json::Value> = self
             .values
             .iter()
@@ -142,19 +148,29 @@ impl Stats {
                 (ty.clone(), serde_json::Value::Object(entries))
             })
             .collect();
-        let json = serde_json::json!({
+        serde_json::json!({
             "stats": stats,
             "DataVersion": horizon_world::DATA_VERSION,
-        });
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(&json) {
-            let _ = std::fs::write(path, text);
+        })
+    }
+    /// `ServerStatsCounter.save`: written whole through a temporary file and
+    /// a rename, so a crash or a full disk leaves the old file; a failure is
+    /// logged.
+    pub(super) fn write(&self, path: &Path) {
+        if let Err(e) = write_player_json(path, &self.to_json()) {
+            log::warn!("{e}");
         }
     }
 }
-/// `players/<dir>/<uuid>.json` of a world (advancements, stats).
+/// A player's advancements or statistics file written whole
+/// (`save::write_durable`): a crash during the write leaves the old file,
+/// and a failure names the file.
+pub(super) fn write_player_json(path: &Path, json: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(json).map_err(|e| e.to_string())?;
+    crate::save::write_durable(path, text.as_bytes())
+        .map_err(|e| format!("{} is not saved: {e}", path.display()))
+}
+/// `<dir>/<uuid>.json` of a world (`advancements`, `stats`).
 pub(super) fn player_json(world: &Path, dir: &str, uuid: [i32; 4]) -> PathBuf {
     let hex: String = uuid.iter().map(|v| format!("{:08x}", *v as u32)).collect();
     let text = format!(
@@ -165,7 +181,7 @@ pub(super) fn player_json(world: &Path, dir: &str, uuid: [i32; 4]) -> PathBuf {
         &hex[16..20],
         &hex[20..32]
     );
-    world.join("players").join(dir).join(format!("{text}.json"))
+    world.join(dir).join(format!("{text}.json"))
 }
 impl Game<'_> {
     fn stats_path(&self) -> Option<PathBuf> {
@@ -194,6 +210,30 @@ impl Game<'_> {
             self.stats.write(&path);
         }
     }
+    /// `ServerPlayer.awardStat`: `n` more of the statistic `ty` (a bare type
+    /// such as `used`) and `key`, unless a native mod cancels the award.
+    pub(super) fn award_stat(&mut self, ty: &str, key: &str, n: i32) {
+        // No mod, no name copied: the per-tick counters come through here.
+        let acting = if horizon_client::mod_api::mods().is_empty() {
+            None
+        } else {
+            self.lan_acting_uuid.zip(self.lan_acting_name.clone())
+        };
+        if let Some((player, name)) = acting {
+            let mut cancel = false;
+            namespaced(ty, |stat_type| {
+                self.native_player_stat_award(player, &name, stat_type, key, n, &mut cancel)
+            });
+            if cancel {
+                return;
+            }
+        }
+        self.stats.add(ty, key, n);
+    }
+    /// `Player.awardStat(Identifier)`: `n` more of the custom statistic `key`.
+    pub(super) fn award_custom_stat(&mut self, key: &str, n: i32) {
+        namespaced(key, |key| self.award_stat("custom", key, n));
+    }
     /// The per-tick counters (`Player.tick`/`ServerPlayer.tick` awardStat).
     pub(super) fn tick_stats(&mut self) {
         self.load_stats();
@@ -207,17 +247,16 @@ impl Game<'_> {
         };
         let alive = !p.health.dead_or_dying();
         let crouching = p.pose == horizon_client::pose::Pose::Crouching;
-        let s = &mut self.stats;
-        s.custom("play_time", 1);
-        s.custom("total_world_time", 1);
+        self.award_custom_stat("play_time", 1);
+        self.award_custom_stat("total_world_time", 1);
         if alive {
-            s.custom("time_since_death", 1);
+            self.award_custom_stat("time_since_death", 1);
             if !sleeping {
-                s.custom("time_since_rest", 1);
+                self.award_custom_stat("time_since_rest", 1);
             }
         }
         if crouching {
-            s.custom("sneak_time", 1);
+            self.award_custom_stat("sneak_time", 1);
         }
     }
     fn tick_movement_stats(&mut self) {
@@ -269,51 +308,58 @@ impl Game<'_> {
                 .map(|m| m.species())
                 .ok_or(())
         });
-        let s = &mut self.stats;
         match riding {
             Some(Ok(sp)) => {
                 use horizon_client::mobs::Species;
                 // `checkRidingStatistics`: only these mounts count, the horse
                 // family by the full 3D distance; any other mount nothing.
                 match sp {
-                    Species::Pig => s.custom("pig_one_cm", total),
-                    Species::Strider => s.custom("strider_one_cm", total),
-                    Species::HappyGhast => s.custom("happy_ghast_one_cm", total),
+                    Species::Pig => self.award_custom_stat("pig_one_cm", total),
+                    Species::Strider => self.award_custom_stat("strider_one_cm", total),
+                    Species::HappyGhast => self.award_custom_stat("happy_ghast_one_cm", total),
                     Species::Nautilus | Species::ZombieNautilus => {
-                        s.custom("nautilus_one_cm", total)
+                        self.award_custom_stat("nautilus_one_cm", total)
                     }
                     sp if horizon_client::mobs::equine::is_equine(sp) => {
-                        s.custom("horse_one_cm", total)
+                        self.award_custom_stat("horse_one_cm", total)
                     }
                     _ => {}
                 }
             }
             Some(Err(())) => {
                 if self.boats.iter().any(|b| Some(b.id) == self.riding) {
-                    s.custom("boat_one_cm", total)
+                    self.award_custom_stat("boat_one_cm", total)
                 } else if self.carts.iter().any(|c| Some(c.id) == self.riding) {
-                    s.custom("minecart_one_cm", total)
+                    self.award_custom_stat("minecart_one_cm", total)
                 }
             }
-            None if swimming => s.custom("swim_one_cm", total),
+            None if swimming => self.award_custom_stat("swim_one_cm", total),
             None if eye_in_water.fluid == horizon_client::blocks::Fluid::Water => {
-                s.custom("walk_under_water_one_cm", total)
+                self.award_custom_stat("walk_under_water_one_cm", total)
             }
-            None if in_water => s.custom("walk_on_water_one_cm", horizontal),
-            None if climbing => s.custom("climb_one_cm", (d.y * 100.0).round() as i32),
-            None if on_ground => {
-                if sprinting {
-                    s.custom("sprint_one_cm", horizontal)
-                } else if crouching {
-                    s.custom("crouch_one_cm", horizontal)
-                } else {
-                    s.custom("walk_one_cm", horizontal)
+            None if in_water => {
+                if horizontal > 0 {
+                    self.award_custom_stat("walk_on_water_one_cm", horizontal)
                 }
             }
-            None if gliding => s.custom("aviate_one_cm", total),
+            None if climbing => {
+                self.award_custom_stat("climb_one_cm", (d.y * 100.0).round() as i32)
+            }
+            None if on_ground => {
+                if horizontal > 0 {
+                    if sprinting {
+                        self.award_custom_stat("sprint_one_cm", horizontal)
+                    } else if crouching {
+                        self.award_custom_stat("crouch_one_cm", horizontal)
+                    } else {
+                        self.award_custom_stat("walk_one_cm", horizontal)
+                    }
+                }
+            }
+            None if gliding => self.award_custom_stat("aviate_one_cm", total),
             // Airborne and not gliding: more than 25 cm sideways per move
             // (creative flight, or a long jump), not only flying.
-            None if horizontal > 25 => s.custom("fly_one_cm", horizontal),
+            None if horizontal > 25 => self.award_custom_stat("fly_one_cm", horizontal),
             None => {}
         }
     }
@@ -400,7 +446,8 @@ impl Game<'_> {
         {
             return;
         }
-        let group = 1 + self.world.random.next_int_bound(3).unwrap_or(0);
+        let difficulty_id = self.difficulty_id();
+        let group = phantom_group_size(&mut self.world.random, difficulty_id);
         for _ in 0..group {
             let _ = self.spawn_mob(
                 "minecraft:phantom",
@@ -421,9 +468,96 @@ impl Game<'_> {
     }
 }
 
+/// `1 + random.nextInt(difficulty.getId() + 1)` of `PhantomSpawner.tick`: Peaceful still draws.
+fn phantom_group_size(random: &mut impl RandomSource, difficulty_id: i32) -> i32 {
+    1 + random.next_int_bound(difficulty_id + 1).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ServerPlayer.die zeroes the two timers (and only them) and sends the new zero.
+    #[test]
+    fn death_resets_the_timers_since_death_and_rest() {
+        let mut s = Stats::default();
+        s.custom("time_since_death", 700);
+        s.custom("time_since_rest", 900);
+        s.custom("deaths", 2);
+        s.events.clear();
+        s.reset_death_timers();
+        assert_eq!(s.get("custom", "minecraft:time_since_death"), 0);
+        assert_eq!(s.get("custom", "minecraft:time_since_rest"), 0);
+        assert_eq!(s.get("custom", "minecraft:deaths"), 2);
+        assert_eq!(s.events.len(), 2);
+    }
+
+    #[test]
+    fn phantom_group_size_follows_difficulty() {
+        // Expected from java.util.Random(12345): 1 + nextInt(id + 1), six draws each.
+        let expected: [(i32, [i32; 6]); 4] = [
+            (0, [1, 1, 1, 1, 1, 1]),
+            (1, [1, 2, 2, 2, 2, 1]),
+            (2, [2, 2, 1, 1, 2, 2]),
+            (3, [2, 3, 4, 4, 4, 1]),
+        ];
+        for (id, sizes) in expected {
+            let mut r = horizon_core::random::LegacyRandom::new(12345);
+            let got: Vec<i32> = (0..6).map(|_| phantom_group_size(&mut r, id)).collect();
+            assert_eq!(got, sizes, "difficulty {id}");
+        }
+    }
+
+    /// An advancements file is replaced whole: when the new one cannot be
+    /// written, the old one is still there as it was, and the failure names
+    /// the file.
+    #[test]
+    fn a_failed_player_file_write_keeps_the_old_file_and_is_reported() {
+        let world = std::env::temp_dir().join(format!(
+            "horizon-player-json-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&world);
+        let path = player_json(&world, "advancements", [1, 2, 3, 4]);
+        let good = serde_json::json!({"minecraft:story/root": {"done": true}});
+        write_player_json(&path, &good).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        // A folder where the new file goes: it cannot be created.
+        let file = path.file_name().unwrap().to_str().unwrap();
+        std::fs::create_dir(path.with_file_name(format!("{file}_new"))).unwrap();
+        let error = write_player_json(&path, &serde_json::json!({})).unwrap_err();
+        assert!(error.contains(file), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&world);
+    }
+
+    /// `ServerStatsCounter.save` replaces the file whole through a `_new`
+    /// sibling rename, leaving no temporary behind and keeping the old file
+    /// when the temporary cannot be made.
+    #[test]
+    fn stats_write_replaces_whole_and_keeps_the_old_file_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-stats-write-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.json");
+        let mut s = Stats::default();
+        s.custom("deaths", 3);
+        s.write(&path);
+        assert!(!dir.join("p.json_new").exists());
+        let before = std::fs::read_to_string(&path).unwrap();
+        // The temporary file cannot be made (its name is a directory): the
+        // old file stays whole.
+        std::fs::create_dir(dir.join("p.json_new")).unwrap();
+        let error = write_player_json(&path, &Stats::default().to_json()).unwrap_err();
+        assert!(error.contains("p.json"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn counters_events_and_dirty_entries() {

@@ -90,6 +90,16 @@ pub fn frequency(event: &str) -> i32 {
         .find(|(name, _)| *name == event)
         .map_or(0, |(_, f)| *f)
 }
+/// `ServerLevel.sendParticles`: whether some player's block centre is
+/// strictly within 32 blocks of `at`.
+pub fn reaches_player(players: impl IntoIterator<Item = [f64; 3]>, at: [f64; 3]) -> bool {
+    players.into_iter().any(|p| {
+        (0..3)
+            .map(|k| (p[k].floor() + 0.5 - at[k]).powi(2))
+            .sum::<f64>()
+            < 32.0 * 32.0
+    })
+}
 /// `GameEvent.notificationRadius`.
 pub fn notification_radius(event: &str) -> i32 {
     match event {
@@ -120,6 +130,10 @@ pub fn warden_can_listen(event: &str) -> bool {
     (is_vibration(event) && event != "minecraft:flap")
         || event == SHRIEK
         || shrieker_can_listen(event)
+}
+/// `GameEventTags.ALLAY_CAN_LISTEN`: note block notes.
+pub fn allay_can_listen(event: &str) -> bool {
+    event == "minecraft:note_block_play"
 }
 /// `GameEventTags.IGNORE_VIBRATIONS_SNEAKING`.
 pub fn ignored_when_sneaking(event: &str) -> bool {
@@ -220,11 +234,29 @@ impl Selector {
         self.current
     }
 }
+/// `VibrationSystem.Ticker.tryReloadVibrationParticle`: a saved vibration
+/// resumed mid-trip, with the particle it still has to send.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reload {
+    pub info: Info,
+    /// Ticks left to arrival (`VibrationParticleOption.arrivalInTicks`).
+    pub ticks: i32,
+    /// Fraction of the trip already travelled (`1 - travel / total`).
+    pub progress: f64,
+}
+impl Reload {
+    /// The particle's position: `Mth.lerp(progress, source, listener)`.
+    pub fn start(&self, listener: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|i| self.info.pos[i] + self.progress * (listener[i] - self.info.pos[i]))
+    }
+}
 /// What one `VibrationSystem.Ticker.tick` did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tick {
     /// A vibration was chosen: its travel time (the particle starts).
     pub started: Option<(Info, i32)>,
+    /// A decoded vibration's particle is to be sent again until delivered.
+    pub reload: Option<Reload>,
     /// A vibration arrived.
     pub received: Option<Info>,
     /// `onDataChanged`.
@@ -234,6 +266,10 @@ impl Data {
     /// `Listener.handleGameEvent` once the user accepted the event.
     pub fn schedule(&mut self, info: Info, game_time: i64) {
         self.selector.add_candidate(info, game_time);
+    }
+    /// `VibrationSystem.Data.setReloadVibrationParticle`.
+    pub fn set_reload_vibration_particle(&mut self, reload: bool) {
+        self.reload_vibration_particle = reload;
     }
     /// `VibrationSystem.Ticker.tick`.
     pub fn tick(
@@ -253,21 +289,35 @@ impl Data {
             out.changed = true;
             self.selector.start_over();
         }
-        if let Some(info) = self.current {
-            let mut changed = self.travel > 0;
-            self.travel = (self.travel - 1).max(0);
-            if self.travel <= 0 {
-                if needs_ticking_chunks && !chunks_ticking {
-                    changed = false;
-                } else {
-                    out.received = Some(info);
-                    self.current = None;
-                    changed = true;
-                }
+        let Some(info) = self.current else {
+            return out;
+        };
+        out.reload = self.reload_particle(&travel_time);
+        let mut changed = self.travel > 0;
+        self.travel = (self.travel - 1).max(0);
+        if self.travel <= 0 {
+            if needs_ticking_chunks && !chunks_ticking {
+                changed = false;
+            } else {
+                out.received = Some(info);
+                self.current = None;
+                changed = true;
             }
-            out.changed |= changed;
         }
+        out.changed |= changed;
         out
+    }
+    /// `tryReloadVibrationParticle`'s particle state while the flag is set.
+    fn reload_particle(&self, travel_time: &impl Fn(f32) -> i32) -> Option<Reload> {
+        let info = self.current?;
+        self.reload_vibration_particle.then(|| {
+            let total = travel_time(info.distance);
+            Reload {
+                info,
+                ticks: self.travel,
+                progress: 1.0 - f64::from(self.travel) / f64::from(total),
+            }
+        })
     }
     /// The `listener` compound (`VibrationSystem.Data.CODEC`).
     pub fn to_nbt(&self) -> Tag {
@@ -288,6 +338,9 @@ impl Data {
     pub fn from_nbt(tag: &Tag) -> Self {
         let mut data = Self {
             current: tag.get("event").and_then(info_from_nbt),
+            // `VibrationSystem.Data.CODEC` decodes with the flag set, so a
+            // vibration saved mid-trip sends its particle again once loaded.
+            reload_vibration_particle: true,
             ..Self::default()
         };
         if let Some(Tag::Int(t)) = tag.get("event_delay") {
@@ -742,6 +795,61 @@ mod tests {
         assert_eq!(back.travel, d.travel);
         assert_eq!(back.current.map(|i| i.event), d.current.map(|i| i.event));
         assert_eq!(back.selector.current.map(|(_, t)| t), Some(41));
+        // Decoding the listener tag starts the particle reload.
+        assert!(back.reload_vibration_particle);
+        assert!(!d.reload_vibration_particle);
+    }
+
+    #[test]
+    fn a_reloaded_vibration_resends_its_particle_until_sent() {
+        let mut d = Data::default();
+        d.schedule(info("minecraft:step", 4.0), 10);
+        let travel = |distance: f32| distance.floor() as i32;
+        // Chosen at 11: travel 4, then decremented to 3 at the tick's end.
+        let t = d.tick(11, true, true, travel);
+        assert_eq!(t.started.map(|(_, n)| n), Some(4));
+        assert!(t.reload.is_none());
+        assert!(!d.reload_vibration_particle);
+        // Saved mid-trip and loaded: the next tick sends a particle 1/4 in,
+        // arriving in 3 ticks; the flag stays set until a player receives it.
+        let mut back = Data::from_nbt(&d.to_nbt());
+        assert_eq!(back.travel, 3);
+        let t = back.tick(12, true, true, travel);
+        let r = t.reload.expect("reloaded particle");
+        assert_eq!(r.ticks, 3);
+        assert!((r.progress - 0.25).abs() < 1e-9);
+        // The listener at (8, 0, 0) from a source at the origin.
+        let start = r.start([8.0, 0.0, 0.0]);
+        assert!((start[0] - 2.0).abs() < 1e-9 && start[1] == 0.0 && start[2] == 0.0);
+        assert!(back.reload_vibration_particle);
+        // Not received yet: the next tick resends it further along.
+        let t = back.tick(13, true, true, travel);
+        let r = t.reload.expect("resends until sent");
+        assert_eq!(r.ticks, 2);
+        assert!((r.progress - 0.5).abs() < 1e-9);
+        assert!((r.start([8.0, 0.0, 0.0])[0] - 4.0).abs() < 1e-9);
+        back.set_reload_vibration_particle(false);
+        let t = back.tick(14, true, true, travel);
+        assert!(t.reload.is_none());
+    }
+
+    #[test]
+    fn a_reloaded_vibration_without_one_sends_nothing() {
+        let mut d = Data::from_nbt(&Tag::compound(Vec::<(&str, Tag)>::new()));
+        assert!(d.reload_vibration_particle);
+        let t = d.tick(1, true, true, |_| 0);
+        assert!(t.reload.is_none() && t.started.is_none() && t.received.is_none());
+        assert!(d.reload_vibration_particle);
+    }
+
+    #[test]
+    fn vibration_particle_reaches_players_within_32_blocks() {
+        assert!(reaches_player([[0.9, 64.0, 1.2]], [0.5, 64.5, 1.5]));
+        assert!(!reaches_player([[32.9, 0.0, 0.0]], [0.5, 0.5, 0.5]));
+        assert!(reaches_player(
+            [[100.0, 0.0, 0.0], [31.4, 0.0, 0.0]],
+            [0.5, 0.5, 0.5]
+        ));
     }
 
     #[test]

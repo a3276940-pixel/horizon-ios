@@ -49,10 +49,14 @@ except ImportError:
     from test_dedicated_server_parity import Server
 
 NAME = 'secure-chat-parity'
+# 1.21.5's authlib has no `minecraft.api.discovery.host`, so vanilla cannot reach the mock services: only the offline
+# scenario runs unless HORIZON_PARITY_ONLINE=1.
 SCENARIOS = {
     'offline': {'online-mode': 'false'},
     'online': {'online-mode': 'true', 'enforce-secure-profile': 'true'},
 }
+if not os.environ.get('HORIZON_PARITY_ONLINE'):
+    SCENARIOS.pop('online')
 PROPERTIES = {
     'white-list': 'false',
     'level-seed': '12345',
@@ -266,9 +270,10 @@ def main():
     discovery = services.url + '/minecraft/client'
     os.environ.update(lab.game_env(HORIZON_API_DISCOVERY=discovery))
     servers = {
-        'vanilla': ['java', '-Xmx2g', '-Duser.timezone=UTC', f'-Dminecraft.api.discovery.host={discovery}',
+        'vanilla': ['java', '-Xmx2g', '-Duser.timezone=UTC', *[f'-Dminecraft.api.{k}={services.url}' for k in ('auth.host', 'account.host', 'session.host', 'services.host')],
+                   '-Dminecraft.api.env=custom',
                     '-cp', dependencies, 'net.minecraft.server.Main', 'nogui'],
-        'horizon': [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui'],
+        'horizon': [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui'],
     }
 
     def client(port, scenario, out):

@@ -21,8 +21,8 @@ included), custom light rules, fixed `Pos`, configured entities (no
 finalizeSpawn), ids without a namespace, unknown, invalid and missing ids, and
 delays, counts, caps and ranges from the edge values up.
 
-finalizeSpawn runs with a fixed random in the oracle (nextInt(100) answers 99
-so spiders do not grow skeleton jockeys); its own outcomes are not compared.
+finalizeSpawn runs with a fixed random in the oracle (nextInt(100) answers 99, nextInt(30) and nextInt(10) answer 1 so
+striders get no jockey and spiders do not grow skeleton jockeys); its own outcomes are not compared.
 Entity types that are not mobs (Horizon creates only mobs from a spawner) are
 not in the corpus.
 """
@@ -210,7 +210,7 @@ def corpus():
         natural.common(w, rng, rng.randrange(-2**47, 2**47))
         w.kv.pop('unloaded', None)
         if rng.random() < 0.05:
-            w.kv['spawners'] = 0
+            pass  # 26.x's spawner_blocks_work rule does not exist in 1.21.5: every spawner works
         snbt = spawner_snbt(rng, mob, spos, pool)
         w.kv['spos'] = f'{spos[0]},{spos[1]},{spos[2]}'
         w.kv['snbt'] = base64.b64encode(snbt.encode()).decode()
@@ -250,12 +250,14 @@ def main():
             base.run(list(map(str, command)), stdout=log, stderr=subprocess.STDOUT)
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath', str(lab.ROOT / 'mods/horizon/src/test/java'),
          '-cp', str(jars['server']) + os.pathsep + deps, '-d', classes, oracle], 'compile-java')
-    run(['java', '-Xmx3G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
-         'dev.horizonlab.parity.VanillaNaturalSpawnOracle', inputs, build / 'server.txt'], 'server')
-    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--example', 'client_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast/examples/client_probe'
-    run([binary, 'natural_spawn_fixture', resources, inputs, build / 'rust.txt'], 'rust')
+    base.run_logged_parallel(build, [
+        ('server', ['java', '-Xmx3G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
+                    'dev.horizonlab.parity.VanillaNaturalSpawnOracle', inputs, build / 'server.txt']),
+        ('rust', [binary, 'natural_spawn_fixture', resources, inputs, build / 'rust.txt']),
+    ])
     vanilla = (build / 'server.txt').read_text().splitlines()
     errors = [l for l in vanilla if ' error ' in l]
     if errors:

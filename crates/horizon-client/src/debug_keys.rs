@@ -1,11 +1,21 @@
-//! The debug keys (26.3 `KeyboardHandler`): `key.debug.modifier` (F3) held
-//! with another key runs a debug action (`handleDebugKeys`), released alone
-//! it toggles the debug overlay (`key.debug.overlay`, F3 too by default);
-//! with Escape it pauses without the menu; held with `key.debug.crash` (C)
-//! for ten seconds it crashes the game (`tick`).
-use crate::keybinds::KeyBinds;
+//! The debug keys (1.21.5 `KeyboardHandler`): F3 (GLFW 292) held with another
+//! key runs a fixed `handleDebugKeys` action; released alone it toggles the
+//! debug overlay unless the press was used as a modifier; with Escape it
+//! pauses without the menu; held with C (67) for ten seconds it crashes the
+//! game (`tick`). 1.21.5 has no `key.debug.*` options: the keys are constants.
+//!
+//! 1.21.5's `KeyboardHandler` also still has a private `handleChunkDebugKeys`
+//! (E/F/L/O/U/V/W), but `keyPress` never calls it; those keys do nothing in
+//! vanilla 1.21.5.
 
-/// A debug mapping's action, as `handleDebugKeys` tests them.
+/// GLFW key 292, F3.
+pub const MODIFIER: &str = "key.keyboard.f3";
+/// GLFW key 67, C (`debugCrashKeyTime` / `handleDebugKeys` case 67).
+pub const CRASH: &str = "key.keyboard.c";
+/// GLFW key 256, Escape.
+pub const ESCAPE: &str = "key.keyboard.escape";
+
+/// A debug action, as `handleDebugKeys` tests the fixed keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebugAction {
     ReloadChunks,
@@ -16,57 +26,50 @@ pub enum DebugAction {
     CopyRecreateCommand,
     Spectate,
     SwitchGameMode,
-    DebugOptions,
     FocusPause,
     DumpDynamicTextures,
     ReloadResourcePacks,
     Profiling,
     CopyLocation,
-    DumpVersion,
     ProfilingChart,
     FpsCharts,
     NetworkCharts,
-    LightmapTexture,
-    ImprovedTransparency,
+    /// F3+Q: the key bindings in the chat.
+    Help,
+    /// F3+R: start a repro recording, or stop it and write its bundle.
+    RecordSession,
+    /// F3+E: write the bundle now.
+    ExportRepro,
 }
 
-/// The mappings `handleDebugKeys` tests, in its order.
-pub const ACTIONS: [(&str, DebugAction); 20] = [
-    ("key.debug.reloadChunk", DebugAction::ReloadChunks),
-    ("key.debug.showHitboxes", DebugAction::ShowHitboxes),
-    ("key.debug.clearChat", DebugAction::ClearChat),
-    ("key.debug.showChunkBorders", DebugAction::ShowChunkBorders),
-    (
-        "key.debug.showAdvancedTooltips",
-        DebugAction::AdvancedTooltips,
-    ),
-    (
-        "key.debug.copyRecreateCommand",
-        DebugAction::CopyRecreateCommand,
-    ),
-    ("key.debug.spectate", DebugAction::Spectate),
-    ("key.debug.switchGameMode", DebugAction::SwitchGameMode),
-    ("key.debug.debugOptions", DebugAction::DebugOptions),
-    ("key.debug.focusPause", DebugAction::FocusPause),
-    (
-        "key.debug.dumpDynamicTextures",
-        DebugAction::DumpDynamicTextures,
-    ),
-    (
-        "key.debug.reloadResourcePacks",
-        DebugAction::ReloadResourcePacks,
-    ),
-    ("key.debug.profiling", DebugAction::Profiling),
-    ("key.debug.copyLocation", DebugAction::CopyLocation),
-    ("key.debug.dumpVersion", DebugAction::DumpVersion),
-    ("key.debug.profilingChart", DebugAction::ProfilingChart),
-    ("key.debug.fpsCharts", DebugAction::FpsCharts),
-    ("key.debug.networkCharts", DebugAction::NetworkCharts),
-    ("key.debug.lightmapTexture", DebugAction::LightmapTexture),
-    (
-        "key.debug.improvedTransparency",
-        DebugAction::ImprovedTransparency,
-    ),
+/// The fixed keys `handleDebugKeys` tests, in its switch order (1.21.5 key
+/// codes 49/50/51, 65/66/67/68, 71/72/73, 76, 78, 80/81, 83/84, 293).
+pub const ACTIONS: [(&str, DebugAction); 17] = [
+    ("key.keyboard.1", DebugAction::ProfilingChart),
+    ("key.keyboard.2", DebugAction::FpsCharts),
+    ("key.keyboard.3", DebugAction::NetworkCharts),
+    ("key.keyboard.a", DebugAction::ReloadChunks),
+    ("key.keyboard.b", DebugAction::ShowHitboxes),
+    ("key.keyboard.c", DebugAction::CopyLocation),
+    ("key.keyboard.d", DebugAction::ClearChat),
+    ("key.keyboard.g", DebugAction::ShowChunkBorders),
+    ("key.keyboard.h", DebugAction::AdvancedTooltips),
+    ("key.keyboard.i", DebugAction::CopyRecreateCommand),
+    ("key.keyboard.l", DebugAction::Profiling),
+    ("key.keyboard.n", DebugAction::Spectate),
+    ("key.keyboard.p", DebugAction::FocusPause),
+    ("key.keyboard.q", DebugAction::Help),
+    ("key.keyboard.s", DebugAction::DumpDynamicTextures),
+    ("key.keyboard.t", DebugAction::ReloadResourcePacks),
+    ("key.keyboard.f4", DebugAction::SwitchGameMode),
+];
+
+/// Horizon's own debug keys: fixed, so they never enter the options table that
+/// vanilla parity compares. Off until the AI Agent page enables them; `Game`
+/// decides that in `debug_action`.
+const HORIZON_ACTIONS: [(&str, DebugAction); 2] = [
+    ("key.keyboard.r", DebugAction::RecordSession),
+    ("key.keyboard.e", DebugAction::ExportRepro),
 ];
 
 /// GLFW's key actions.
@@ -91,11 +94,11 @@ pub enum OpenScreen {
 /// What the game does for `KeyboardHandler.keyPress`.
 pub trait DebugHost {
     fn screen(&self) -> OpenScreen;
-    /// `DebugScreenEntries.toggleDebugOverlay`.
+    /// `DebugScreenOverlay.toggleOverlay`.
     fn toggle_overlay(&mut self);
     /// `Minecraft.pauseGame(suppressPauseMenu)`.
     fn pause_game(&mut self, without_menu: bool);
-    /// One matching mapping of `handleDebugKeys`; whether its condition held
+    /// One matching fixed key of `handleDebugKeys`; whether its condition held
     /// (vanilla's `debugAction = true`). `shift`: `event.hasShiftDown()`.
     fn debug_action(&mut self, action: DebugAction, shift: bool) -> bool;
 }
@@ -111,7 +114,7 @@ pub enum CrashNotice {
     Crash,
 }
 
-/// `KeyboardHandler`'s state, with the down state of `keyDebugModifier`.
+/// `KeyboardHandler`'s state, with the down state of F3.
 #[derive(Clone, Debug, Default)]
 pub struct DebugKeys {
     pub used_debug_key_as_modifier: bool,
@@ -120,14 +123,14 @@ pub struct DebugKeys {
     pub crash_key_time: i64,
     pub crash_key_reported_time: i64,
     pub crash_key_reported_count: i64,
-    /// `keyDebugModifier.isDown()`.
+    /// Whether F3 is held.
     pub modifier_down: bool,
 }
 
 impl DebugKeys {
     /// `keyPress` once the open screen (if any) did not take the key. `key`
     /// is the physical key's name (`key.keyboard.f3`); `crash_key_down`
-    /// whether the crash mapping's key is held (`InputConstants.isKeyDown`).
+    /// whether C is held (`InputConstants.isKeyDown`).
     /// Returns whether the key goes on to the game's key mappings
     /// (`KeyMapping.set(key, true)` and `click`): only without a screen and
     /// when it ran no debug action.
@@ -135,72 +138,66 @@ impl DebugKeys {
     pub fn key_press(
         &mut self,
         host: &mut impl DebugHost,
-        binds: &KeyBinds,
         key: &str,
         action: KeyAction,
         shift: bool,
         crash_key_down: bool,
         now: i64,
     ) -> bool {
-        let modifier = binds.get("key.debug.modifier");
-        let overlay = binds.get("key.debug.overlay");
-        let same = modifier == overlay;
-        let modifier_down = self.modifier_down;
-        let crash = binds.get("key.debug.crash") != "key.keyboard.unknown" && crash_key_down;
+        // InputConstants.isKeyDown(292): F3 is down, including on its press event.
+        let modifier_down = if key == MODIFIER {
+            action != KeyAction::Release
+        } else {
+            self.modifier_down
+        };
+        self.modifier_down = modifier_down;
+        let crash = crash_key_down;
         if self.crash_key_time > 0 {
             if !crash || !modifier_down {
                 self.crash_key_time = -1;
             }
         } else if crash && modifier_down {
-            self.used_debug_key_as_modifier = same;
+            self.used_debug_key_as_modifier = true;
             self.crash_key_time = now;
             self.crash_key_reported_time = now;
             self.crash_key_reported_count = 0;
         }
         let screen = host.screen();
         let handles_game = screen == OpenScreen::None;
+        // `$$17`: no screen, or PauseScreen without its menu. GameModeSwitcher
+        // is Horizon's own non-pausing screen (the game handles its keys).
         let handles_global = handles_game
             || matches!(
                 screen,
                 OpenScreen::PauseWithoutMenu | OpenScreen::GameModeSwitcher
             );
-        if same && key == modifier && action == KeyAction::Release {
-            if self.used_debug_key_as_modifier {
-                self.used_debug_key_as_modifier = false;
-            } else {
-                host.toggle_overlay();
-            }
-        } else if !same && key == overlay && action == KeyAction::Press {
-            host.toggle_overlay();
-        }
         if action == KeyAction::Release {
-            // KeyMapping.set(key, false).
-            if key == modifier {
-                self.modifier_down = false;
+            // KeyMapping.set(key, false); release of F3 toggles the overlay
+            // unless the key was used as a modifier or a screen is up.
+            if handles_global && key == MODIFIER {
+                if self.used_debug_key_as_modifier {
+                    self.used_debug_key_as_modifier = false;
+                } else {
+                    host.toggle_overlay();
+                }
             }
             return false;
         }
         let mut did = false;
-        if handles_global && key == "key.keyboard.escape" {
+        if handles_global && key == ESCAPE {
             host.pause_game(modifier_down);
             did = modifier_down;
-        } else if modifier_down {
-            did = self.handle_debug_keys(host, binds, key, shift, now);
+        } else if modifier_down && handles_global {
+            did = self.handle_debug_keys(host, key, shift, now);
         }
-        if same {
-            self.used_debug_key_as_modifier |= did;
-        }
+        self.used_debug_key_as_modifier |= did;
         // KeyMapping.set(key, !did) for the game, setDown(!did) behind a screen.
-        if key == modifier {
-            self.modifier_down = !did;
-        }
         handles_game && !did
     }
-    /// `handleDebugKeys`: every debug mapping on this key, in order.
+    /// `handleDebugKeys`: the fixed key's action, once.
     fn handle_debug_keys(
         &mut self,
         host: &mut impl DebugHost,
-        binds: &KeyBinds,
         key: &str,
         shift: bool,
         now: i64,
@@ -210,8 +207,13 @@ impl DebugKeys {
             return true;
         }
         let mut did = false;
-        for (name, action) in ACTIONS {
-            if binds.get(name) == key {
+        for (fixed, action) in ACTIONS {
+            if key == fixed {
+                did |= host.debug_action(action, shift);
+            }
+        }
+        for (fixed, action) in HORIZON_ACTIONS {
+            if key == fixed {
                 did |= host.debug_action(action, shift);
             }
         }
@@ -270,75 +272,103 @@ mod tests {
             !self.refused.contains(&action)
         }
     }
-    const F3: &str = "key.keyboard.f3";
+    const F3: &str = MODIFIER;
 
-    fn press(k: &mut DebugKeys, h: &mut Host, b: &KeyBinds, key: &str, now: i64) -> bool {
-        k.key_press(h, b, key, KeyAction::Press, false, false, now)
+    fn press(k: &mut DebugKeys, h: &mut Host, key: &str, now: i64) -> bool {
+        k.key_press(h, key, KeyAction::Press, false, false, now)
     }
-    fn release(k: &mut DebugKeys, h: &mut Host, b: &KeyBinds, key: &str) -> bool {
-        k.key_press(h, b, key, KeyAction::Release, false, false, 0)
+    fn press_c(
+        k: &mut DebugKeys,
+        h: &mut Host,
+        key: &str,
+        shift: bool,
+        crash_key_down: bool,
+        now: i64,
+    ) -> bool {
+        k.key_press(h, key, KeyAction::Press, shift, crash_key_down, now)
+    }
+    fn release(k: &mut DebugKeys, h: &mut Host, key: &str) -> bool {
+        k.key_press(h, key, KeyAction::Release, false, false, 0)
+    }
+
+    #[test]
+    fn the_fixed_keys_match_vanillas_handle_debug_keys() {
+        assert_eq!(
+            ACTIONS,
+            [
+                ("key.keyboard.1", DebugAction::ProfilingChart),
+                ("key.keyboard.2", DebugAction::FpsCharts),
+                ("key.keyboard.3", DebugAction::NetworkCharts),
+                ("key.keyboard.a", DebugAction::ReloadChunks),
+                ("key.keyboard.b", DebugAction::ShowHitboxes),
+                ("key.keyboard.c", DebugAction::CopyLocation),
+                ("key.keyboard.d", DebugAction::ClearChat),
+                ("key.keyboard.g", DebugAction::ShowChunkBorders),
+                ("key.keyboard.h", DebugAction::AdvancedTooltips),
+                ("key.keyboard.i", DebugAction::CopyRecreateCommand),
+                ("key.keyboard.l", DebugAction::Profiling),
+                ("key.keyboard.n", DebugAction::Spectate),
+                ("key.keyboard.p", DebugAction::FocusPause),
+                ("key.keyboard.q", DebugAction::Help),
+                ("key.keyboard.s", DebugAction::DumpDynamicTextures),
+                ("key.keyboard.t", DebugAction::ReloadResourcePacks),
+                ("key.keyboard.f4", DebugAction::SwitchGameMode),
+            ]
+        );
+        // 26.x's F3+V (dump version) and F3+X (improved transparency) are not
+        // 1.21.5 debug keys and pass through to the game.
+        for key in ["key.keyboard.v", "key.keyboard.x"] {
+            let (mut k, mut h) = (DebugKeys::default(), Host::default());
+            press(&mut k, &mut h, F3, 0);
+            assert!(press(&mut k, &mut h, key, 1), "{key}");
+            assert!(h.actions.is_empty(), "{key}: {:?}", h.actions);
+            release(&mut k, &mut h, F3);
+            assert_eq!(h.overlay, 1);
+        }
     }
 
     #[test]
     fn f3_alone_toggles_the_overlay_on_release() {
-        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
-        // The F3 press goes to the game's mappings (key.debug.* are down now).
-        assert!(press(&mut k, &mut h, &b, F3, 0));
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        assert!(press(&mut k, &mut h, F3, 0));
         assert!(k.modifier_down);
         assert_eq!(h.overlay, 0);
-        assert!(!release(&mut k, &mut h, &b, F3));
+        assert!(!release(&mut k, &mut h, F3));
         assert_eq!(h.overlay, 1);
         assert!(!k.modifier_down);
     }
 
     #[test]
     fn a_combination_runs_its_action_and_keeps_the_overlay() {
-        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
-        press(&mut k, &mut h, &b, F3, 0);
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        press(&mut k, &mut h, F3, 0);
         // F3+G: the action, and G does not reach the game.
-        assert!(!press(&mut k, &mut h, &b, "key.keyboard.g", 10));
+        assert!(!press(&mut k, &mut h, "key.keyboard.g", 10));
         assert_eq!(h.actions, [(DebugAction::ShowChunkBorders, false)]);
-        release(&mut k, &mut h, &b, "key.keyboard.g");
-        release(&mut k, &mut h, &b, F3);
+        release(&mut k, &mut h, "key.keyboard.g");
+        release(&mut k, &mut h, F3);
         assert_eq!(h.overlay, 0);
         // The next F3 alone toggles again.
-        press(&mut k, &mut h, &b, F3, 20);
-        release(&mut k, &mut h, &b, F3);
+        press(&mut k, &mut h, F3, 20);
+        release(&mut k, &mut h, F3);
         assert_eq!(h.overlay, 1);
     }
 
     #[test]
-    fn c_copies_the_location_and_both_c_mappings_share_the_key() {
-        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
-        press(&mut k, &mut h, &b, F3, 0);
-        k.key_press(
-            &mut h,
-            &b,
-            "key.keyboard.c",
-            KeyAction::Press,
-            true,
-            true,
-            5,
-        );
+    fn c_copies_the_location_and_holds_the_crash_keys() {
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        press(&mut k, &mut h, F3, 0);
+        press_c(&mut k, &mut h, "key.keyboard.c", true, true, 5);
         assert_eq!(h.actions, [(DebugAction::CopyLocation, true)]);
         // The crash keys are down: from a tenth of a second on, debug keys
         // are swallowed.
         assert_eq!(k.crash_key_time, 5);
-        k.key_press(
-            &mut h,
-            &b,
-            "key.keyboard.c",
-            KeyAction::Repeat,
-            false,
-            true,
-            50,
-        );
+        press_c(&mut k, &mut h, "key.keyboard.c", false, true, 50);
         assert_eq!(h.actions.len(), 2);
-        assert!(!k.key_press(
+        assert!(!press_c(
+            &mut k,
             &mut h,
-            &b,
             "key.keyboard.c",
-            KeyAction::Repeat,
             false,
             true,
             200
@@ -348,17 +378,9 @@ mod tests {
 
     #[test]
     fn held_crash_keys_warn_every_second_then_crash() {
-        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
-        press(&mut k, &mut h, &b, F3, 0);
-        k.key_press(
-            &mut h,
-            &b,
-            "key.keyboard.c",
-            KeyAction::Press,
-            false,
-            true,
-            1000,
-        );
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        press(&mut k, &mut h, F3, 0);
+        press_c(&mut k, &mut h, "key.keyboard.c", false, true, 1000);
         assert_eq!(k.tick(1500), None);
         assert_eq!(k.tick(2000), Some(CrashNotice::Message));
         assert_eq!(k.tick(2999), None);
@@ -368,19 +390,10 @@ mod tests {
         assert_eq!(k.tick(11_001), Some(CrashNotice::Crash));
         // Releasing either key stops it on the next key event.
         let mut k2 = DebugKeys::default();
-        press(&mut k2, &mut h, &b, F3, 0);
+        press(&mut k2, &mut h, F3, 0);
+        press_c(&mut k2, &mut h, "key.keyboard.c", false, true, 1000);
         k2.key_press(
             &mut h,
-            &b,
-            "key.keyboard.c",
-            KeyAction::Press,
-            false,
-            true,
-            1000,
-        );
-        k2.key_press(
-            &mut h,
-            &b,
             "key.keyboard.c",
             KeyAction::Release,
             false,
@@ -390,84 +403,85 @@ mod tests {
         assert_eq!(k2.crash_key_time, -1);
         assert_eq!(k2.tick(20_000), None);
         // The crash used F3 as a modifier: its release does not toggle the overlay.
-        release(&mut k2, &mut h, &b, F3);
+        release(&mut k2, &mut h, F3);
         assert_eq!(h.overlay, 0);
     }
 
     #[test]
     fn refused_actions_do_not_count() {
-        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
         h.refused.push(DebugAction::ShowHitboxes);
-        press(&mut k, &mut h, &b, F3, 0);
+        press(&mut k, &mut h, F3, 0);
         // F3+B without a player (or with reduced debug info): B reaches the
         // game and F3's release still toggles the overlay.
-        assert!(press(&mut k, &mut h, &b, "key.keyboard.b", 1));
-        release(&mut k, &mut h, &b, F3);
+        assert!(press(&mut k, &mut h, "key.keyboard.b", 1));
+        release(&mut k, &mut h, F3);
         assert_eq!(h.overlay, 1);
     }
 
     #[test]
     fn escape_pauses_with_or_without_the_menu() {
-        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
-        assert!(press(&mut k, &mut h, &b, "key.keyboard.escape", 0));
-        press(&mut k, &mut h, &b, F3, 1);
-        assert!(!press(&mut k, &mut h, &b, "key.keyboard.escape", 2));
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        assert!(press(&mut k, &mut h, "key.keyboard.escape", 0));
+        press(&mut k, &mut h, F3, 1);
+        assert!(!press(&mut k, &mut h, "key.keyboard.escape", 2));
         assert_eq!(h.paused, [false, true]);
-        release(&mut k, &mut h, &b, F3);
+        release(&mut k, &mut h, F3);
         assert_eq!(h.overlay, 0);
         // Behind another screen, Escape is the screen's.
         h.screen = Some(OpenScreen::Other);
-        press(&mut k, &mut h, &b, "key.keyboard.escape", 3);
+        press(&mut k, &mut h, "key.keyboard.escape", 3);
         assert_eq!(h.paused.len(), 2);
     }
 
     #[test]
-    fn behind_a_screen_combinations_work_but_keys_stay_with_the_screen() {
-        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
+    fn behind_a_screen_combinations_do_nothing_and_keys_stay_with_the_screen() {
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
         h.screen = Some(OpenScreen::Other);
-        assert!(!press(&mut k, &mut h, &b, F3, 0));
+        assert!(!press(&mut k, &mut h, F3, 0));
         assert!(k.modifier_down);
-        assert!(!press(&mut k, &mut h, &b, "key.keyboard.h", 1));
-        assert_eq!(h.actions, [(DebugAction::AdvancedTooltips, false)]);
-        release(&mut k, &mut h, &b, F3);
+        assert!(!press(&mut k, &mut h, "key.keyboard.h", 1));
+        assert!(h.actions.is_empty());
+        release(&mut k, &mut h, F3);
         assert_eq!(h.overlay, 0);
     }
 
     #[test]
+    fn switch_mode_uses_f4() {
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        press(&mut k, &mut h, F3, 0);
+        assert!(!press(&mut k, &mut h, "key.keyboard.f4", 1));
+        assert_eq!(h.actions, [(DebugAction::SwitchGameMode, false)]);
+    }
+
+    #[test]
+    fn f4_works_while_paused_without_menu() {
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        h.screen = Some(OpenScreen::PauseWithoutMenu);
+        press(&mut k, &mut h, F3, 0);
+        assert!(!press(&mut k, &mut h, "key.keyboard.f4", 1));
+        assert_eq!(h.actions, [(DebugAction::SwitchGameMode, false)]);
+    }
+
+    #[test]
     fn switcher_modifier_release_does_not_toggle_the_debug_overlay() {
-        let (mut k, mut h, mut b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
-        // Screen release handling must also work with rebound debug keys.
-        b.set("key.debug.modifier", "key.keyboard.f7");
-        b.set("key.debug.overlay", "key.keyboard.f7");
-        b.set("key.debug.switchGameMode", "key.keyboard.f8");
-        press(&mut k, &mut h, &b, "key.keyboard.f7", 0);
-        assert!(!press(&mut k, &mut h, &b, "key.keyboard.f8", 1));
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        press(&mut k, &mut h, F3, 0);
+        assert!(!press(&mut k, &mut h, "key.keyboard.f4", 1));
         assert_eq!(h.actions, [(DebugAction::SwitchGameMode, false)]);
         h.screen = Some(OpenScreen::GameModeSwitcher);
-        release(&mut k, &mut h, &b, "key.keyboard.f8");
-        release(&mut k, &mut h, &b, "key.keyboard.f7");
+        release(&mut k, &mut h, "key.keyboard.f4");
+        release(&mut k, &mut h, F3);
         assert!(!k.modifier_down);
         assert_eq!(h.overlay, 0);
     }
 
     #[test]
-    fn a_separate_overlay_key_toggles_on_press() {
-        let (mut k, mut h, mut b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
-        b.set("key.debug.overlay", "key.keyboard.f7");
-        press(&mut k, &mut h, &b, "key.keyboard.f7", 0);
+    fn overlay_toggles_on_f3_release_while_paused_without_menu() {
+        let (mut k, mut h) = (DebugKeys::default(), Host::default());
+        h.screen = Some(OpenScreen::PauseWithoutMenu);
+        press(&mut k, &mut h, F3, 0);
+        release(&mut k, &mut h, F3);
         assert_eq!(h.overlay, 1);
-        press(&mut k, &mut h, &b, F3, 1);
-        release(&mut k, &mut h, &b, F3);
-        assert_eq!(h.overlay, 1);
-    }
-
-    #[test]
-    fn rebound_mappings_follow_their_keys() {
-        let (mut k, mut h, mut b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
-        b.set("key.debug.showChunkBorders", "key.keyboard.k");
-        press(&mut k, &mut h, &b, F3, 0);
-        assert!(press(&mut k, &mut h, &b, "key.keyboard.g", 1));
-        press(&mut k, &mut h, &b, "key.keyboard.k", 2);
-        assert_eq!(h.actions, [(DebugAction::ShowChunkBorders, false)]);
     }
 }

@@ -1,6 +1,7 @@
 //! Original column-extension comparison transport.
 use horizon_core::{
-    noise::{NanRange, Noise},
+    density::NoiseSource,
+    noise::v1215::NormalNoise,
     random::{LegacyRandom, PositionalRandom, RandomSource, XoroshiroRandom},
 };
 use horizon_world::{
@@ -32,18 +33,12 @@ const NAMES: [&str; 6] = [
 #[derive(Debug)]
 struct TracedNoise {
     name: &'static str,
-    real: Arc<dyn Noise>,
-    constant: Option<f32>,
+    real: Arc<dyn NoiseSource>,
+    constant: Option<f64>,
     trace: Arc<Mutex<Vec<String>>>,
 }
-impl Noise for TracedNoise {
-    fn range(&self) -> Result<[f32; 2], NanRange> {
-        Ok([f32::NEG_INFINITY, f32::INFINITY])
-    }
-    fn get2(&self, _: f64, _: f64) -> f32 {
-        panic!("unexpected 2D noise query")
-    }
-    fn get3(&self, x: f64, y: f64, z: f64) -> f32 {
+impl NoiseSource for TracedNoise {
+    fn get_value(&self, x: f64, y: f64, z: f64) -> f64 {
         self.trace.lock().unwrap().push(format!(
             "noise {} {:x} {:x} {:x}",
             self.name,
@@ -51,7 +46,11 @@ impl Noise for TracedNoise {
             y.to_bits(),
             z.to_bits()
         ));
-        self.constant.unwrap_or_else(|| self.real.get3(x, y, z))
+        self.constant
+            .unwrap_or_else(|| self.real.get_value(x, y, z))
+    }
+    fn max_value(&self) -> f64 {
+        f64::INFINITY
     }
 }
 struct Column {
@@ -118,15 +117,22 @@ where
 {
     let root = random.fork_positional();
     let trace = Arc::new(Mutex::new(Vec::new()));
-    let mut sources = Vec::<Arc<dyn Noise>>::new();
+    let mut sources = Vec::<Arc<dyn NoiseSource>>::new();
     for (i, name) in NAMES.iter().enumerate() {
         let id = format!("minecraft:{name}");
         sources.push(Arc::new(TracedNoise {
             name,
-            real: Arc::new(decode_noise(&noises[&id])?.create(&mut root.from_hash_of(&id))?),
+            real: Arc::new(NormalNoise::create(
+                &mut root.from_hash_of(&id),
+                decode_noise(&noises[&id])?,
+            )),
             constant: f
                 .get("noise_bits")
-                .map(|v| f32::from_bits(u32::from_str_radix(v[i].as_str().unwrap(), 16).unwrap())),
+                .map(|v| {
+                    f64::from(f32::from_bits(
+                        u32::from_str_radix(v[i].as_str().unwrap(), 16).unwrap(),
+                    ))
+                }),
             trace: trace.clone(),
         }));
     }

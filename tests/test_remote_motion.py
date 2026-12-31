@@ -23,7 +23,12 @@ impl Vec3 { fn new(x: f64, y: f64, z: f64) -> Self { Self(x,y,z) } }
 #[derive(Default)]
 struct Entity { id: u32, velocity: Vec3 }
 #[derive(Default)]
-struct Remote { pending_items: HashMap<i32, ((), Vec3)> }
+struct Remote {
+    entity_kinds: HashMap<i32, String>,
+    player_motion: HashMap<i32, (Vec3, i32)>,
+    pending_items: HashMap<i32, ((), Vec3)>,
+}
+fn motion_lerp_steps(_kind: &str) -> i32 { 0 }
 #[derive(Default)]
 struct Creatures { projectiles: Vec<Entity> }
 #[derive(Default)]
@@ -32,15 +37,24 @@ impl Potions { fn remote_thrown_motion(&mut self, _id: u32, _v: Vec3) -> bool { 
 #[derive(Default)]
 struct End;
 impl End { fn remote_eye_motion(&mut self, _id: u32, _v: [f64; 3]) {} }
+// game/mob_index.rs: the same answers as a linear search.
+#[derive(Default)]
+struct MobIndex;
+impl MobIndex {
+    fn get_mut<'a>(&mut self, mobs: &'a mut [Entity], id: u32) -> Option<&'a mut Entity> {
+        mobs.iter_mut().find(|m| m.id == id)
+    }
+}
 #[derive(Default)]
 struct Game {
-    mobs: Vec<Entity>, dropped: Vec<Entity>, falling: Vec<Entity>, tnts: Vec<Entity>,
+    mobs: Vec<Entity>, mob_index: MobIndex, dropped: Vec<Entity>, falling: Vec<Entity>, tnts: Vec<Entity>, orbs: Vec<Entity>,
     creatures: Creatures, dragon_fireballs: Vec<Entity>, tridents: Vec<Entity>,
-    rockets: Vec<Entity>, remote: Option<Remote>,
+    rockets: Vec<Entity>, carts: Vec<Entity>, remote: Option<Remote>,
     potions: Potions, end: End,
 }
 impl Game {
 fn remote_dragon_motion(&mut self, _id: i32, _velocity: [f64; 3]) {}
+fn remote_hook_motion(&mut self, _id: u32, _v: Vec3) -> bool { false }
 METHOD
 }
 fn main() {

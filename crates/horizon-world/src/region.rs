@@ -11,7 +11,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 const SECTOR: usize = 4096;
@@ -38,15 +38,17 @@ impl ChunkRecord {
             timestamp,
         })
     }
+    /// `RegionFileStorage.read`: the root read straight off the decompressing
+    /// stream, so bytes after it, and a damaged stream past it, are never read.
     pub fn nbt(&self, limits: Limits) -> io::Result<NamedTag> {
-        let bytes = self
+        let mut bytes = Vec::new();
+        let decoded = self
             .compression
-            .decode(&self.compressed, limits.max_bytes)?;
-        let (root, used) = nbt::read_named(&bytes, limits).map_err(|e| invalid(e.to_string()))?;
-        if used != bytes.len() {
-            return Err(invalid("trailing bytes after region chunk NBT"));
+            .decode_into(&self.compressed, limits.max_bytes, &mut bytes);
+        match nbt::read_named(&bytes, limits) {
+            Ok((root, _)) => Ok(root),
+            Err(e) => Err(decoded.err().unwrap_or_else(|| invalid(e.to_string()))),
         }
-        Ok(root)
     }
 }
 
@@ -59,6 +61,10 @@ pub struct RegionFile {
     /// The sectors in use (`RegionBitmap`): the header's two and every
     /// chunk's.
     used: Vec<bool>,
+    /// `files_in_ram`: the whole region file read into memory when opened.
+    /// Reads come from here and writes update it after writing through to
+    /// `file`. `None` (the default) keeps the disk reads.
+    memory: Option<Vec<u8>>,
 }
 
 pub fn position_from_path(path: &Path) -> io::Result<ChunkPos> {
@@ -99,6 +105,22 @@ fn position(region: ChunkPos, index: usize) -> ChunkPos {
 fn external_path(directory: &Path, chunk: ChunkPos) -> PathBuf {
     directory.join(format!("c.{}.{}.mcc", chunk.x, chunk.z))
 }
+fn read_external(path: &Path) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut data = Vec::new();
+    file.take((MAX_COMPRESSED + 1) as u64)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_COMPRESSED {
+        return Err(invalid("external chunk compressed limit exceeded"));
+    }
+    Ok(data)
+}
+fn progress_slice(memory: &[u8], at: u64) -> io::Result<&[u8]> {
+    usize::try_from(at)
+        .ok()
+        .and_then(|at| memory.get(at..))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"))
+}
 fn remove_if_exists(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -131,15 +153,30 @@ impl RegionFile {
 
     fn from_file(path: PathBuf, mut file: File) -> io::Result<Self> {
         let position = position_from_path(&path)?;
-        let len = file.metadata()?.len();
+        // `files_in_ram`: read the whole region once; later reads never seek
+        // the disk. A just-created (empty) region reads as empty bytes.
+        let memory = if crate::ram_files::enabled() {
+            Some(fs::read(&path)?)
+        } else {
+            None
+        };
+        let len = match &memory {
+            Some(bytes) => bytes.len() as u64,
+            None => file.metadata()?.len(),
+        };
         // RegionFile's constructor: a short header (an empty or truncated file)
         // reads as far as it goes, the rest stays zero (no chunks).
         let mut header = [0; HEADER];
-        let mut read = 0;
-        while read < HEADER {
-            match file.read(&mut header[read..])? {
-                0 => break,
-                n => read += n,
+        if let Some(bytes) = &memory {
+            let n = bytes.len().min(HEADER);
+            header[..n].copy_from_slice(&bytes[..n]);
+        } else {
+            let mut read = 0;
+            while read < HEADER {
+                match file.read(&mut header[read..])? {
+                    0 => break,
+                    n => read += n,
+                }
             }
         }
         let mut offsets = [0; 1024];
@@ -169,6 +206,7 @@ impl RegionFile {
             offsets,
             timestamps,
             used: Vec::new(),
+            memory,
         };
         region.force(0, 2);
         for offset in offsets.into_iter().filter(|&o| o != 0) {
@@ -232,13 +270,18 @@ impl RegionFile {
         if external {
             let temporary = directory.join(format!(".c.{}.{}.mcc.tmp", chunk.x, chunk.z));
             let written = File::create(&temporary)
-                .and_then(|mut f| f.write_all(&record.compressed))
+                .and_then(|mut f| {
+                    f.write_all(&record.compressed)?;
+                    // The region's sync only covers the stub, not this external payload.
+                    f.sync_all()
+                })
                 .and_then(|_| fs::rename(&temporary, &external_file));
             if let Err(e) = written {
                 let _ = fs::remove_file(&temporary);
                 self.free(start, sectors);
                 return Err(e);
             }
+            crate::ram_files::remember(&external_file, &record.compressed);
             data.extend_from_slice(&1u32.to_be_bytes());
             data.push(record.compression as u8 | 128);
         } else {
@@ -255,12 +298,22 @@ impl RegionFile {
             self.free(start, sectors);
             return Err(e);
         }
+        if let Some(memory) = &mut self.memory {
+            let at = start * SECTOR;
+            let end = at + data.len();
+            if memory.len() < end {
+                memory.resize(end, 0);
+            }
+            memory[at..end].copy_from_slice(&data);
+        }
         let old = self.offsets[i];
         self.offsets[i] = (start as u32) << 8 | sectors as u32;
         self.timestamps[i] = record.timestamp;
-        self.write_header_entry(i)?;
+        self.write_header()?;
         if !external {
-            remove_if_exists(&external_file)?;
+            let removed = remove_if_exists(&external_file);
+            crate::ram_files::forget(&external_file);
+            removed?;
         }
         if old != 0 {
             self.free((old >> 8) as usize, (old & 255) as usize);
@@ -278,9 +331,12 @@ impl RegionFile {
         }
         self.offsets[i] = 0;
         self.timestamps[i] = timestamp;
-        self.write_header_entry(i)?;
+        self.write_header()?;
         let directory = self.path.parent().unwrap_or(Path::new("."));
-        remove_if_exists(&external_path(directory, chunk))?;
+        let external = external_path(directory, chunk);
+        let removed = remove_if_exists(&external);
+        crate::ram_files::forget(&external);
+        removed?;
         self.free((old >> 8) as usize, (old & 255) as usize);
         Ok(true)
     }
@@ -290,12 +346,24 @@ impl RegionFile {
         self.file.sync_data()
     }
 
-    /// The header's offset and timestamp of slot `i`.
-    fn write_header_entry(&mut self, i: usize) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start((i * 4) as u64))?;
-        self.file.write_all(&self.offsets[i].to_be_bytes())?;
-        self.file.seek(SeekFrom::Start((SECTOR + i * 4) as u64))?;
-        self.file.write_all(&self.timestamps[i].to_be_bytes())
+    /// `RegionFile.writeHeader`: both header sectors from memory, so the
+    /// entries dropped as invalid when the file was opened are zero on disk too.
+    fn write_header(&mut self) -> io::Result<()> {
+        let mut header = [0; HEADER];
+        for i in 0..1024 {
+            header[i * 4..i * 4 + 4].copy_from_slice(&self.offsets[i].to_be_bytes());
+            header[SECTOR + i * 4..SECTOR + i * 4 + 4]
+                .copy_from_slice(&self.timestamps[i].to_be_bytes());
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&header)?;
+        if let Some(memory) = &mut self.memory {
+            if memory.len() < HEADER {
+                memory.resize(HEADER, 0);
+            }
+            memory[..HEADER].copy_from_slice(&header);
+        }
+        Ok(())
     }
 
     pub fn chunks(&self) -> impl Iterator<Item = (ChunkPos, u32)> + '_ {
@@ -312,10 +380,15 @@ impl RegionFile {
         if offset == 0 {
             return Ok(None);
         }
-        self.file
-            .seek(SeekFrom::Start(u64::from(offset >> 8) * SECTOR as u64))?;
+        let start = u64::from(offset >> 8) * SECTOR as u64;
         let mut header = [0; 5];
-        self.file.read_exact(&mut header)?;
+        if let Some(memory) = &self.memory {
+            let mut cursor = progress_slice(memory, start)?;
+            cursor.read_exact(&mut header)?;
+        } else {
+            self.file.seek(SeekFrom::Start(start))?;
+            self.file.read_exact(&mut header)?;
+        }
         let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
         if len < 1 || len as u64 + 4 > (u64::from(offset & 255) * SECTOR as u64) {
             return Err(invalid("invalid chunk payload length"));
@@ -326,17 +399,26 @@ impl RegionFile {
                 return Err(invalid("external chunk stub has inline data"));
             }
             let path = external_path(self.path.parent().unwrap_or(Path::new(".")), chunk);
-            let file = File::open(path)?;
-            let mut data = Vec::new();
-            file.take((MAX_COMPRESSED + 1) as u64)
-                .read_to_end(&mut data)?;
-            if data.len() > MAX_COMPRESSED {
-                return Err(invalid("external chunk compressed limit exceeded"));
+            if crate::ram_files::enabled() {
+                match crate::ram_files::cached(&path) {
+                    Some(data) => data.to_vec(),
+                    None => {
+                        let data = read_external(&path)?;
+                        crate::ram_files::remember(&path, &data);
+                        data
+                    }
+                }
+            } else {
+                read_external(&path)?
             }
-            data
         } else {
             let mut data = vec![0; len - 1];
-            self.file.read_exact(&mut data)?;
+            if let Some(memory) = &self.memory {
+                let mut cursor = progress_slice(memory, start + 5)?;
+                cursor.read_exact(&mut data)?;
+            } else {
+                self.file.read_exact(&mut data)?;
+            }
             data
         };
         Ok(Some(ChunkRecord {
@@ -380,7 +462,7 @@ impl RegionFile {
 }
 type BTreeChanges<'a> = std::collections::BTreeMap<usize, Option<&'a ChunkRecord>>;
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
 
 /// Writes a complete new region to a temporary sibling, then publishes it with
 /// an atomic, non-overwriting hard link. Drop rolls back unpublished files.

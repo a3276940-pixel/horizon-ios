@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Join an offline-mode vanilla 26.3 server as a bare protocol client, stay
+"""Join an offline-mode vanilla 1.21.5 server as a bare protocol client, stay
 connected for a while (answering keep-alives) and leave.
 
   vanilla_login.py [--host H] [--port P] [--seconds S] NAME
   vanilla_login.py --uuid NAME      print the offline UUID the server uses
 
-The server loads and saves the player's file (players/data/<uuid>.dat), so
+The server loads and saves the player's file (playerdata/<uuid>.dat), so
 this checks that player data written by Horizon is accepted by vanilla:
 its log reports the position it read, and console commands such as
 `data get entity NAME` can inspect the loaded player meanwhile.
@@ -87,7 +87,7 @@ def join(host, port, name, seconds):
     c.send(3)  # login acknowledged -> configuration
     while True:
         pid, data = c.receive()
-        if pid == 15:  # select known packs: claim none, receive full registries
+        if pid == 14:  # 1.21.5 select known packs: claim none, receive full registries
             c.send(7, lab.varint(0))
         elif pid == 4:  # keep alive
             c.send(4, data)

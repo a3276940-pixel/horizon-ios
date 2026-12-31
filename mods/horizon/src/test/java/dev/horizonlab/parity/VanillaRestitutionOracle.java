@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 lacks Entity.restituteMovementAfterCollisions, Block.getBounceRestitution, BlockTags.SUPPRESSES_BOUNCE, GameEvent.BOUNCE, Entity.syncPosition and the 26.3 bounce callbacks; bounce behavior is hard-coded in SlimeBlock/BedBlock.updateEntityMovementAfterFallOn and fall damage.
+ * 1.21.5 replacement plan: Retire; if bounce parity is needed, write a block-level 1.21.5 oracle driving real SlimeBlock/BedBlock updateEntityMovementAfterFallOn and Entity movement/fall restoration, and align restitution_fixture with that trace.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 import com.google.gson.*;
 import java.io.*;

@@ -13,7 +13,9 @@ use horizon_core::{geometry::Direction, position::BlockPos};
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `BlockState.canSurvive(level, pos)`.
     pub fn can_survive(&self, state: BlockStateId, pos: BlockPos) -> bool {
-        self.can_survive_at(0, state, pos)
+        let mut survives = None;
+        self.level.before_can_survive(pos, state, &mut survives);
+        survives.unwrap_or_else(|| self.can_survive_at(0, state, pos))
     }
     fn can_survive_at(&self, depth: usize, state: BlockStateId, pos: BlockPos) -> bool {
         let chain = &self.b.data(state).chain;
@@ -77,8 +79,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::BubbleColumn => {
                 let below = self.below_state(pos);
                 b.is_block(below, block)
-                    || b.in_set(below, &t.enables_bubble_column_push_up)
-                    || b.in_set(below, &t.enables_bubble_column_drag_down)
+                    || b.is_block(below, n.magma_block)
+                    || b.is_block(below, n.soul_sand)
             }
             Class::Cactus => {
                 for direction in HORIZONTAL {
@@ -191,7 +193,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::PistonHead => self.piston_head_can_survive(state, pos),
             Class::Farmland => {
                 let above = self.above_state(pos);
-                !b.is_solid(above) || b.in_set(above, &t.maintains_farmland)
+                // 1.21.5 `FarmBlock.canSurvive`: not solid, a fence gate or a moving piston.
+                !b.is_solid(above)
+                    || b.instance_of(above, Class::FenceGate)
+                    || b.instance_of(above, Class::MovingPiston)
             }
             Class::Fire => {
                 self.sturdy(below(pos), Direction::Up) || self.is_valid_fire_location(pos)
@@ -277,8 +282,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 self.sturdy(rel(pos, facing.opposite()), facing)
             }
             Class::RedstoneWire => {
-                let below_state = self.below_state(pos);
-                b.is_face_sturdy(below_state, Direction::Up) || b.is_block(below_state, n.hopper)
+                // `RedstoneWireBlock.canSurvive`'s `canSurviveOn`, through
+                // `support_state` so a retracting piston's moving base still
+                // holds its dust (#4728).
+                let below = below(pos);
+                self.sturdy(below, Direction::Up) || b.is_block(self.state(below), n.hopper)
             }
             Class::Scaffolding => self.scaffolding_distance(pos) < 7,
             Class::SeaPickle => {
@@ -299,7 +307,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                             && b.table.int(below_state, p.layers) == 8)
                 }
             }
-            Class::Speleothem => {
+            Class::Speleothem | Class::PointedDripstone => {
                 let tip = b
                     .table
                     .dir(state, p.vertical_direction)
@@ -318,9 +326,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     let below = below(pos);
                     for direction in HORIZONTAL {
                         let at = rel(below, direction);
+                        // Read block state before fluid state, matching vanilla's call order.
+                        let adjacent = self.state(at);
                         let fluid = self.fluid_at(at);
                         if b.fluid_in(fluid.kind(), b.fluid_tags.supports_sugar_cane_adjacently)
-                            || b.in_set(self.state(at), &t.supports_sugar_cane_adjacently)
+                            || b.in_set(adjacent, &t.supports_sugar_cane_adjacently)
                         {
                             return Some(true);
                         }
@@ -354,15 +364,38 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         ground: BlockStateId,
         ground_pos: BlockPos,
     ) -> bool {
+        let mut may = None;
+        self.level
+            .before_may_place_on(state, ground, ground_pos, &mut may);
+        if let Some(may) = may {
+            return may;
+        }
         let b = self.b;
         let t = &b.tags;
         let data = b.data(state);
         for class in &data.chain {
             let result = match class {
-                Class::AttachedStem | Class::NetherFungus | Class::NetherRoots | Class::Stem => {
-                    data.support_tag
-                        .as_ref()
-                        .is_some_and(|tag| b.in_set(ground, tag))
+                // 1.21.5 `StemBlock`/`AttachedStemBlock`/`CropBlock`/`PitcherCropBlock`
+                // `mayPlaceOn`: farmland.
+                Class::AttachedStem | Class::Stem | Class::Crop | Class::PitcherCrop => {
+                    b.is_block(ground, b.named.farmland)
+                }
+                Class::NetherFungus => {
+                    // 1.21.5 `FungusBlock.mayPlaceOn`: NYLIUM, MYCELIUM, SOUL_SOIL,
+                    // or `VegetationBlock.mayPlaceOn` (DIRT or FARMLAND).
+                    b.in_set(ground, &t.nylium)
+                        || b.is_block(ground, b.named.mycelium)
+                        || b.is_block(ground, b.named.soul_soil)
+                        || b.in_set(ground, &t.dirt)
+                        || b.is_block(ground, b.named.farmland)
+                }
+                Class::NetherRoots | Class::NetherSprouts => {
+                    // 1.21.5 `RootsBlock`/`NetherSproutsBlock.mayPlaceOn`:
+                    // NYLIUM, SOUL_SOIL, or `VegetationBlock.mayPlaceOn`.
+                    b.in_set(ground, &t.nylium)
+                        || b.is_block(ground, b.named.soul_soil)
+                        || b.in_set(ground, &t.dirt)
+                        || b.is_block(ground, b.named.farmland)
                 }
                 Class::Azalea => b.in_set(ground, &t.supports_azalea),
                 Class::CactusFlower => {
@@ -370,18 +403,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     b.in_set(below, &t.support_override_cactus_flower)
                         || b.is_face_sturdy_center(below, Direction::Up)
                 }
-                Class::Crop | Class::PitcherCrop => b.in_set(ground, &t.supports_crops),
                 Class::DryVegetation => b.in_set(ground, &t.supports_dry_vegetation),
                 Class::LilyPad => {
                     let fluid = self.fluid_at(ground_pos);
                     let above = self.fluid_at(above(ground_pos));
-                    (b.fluid_in(fluid.kind(), b.fluid_tags.supports_lily_pad)
+                    // 1.21.5 `LilyPadBlock.canSurvive`: water fluid (the 26.x fluid tag
+                    // `supports_lily_pad` does not exist in 1.21.5) or a block in
+                    // `#minecraft:supports_lily_pad`, with air above.
+                    (b.fluid_in(fluid.kind(), b.fluid_tags.water)
                         || b.in_set(ground, &t.supports_lily_pad))
                         && above.kind() == crate::fluid::FluidKind::Empty
                 }
                 Class::MangrovePropagule => b.in_set(ground, &t.supports_mangrove_propagule),
                 Class::Mushroom => b.solid_render(ground),
-                Class::NetherSprouts => b.in_set(ground, &t.supports_nether_sprouts),
                 Class::NetherWart => b.in_set(ground, &t.supports_nether_wart),
                 Class::SeaPickle => {
                     self.shape_info_at(ground, ground_pos).nonempty_faces
@@ -480,18 +514,34 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.ignite_odds(state) > 0
     }
     pub(crate) fn ignite_odds(&self, state: BlockStateId) -> i32 {
-        if self.b.is_waterlogged(state) {
-            0
-        } else {
-            self.b.data(state).ignite_odds
-        }
+        self.fire_odds(state).0
     }
     pub(crate) fn burn_odds(&self, state: BlockStateId) -> i32 {
+        self.fire_odds(state).1
+    }
+    /// `FireBlock.getIgniteOdds` and `getBurnOdds`: the level's answer, else
+    /// `FireBlock.bootStrap`'s table.
+    fn fire_odds(&self, state: BlockStateId) -> (i32, i32) {
         if self.b.is_waterlogged(state) {
-            0
-        } else {
-            self.b.data(state).burn_odds
+            return (0, 0);
         }
+        let mut odds = None;
+        self.level.before_fire_odds(state, &mut odds);
+        odds.unwrap_or_else(|| {
+            let data = self.b.data(state);
+            (data.ignite_odds, data.burn_odds)
+        })
+    }
+    /// `CampfireBlock.isSmokeSource`: a hay bale, unless the level answers.
+    pub(crate) fn is_smoke_source(&self, state: BlockStateId) -> bool {
+        let mut smoke = None;
+        self.level.before_smoke_source(state, &mut smoke);
+        smoke.unwrap_or_else(|| {
+            self.b
+                .table
+                .block_by_name("minecraft:hay_block")
+                .is_some_and(|hay| self.b.is_block(state, hay))
+        })
     }
     /// `ScaffoldingBlock.getDistance`.
     pub(crate) fn scaffolding_distance(&self, pos: BlockPos) -> i32 {

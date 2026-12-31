@@ -24,8 +24,8 @@ public final class VanillaCollisionOracle {
     private static final Map<BlockState,Tag> encodedStates = new IdentityHashMap<>();
     private static final Map<VoxelShape,CompoundTag> encodedGrids = new IdentityHashMap<>();
     private static Tag encode(BlockState state) {
-        if (!REUSE) return BlockState.FULL_CODEC.encodeStart(NbtOps.INSTANCE,state).getOrThrow();
-        return encodedStates.computeIfAbsent(state, s -> BlockState.FULL_CODEC.encodeStart(NbtOps.INSTANCE,s).getOrThrow()).copy();
+        if (!REUSE) return BlockState.CODEC.encodeStart(NbtOps.INSTANCE,state).getOrThrow();
+        return encodedStates.computeIfAbsent(state, s -> BlockState.CODEC.encodeStart(NbtOps.INSTANCE,s).getOrThrow()).copy();
     }
     private static final Field CACHE, COLLISION, DISCRETE;
     private static final Method INDEX;
@@ -73,7 +73,7 @@ public final class VanillaCollisionOracle {
             if(id==null){id=shapes.size();ids.put(shape,id);shapes.add(grid(shape));}
             mapping[index++]=id;
         }
-        var data=new CompoundTag();data.putInt("DataVersion",SharedConstants.getCurrentVersion().dataVersion().version());data.put("states",states);data.put("shapes",shapes);data.putIntArray("cached_shapes",mapping);return data;
+        var data=new CompoundTag();data.putInt("DataVersion",SharedConstants.getCurrentVersion().getDataVersion().getVersion());data.put("states",states);data.put("shapes",shapes);data.putIntArray("cached_shapes",mapping);return data;
     }
     private static void write(CompoundTag tag, Path path) throws IOException {
         try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(path))) { NbtIo.write(tag, out); }
@@ -90,7 +90,7 @@ public final class VanillaCollisionOracle {
             int id = states.size();
             if (Block.BLOCK_STATE_REGISTRY.getId(state) != id) throw new AssertionError("non-dense states");
             Tag encoded = encode(state); states.add(encoded);
-            if (state == state.getBlock().defaultBlockState()) defaults.putInt(((CompoundTag)encoded).getStringOr("id", ""), id);
+            if (state == state.getBlock().defaultBlockState()) defaults.putInt(((CompoundTag)encoded).getStringOr("Name", ((CompoundTag)encoded).getStringOr("id", "")), id);
             VoxelShape shape = cached(state);
             if (shape == null) mapping[id] = -1;
             else {
@@ -99,10 +99,21 @@ public final class VanillaCollisionOracle {
                 mapping[id] = shapeId;
             }
         }
-        CompoundTag registry = new CompoundTag(); registry.putInt("DataVersion", SharedConstants.getCurrentVersion().dataVersion().version()); registry.put("states", states); registry.put("defaults", defaults);
+        CompoundTag registry = new CompoundTag(); registry.putInt("DataVersion", SharedConstants.getCurrentVersion().getDataVersion().getVersion()); registry.put("states", states); registry.put("defaults", defaults);
         write(registry, base.resolve("block-registry.nbt"));
-        CompoundTag collision = new CompoundTag(); collision.putInt("DataVersion", SharedConstants.getCurrentVersion().dataVersion().version()); collision.put("states", states); collision.put("shapes", shapes); collision.putIntArray("cached_shapes", mapping);
+        CompoundTag collision = new CompoundTag(); collision.putInt("DataVersion", SharedConstants.getCurrentVersion().getDataVersion().getVersion()); collision.put("states", states); collision.put("shapes", shapes); collision.putIntArray("cached_shapes", mapping);
         write(collision, base.resolve("cached-collision.nbt"));
+        // The verification inputs (62 MB, printf'd) are the parity harness's; preparing reads none.
+        if (!REUSE) writeInputs(base, mapping);
+        else {
+            // Consumers can overwrite block-registry.nbt; preserve the original bytes.
+            generated = new HashMap<>();
+            for (String file : List.of("block-registry.nbt", "cached-collision.nbt"))
+                generated.put(file, Files.readAllBytes(base.resolve(file)));
+        }
+        System.out.printf("HORIZON_COLLISION_RESULT {\"registry_states\":%d,\"cached_states\":%d,\"uncached_states\":%d,\"unique_shapes\":%d,\"unique_grids\":%d,\"queries\":%d}%n", mapping.length,cachedCount,mapping.length-cachedCount,shapes.size(),grids.size(),cachedCount*6);
+    }
+    private static void writeInputs(Path base, int[] mapping) throws IOException {
         Random random = new Random(0x484f52495a4f4eL);
         try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(base.resolve("inputs.txt")))) {
             for (int id = 0; id < mapping.length; id++) {
@@ -123,13 +134,6 @@ public final class VanillaCollisionOracle {
                 }
             }
         }
-        if (REUSE) {
-            // Consumers can overwrite block-registry.nbt; preserve the original bytes.
-            generated = new HashMap<>();
-            for (String file : List.of("block-registry.nbt", "cached-collision.nbt", "inputs.txt"))
-                generated.put(file, Files.readAllBytes(base.resolve(file)));
-        }
-        System.out.printf("HORIZON_COLLISION_RESULT {\"registry_states\":%d,\"cached_states\":%d,\"uncached_states\":%d,\"unique_shapes\":%d,\"unique_grids\":%d,\"queries\":%d}%n", mapping.length,cachedCount,mapping.length-cachedCount,shapes.size(),grids.size(),cachedCount*6);
     }
     private static void values(PrintWriter out, String label, double... values) { out.print(label); for (double value : values) out.printf(" %016x",Double.doubleToLongBits(value)); out.println(); }
     private static void box(PrintWriter out, String label, AABB b) { values(out,label,b.minX,b.minY,b.minZ,b.maxX,b.maxY,b.maxZ); }

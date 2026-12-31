@@ -5,12 +5,26 @@ use super::Game;
 use horizon_client::{
     gossip::{self, GossipType},
     items::ItemStack,
-    mobs::{Mob, Species, spawning, villager, villager_brain},
+    mobs::{Mob, Species, Who, spawning, villager, villager_brain},
 };
 use horizon_core::geometry::Vec3;
 
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
+}
+fn apply_hurt_gossip(e: &mut villager::Ext, alive: bool, hits: &[(Who, [i32; 4])]) -> usize {
+    let mut angry = 0;
+    for &(attacker, uuid) in hits {
+        e.gossips.add(
+            uuid,
+            GossipType::MinorNegative,
+            gossip::REPUTATION_CHANGE_PER_EVENT,
+        );
+        if alive && attacker == Who::Player {
+            angry += 1;
+        }
+    }
+    angry
 }
 impl Game<'_> {
     fn villager_index(&self, id: u32) -> Option<usize> {
@@ -19,7 +33,46 @@ impl Game<'_> {
             .position(|m| m.id == id && m.species() == Species::Villager)
     }
     fn item_max_stack(&self, item: &str) -> u32 {
-        self.res.items().get(item).map_or(64, |i| i.max_stack)
+        self.items().get(item).map_or(64, |i| i.max_stack)
+    }
+    /// `WorkAtPoi.start`'s restock asked before the offers exist:
+    /// `shouldRestock`'s `getOffers` rolls them here, then its counters,
+    /// catch-up demand and `restock` run on the new offers.
+    pub(super) fn merchant_restock_offers(&mut self, mob: u32) {
+        let Some(index) = self.mobs.iter().position(|m| m.id == mob) else {
+            return;
+        };
+        let (game_time, day_time) = (self.world.game_time, self.world.day_time);
+        // Vanilla `shouldRestock` rolls a not-yet-made offer list only when
+        // it asks for the offers: catch-up demand on a new day, or
+        // `needsToRestock` when restocking is allowed. Otherwise the offers
+        // stay unrolled; only the check day time is stamped.
+        let rolls = self.mobs[index].extra.trade.as_ref().map_or_else(
+            || horizon_client::merchant::Trader::default().restock_rolls_offers(game_time, day_time),
+            |t| t.restock_rolls_offers(game_time, day_time),
+        );
+        if !rolls {
+            match &mut self.mobs[index].extra.trade {
+                Some(t) => t.check_day = day_time,
+                None => {
+                    self.mobs[index].extra.trade =
+                        Some(Box::new(horizon_client::merchant::Trader {
+                            unset: true,
+                            check_day: day_time,
+                            ..Default::default()
+                        }));
+                }
+            }
+            return;
+        }
+        self.ensure_offers(index);
+        let Some(t) = self.mobs[index].extra.trade.as_mut().filter(|t| !t.unset) else {
+            return;
+        };
+        let restock = t.should_restock(game_time, day_time);
+        if restock {
+            t.restock(game_time);
+        }
     }
     /// `WorkAtComposter.useWorkstation`: at a composter the farmer makes
     /// bread, then composts seeds.
@@ -68,7 +121,7 @@ impl Game<'_> {
             return;
         };
         let now = self.world.game_time;
-        let items = self.res.items();
+        let items = world_items!(self);
         let meeting = villager::meet(&mut self.mobs, ia, ib, now, |item| {
             items.get(item).map_or(64, |i| i.max_stack)
         });
@@ -102,12 +155,13 @@ impl Game<'_> {
         let Some(kind) = self.res.mob_types().get("minecraft:iron_golem").cloned() else {
             return false;
         };
-        let id = self.next_entity + 1;
+        let id = self.next_entity.get() + 1;
         let mut random = self.world.random.clone();
         let golem = villager::summon_golem(
             &self.mob_world_base(&[]),
             start,
             &mut random,
+            Some(self.border.geometry()),
             |random, at, yaw| {
                 let mut m = Mob::new(id, kind.clone(), at, yaw);
                 villager::finalize_summoned_golem(&mut m, random);
@@ -115,10 +169,10 @@ impl Game<'_> {
             },
         );
         self.world.random = random;
-        let Some(golem) = golem else {
+        let Some(mut golem) = golem else {
             return false;
         };
-        self.next_entity = id;
+        golem.id = self.next_entity.alloc_one();
         let sound = golem.kind.sounds[0];
         if !sound.is_empty() {
             let at = golem.center();
@@ -126,6 +180,7 @@ impl Game<'_> {
                 .play(&format!("minecraft:{sound}"), Some(at), 1.0, 1.0);
         }
         self.mobs.push(golem);
+        self.native_mobs_joined(self.mobs.len() - 1, false);
         true
     }
 
@@ -166,6 +221,12 @@ impl Game<'_> {
         else {
             return;
         };
+        super::server_mods::lifetime::on_spawned_mob(
+            self,
+            id,
+            horizon_server_mods::tis_lifetime::SpawnReason::Breeding,
+            None,
+        );
         if let Some(child) = self.mobs.iter_mut().find(|m| m.id == id) {
             child.extra.variant = variant;
             child.extra.variant2 = villager::NONE;
@@ -242,7 +303,9 @@ impl Game<'_> {
 
     /// `NearestItemSensor.doTick` for the villagers whose sensor is due: the
     /// nearest dropped item within 32 blocks that `Villager.wantsToPickUp`
-    /// accepts and the villager sees, or none.
+    /// accepts and the villager sees, or none. The sensor stores the memory
+    /// for every villager, as vanilla does; `GoToWantedItem.create` then gates
+    /// targeting on `canPickUpLoot()`.
     pub(super) fn villager_item_sense(&mut self) {
         if self.dropped.is_empty() {
             for m in &mut self.mobs {
@@ -318,6 +381,7 @@ impl Game<'_> {
             if m.species() != Species::Villager || !m.alive() {
                 continue;
             }
+            let mob_kind = m.kind.id.clone();
             let (pos, half) = (m.position, f64::from(m.width()) / 2.0 + 1.0);
             let top = f64::from(m.height());
             let requested = villager::requested_items(m);
@@ -353,7 +417,12 @@ impl Game<'_> {
                 }
                 match rest {
                     None => {
-                        self.dropped.remove(j);
+                        self.remove_dropped_reason(
+                            j,
+                            horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(
+                                mob_kind.clone(),
+                            ),
+                        );
                     }
                     Some(rest) => {
                         self.dropped[j].stack.count = rest.count;
@@ -364,47 +433,307 @@ impl Game<'_> {
         }
     }
 
-    /// `Villager.setLastHurtByMob` and `ServerLevel.onReputationEvent`: a hit
-    /// from the player counts against it with the villager that was hit.
-    pub(super) fn villager_reputation_tick(&mut self) {
-        let Some(uuid) = self.level.player_uuid else {
-            return;
+    /// The UUID of the player who last hurt a mob (`last_hurt_by_player`:
+    /// None for the host, else the guest's connection): the reputation a
+    /// villager keeps is that player's, the one trading looks up.
+    pub(super) fn player_uuid_of(&self, who: Option<u32>) -> Option<[i32; 4]> {
+        let uuid = match who {
+            None => return self.level.player_uuid,
+            // While that guest acts its own UUID is swapped in.
+            Some(conn) if self.lan_acting == Some(conn) => self.lan_acting_uuid?,
+            Some(conn) => self.lan.as_ref()?.hub.guest(conn)?.uuid,
         };
+        Some(horizon_client::lan::playerdata::uuid_ints(uuid))
+    }
+    /// `NeutralMob.readPersistentAngerSaveData` after a mob loads: a saved
+    /// `angry_at` UUID naming a guest in this level binds the mob to them
+    /// (`mob_players`); one naming a loaded mob becomes that target; a legacy
+    /// save naming the single player on a dedicated server stays angry at an
+    /// absent UUID instead of being handed to the nearest guest (#25283).
+    pub(super) fn resolve_mob_anger_after_load(&mut self, m: &mut Mob) {
+        let left = horizon_client::mobs::anger_left(m.extra.anger_end, self.world.game_time);
+        if left > 0 {
+            m.extra.anger = left;
+        }
+        if let Some(uuid) = m.ai.angry_at_ref {
+            let guest = self.lan.as_ref().and_then(|host| {
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| {
+                        host.hub.here(g)
+                            && horizon_client::lan::playerdata::uuid_ints(g.uuid) == uuid
+                    })
+                    .map(|g| g.conn)
+            });
+            if let Some(conn) = guest {
+                if let Some(host) = self.lan.as_mut() {
+                    host.mob_players.insert(m.id, conn);
+                }
+                m.extra.angry_at = Some(Who::Player);
+                m.ai.angry_at_ref = None;
+            } else if let Some(mob_id) = self.mob_by_uuid(uuid) {
+                m.extra.angry_at = Some(Who::Mob(mob_id));
+            }
+        } else if m.extra.angry_at == Some(Who::Player)
+            && self.options.execution_role == super::execution_role::ExecutionRole::DedicatedServer
+        {
+            // A dedicated server has no player of its own: the saved name is
+            // an absent UUID, kept as that UUID, not handed to the nearest guest.
+            m.extra.angry_at = Some(Who::Mob(0));
+            m.ai.angry_at_ref = Some(horizon_client::entity_nbt::player_uuid());
+        }
+        if m.extra.anger > 0
+            && let Some(who) = m.extra.angry_at
+            && who != Who::Mob(0)
+            && !m.built_by_player()
+        {
+            m.ai.target = Some(who);
+        }
+    }
+    /// Retry resolved `angry_at` references of loaded mobs against the guests
+    /// and mobs now present: a guest who joined or a mob whose chunk loaded
+    /// after this one becomes the target, as the UUID finally names them.
+    pub(super) fn resolve_angry_at_refs(&mut self) {
+        // A dedicated server has no player of its own: a mob angry at
+        // `Who::Player` with no guest bound names a player who is not here,
+        // kept as that absent UUID instead of the nearest guest.
+        if self.options.execution_role == super::execution_role::ExecutionRole::DedicatedServer {
+            let single = horizon_client::entity_nbt::player_uuid();
+            if let Some(host) = self.lan.as_ref() {
+                let bound = &host.mob_players;
+                for m in &mut self.mobs {
+                    if m.extra.angry_at == Some(Who::Player)
+                        && m.ai.angry_at_ref.is_none()
+                        && !bound.contains_key(&m.id)
+                    {
+                        m.extra.angry_at = Some(Who::Mob(0));
+                        m.ai.angry_at_ref = Some(single);
+                        if m.ai.target == Some(Who::Player) {
+                            m.ai.target = None;
+                        }
+                    }
+                }
+            }
+        }
+        let ids: Vec<u32> = self
+            .mobs
+            .iter()
+            .filter(|m| m.ai.angry_at_ref.is_some())
+            .map(|m| m.id)
+            .collect();
+        for id in ids {
+            let Some(i) = self.mobs.iter().position(|m| m.id == id) else {
+                continue;
+            };
+            let Some(uuid) = self.mobs[i].ai.angry_at_ref else {
+                continue;
+            };
+            let left = horizon_client::mobs::anger_left(
+                self.mobs[i].extra.anger_end,
+                self.world.game_time,
+            );
+            if left > 0 {
+                self.mobs[i].extra.anger = left;
+            }
+            // A legacy save naming the single player on a dedicated server is
+            // an absent UUID, not a guest to look up.
+            if uuid == horizon_client::entity_nbt::player_uuid() {
+                continue;
+            }
+            let guest = self.lan.as_ref().and_then(|host| {
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| {
+                        host.hub.here(g)
+                            && horizon_client::lan::playerdata::uuid_ints(g.uuid) == uuid
+                    })
+                    .map(|g| g.conn)
+            });
+            if let Some(conn) = guest {
+                if let Some(host) = self.lan.as_mut() {
+                    host.mob_players.insert(id, conn);
+                }
+                let m = &mut self.mobs[i];
+                m.extra.angry_at = Some(Who::Player);
+                m.ai.angry_at_ref = None;
+                if m.extra.anger > 0 && !m.built_by_player() {
+                    m.ai.target = Some(Who::Player);
+                }
+            } else if let Some(mob_id) = self.mob_by_uuid(uuid) {
+                let m = &mut self.mobs[i];
+                m.extra.angry_at = Some(Who::Mob(mob_id));
+                if m.extra.anger > 0 && !m.built_by_player() {
+                    m.ai.target = Some(Who::Mob(mob_id));
+                }
+            }
+        }
+        self.resolve_warden_angers();
+    }
+    /// `Warden.readAdditionalSaveData` + `AngerManagement.convertFromUuids`:
+    /// resolve the anger suspects saved by UUID against the players and mobs
+    /// in the level, each tick as `resolve_angry_at_refs` runs.
+    pub(super) fn resolve_warden_angers(&mut self) {
+        let ids: Vec<u32> = self
+            .mobs
+            .iter()
+            .filter(|m| {
+                m.extra
+                    .warden
+                    .as_ref()
+                    .is_some_and(|st| !st.anger.unresolved().is_empty())
+            })
+            .map(|m| m.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let single_player = self.level.player_uuid;
+        let default_player = horizon_client::entity_nbt::player_uuid();
+        let guest_uuids: Vec<[i32; 4]> = self
+            .lan
+            .as_ref()
+            .map(|host| {
+                host.hub
+                    .guests
+                    .iter()
+                    .filter(|g| host.hub.here(g))
+                    .map(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for mob_id in ids {
+            let Some(i) = self.mobs.iter().position(|m| m.id == mob_id) else {
+                continue;
+            };
+            let pending: Vec<[i32; 4]> = self.mobs[i]
+                .extra
+                .warden
+                .as_ref()
+                .map(|st| st.anger.unresolved().iter().map(|(u, _)| *u).collect())
+                .unwrap_or_default();
+            let mut resolved: Vec<([i32; 4], Option<Who>)> = Vec::with_capacity(pending.len());
+            for uuid in pending {
+                let who = if Some(uuid) == single_player
+                    || uuid == default_player
+                    || guest_uuids.contains(&uuid)
+                {
+                    Some(Who::Player)
+                } else {
+                    self.mob_by_uuid(uuid).map(Who::Mob)
+                };
+                resolved.push((uuid, who));
+            }
+            if let Some(st) = self.mobs[i].extra.warden.as_mut() {
+                let changed = st.anger.convert_from_uuids(|uuid| {
+                    resolved
+                        .iter()
+                        .find(|(u, _)| *u == uuid)
+                        .and_then(|(_, who)| *who)
+                });
+                if changed {
+                    st.client_anger = st.anger.active_anger(st.target());
+                }
+            }
+        }
+    }
+    /// Stamp the acting player's UUID onto the newest queued player hit on a
+    /// villager, when a hit lands through a path whose damage carried no UUID.
+    pub(super) fn stamp_villager_hurt_by_player(&mut self, id: u32, uuid: [i32; 4]) {
+        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+            horizon_client::mobs::ai::stamp_pending_hurt_by_player(m, uuid);
+        }
+    }
+    /// `Villager.customServerAiStep`'s deferred trade level-up: the timer
+    /// `villager_brain::tick` counts down to 0 while the villager is not
+    /// trading; `increaseMerchantCareer` then adds the next level's offers
+    /// and regeneration.
+    fn villager_career_level_up(&mut self) {
+        let ids: Vec<u32> = self
+            .mobs
+            .iter()
+            .filter(|m| {
+                m.species() == Species::Villager
+                    && m.alive()
+                    && !m.extra.flag2
+                    && m.extra.trade.as_deref().is_some_and(|t| {
+                        t.increase_profession_level_on_update && t.update_merchant_timer == 0
+                    })
+            })
+            .map(|m| m.id)
+            .collect();
+        for id in ids {
+            let Some(index) = self.villager_index(id) else {
+                continue;
+            };
+            let level = i32::from(self.mobs[index].extra.variant3.max(1));
+            if let Some(t) = self.mobs[index].extra.trade.as_mut() {
+                t.increase_profession_level_on_update = false;
+                t.update_merchant_timer = 0;
+            }
+            if !horizon_client::merchant::can_level_up(level) {
+                continue;
+            }
+            let next = level + 1;
+            self.mobs[index].extra.variant3 = next as u8;
+            let offers = self.villager_career_offers(index, next);
+            if let Some(t) = self.mobs[index].extra.trade.as_mut() {
+                t.offers.extend(offers);
+            }
+            self.mobs[index].add_effect("minecraft:regeneration", 200, 0);
+        }
+    }
+    /// `Villager.setLastHurtByMob` and `ServerLevel.onReputationEvent`: each
+    /// accepted hit counts against that hit's attacker with the villager that
+    /// was hit, and player hits on a living villager emit the angry-villager
+    /// event (#22108).
+    pub(super) fn villager_reputation_tick(&mut self) {
         let mut angry = Vec::new();
-        for m in &mut self.mobs {
-            if m.species() != Species::Villager
-                || m.ai.last_hurt_by != Some(horizon_client::mobs::Who::Player)
+        for i in 0..self.mobs.len() {
+            if self.mobs[i].species() != Species::Villager
+                || self.mobs[i].ai.pending_hurt_by.is_empty()
             {
                 continue;
             }
-            let time = m.ai.last_hurt_by_time;
-            let alive = m.alive();
-            let at = m.id;
-            let e = villager::ext_mut(m);
-            if e.hurt_seen != time {
-                e.hurt_seen = time;
-                e.gossips.add(
-                    uuid,
-                    GossipType::MinorNegative,
-                    gossip::REPUTATION_CHANGE_PER_EVENT,
-                );
-                if alive {
-                    angry.push(at);
+            let at = self.mobs[i].id;
+            let pending = std::mem::take(&mut self.mobs[i].ai.pending_hurt_by);
+            let mut resolved: Vec<(Who, [i32; 4])> = Vec::new();
+            for (attacker, stamped) in pending {
+                let uuid = match attacker {
+                    Who::Player => stamped.or_else(|| {
+                        let hurt_by = self.last_hurt_by_player.get(&at).copied().flatten();
+                        self.player_uuid_of(hurt_by)
+                    }),
+                    Who::Mob(id) => Some(self.mob_uuid(id)),
+                };
+                if let Some(uuid) = uuid {
+                    resolved.push((attacker, uuid));
                 }
+            }
+            let alive = self.mobs[i].alive();
+            let e = villager::ext_mut(&mut self.mobs[i]);
+            let events = apply_hurt_gossip(e, alive, &resolved);
+            if events > 0 {
+                angry.extend(std::iter::repeat_n(at, events));
             }
         }
         // Villager.setLastHurtByMob: entity event 13.
         for id in angry {
             self.mob_event_particles(id, 13);
         }
+        // This runs every tick after the mobs ticked: apply the deferred
+        // trade level-ups whose `customServerAiStep` timer just ran out.
+        self.villager_career_level_up();
     }
     /// `Villager.tellWitnessesThatIWasMurdered`: the villagers that saw a
     /// player kill one remember it as a major wrong.
-    pub(super) fn villager_murdered(&mut self, victim: &Mob, by_player: bool) {
+    /// `killer` is the guest connection that last hurt it (None: the host).
+    pub(super) fn villager_murdered(&mut self, victim: &Mob, by_player: bool, killer: Option<u32>) {
         if victim.species() != Species::Villager || !by_player {
             return;
         }
-        let Some(uuid) = self.level.player_uuid else {
+        let Some(uuid) = self.player_uuid_of(killer) else {
             return;
         };
         let eye = Vec3::new(victim.position.x, victim.eye_y(), victim.position.z);
@@ -500,5 +829,51 @@ impl Game<'_> {
         if let Err(e) = self.handle_mob_events(events) {
             log::warn!("waking villager {id}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod entity_event_particle_tests {
+    /// The raid sweat (42) and the dolphin's treasure hearts (38) are in the
+    /// table that now decides which entity events draw particles.
+    #[test]
+    fn the_table_draws_the_raid_sweat_and_the_dolphin_event() {
+        let kind = |entity, event| {
+            horizon_client::particles::entity_event_burst(entity, event).map(|(k, _)| k)
+        };
+        assert_eq!(kind("villager", 42), Some("splash"));
+        assert_eq!(kind("dolphin", 38), Some("happy_villager"));
+        assert_eq!(kind("villager", 2), None);
+    }
+}
+
+#[cfg(test)]
+mod hurt_gossip_tests {
+    use super::*;
+
+    #[test]
+    fn same_tick_player_and_mob_hits_both_add_gossip_and_only_player_angers() {
+        let mut e = villager::Ext::default();
+        let a = [1, 2, 3, 4];
+        let b = [5, 6, 7, 8];
+        let c = [9, 10, 11, 12];
+        let angry = apply_hurt_gossip(
+            &mut e,
+            true,
+            &[(Who::Player, a), (Who::Mob(2), b), (Who::Player, c)],
+        );
+        assert_eq!(angry, 2, "only player hits anger the villager");
+        assert_eq!(
+            e.gossips.get(a, GossipType::MinorNegative),
+            gossip::REPUTATION_CHANGE_PER_EVENT
+        );
+        assert_eq!(
+            e.gossips.get(b, GossipType::MinorNegative),
+            gossip::REPUTATION_CHANGE_PER_EVENT
+        );
+        assert_eq!(
+            e.gossips.get(c, GossipType::MinorNegative),
+            gossip::REPUTATION_CHANGE_PER_EVENT
+        );
     }
 }

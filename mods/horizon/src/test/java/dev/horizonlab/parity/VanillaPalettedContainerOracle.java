@@ -4,13 +4,13 @@ import com.google.gson.*;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.nio.file.*;
+import java.lang.reflect.*;
 import java.util.*;
 import java.util.stream.LongStream;
 import net.minecraft.core.IdMap;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
-import net.minecraft.world.level.chunk.Strategy;
 
 /** Runs the real PalettedContainer (single-value, linear, hash-map and global palettes, resize,
  * network write/read, pack/unpack) over scripted edits and records hashes of everything
@@ -20,7 +20,7 @@ public final class VanillaPalettedContainerOracle {
     private static final Gson JSON = new GsonBuilder().serializeNulls().create();
     /** The palettes compare entries by identity, as registry objects allow: intern the boxes. */
     private static final Map<Integer, Integer> INTERNED = new HashMap<>();
-    private static Integer intern(int value) { return INTERNED.computeIfAbsent(value, v -> new Integer(v)); }
+    private static Integer intern(int value) { return INTERNED.computeIfAbsent(value, v -> Integer.valueOf(v)); }
     private static final class Ids implements IdMap<Integer> {
         final int size;
         Ids(int size) { this.size = size; }
@@ -56,13 +56,24 @@ public final class VanillaPalettedContainerOracle {
         byte[] bytes = write(c);
         return bytes.length + ":" + hashBytes(bytes);
     }
+    private static int bitsPerEntry(PalettedContainer<Integer> c) {
+        try {
+            Field data = PalettedContainer.class.getDeclaredField("data");
+            data.setAccessible(true);
+            Object d = data.get(c);
+            Method storage = d.getClass().getMethod("storage");
+            storage.setAccessible(true);
+            return ((net.minecraft.util.BitStorage) storage.invoke(d)).getBits();
+        } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+    }
     /** Input line: name kind initial every i v i v ...; output: one line of fields. */
     private static String scenario(String line) {
         var t = line.trim().split(" ");
         boolean blocks = t[1].equals("blocks");
         int bits = blocks ? 4 : 2;
-        Strategy<Integer> strategy = blocks ? Strategy.createForBlockStates(new Ids(35723)) : Strategy.createForBiomes(new Ids(67));
-        var c = new PalettedContainer<>(intern(Integer.parseInt(t[2])), strategy);
+        Ids ids = blocks ? new Ids(35723) : new Ids(67);
+        PalettedContainer.Strategy strategy = blocks ? PalettedContainer.Strategy.SECTION_STATES : PalettedContainer.Strategy.SECTION_BIOMES;
+        var c = new PalettedContainer<>(ids, intern(Integer.parseInt(t[2])), strategy);
         int every = Integer.parseInt(t[3]);
         var checkpoints = new StringJoiner(",");
         long oldsHash = BASIS;
@@ -74,20 +85,25 @@ public final class VanillaPalettedContainerOracle {
             if (++n % every == 0) checkpoints.add(wire(c));
         }
         var out = new StringJoiner(" ");
-        out.add(t[0]).add(Long.toString(oldsHash)).add("cp=" + checkpoints).add("bits=" + c.bitsPerEntry());
+        out.add(t[0]).add(Long.toString(oldsHash)).add("cp=" + checkpoints).add("bits=" + bitsPerEntry(c));
         out.add("final=" + wire(c)).add("values=" + hashValues(c, bits));
-        var read = new PalettedContainer<>(intern(0), strategy);
+        var read = new PalettedContainer<>(ids, intern(0), strategy);
         read.read(new FriendlyByteBuf(Unpooled.wrappedBuffer(write(c))));
         out.add("read=" + hashValues(read, bits) + "/" + wire(read));
-        var packed = c.pack(strategy);
+        var packed = c.pack(ids, strategy);
         long[] storage = packed.storage().map(LongStream::toArray).orElse(null);
         long storageHash = BASIS;
         if (storage != null) for (long word : storage) for (int j = 0; j < 8; j++) storageHash = fnv(storageHash, (int) (word >> (8 * j)));
         var palette = new StringJoiner(",");
         for (int v : packed.paletteEntries()) palette.add(Integer.toString(v));
-        out.add("packed=" + packed.bitsPerEntry() + "/" + storageHash + "/" + palette);
-        var loaded = PalettedContainer.unpack(strategy, new PalettedContainerRO.PackedData<>(packed.paletteEntries(),
-            Optional.ofNullable(storage).map(LongStream::of), -1)).getOrThrow();
+        out.add("packed=" + (storage == null ? 0 : (storage.length * 64) / strategy.size()) + "/" + storageHash + "/" + palette);
+        PalettedContainer<Integer> loaded;
+        try {
+            Method unpack = PalettedContainer.class.getDeclaredMethod("unpack", IdMap.class, PalettedContainer.Strategy.class, PalettedContainerRO.PackedData.class);
+            unpack.setAccessible(true);
+            loaded = (PalettedContainer<Integer>) ((com.mojang.serialization.DataResult<?>) unpack.invoke(null, ids, strategy,
+                new PalettedContainerRO.PackedData<>(packed.paletteEntries(), Optional.ofNullable(storage).map(LongStream::of)))).getOrThrow();
+        } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
         out.add("loaded=" + hashValues(loaded, bits) + "/" + wire(loaded));
         return out.toString();
     }

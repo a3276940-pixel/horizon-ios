@@ -1,5 +1,5 @@
 //! Command trees that act on entities and the world: `/recipe`, `/damage`,
-//! `/rotate`, `/swing`, `/playsound`, `/stopsound`, `/particle`,
+//! `/rotate`, `/playsound`, `/stopsound`, `/particle`,
 //! `/attribute`, `/ride`, `/spreadplayers`, `/loot`, `/forceload`,
 //! `/fillbiome`, `/worldborder`.
 use super::{
@@ -22,7 +22,7 @@ fn double() -> ArgType {
 pub fn register(d: &mut Dispatcher, root: usize) {
     recipe(d, root);
     damage(d, root);
-    rotate_swing(d, root);
+    rotate(d, root);
     sounds(d, root);
     particle(d, root);
     attribute(d, root);
@@ -59,7 +59,7 @@ pub fn register(d: &mut Dispatcher, root: usize) {
     let f = d.argument(
         feature,
         "feature",
-        ArgType::ResourceOrId("minecraft:worldgen/feature"),
+        ArgType::ResKey("minecraft:worldgen/configured_feature"),
     );
     d.executes(f, "place.feature");
     let pos = d.argument(f, "pos", ArgType::BlockPos);
@@ -152,7 +152,7 @@ fn damage(d: &mut Dispatcher, root: usize) {
     d.executes(cause, "damage");
 }
 
-fn rotate_swing(d: &mut Dispatcher, root: usize) {
+fn rotate(d: &mut Dispatcher, root: usize) {
     let rotate = d.literal(root, "rotate");
     d.requires(rotate, GAMEMASTERS);
     let target = d.argument(rotate, "target", ENTITY);
@@ -166,29 +166,7 @@ fn rotate_swing(d: &mut Dispatcher, root: usize) {
     d.executes(anchor, "rotate");
     let loc = d.argument(facing, "facingLocation", ArgType::Vec3 { center: true });
     d.executes(loc, "rotate");
-
-    let swing = d.literal(root, "swing");
-    d.requires(swing, GAMEMASTERS);
-    d.executes(swing, "swing");
-    let targets = d.argument(swing, "targets", ENTITIES);
-    d.executes(targets, "swing");
-    for hand in ["mainhand", "offhand"] {
-        let h = d.literal(targets, hand);
-        d.executes(h, "swing");
-        let animation = d.argument(
-            h,
-            "animation",
-            ArgType::StrEnum(
-                &["none", "whack", "stab"],
-                "argument.swing_animation.invalid",
-            ),
-        );
-        d.executes(animation, "swing");
-        let duration = d.argument(animation, "duration", ArgType::Time { min: 1 });
-        d.executes(duration, "swing");
-    }
 }
-
 fn sounds(d: &mut Dispatcher, root: usize) {
     let play = d.literal(root, "playsound");
     d.requires(play, GAMEMASTERS);
@@ -331,7 +309,7 @@ fn worldborder(d: &mut Dispatcher, root: usize) {
             "worldborder.set"
         };
         d.executes(distance, id);
-        let time = d.argument(distance, "time", ArgType::Time { min: 0 });
+        let time = d.argument(distance, "time", integer(0));
         d.executes(time, id);
     }
     let center = d.literal(w, "center");
@@ -351,7 +329,7 @@ fn worldborder(d: &mut Dispatcher, root: usize) {
     let v = d.argument(wd, "distance", integer(0));
     d.executes(v, "worldborder.warning.distance");
     let wt = d.literal(warning, "time");
-    let v = d.argument(wt, "time", ArgType::Time { min: 0 });
+    let v = d.argument(wt, "time", integer(0));
     d.executes(v, "worldborder.warning.time");
 }
 

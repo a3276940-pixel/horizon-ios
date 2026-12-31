@@ -167,7 +167,7 @@ fn run_case(dir: &Path, out: &mut String) -> Result<(), Box<dyn std::error::Erro
             let r = match a[0] {
                 "op" => ops.add(OpEntry {
                     user: user(a[1], a[2]),
-                    level: a[3].parse::<i32>()?.clamp(0, 4),
+                    level: a[3].parse::<i32>()?,
                     bypasses_player_limit: a[4].eq_ignore_ascii_case("true"),
                 }),
                 "deop" => ops.remove(&user(a[1], a[2])),
@@ -239,7 +239,6 @@ fn print_properties(p: &ServerProperties, before: &str, out: &mut String) -> std
         ("server-ip", p.server_ip.clone()),
         ("allow-flight", p.allow_flight.to_string()),
         ("motd", p.motd.clone()),
-        ("enable-code-of-conduct", p.code_of_conduct.to_string()),
         ("bug-report-link", p.bug_report_link.clone()),
         ("force-gamemode", p.force_game_mode.to_string()),
         ("enforce-whitelist", p.enforce_whitelist.to_string()),

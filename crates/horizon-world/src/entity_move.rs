@@ -92,11 +92,16 @@ pub trait EntityMoveWorld {
     ) -> Result<(), Self::Error>;
     fn removed(&mut self) -> Result<bool, Self::Error>;
     fn can_simulate(&mut self) -> Result<bool, Self::Error>;
+    /// `movement_restitution::restitute_movement`: `vertical` is whether the move hit
+    /// something vertically (the movement's y isn't the resolved one), `can_simulate`
+    /// `Entity.canSimulateMovement`.
     fn restitute(
         &mut self,
         state: BlockStateId,
         collided_x: bool,
         collided_z: bool,
+        vertical: bool,
+        can_simulate: bool,
         resolved: Vec3,
     ) -> Result<(), Self::Error>;
     fn client_side(&mut self) -> Result<bool, Self::Error>;
@@ -197,18 +202,32 @@ pub fn move_entity<W: EntityMoveWorld>(
     if world.removed()? {
         return Ok(());
     }
-    if world.can_simulate()?
-        && (nonzero_y && world.collision_flags().vertical || world.collision_flags().horizontal)
-    {
-        world.restitute(state, x, z, resolved)?;
-    }
+    // 1.21.5: the horizontal stop, then the block's after-fall-on when the entity can
+    // simulate and the move hit something vertically.
+    let can_simulate = world.can_simulate()?;
+    world.restitute(
+        state,
+        x,
+        z,
+        movement.y != resolved.y,
+        can_simulate,
+        resolved,
+    )?;
     if !world.client_side()? || world.locally_authoritative()? {
         let emission = world.movement_emission()?;
         if emission.anything() && !world.passenger()? {
             world.apply_movement_emission(emission, resolved, p, state)?;
         }
     }
-    let factor = f64::from(world.block_speed_factor()?);
-    let velocity = world.velocity()?.multiply(Vec3::new(factor, 1.0, factor));
+    let factor = world.block_speed_factor()?;
+    let velocity = scale_by_block_speed(world.velocity()?, factor);
     world.set_velocity(velocity)
+}
+/// The last step of `Entity.move`: the horizontal velocity is multiplied by
+/// `getBlockSpeedFactor()` (soul sand, honey), the vertical one is untouched.
+/// Every kind of entity ends its move here, so the player and the mobs share
+/// this one definition.
+pub fn scale_by_block_speed(velocity: Vec3, factor: f32) -> Vec3 {
+    let factor = f64::from(factor);
+    velocity.multiply(Vec3::new(factor, 1.0, factor))
 }

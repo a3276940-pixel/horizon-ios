@@ -14,7 +14,9 @@ use super::{
     brain::{Timed, living_near},
     goals::Cx,
     path::Path,
-    villager_brain::{NEVER, Slot, Tracker, Visible, WalkTarget, compute_path, reached},
+    villager_brain::{
+        NEVER, Slot, Tracker, Visible, WalkTarget, compute_path, is_walk_target_spectator, reached,
+    },
 };
 use crate::projectiles::{Projectile, ProjectileKind};
 use horizon_core::{
@@ -609,7 +611,7 @@ impl B {
                     t.begin(cx.lr, cx.now);
                     // start
                     mem(m).path.set_opt(path.clone());
-                    m.nav_move_to_path(path.clone(), f64::from(*speed));
+                    m.nav_move_to_path(cx.w, path.clone(), f64::from(*speed));
                     if *slide {
                         // SlideToTargetSink.start
                         let at = m.center();
@@ -783,6 +785,7 @@ impl B {
                 m.swing();
                 let mut gcx = Cx {
                     w,
+                    lr: cx.lr,
                     events: cx.events,
                 };
                 super::ai::do_hurt_target(m, target, &mut gcx);
@@ -842,9 +845,13 @@ impl B {
                 }
                 super::breeze::set_pose(m, super::breeze::INHALING);
                 // level.playSound(null, breeze, BREEZE_CHARGE, HOSTILE, 1, 1)
-                let at = [m.position.x, m.position.y, m.position.z];
-                cx.events
-                    .push(MobEvent::Sound("entity.breeze.charge", at, 1.0, 1.0));
+                cx.events.push(MobEvent::entity_sound(
+                    m,
+                    "entity.breeze.charge",
+                    5,
+                    1.0,
+                    1.0,
+                ));
                 if let Some(p) = mem(m).breeze_jump_target.value() {
                     look_at_eyes(
                         m,
@@ -938,10 +945,11 @@ impl B {
             } => {
                 let still = path.is_some()
                     && last_target.is_some()
-                    && mem(m)
-                        .walk_target
-                        .value()
-                        .is_some_and(|walk| !m.ai.nav.is_done() && !reached(m, cx.w, &walk));
+                    && mem(m).walk_target.value().is_some_and(|walk| {
+                        !m.ai.nav.is_done()
+                            && !reached(m, cx.w, &walk)
+                            && !is_walk_target_spectator(cx.w, &walk)
+                    });
                 if now > t.end || !still {
                     self.do_stop(m, cx);
                     return;
@@ -960,7 +968,7 @@ impl B {
                     if d > 4 && compute_path(m, cx.w, cx.now, &walk, path, speed, cant_reach) {
                         *last_target = Some(now_target);
                         mem(m).path.set_opt(path.clone());
-                        m.nav_move_to_path(path.clone(), f64::from(*speed));
+                        m.nav_move_to_path(cx.w, path.clone(), f64::from(*speed));
                     }
                 }
             }
@@ -1070,7 +1078,7 @@ fn manhattan_sq(a: [i32; 3], b: [i32; 3]) -> i64 {
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
+        (Some(a), Some(b)) => a.same_as(Some(b)) && a.target == b.target,
         _ => false,
     }
 }

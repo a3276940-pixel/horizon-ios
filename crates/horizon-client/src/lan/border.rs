@@ -2,7 +2,7 @@
 //! level (`PlayerList.sendLevelInfo`), then each change as
 //! `BorderChangeListener` broadcasts it: a new centre, a new size, a size
 //! change in progress, a new warning time or distance.
-use crate::worldborder::WorldBorder;
+use crate::worldborder::{WorldBorder, lerp_ticks_to_ms, warning_ticks_to_seconds};
 use horizon_protocol::packets::play::{self, Clientbound as C};
 
 /// `ClientboundInitializeBorderPacket`.
@@ -13,10 +13,10 @@ pub fn initialize(b: &WorldBorder) -> play::InitializeBorder {
         center_z,
         old_size: b.size(),
         new_size: b.target_size(),
-        lerp_time: b.remaining_ticks(),
+        lerp_time: lerp_ticks_to_ms(b.remaining_ticks()),
         absolute_max_size: b.absolute_max_size(),
         warning_blocks: b.warning_distance,
-        warning_time: b.warning_time,
+        warning_time: warning_ticks_to_seconds(b.warning_time),
     }
 }
 
@@ -64,7 +64,7 @@ impl Sent {
                 out.push(C::SetBorderLerpSize(play::SetBorderLerpSize {
                     old_size: now.size,
                     new_size: now.target,
-                    lerp_time: now.remaining,
+                    lerp_time: lerp_ticks_to_ms(now.remaining),
                 }));
             }
         } else if now.size != self.size && !(self.remaining > 0 && now.size == self.target) {
@@ -72,7 +72,7 @@ impl Sent {
         }
         if now.warning_time != self.warning_time {
             out.push(C::SetBorderWarningDelay(play::SetBorderWarningDelay {
-                delay: now.warning_time,
+                delay: warning_ticks_to_seconds(now.warning_time),
             }));
         }
         if now.warning_distance != self.warning_distance {

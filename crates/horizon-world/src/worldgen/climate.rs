@@ -72,11 +72,13 @@ impl ClimateSampler {
         quart: [i32; 3],
     ) -> Result<TargetPoint, SampleError> {
         let position = quart.map(|coordinate| coordinate.wrapping_shl(2));
-        let mut values = [0.; 6];
+        let mut values = [0.0_f64; 6];
         for (sampler, value) in self.samplers.iter().zip(&mut values) {
             *value = sampler.sample_value(context, position)?;
         }
-        Ok(TargetPoint::from_values(values))
+        // 1.21.5 Climate.Sampler.sample casts each double density to float
+        // before quantizeCoord.
+        Ok(TargetPoint::from_values(values.map(|value| value as f32)))
     }
     /// Prepare all six field buffers in declaration order on the quart lattice.
     /// Lookup quantizes the retained bulk values rather than resampling scalars.
@@ -87,7 +89,7 @@ impl ClimateSampler {
         extents: [i32; 3],
     ) -> Result<ClimateVolume, SampleError> {
         let volume = DensityVolume::new(extents, quart_minimum.map(|v| v.wrapping_shl(2)), [4; 3])?;
-        let mut fields = std::array::from_fn(|_| vec![0.; volume.size()]);
+        let mut fields: [Vec<f64>; 6] = std::array::from_fn(|_| vec![0.0; volume.size()]);
         for (sampler, field) in self.samplers.iter().zip(&mut fields) {
             sampler.sample_volume(context, field, volume)?;
         }
@@ -102,7 +104,7 @@ impl ClimateSampler {
 pub struct ClimateVolume {
     quart_minimum: [i32; 3],
     volume: DensityVolume,
-    fields: [Vec<f32>; 6],
+    fields: [Vec<f64>; 6],
 }
 impl ClimateVolume {
     /// Coordinates must be inside the prepared quart volume. The bounded Rust
@@ -112,7 +114,7 @@ impl ClimateVolume {
             std::array::from_fn(|i| quart[i].wrapping_sub(self.quart_minimum[i]) as usize);
         let index = self.volume.index(relative)?;
         Some(TargetPoint::from_values(std::array::from_fn(|i| {
-            self.fields[i][index]
+            self.fields[i][index] as f32
         })))
     }
 }

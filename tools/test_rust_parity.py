@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import random
 import subprocess
+import time
 import zipfile
 
 try:
@@ -99,6 +100,14 @@ def verify_artifacts():
             if lab.digest(library, "sha256") != checksum:
                 raise ValueError(f"Dependency checksum changed: {relative}")
             libraries.append(library)
+    # 1.21.5 is obfuscated: the oracles use the jars horizon-prepare remapped with Mojang's names.
+    named = lab.named_jars(directory)
+    if named:
+        jars = named
+        # 1.21.5's classes carry javax.annotation.Nullable: javac needs JSR 305 (horizon-prepare fetched it for remapping).
+        jsr = directory / "remap" / "jsr305-3.0.2.jar"
+        if jsr.is_file():
+            libraries.append(jsr)
     return lock, jars, libraries
 
 
@@ -128,11 +137,106 @@ def compare(reference, candidate):
 
 def run(command, **kwargs):
     # A hang guard only: a loaded machine (14 harnesses at once on the Mac mini) can take minutes for one oracle.
-    subprocess.run(command, cwd=lab.ROOT, check=True, timeout=900, **kwargs)
+    subprocess.run(command, cwd=lab.ROOT, check=True, timeout=3600, **kwargs)
+
+
+def _parallel_marker(entry):
+    path = os.environ.get('PARITY_PARALLEL_TIMING')
+    if path:
+        with open(path, 'a', encoding='utf-8') as stream:
+            stream.write(json.dumps(entry) + '\n')
+
+
+def run_parallel(jobs, timeout=3600):
+    """Start every `(name, command[, kwargs])` job at once, then wait for all of them.
+
+    kwargs go to subprocess.Popen (cwd defaults to the repository root); a job's own
+    `timeout` overrides the hang guard. Every process is reaped before a failure is raised.
+    When PARITY_PARALLEL_TIMING names a file, pid/start/end records are appended for overlap checks.
+    """
+    running, failure = [], None
+    try:
+        for job in jobs:
+            name, command = job[0], job[1]
+            kwargs = dict(job[2]) if len(job) > 2 else {}
+            limit = kwargs.pop('timeout', timeout)
+            cwd = kwargs.pop('cwd', lab.ROOT)
+            env = kwargs.pop('env', None)
+            command = [str(part) for part in command]
+            process = subprocess.Popen(command, cwd=cwd, env=env, **kwargs)
+            at = time.time()
+            _parallel_marker({'name': name, 'event': 'start', 'pid': process.pid, 'at': at})
+            running.append({'name': name, 'command': command, 'process': process, 'limit': limit, 'started': at})
+        codes, pending = [], list(running)
+        while pending:
+            for job in list(pending):
+                status = job['process'].poll()
+                if status is None:
+                    if time.time() - job['started'] > job['limit']:
+                        job['process'].kill()
+                        job['process'].wait()
+                        status = 'timeout'
+                        _parallel_marker({'name': job['name'], 'event': 'end', 'pid': job['process'].pid,
+                                          'at': time.time(), 'returncode': status})
+                        if failure is None:
+                            failure = RuntimeError(f"{job['name']} timed out after {job['limit']}s")
+                        codes.append(status)
+                        pending.remove(job)
+                    continue
+                _parallel_marker({'name': job['name'], 'event': 'end', 'pid': job['process'].pid,
+                                  'at': time.time(), 'returncode': status})
+                if status and failure is None:
+                    error = subprocess.CalledProcessError(status, job['command'])
+                    error.job_name = job['name']
+                    failure = error
+                codes.append(status)
+                pending.remove(job)
+            if pending:
+                time.sleep(0.01)
+        if failure is not None:
+            raise failure
+        return [job['process'].returncode for job in running]
+    finally:
+        for job in running:
+            if job['process'].poll() is None:
+                job['process'].kill()
+                job['process'].wait()
+
+
+def run_logged_parallel(build, jobs, timeout=3600):
+    """Run `(name, command[, kwargs])` jobs concurrently, each logging to build/<name>.log."""
+    build = Path(build)
+    logs = {}
+    try:
+        for job in jobs:
+            logs[job[0]] = (build / f'{job[0]}.log').open('w', encoding='utf-8')
+        prepared = []
+        for job in jobs:
+            name, command = job[0], job[1]
+            kwargs = dict(job[2]) if len(job) > 2 else {}
+            kwargs.setdefault('stdout', logs[name])
+            kwargs.setdefault('stderr', subprocess.STDOUT)
+            prepared.append((name, command, kwargs))
+        return run_parallel(prepared, timeout=timeout)
+    finally:
+        for log in logs.values():
+            log.close()
+
+
+def repo_path(path):
+    """`path` relative to the repository. Its absolute spelling first: a worktree's `.local` may be a
+    link (a junction on Windows) to another checkout's, which resolving would leave; then its
+    resolved one, for a root reached through a link (macOS's /var is /private/var)."""
+    for candidate in (Path(os.path.abspath(path)), Path(path).resolve()):
+        try:
+            return str(candidate.relative_to(lab.ROOT))
+        except ValueError:
+            pass
+    raise ValueError(f"{path} is outside {lab.ROOT}")
 
 
 def source_hashes(sources):
-    return {str(Path(path).resolve().relative_to(lab.ROOT)): lab.digest(Path(path), "sha256") for path in sources}
+    return {repo_path(path): lab.digest(Path(path), "sha256") for path in sources}
 
 
 def ensure_sources_unchanged(sources, expected):

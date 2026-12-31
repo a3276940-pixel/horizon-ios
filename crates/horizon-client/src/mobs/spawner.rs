@@ -105,7 +105,8 @@ impl SpawnDataExt for SpawnData {
     }
     fn valid_position<L: SpawnerLevel>(r: CustomSpawnRules, l: &L, x: i32, y: i32, z: i32) -> bool {
         let block = l.block_light(x, y, z);
-        let sky = (l.sky_light(x, y, z) - l.sky_darken()).max(0);
+        // 1.21.5 `CustomSpawnRules.isValidPosition`: `getBrightness(LightLayer.SKY)`, no darkening.
+        let sky = l.sky_light(x, y, z);
         (r.block.0..=r.block.1).contains(&block) && (r.sky.0..=r.sky.1).contains(&sky)
     }
 }
@@ -121,6 +122,88 @@ pub(crate) fn cube_scale(id: &str, entity: &Compound) -> f32 {
     }
     number(entity.get(&JavaString::from("Size")))
         .map_or(1, |size| (size as i32).saturating_add(1).clamp(1, 127)) as f32
+}
+
+/// The width and height of the entity `EntityType.loadEntityRecursive` makes
+/// from a spawner's entity compound (`readAdditionalSaveData`), before any
+/// `finalizeSpawn`: the type's box scaled by its cube size, baby age (an
+/// `Age` below 0 for ageable mobs, `IsBaby` for zombies, piglins and zoglins)
+/// and the other NBT-driven sizes (a pufferfish's puff state, a phantom's
+/// size, a salmon's variant). The obstruction test sees this box.
+pub fn loaded_dimensions(
+    id: &str,
+    species: Species,
+    width: f32,
+    height: f32,
+    entity: &Compound,
+) -> (f32, f32) {
+    use crate::mobs::{
+        aquatic,
+        drops::can_be_baby,
+        finalize::ageable,
+        species::{self, Baby},
+    };
+    let scale = cube_scale(id, entity);
+    let (mut w, mut h) = (width * scale, height * scale);
+    // AgeableMob.readAdditionalSaveData reads `Age` (when the mob can be a
+    // baby); the non-ageable zombies, piglins and zoglins read `IsBaby`.
+    let saves_age = species == Species::Tadpole || (ageable(species) && can_be_baby(species));
+    let baby = if saves_age {
+        number(entity.get(&JavaString::from("Age"))).unwrap_or(0) < 0
+    } else {
+        matches!(
+            species,
+            Species::Zombie
+                | Species::Husk
+                | Species::Drowned
+                | Species::ZombieVillager
+                | Species::ZombifiedPiglin
+                | Species::Piglin
+                | Species::Zoglin
+        ) && number(entity.get(&JavaString::from("IsBaby"))).unwrap_or(0) != 0
+    };
+    if baby {
+        match species::def(species).baby {
+            Baby::Abs(bw, bh, _) => {
+                w = bw as f32;
+                h = bh as f32;
+            }
+            Baby::Scale(s, _) => {
+                let s = s as f32;
+                w *= s;
+                h *= s;
+            }
+            Baby::None => {}
+        }
+    }
+    if species == Species::Pufferfish {
+        let state = number(entity.get(&JavaString::from("PuffState")))
+            .unwrap_or(0)
+            .min(2) as i32;
+        let s = aquatic::puff_scale(state) as f32;
+        w *= s;
+        h *= s;
+    } else if species == Species::Phantom {
+        let size = number(entity.get(&JavaString::from("size")))
+            .unwrap_or(0)
+            .clamp(0, 64) as f32;
+        let s = 1.0 + 0.15 * size;
+        w *= s;
+        h *= s;
+    } else if species == Species::Salmon {
+        let variant = match entity.get(&JavaString::from("type")) {
+            Some(Tag::String(t)) => match t.to_string_lossy().as_str() {
+                "small" => 0,
+                "large" => 2,
+                _ => 1,
+            },
+            _ => 1,
+        };
+        let s = aquatic::salmon_scale(variant);
+        w *= s;
+        h *= s;
+    }
+    (w, h)
 }
 
 /// `EquipmentTable.CODEC`: the loot table and the drop chance of each
@@ -271,6 +354,15 @@ pub trait SpawnerExt: Sized {
         random: &mut impl RandomSource,
         events: &mut Vec<SpawnerEvent>,
     );
+    /// `setEntityData` (`TypedEntityData.loadInto`): an op's spawn egg with
+    /// entity data: the next data's `id`, then `data` merged into it.
+    fn set_entity_data(
+        &mut self,
+        id: &str,
+        data: &Compound,
+        random: &mut impl RandomSource,
+        events: &mut Vec<SpawnerEvent>,
+    );
     /// `isNearPlayer`.
     fn near_player<L: SpawnerLevel>(&self, l: &L, pos: [i32; 3]) -> bool;
     /// `delay`: the next delay, a new potential (when there are any) and the
@@ -415,6 +507,18 @@ impl SpawnerExt for Spawner {
             d.entity.insert("id".into(), Tag::String(id.into()));
         }
     }
+    fn set_entity_data(
+        &mut self,
+        id: &str,
+        data: &Compound,
+        random: &mut impl RandomSource,
+        events: &mut Vec<SpawnerEvent>,
+    ) {
+        self.set_entity_id(id, random, events);
+        if let Some(d) = self.next_data_mut() {
+            crate::data_cmd::merge_compound(&mut d.entity, data);
+        }
+    }
     fn near_player<L: SpawnerLevel>(&self, l: &L, pos: [i32; 3]) -> bool {
         l.alive_player_near(
             f64::from(pos[0]) + 0.5,
@@ -552,18 +656,20 @@ impl SpawnerExt for Spawner {
                 placed[1].floor() as i32,
                 placed[2].floor() as i32,
             ];
-            let scale = cube_scale(&id, &data.entity);
-            let bounds = spawn_selection::spawn_box(
-                placed[0],
-                placed[1],
-                placed[2],
-                width * scale,
-                height * scale,
-            );
+            let (width, height) = loaded_dimensions(&id, s, width, height, &data.entity);
+            let bounds = spawn_selection::spawn_box(placed[0], placed[1], placed[2], width, height);
             let rules_ok = data.custom_spawn_rules.is_some()
                 || spawn_selection::mob_spawn_rules(s, l, own[0], own[1], own[2]);
             if !rules_ok
-                || !spawn_selection::spawn_obstruction(s, l, bounds, &added, own[0], own[1], own[2])
+                || !spawn_selection::spawn_obstruction(
+                    s,
+                    l,
+                    bounds,
+                    Some(&added),
+                    own[0],
+                    own[1],
+                    own[2],
+                )
             {
                 continue;
             }
@@ -731,6 +837,37 @@ mod tests {
     }
 
     #[test]
+    fn entity_data_sets_the_id_and_merges_into_the_next_entity() {
+        let mut s = Spawner::load(&tag(
+            "{SpawnData:{entity:{id:\"zombie\",Health:5.0f,equipment:{head:{id:\"minecraft:iron_helmet\"}}}}}",
+        ));
+        let Tag::Compound(data) = tag(
+            "{id:\"minecraft:skeleton\",CustomName:\"Guard\",equipment:{mainhand:{id:\"minecraft:bow\"}}}",
+        ) else {
+            panic!("compound");
+        };
+        let mut events = Vec::new();
+        s.set_entity_data(
+            "minecraft:skeleton",
+            &data,
+            &mut LegacyRandom::new(0),
+            &mut events,
+        );
+        let entity = &s.next_data().unwrap().entity;
+        let get = |k: &str| entity.get(&JavaString::from(k)).cloned();
+        // CompoundTag.merge: the egg's keys over the old ones, nested
+        // compounds merged, the rest kept.
+        assert_eq!(get("id"), Some(Tag::String("minecraft:skeleton".into())));
+        assert_eq!(get("CustomName"), Some(Tag::String("Guard".into())));
+        assert_eq!(get("Health"), Some(tag("5.0f")));
+        let Some(Tag::Compound(equipment)) = get("equipment") else {
+            panic!("equipment");
+        };
+        assert!(equipment.contains_key(&JavaString::from("head")));
+        assert!(equipment.contains_key(&JavaString::from("mainhand")));
+    }
+
+    #[test]
     fn generated_spawner_keeps_no_potentials() {
         let s = Spawner::load(&tag(
             "{SpawnData:{entity:{id:\"minecraft:cave_spider\"}},SpawnPotentials:[]}",
@@ -765,5 +902,124 @@ mod tests {
         );
         assert_eq!(light_limit(Some(&tag("[I;9,2]"))), None);
         assert_eq!(encode_range((3, 3)), Tag::Int(3));
+    }
+
+    #[test]
+    fn spawner_defaults_empty() {
+        let s = Spawner::default();
+        assert_eq!(s.next_data(), None);
+        assert!(s.potentials.is_empty());
+    }
+
+    #[test]
+    fn loaded_dimensions_apply_nbt_baby_and_cube_size() {
+        let compound = |snbt: &str| match tag(snbt) {
+            Tag::Compound(c) => c,
+            _ => unreachable!(),
+        };
+        // Zombie.BABY_DIMENSIONS: 0.6 x 1.95 scaled by 0.5.
+        assert_eq!(
+            loaded_dimensions(
+                "minecraft:zombie",
+                Species::Zombie,
+                0.6,
+                1.95,
+                &compound("{IsBaby:1b}")
+            ),
+            (0.3, 0.975)
+        );
+        assert_eq!(
+            loaded_dimensions(
+                "minecraft:zombie",
+                Species::Zombie,
+                0.6,
+                1.95,
+                &compound("{IsBaby:0b}")
+            ),
+            (0.6, 1.95)
+        );
+        // AgeableMob: a negative Age is a baby; 0 is an adult.
+        assert_eq!(
+            loaded_dimensions(
+                "minecraft:pig",
+                Species::Pig,
+                1.0,
+                1.0,
+                &compound("{Age:-100}")
+            ),
+            (0.5, 0.5)
+        );
+        assert_eq!(
+            loaded_dimensions(
+                "minecraft:pig",
+                Species::Pig,
+                1.0,
+                1.0,
+                &compound("{Age:0}")
+            ),
+            (1.0, 1.0)
+        );
+        // Slime.readAdditionalSaveData: Size + 1 scales the box.
+        assert_eq!(
+            loaded_dimensions(
+                "minecraft:slime",
+                Species::Slime,
+                1.0,
+                1.0,
+                &compound("{Size:2}")
+            ),
+            (3.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn trial_spawn_2410_obstruction_uses_the_baby_zombie_box() {
+        let zombie = match tag("{IsBaby:1b}") {
+            Tag::Compound(c) => c,
+            _ => unreachable!(),
+        };
+        let (w, h) = loaded_dimensions("minecraft:zombie", Species::Zombie, 0.6, 1.95, &zombie);
+        let first = spawn_selection::spawn_box(
+            -1.573_153_670_366_716_4,
+            -1.0,
+            -0.625_257_704_348_197_9,
+            w,
+            h,
+        );
+        let b =
+            spawn_selection::spawn_box(-2.084_689_381_380_756, 0.0, -0.981_458_930_632_286_3, w, h);
+        let c = spawn_selection::spawn_box(
+            -1.922_722_983_011_143_9,
+            0.0,
+            -0.594_709_226_746_963_8,
+            w,
+            h,
+        );
+        assert!(!first.intersects(b));
+        assert!(!first.intersects(c));
+        // The adult box the fixture used to store does overlap both attempts.
+        let adult = spawn_selection::spawn_box(
+            -1.573_153_670_366_716_4,
+            -1.0,
+            -0.625_257_704_348_197_9,
+            0.6,
+            1.95,
+        );
+        let b_adult = spawn_selection::spawn_box(
+            -2.084_689_381_380_756,
+            0.0,
+            -0.981_458_930_632_286_3,
+            0.6,
+            1.95,
+        );
+        let c_adult = spawn_selection::spawn_box(
+            -1.922_722_983_011_143_9,
+            0.0,
+            -0.594_709_226_746_963_8,
+            0.6,
+            1.95,
+        );
+        assert!(adult.intersects(b_adult));
+        assert!(adult.intersects(c_adult));
     }
 }

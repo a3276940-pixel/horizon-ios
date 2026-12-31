@@ -92,11 +92,32 @@ pub fn set_grabbing(grabbing: bool) {
     imp::set_grabbing(grabbing)
 }
 
+/// Stack a call into the game gets: more than the game ever needs.
+const GAME_STACK: usize = 64 << 20;
+/// Free stack below which [`on_game_stack`] switches to a fresh segment. Larger than the
+/// 1 MB main thread, so a call from it always switches; a nested call already on the big
+/// stack has plenty left and stays.
+const RED_ZONE: usize = 32 << 20;
+
+/// Runs `f` on a large stack, on this same thread.
+///
+/// iOS gives the main thread 1 MB (and under LiveContainer it is shared with the host app),
+/// but the game needs desktop-sized stacks (see horizon-client's `build.rs`, which raises
+/// the desktop main thread to 8 MB). The game must stay on the main thread: UIKit calls
+/// need it, and wgpu's Metal surface creation (raw-window-metal's `Layer::from_ui_view`)
+/// panics elsewhere. So it switches stacks instead of threads. The crash this fixes was
+/// `pollster::block_on(Renderer::new(..))`, a ~52 KB frame, overflowing the 1 MB stack.
+fn on_game_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(RED_ZONE, GAME_STACK, f)
+}
+
 fn with_engine(f: impl FnOnce(&mut dyn Engine)) {
-    ENGINE.with(|e| {
-        if let Some(engine) = e.borrow_mut().as_mut() {
-            f(engine.as_mut());
-        }
+    on_game_stack(|| {
+        ENGINE.with(|e| {
+            if let Some(engine) = e.borrow_mut().as_mut() {
+                f(engine.as_mut());
+            }
+        });
     });
 }
 
@@ -129,12 +150,14 @@ pub unsafe extern "C" fn amethyst_engine_launch(
         height: height.max(1),
         scale: f64::from(scale),
     };
-    let started = STARTER
-        .get()
-        .ok_or_else(|| {
-            "the game registered no way to start (amethyst_shell::set_starter)".to_owned()
-        })
-        .and_then(|start| start(launch));
+    let started = on_game_stack(|| {
+        STARTER
+            .get()
+            .ok_or_else(|| {
+                "the game registered no way to start (amethyst_shell::set_starter)".to_owned()
+            })
+            .and_then(|start| start(launch))
+    });
     match started {
         Ok(engine) => {
             ENGINE.with(|e| *e.borrow_mut() = Some(engine));
@@ -163,7 +186,9 @@ pub extern "C" fn amethyst_engine_frame() -> bool {
     let mut running = false;
     with_engine(|e| running = e.frame());
     if !running {
-        ENGINE.with(|e| e.borrow_mut().take());
+        // Dropping the game runs its destructors: on the big stack too.
+        let engine = ENGINE.with(|e| e.borrow_mut().take());
+        on_game_stack(|| drop(engine));
     }
     running
 }

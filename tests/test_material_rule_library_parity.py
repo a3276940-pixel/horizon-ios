@@ -14,9 +14,11 @@ class MaterialRuleLibraryCorpusTests(unittest.TestCase):
         self.assertTrue(any(f['possible_biomes'] is None for f in fixtures))
         self.assertTrue(all(f['real_noise'] for f in fixtures))
         self.assertTrue(all(f['library_rules']==['minecraft:leaf'] for f in fixtures))
+        self.assertIsNone(fixtures[0]['possible_biomes'])
         values=[json.loads(v) for v in fixtures[0]['library_json']]
-        self.assertIn({'type':'block','result_state':{'id':'minecraft:water','properties':{'level':'+01'}}},values)
-        self.assertTrue(any(isinstance(v,dict) and v.get('raw_ore_chance')==1.01 for v in values))
+        self.assertIn({'type':'block','result_state':{'Name':'minecraft:water','Properties':{'level':'+01'}}},values)
+        self.assertTrue(any(isinstance(v,dict) and v.get('type')=='block' and isinstance(v.get('result_state'),dict) and 'Name' in v['result_state'] for v in values))
+        self.assertFalse(any(isinstance(v,dict) and v.get('type')=='ore_vein' for v in values))
         ops=fixtures[0]['ops']
         self.assertTrue(any(ops[i][0]=='apply' and ops[i+1][0]=='apply' and ops[i][1:]!=ops[i+1][1:] for i in range(len(ops)-1)))
 

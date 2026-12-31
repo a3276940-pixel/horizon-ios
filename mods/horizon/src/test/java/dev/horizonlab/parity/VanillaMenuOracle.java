@@ -62,7 +62,7 @@ public final class VanillaMenuOracle {
 
     static final class Server extends net.minecraft.server.dedicated.DedicatedServer {
         Server() {
-            super(null, null, null, null, null, null, null, null, null, null);
+            super(null, null, null, null, null, null, null, null);
         }
         @Override public RecipeManager getRecipeManager() { return recipes; }
     }
@@ -77,14 +77,14 @@ public final class VanillaMenuOracle {
     static final class World extends ServerLevel {
         Server server;
         World() {
-            super(null, null, null, null, null, null, false, 0L, List.of(), false);
+            super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);
         }
         @Override public net.minecraft.server.MinecraftServer getServer() { return server; }
         @Override public RecipeManager recipeAccess() { return recipes; }
         @Override public boolean isClientSide() { return false; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return FeatureFlags.DEFAULT_FLAGS; }
         @Override public net.minecraft.core.RegistryAccess registryAccess() { return ParityData.access; }
-        @Override public net.minecraft.world.level.gamerules.GameRules getGameRules() { return new net.minecraft.world.level.gamerules.GameRules(FeatureFlags.DEFAULT_FLAGS); }
+        @Override public net.minecraft.world.level.GameRules getGameRules() { return new net.minecraft.world.level.GameRules(FeatureFlags.DEFAULT_FLAGS); }
         @Override public void levelEvent(net.minecraft.world.entity.Entity p, int type, BlockPos pos, int data) { }
         @Override public void playSeededSound(net.minecraft.world.entity.Entity p, double x, double y, double z, net.minecraft.core.Holder<net.minecraft.sounds.SoundEvent> s, net.minecraft.sounds.SoundSource c, float v, float pitch, long seed) { }
         @Override public boolean addFreshEntity(net.minecraft.world.entity.Entity e) { return true; }
@@ -125,8 +125,7 @@ public final class VanillaMenuOracle {
         @Override public boolean hasInfiniteMaterials() { return creative; }
         @Override public boolean isCreative() { return creative; }
         @Override public boolean isSpectator() { return false; }
-        @Override public EntityType<?> getType() { return net.minecraft.world.entity.EntityTypes.PLAYER; }
-        @Override public net.minecraft.core.Holder<EntityType<?>> typeHolder() { return net.minecraft.world.entity.EntityTypes.PLAYER.builtInRegistryHolder(); }
+        @Override public EntityType<?> getType() { return net.minecraft.world.entity.EntityType.PLAYER; }
         @Override public boolean canUseSlot(EquipmentSlot slot) { return true; }
         @Override public void onEquipItem(EquipmentSlot slot, ItemStack old, ItemStack now) {
             if (!ItemStack.isSameItemSameComponents(old, now)) equips.add(slot.getName() + ":" + ParityData.canon(now));
@@ -135,7 +134,7 @@ public final class VanillaMenuOracle {
         @Override public void playSound(net.minecraft.sounds.SoundEvent sound, float volume, float pitch) {
             sounds.add(sound.location().toString());
         }
-        @Override public ItemEntity drop(ItemStack stack, boolean thrown, net.minecraft.util.Prediction p) {
+        @Override public ItemEntity drop(ItemStack stack, boolean thrown, boolean p) {
             if (!stack.isEmpty()) drops.add(ParityData.canon(stack));
             return null;
         }
@@ -234,7 +233,7 @@ public final class VanillaMenuOracle {
     static Optional<net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect>> effect(JsonElement name) {
         if (name.isJsonNull()) return Optional.empty();
         return net.minecraft.core.registries.BuiltInRegistries.MOB_EFFECT
-            .get(net.minecraft.resources.Identifier.parse(name.getAsString()))
+            .get(net.minecraft.resources.ResourceLocation.parse(name.getAsString()))
             .map(h -> (net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect>) h);
     }
 
@@ -286,7 +285,6 @@ public final class VanillaMenuOracle {
                     player.world = world;
                     player.creative = f.get("creative").getAsBoolean();
                     player.advancements = make(net.minecraft.server.PlayerAdvancements.class);
-                    set(player.advancements, net.minecraft.server.PlayerAdvancements.class, "activeTriggers", new java.util.IdentityHashMap<>());
                     set(player, ServerPlayer.class, "connection", make(Connection.class));
                     // AnvilMenu.onTake filters a new name; the anvil's result needs the levels.
                     set(player, ServerPlayer.class, "textFilter", net.minecraft.server.network.TextFilter.DUMMY);
@@ -374,14 +372,14 @@ public final class VanillaMenuOracle {
                                 for (var target : menu.slots) {
                                     if (target.mayPickup(player) && target.hasItem() && target.container == clicked.container
                                         && AbstractContainerMenu.canItemQuickReplace(target, moved, true)) {
-                                        menu.clicked(target.index, 0, ContainerInput.QUICK_MOVE, player);
+                                        menu.clicked(target.index, 0, ClickType.QUICK_MOVE, player);
                                     }
                                 }
                             }
                             out.println(clickState(menu, inv));
                             continue;
                         }
-                        var input = ContainerInput.valueOf(kind);
+                        var input = ClickType.valueOf(kind);
                         try {
                             menu.clicked(slot, button, input, player);
                         } catch (RuntimeException e) {

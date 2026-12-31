@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 26.3 block-entity render-state extraction (extractRenderState) does not exist; 1.21.5 renderers draw directly. It also needs 26.3-only client.model.object.* layout, world.clock.ClockManager, world.attribute.EnvironmentAttributeSystem, Level.RespawnData and 26.3 Player/Level constructor/abstract contracts.
+ * 1.21.5 replacement plan: Replace with a 1.21.5 ticking-only oracle around the real BlockEntityTickers/block-entity fields and level callbacks, split by block family (chest, book, shulker, bell, conduit, skull, pot, gateway); keep render-state derivation in Rust unit tests or a new renderer oracle.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
@@ -181,7 +186,7 @@ public final class VanillaBlockEntityAnimOracle {
     static Mob mob(JsonObject e, World world) throws Exception {
         Mob m = make(Mob.class);
         m.living = !e.has("alive") || e.get("alive").getAsBoolean();
-        put(m, Entity.class, "type", e.has("raider") && e.get("raider").getAsBoolean() ? EntityTypes.PILLAGER : EntityTypes.COW);
+        put(m, Entity.class, "type", e.has("raider") && e.get("raider").getAsBoolean() ? EntityType.PILLAGER : EntityType.COW);
         var p = e.getAsJsonArray("pos");
         put(m, Entity.class, "position", new Vec3(p.get(0).getAsDouble(), p.get(1).getAsDouble(), p.get(2).getAsDouble()));
         if (e.has("removed") && e.get("removed").getAsBoolean()) put(m, Entity.class, "removalReason", Entity.RemovalReason.KILLED);

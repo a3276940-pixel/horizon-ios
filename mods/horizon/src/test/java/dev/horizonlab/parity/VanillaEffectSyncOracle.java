@@ -97,7 +97,7 @@ public final class VanillaEffectSyncOracle {
             }
         }
     }
-    static final class Actor extends net.minecraft.world.entity.monster.zombie.Zombie {
+    static final class Actor extends net.minecraft.world.entity.monster.Zombie {
         Data d; Actor() { super(null, null); }
         @Override protected void updateInvisibilityStatus() { d.event("invisibility"); super.updateInvisibilityStatus(); }
         @Override protected void removeEffectParticles() { d.event("remove-particles"); super.removeEffectParticles(); }
@@ -110,7 +110,7 @@ public final class VanillaEffectSyncOracle {
         @Override public void onSyncedDataUpdated(EntityDataAccessor<?> key) { d.event("updated " + key.id()); }
     }
     static final class EffectLevel extends ServerLevel {
-        Data d; EffectLevel() { super(null,null,null,null,null,null,false,0L,List.of(),false); }
+        Data d; EffectLevel() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
         @Override public boolean isClientSide() { d.event("client"); return d.client; }
     }
     @SuppressWarnings("unchecked")

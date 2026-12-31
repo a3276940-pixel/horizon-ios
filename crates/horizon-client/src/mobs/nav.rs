@@ -3,9 +3,12 @@
 //! stuck detection and path timeouts.
 use super::{
     Mob, MobWorld,
-    path::{Evaluator, Finder, Path, PathMob, PathType},
+    path::{Evaluator, Finder, Path, PathMob, PathNode, PathType},
 };
 use horizon_core::geometry::Vec3;
+use horizon_server_mods::servux::debug::{
+    DebugPath, DebugPathNode, VANILLA_DEBUG_PATH, path_payload,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NavKind {
@@ -16,7 +19,12 @@ pub enum NavKind {
         breach: bool,
     },
     Flying,
-    Amphibious,
+    /// `AmphibiousPathNavigation` (`Axolotl`, `Drowned`, `Turtle`, and the
+    /// `Frog`, whose `FrogPathNavigation.prefersShallowSwimming` costs the
+    /// water nodes deeper than ten blocks under sea level.
+    Amphibious {
+        prefers_shallow: bool,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct Navigation {
@@ -32,6 +40,8 @@ pub struct Navigation {
     timeout_limit: f64,
     pub max_distance_to_waypoint: f32,
     delayed_recompute: bool,
+    /// `ServerLevel.sendBlockUpdated` asked for a recompute: made at the next tick.
+    pending_recompute: bool,
     time_last_recompute: i64,
     pub target_pos: Option<[i32; 3]>,
     reach_range: i32,
@@ -51,6 +61,16 @@ pub struct Navigation {
     /// WallClimberNavigation.pathToPosition
     climb_to: Option<[i32; 3]>,
 }
+/// A controlling passenger uses the vehicle's actual navigation, but the
+/// passenger's private navigation still ticks in Mob.serverAiStep.
+#[derive(Clone, Debug)]
+pub(super) struct Redirect {
+    pub own: Navigation,
+    pub body: PathMob,
+    pub follow_range: f32,
+    pub passenger: bool,
+    pub in_liquid: bool,
+}
 impl Default for Navigation {
     fn default() -> Self {
         Self {
@@ -66,6 +86,7 @@ impl Default for Navigation {
             timeout_limit: 0.0,
             max_distance_to_waypoint: 0.5,
             delayed_recompute: false,
+            pending_recompute: false,
             time_last_recompute: 0,
             target_pos: None,
             reach_range: 0,
@@ -104,9 +125,7 @@ impl Navigation {
             NavKind::Ground | NavKind::WallClimber => Evaluator::Walk,
             NavKind::Water { breach } => Evaluator::Swim { breach },
             NavKind::Flying => Evaluator::Fly,
-            NavKind::Amphibious => Evaluator::Amphibious {
-                prefers_shallow: false,
-            },
+            NavKind::Amphibious { prefers_shallow } => Evaluator::Amphibious { prefers_shallow },
         }
     }
     pub fn can_cut_corner(t: PathType) -> bool {
@@ -116,8 +135,63 @@ impl Navigation {
         )
     }
 }
+/// `LivingEntity.getComfortableFallDistance`: the drop an entity accepts on
+/// top of what it was asked for.
+fn comfortable_fall_distance(f: f32) -> i32 {
+    (f + 3.0).floor() as i32
+}
+fn debug_node(node: &PathNode) -> DebugPathNode {
+    DebugPathNode {
+        x: node.x,
+        y: node.y,
+        z: node.z,
+        walked_distance: node.walked_distance,
+        cost_malus: node.cost_malus,
+        closed: node.closed,
+        path_type: node.kind as i32,
+        f: node.f,
+    }
+}
+/// The `minecraft:debug/path` body for a computed path: the A* node fields of the path's
+/// nodes, plus the open/closed/target sets captured when the relay was active during the
+/// search; when it was not, a synthetic target node and an empty open set stand in.
+fn debug_path_for(path: &Path, max_node_distance: f32) -> DebugPath {
+    let nodes = path.nodes.iter().map(debug_node).collect();
+    let (target_nodes, open_set, closed_set) = match &path.debug {
+        Some(debug) => (
+            if debug.target_nodes.is_empty() {
+                vec![DebugPathNode::target(path.target)]
+            } else {
+                debug
+                    .target_nodes
+                    .iter()
+                    .map(|&pos| DebugPathNode::target(pos))
+                    .collect()
+            },
+            debug.open_set.iter().map(debug_node).collect(),
+            debug.closed_set.iter().map(debug_node).collect(),
+        ),
+        None => {
+            let target_node = DebugPathNode::target(path.target);
+            (vec![target_node.clone()], Vec::new(), vec![target_node])
+        }
+    };
+    DebugPath {
+        reached: path.reached,
+        next_node_index: i32::try_from(path.next).unwrap_or(i32::MAX),
+        target: path.target,
+        nodes,
+        target_nodes,
+        open_set,
+        closed_set,
+        max_node_distance,
+    }
+}
 impl Mob {
     pub fn path_mob(&self) -> PathMob {
+        if let Some(redirect) = &self.ai.navigation_redirect {
+            return redirect.body.clone();
+        }
         PathMob {
             position: self.position,
             width: self.width(),
@@ -132,16 +206,26 @@ impl Mob {
             can_pass_doors: self.ai.nav.can_pass_doors,
             can_walk_over_fences: self.ai.nav.can_walk_over_fences,
             stands_on_lava: self.kind.flags.lava_walker,
+            home: (self.species() == super::Species::Creaking)
+                .then_some(self.extra.home)
+                .flatten(),
+            frog: self.species() == super::Species::Frog,
+            warden_horizontal: self.species() == super::Species::Warden,
         }
     }
-    /// Mob.getMaxFallDistance (normal difficulty).
+    /// `Mob.getMaxFallDistance` (normal difficulty), with `Creeper`'s
+    /// override: a creeper that has a target falls by its own health, so a
+    /// full-health one walks off a 22-block drop instead of 3.
     pub fn max_fall_distance(&self) -> i32 {
         if self.ai.target.is_none() {
-            return 3;
+            return comfortable_fall_distance(0.0);
+        }
+        if self.species() == super::Species::Creeper {
+            return comfortable_fall_distance(self.health - 1.0);
         }
         let mut sacrifice = (self.health - self.attrs.max_health * 0.33) as i32;
         sacrifice -= 4;
-        sacrifice.max(0) + 3
+        comfortable_fall_distance(sacrifice.max(0) as f32)
     }
     pub fn malus(&self, t: PathType) -> f32 {
         self.ai.malus[t as usize].unwrap_or_else(|| t.malus())
@@ -149,8 +233,31 @@ impl Mob {
     pub fn set_malus(&mut self, t: PathType, v: f32) {
         self.ai.malus[t as usize] = Some(v);
     }
+    fn navigation_position(&self) -> Vec3 {
+        self.ai
+            .navigation_redirect
+            .as_ref()
+            .map_or(self.position, |r| r.body.position)
+    }
+    fn navigation_height(&self) -> f32 {
+        self.ai
+            .navigation_redirect
+            .as_ref()
+            .map_or_else(|| self.height(), |r| r.body.height)
+    }
+    fn navigation_in_water(&self) -> bool {
+        self.ai
+            .navigation_redirect
+            .as_ref()
+            .map_or(self.fluids.in_water, |r| r.body.in_water)
+    }
+    /// PathNavigation.getMaxPathLength.
     fn max_path_length(&self) -> f32 {
-        (self.attrs.follow_range as f32).max(self.ai.nav.required_path_length)
+        self.ai
+            .navigation_redirect
+            .as_ref()
+            .map_or(self.attrs.follow_range as f32, |r| r.follow_range)
+            .max(self.ai.nav.required_path_length)
     }
     /// `PathNavigation.updatePathfinderMaxVisitedNodes`: after a follow range
     /// change and a new required path length.
@@ -164,33 +271,49 @@ impl Mob {
     }
     fn can_update_path(&self) -> bool {
         match self.ai.nav.kind {
-            NavKind::Ground | NavKind::WallClimber => self.on_ground || self.is_in_liquid(),
-            NavKind::Water { breach } => breach || self.is_in_liquid(),
-            NavKind::Flying | NavKind::Amphibious => true,
+            // GroundPathNavigation.canUpdatePath: onGround() || isInLiquid() ||
+            // isPassenger(). A mob riding a vehicle keeps making and following
+            // paths where it sits (`create_path_raw` and `recompute_path` refuse
+            // without this).
+            NavKind::Ground | NavKind::WallClimber => {
+                self.ai.navigation_redirect.as_ref().map_or_else(
+                    || self.on_ground || self.is_in_liquid() || self.extra.mount.is_some(),
+                    |r| r.body.on_ground || r.in_liquid || r.passenger,
+                )
+            }
+            NavKind::Water { breach } => {
+                breach
+                    || self
+                        .ai
+                        .navigation_redirect
+                        .as_ref()
+                        .map_or_else(|| self.is_in_liquid(), |r| r.in_liquid)
+            }
+            NavKind::Flying | NavKind::Amphibious { .. } => true,
         }
     }
     fn temp_mob_pos(&self, w: &MobWorld) -> Vec3 {
         match self.ai.nav.kind {
             NavKind::Ground | NavKind::WallClimber => Vec3::new(
-                self.position.x,
+                self.navigation_position().x,
                 f64::from(self.surface_y(w)),
-                self.position.z,
+                self.navigation_position().z,
             ),
-            NavKind::Water { .. } | NavKind::Amphibious => Vec3::new(
-                self.position.x,
-                self.position.y + f64::from(self.height()) * 0.5,
-                self.position.z,
+            NavKind::Water { .. } | NavKind::Amphibious { .. } => Vec3::new(
+                self.navigation_position().x,
+                self.navigation_position().y + f64::from(self.navigation_height()) * 0.5,
+                self.navigation_position().z,
             ),
-            NavKind::Flying => self.position,
+            NavKind::Flying => self.navigation_position(),
         }
     }
     fn surface_y(&self, w: &MobWorld) -> i32 {
         let (x, z) = (
-            self.position.x.floor() as i32,
-            self.position.z.floor() as i32,
+            self.navigation_position().x.floor() as i32,
+            self.navigation_position().z.floor() as i32,
         );
-        if self.fluids.in_water && self.ai.nav.can_float {
-            let mut y = self.position.y.floor() as i32;
+        if self.navigation_in_water() && self.ai.nav.can_float {
+            let mut y = self.navigation_position().y.floor() as i32;
             let start = y;
             let mut steps = 0;
             while w.facts.get(w.world.block(x, y, z)).fluid == crate::blocks::Fluid::Water {
@@ -202,7 +325,7 @@ impl Mob {
             }
             y
         } else {
-            (self.position.y + 0.5).floor() as i32
+            (self.navigation_position().y + 0.5).floor() as i32
         }
     }
     /// GroundPathNavigation.findSurfacePosition.
@@ -211,10 +334,10 @@ impl Mob {
         let solid = |p: [i32; 3]| w.solid(p[0], p[1], p[2]);
         if air(p) {
             let mut q = [p[0], p[1] - 1, p[2]];
-            while q[1] >= crate::chunk::MIN_Y && air(q) {
+            while q[1] >= w.world.bottom_y() && air(q) {
                 q[1] -= 1;
             }
-            if q[1] >= crate::chunk::MIN_Y {
+            if q[1] >= w.world.bottom_y() {
                 return [q[0], q[1] + 1, q[2]];
             }
             q[1] = p[1] + 1;
@@ -232,7 +355,7 @@ impl Mob {
         }
         q
     }
-    fn create_path_raw(
+    pub(super) fn create_path_raw(
         &mut self,
         w: &MobWorld,
         targets: &[[i32; 3]],
@@ -240,7 +363,7 @@ impl Mob {
         max_len: f32,
     ) -> Option<Path> {
         if targets.is_empty()
-            || self.position.y < f64::from(crate::chunk::MIN_Y)
+            || self.navigation_position().y < f64::from(w.world.bottom_y())
             || !self.can_update_path()
         {
             return None;
@@ -264,23 +387,44 @@ impl Mob {
         path
     }
     /// PathNavigation.createPath(BlockPos, reach) with the ground surface search.
+    /// Feeds the `pathfinding` chat logger's particle visualizer (`loggers.rs`)
+    /// in the gameplay crate through `lan`'s event queue.
     pub fn create_path_to(&mut self, w: &MobWorld, mut p: [i32; 3], reach: i32) -> Option<Path> {
-        match self.ai.nav.kind {
+        let started = std::time::Instant::now();
+        let target = p;
+        let path = match self.ai.nav.kind {
             NavKind::Ground | NavKind::WallClimber => {
-                if !w.world.loaded(p[0], p[2]) {
-                    return None;
-                }
-                if self.ai.nav.kind == NavKind::WallClimber {
-                    self.ai.nav.climb_to = Some(p);
-                }
-                if !self.ai.nav.below_surface {
-                    p = self.surface_position(w, p);
+                if w.world.loaded(p[0], p[2]) {
+                    if self.ai.nav.kind == NavKind::WallClimber {
+                        self.ai.nav.climb_to = Some(p);
+                    }
+                    if !self.ai.nav.below_surface {
+                        p = self.surface_position(w, p);
+                    }
+                    let max = self.max_path_length();
+                    self.create_path_raw(w, &[p], reach, max)
+                } else {
+                    None
                 }
             }
-            _ => {}
-        }
-        let max = self.max_path_length();
-        self.create_path_raw(w, &[p], reach, max)
+            _ => {
+                let max = self.max_path_length();
+                self.create_path_raw(w, &[p], reach, max)
+            }
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mob = self.position;
+        crate::lan::push_pathfinding_event(
+            elapsed_ms,
+            path.is_some(),
+            [mob.x, mob.y, mob.z],
+            [
+                f64::from(target[0]) + 0.5,
+                f64::from(target[1]),
+                f64::from(target[2]) + 0.5,
+            ],
+        );
+        path
     }
     /// PathNavigation.createPath(Set<BlockPos>, reach): the nearest of
     /// several targets, without the ground surface search.
@@ -307,7 +451,9 @@ impl Mob {
         ];
         self.create_path_to(w, p, reach)
     }
-    pub fn nav_move_to_path(&mut self, path: Option<Path>, speed: f64) -> bool {
+    /// `PathNavigation.moveTo(Path, speed)`: `trimPath` runs before the
+    /// node count is checked, so a path the trim empties is refused.
+    pub fn nav_move_to_path(&mut self, w: &MobWorld, path: Option<Path>, speed: f64) -> bool {
         let Some(path) = path else {
             self.ai.nav.path = None;
             return false;
@@ -318,6 +464,7 @@ impl Mob {
         if self.ai.nav.is_done() {
             return false;
         }
+        self.trim_path(w);
         if self.ai.nav.path.as_ref().is_none_or(|p| p.nodes.is_empty()) {
             return false;
         }
@@ -325,7 +472,7 @@ impl Mob {
         self.ai.nav.last_stuck_check = self.ai.nav.tick;
         // getTempMobPos needs the world for ground navigation; position is close enough
         // for the first stuck sample and is refreshed 100 ticks later.
-        self.ai.nav.last_stuck_pos = self.position;
+        self.ai.nav.last_stuck_pos = self.navigation_position();
         true
     }
     /// PathNavigation.moveTo(x, y, z, speed): a path to the containing block.
@@ -336,7 +483,7 @@ impl Mob {
             at[2].floor() as i32,
         ];
         let path = self.create_path_to(w, p, 1);
-        self.nav_move_to_path(path, speed)
+        self.nav_move_to_path(w, path, speed)
     }
     pub fn nav_move_to_entity(
         &mut self,
@@ -356,7 +503,7 @@ impl Mob {
             self.ai.nav.speed_modifier = speed;
             return true;
         }
-        path.is_some() && self.nav_move_to_path(path, speed)
+        path.is_some() && self.nav_move_to_path(w, path, speed)
     }
     pub fn nav_stop(&mut self) {
         self.ai.nav.path = None;
@@ -372,9 +519,77 @@ impl Mob {
             self.ai.nav.delayed_recompute = false;
         }
     }
-    /// PathNavigation.tick.
+    /// `PathNavigation.trimPath` for cauldrons, then
+    /// `GroundPathNavigation.trimPath` with `avoidSun`: a mob that is out of the
+    /// sun keeps only the nodes before the first one the sky sees.
+    fn trim_path(&mut self, w: &MobWorld) {
+        if let Some(path) = &mut self.ai.nav.path {
+            path.raise_cauldron_nodes(|x, y, z| {
+                w.has_tag("minecraft:cauldrons", w.block_name(x, y, z))
+            });
+        }
+        if !self.ai.nav.avoid_sun
+            || !matches!(self.ai.nav.kind, NavKind::Ground | NavKind::WallClimber)
+        {
+            return;
+        }
+        let at = [
+            self.navigation_position().x.floor() as i32,
+            (self.navigation_position().y + 0.5).floor() as i32,
+            self.navigation_position().z.floor() as i32,
+        ];
+        if w.can_see_sky(at[0], at[1], at[2]) {
+            return;
+        }
+        if let Some(path) = &mut self.ai.nav.path
+            && let Some(i) = path.nodes.iter().position(|n| w.can_see_sky(n.x, n.y, n.z))
+        {
+            path.nodes.truncate(i);
+        }
+    }
+    /// `PathNavigation.shouldRecomputePath`: a block changed at `pos` near the
+    /// middle of what is left of the path.
+    pub fn should_recompute_path(&self, pos: [i32; 3]) -> bool {
+        let nav = &self.ai.nav;
+        if nav.delayed_recompute {
+            return false;
+        }
+        let Some(path) = nav.path.as_ref().filter(|p| !p.is_done()) else {
+            return false;
+        };
+        let Some(end) = path.nodes.last() else {
+            return false;
+        };
+        let middle = Vec3::new(
+            (f64::from(end.x) + self.navigation_position().x) / 2.0,
+            (f64::from(end.y) + self.navigation_position().y) / 2.0,
+            (f64::from(end.z) + self.navigation_position().z) / 2.0,
+        );
+        super::doors::closer_to_center(pos, middle, (path.nodes.len() - path.next) as f64)
+    }
+    /// `ServerLevel.sendBlockUpdated` for a mob that should re-path: the
+    /// recompute happens at the start of its next navigation tick.
+    pub fn queue_path_recompute(&mut self) {
+        self.ai.nav.pending_recompute = true;
+    }
+    /// Tick the private field while goal access is redirected to the vehicle.
     pub fn nav_tick(&mut self, w: &MobWorld) {
+        let mut redirect = self.ai.navigation_redirect.take();
+        if let Some(r) = &mut redirect {
+            std::mem::swap(&mut self.ai.nav, &mut r.own);
+        }
+        self.tick_own_navigation(w);
+        if let Some(r) = &mut redirect {
+            std::mem::swap(&mut self.ai.nav, &mut r.own);
+        }
+        self.ai.navigation_redirect = redirect;
+    }
+    /// PathNavigation.tick.
+    fn tick_own_navigation(&mut self, w: &MobWorld) {
         self.ai.nav.tick += 1;
+        if std::mem::take(&mut self.ai.nav.pending_recompute) {
+            self.recompute_path(w);
+        }
         if self.ai.nav.delayed_recompute {
             self.recompute_path(w);
         }
@@ -453,6 +668,33 @@ impl Mob {
             let speed = self.ai.nav.speed_modifier;
             self.ai.mov.set_wanted(target.x, y, target.z, speed);
         }
+        self.relay_debug_path(w);
+    }
+
+    /// The vanilla `DebugPathCustomPayload` send from `PathNavigation.tick` for debug
+    /// service subscribers. A live path is relayed every tick: the client clears paths
+    /// after about five seconds, so sending only on creation would let the display expire
+    /// while a mob keeps following its path.
+    fn relay_debug_path(&self, w: &MobWorld) {
+        if !crate::lan::debug_relay_active() {
+            return;
+        }
+        let Some(path) = self.ai.nav.path.as_ref() else {
+            return;
+        };
+        if path.is_done() {
+            return;
+        }
+        let debug_path = debug_path_for(path, self.ai.nav.max_distance_to_waypoint);
+        let data = path_payload(i32::try_from(self.id).unwrap_or(i32::MAX), &debug_path);
+        let dimension = if w.nether {
+            "minecraft:the_nether"
+        } else if w.end {
+            "minecraft:the_end"
+        } else {
+            "minecraft:overworld"
+        };
+        crate::lan::push_debug_relay_event(dimension, VANILLA_DEBUG_PATH, data);
     }
     fn follow_the_path(&mut self, w: &MobWorld) {
         let mob_pos = self.temp_mob_pos(w);
@@ -462,10 +704,6 @@ impl Mob {
         } else {
             0.75 - width / 2.0
         };
-        let vertical = match self.ai.nav.kind {
-            NavKind::Water { .. } => 0.5,
-            _ => 1.0,
-        };
         let Some(path) = &self.ai.nav.path else {
             return;
         };
@@ -474,7 +712,7 @@ impl Mob {
         let yd = (self.position.y - f64::from(n.y)).abs();
         let zd = (self.position.z - (f64::from(n.z) + 0.5)).abs();
         let max = f64::from(self.ai.nav.max_distance_to_waypoint);
-        let close = xd < max && zd < max && yd < vertical;
+        let close = xd < max && zd < max && yd < 1.0;
         if (close || Navigation::can_cut_corner(n.kind) && self.should_target_next_node(w, mob_pos))
             && let Some(p) = &mut self.ai.nav.path
         {
@@ -524,7 +762,7 @@ impl Mob {
                 Vec3::new(to.x, to.y + f64::from(self.height()) * 0.5, to.z),
                 false,
             ),
-            NavKind::Amphibious if self.is_in_liquid() => w.clear_between(
+            NavKind::Amphibious { .. } if self.is_in_liquid() => w.clear_between(
                 from,
                 Vec3::new(to.x, to.y + f64::from(self.height()) * 0.5, to.z),
                 false,
@@ -599,7 +837,339 @@ impl Mob {
             NavKind::Flying => {
                 w.data.state(w.world.block(p[0], p[1], p[2])).flags & super::data::STURDY_TOP != 0
             }
-            NavKind::Amphibious => !w.facts.is_air(w.world.block(p[0], p[1] - 1, p[2])),
+            NavKind::Amphibious { .. } => !w.facts.is_air(w.world.block(p[0], p[1] - 1, p[2])),
         }
+    }
+}
+
+#[cfg(test)]
+mod recompute_tests {
+    use super::*;
+    use crate::mobs::path::{Path, PathNode, PathType};
+
+    fn walker() -> Mob {
+        let kind = crate::mobs::sensor_scan_tests::kind();
+        Mob::new(1, kind, Vec3::new(0.5, 0.0, 0.5), 0.0)
+    }
+    fn straight(len: i32) -> Path {
+        Path {
+            nodes: (0..len)
+                .map(|x| PathNode {
+                    x,
+                    y: 0,
+                    z: 0,
+                    kind: PathType::Walkable,
+                    walked_distance: 0.0,
+                    cost_malus: 0.0,
+                    closed: false,
+                    f: 0.0,
+                })
+                .collect(),
+            next: 0,
+            target: [len - 1, 0, 0],
+            dist_to_target: 0.0,
+            reached: true,
+            debug: None,
+        }
+    }
+
+    /// `PathNavigation.shouldRecomputePath`: a block within (nodes left) of the
+    /// middle of the way to the path's end, and nothing while a recompute waits.
+    #[test]
+    fn a_change_near_the_middle_of_the_path_asks_for_a_recompute() {
+        let mut m = walker();
+        assert!(!m.should_recompute_path([5, 0, 0]), "no path");
+        m.ai.nav.path = Some(straight(11));
+        // The middle of (10, 0, 0) and (0.5, 0, 0.5) is about (5.25, 0, 0.25);
+        // 11 nodes are left.
+        assert!(m.should_recompute_path([5, 0, 0]));
+        assert!(m.should_recompute_path([5, 5, 0]));
+        assert!(!m.should_recompute_path([5, 12, 0]), "too far");
+        assert!(!m.should_recompute_path([-9, 0, 0]), "behind the mob");
+        m.ai.nav.delayed_recompute = true;
+        assert!(
+            !m.should_recompute_path([5, 0, 0]),
+            "one is already waiting"
+        );
+        m.ai.nav.delayed_recompute = false;
+        m.ai.nav.path.as_mut().unwrap().next = 11;
+        assert!(!m.should_recompute_path([5, 0, 0]), "the path is done");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mobs::path::PathDebug;
+    /// `Frog.FrogPathNavigation.prefersShallowSwimming` has to reach the path
+    /// finder, or the shallow-water malus never applies to a frog.
+    #[test]
+    fn the_amphibious_navigation_keeps_its_shallow_preference() {
+        let mut nav = Navigation::default();
+        assert!(
+            matches!(nav.evaluator(), Evaluator::Walk),
+            "ground by default"
+        );
+        nav.kind = NavKind::Amphibious {
+            prefers_shallow: true,
+        };
+        assert!(matches!(
+            nav.evaluator(),
+            Evaluator::Amphibious {
+                prefers_shallow: true
+            }
+        ));
+        nav.kind = NavKind::Amphibious {
+            prefers_shallow: false,
+        };
+        assert!(matches!(
+            nav.evaluator(),
+            Evaluator::Amphibious {
+                prefers_shallow: false
+            }
+        ));
+    }
+
+    /// `Creeper.getMaxFallDistance` replaces the shared
+    /// `health - a third` formula with its own `health - 1`: a creeper
+    /// chasing something drops 22 blocks at full health and 6 at four,
+    /// where the shared formula would have given 3.
+    #[test]
+    fn a_creeper_falls_by_its_own_health_while_it_has_a_target() {
+        // Skipped without the extracted vanilla data (CI's verify has none).
+        crate::mobs::world::with_test_world(&[], |_, types| {
+            let kind = std::sync::Arc::new(types.types["minecraft:creeper"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            assert_eq!(m.max_fall_distance(), 3, "no target");
+            m.ai.target = Some(crate::mobs::Who::Player);
+            m.health = 20.0;
+            assert_eq!(m.max_fall_distance(), 22, "full health, has a target");
+            m.health = 4.0;
+            assert_eq!(m.max_fall_distance(), 6, "hurt, has a target");
+        });
+    }
+
+    /// `GroundPathNavigation.canUpdatePath`: `onGround() || isInLiquid() ||
+    /// isPassenger()`. A pig riding a vehicle - a chicken jockey, a husk on a
+    /// camel, a piglin on a hoglin - can still ask for a path and follow it.
+    #[test]
+    fn a_mob_riding_a_vehicle_keeps_its_ground_navigation() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = crate::mobs::Species::Pig;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        m.on_ground = true;
+        assert!(m.can_update_path(), "standing on the ground");
+        m.on_ground = false;
+        assert!(
+            !m.can_update_path(),
+            "in the air with no vehicle: no path is made or followed"
+        );
+        m.extra.mount = Some(7);
+        assert!(m.can_update_path(), "riding a vehicle: isPassenger()");
+        m.extra.mount = None;
+        m.fluids.in_water = true;
+        assert!(m.can_update_path(), "in a liquid");
+    }
+
+    /// `debug_path_for` relays the A* node fields and the open/closed/target sets
+    /// captured while the debug relay was active during the search.
+    #[test]
+    fn the_debug_path_carries_the_captured_astar_fields_and_sets() {
+        let path = Path {
+            nodes: vec![
+                PathNode {
+                    x: 1,
+                    y: 2,
+                    z: 3,
+                    kind: PathType::Walkable,
+                    walked_distance: 4.5,
+                    cost_malus: 6.25,
+                    closed: true,
+                    f: 7.5,
+                },
+                PathNode {
+                    x: 2,
+                    y: 2,
+                    z: 3,
+                    kind: PathType::Open,
+                    walked_distance: 5.0,
+                    cost_malus: 0.0,
+                    closed: false,
+                    f: 8.0,
+                },
+            ],
+            next: 1,
+            target: [4, 5, 6],
+            dist_to_target: 6.0,
+            reached: true,
+            debug: Some(PathDebug {
+                open_set: vec![PathNode {
+                    x: 9,
+                    y: 8,
+                    z: 7,
+                    kind: PathType::Water,
+                    walked_distance: 1.25,
+                    cost_malus: 8.0,
+                    closed: false,
+                    f: 10.5,
+                }],
+                closed_set: vec![PathNode {
+                    x: 1,
+                    y: 2,
+                    z: 3,
+                    kind: PathType::Walkable,
+                    walked_distance: 4.5,
+                    cost_malus: 6.25,
+                    closed: true,
+                    f: 7.5,
+                }],
+                target_nodes: vec![[4, 5, 6]],
+            }),
+        };
+        let debug = debug_path_for(&path, 0.75);
+        assert!(debug.reached);
+        assert_eq!(debug.next_node_index, 1);
+        assert_eq!(debug.target, [4, 5, 6]);
+        assert_eq!(debug.max_node_distance, 0.75);
+        assert_eq!(
+            debug.nodes,
+            vec![
+                DebugPathNode {
+                    x: 1,
+                    y: 2,
+                    z: 3,
+                    walked_distance: 4.5,
+                    cost_malus: 6.25,
+                    closed: true,
+                    path_type: PathType::Walkable as i32,
+                    f: 7.5,
+                },
+                DebugPathNode {
+                    x: 2,
+                    y: 2,
+                    z: 3,
+                    walked_distance: 5.0,
+                    cost_malus: 0.0,
+                    closed: false,
+                    path_type: PathType::Open as i32,
+                    f: 8.0,
+                },
+            ]
+        );
+        assert_eq!(
+            debug.open_set,
+            vec![DebugPathNode {
+                x: 9,
+                y: 8,
+                z: 7,
+                walked_distance: 1.25,
+                cost_malus: 8.0,
+                closed: false,
+                path_type: PathType::Water as i32,
+                f: 10.5,
+            }]
+        );
+        assert_eq!(
+            debug.closed_set,
+            vec![DebugPathNode {
+                x: 1,
+                y: 2,
+                z: 3,
+                walked_distance: 4.5,
+                cost_malus: 6.25,
+                closed: true,
+                path_type: PathType::Walkable as i32,
+                f: 7.5,
+            }]
+        );
+        assert_eq!(debug.target_nodes, vec![DebugPathNode::target([4, 5, 6])]);
+    }
+
+    /// Without a captured debug search, the relay keeps the synthetic target node, an
+    /// empty open set and that node as the closed set.
+    #[test]
+    fn a_path_without_a_captured_debug_search_keeps_the_synthetic_target() {
+        let path = Path {
+            nodes: vec![PathNode {
+                x: 0,
+                y: 64,
+                z: 0,
+                kind: PathType::Walkable,
+                walked_distance: 0.0,
+                cost_malus: 0.0,
+                closed: false,
+                f: 0.0,
+            }],
+            next: 0,
+            target: [3, 64, 4],
+            dist_to_target: 7.0,
+            reached: false,
+            debug: None,
+        };
+        let debug = debug_path_for(&path, 0.5);
+        assert!(!debug.reached);
+        assert_eq!(debug.next_node_index, 0);
+        assert_eq!(debug.nodes.len(), 1);
+        assert_eq!(debug.nodes[0].path_type, PathType::Walkable as i32);
+        assert!(debug.open_set.is_empty());
+        assert_eq!(debug.target_nodes, vec![DebugPathNode::target([3, 64, 4])]);
+        assert_eq!(debug.closed_set, vec![DebugPathNode::target([3, 64, 4])]);
+        assert_eq!(debug.max_node_distance, 0.5);
+    }
+}
+
+#[cfg(test)]
+mod home_evaluator_path_mob_tests {
+    use super::*;
+    use crate::mobs::Species;
+    use crate::mobs::sensor_scan_tests::kind;
+    use std::sync::Arc;
+
+    /// `CreakingPathNavigation.createPathFinder` uses `HomeNodeEvaluator`:
+    /// the path finder's mob snapshot carries the creaking's heart home (and
+    /// can pass doors), while another species' home is not the creaking's.
+    #[test]
+    fn the_creaking_path_finder_carries_its_home() {
+        let mut mt = (*kind()).clone();
+        mt.id = "minecraft:creaking".into();
+        mt.species = Species::Creaking;
+        let mut creaking = Mob::new(1, Arc::new(mt), Vec3::ZERO, 0.0);
+        creaking.extra.home = Some([4, 64, -7]);
+        let pm = creaking.path_mob();
+        assert_eq!(pm.home, Some([4, 64, -7]));
+        assert!(pm.can_pass_doors, "nodeEvaluator.setCanPassDoors(true)");
+
+        let mut mt = (*kind()).clone();
+        mt.id = "minecraft:cow".into();
+        mt.species = Species::Cow;
+        let mut cow = Mob::new(2, Arc::new(mt), Vec3::ZERO, 0.0);
+        cow.extra.home = Some([4, 64, -7]);
+        assert_eq!(cow.path_mob().home, None, "only a creaking reads its home");
+    }
+}
+
+#[cfg(test)]
+mod warden_path_mob_tests {
+    use super::*;
+    use crate::mobs::Species;
+    use crate::mobs::sensor_scan_tests::kind;
+    use std::sync::Arc;
+
+    /// `Warden.createPathFinder` builds a `PathFinder` whose `distance` is
+    /// `Node.distanceToXZ`: the path finder's mob snapshot marks a warden for
+    /// horizontal step costs and no other species.
+    #[test]
+    fn the_warden_path_finder_uses_horizontal_distance() {
+        let mut mt = (*kind()).clone();
+        mt.id = "minecraft:warden".into();
+        mt.species = Species::Warden;
+        let warden = Mob::new(1, Arc::new(mt), Vec3::ZERO, 0.0);
+        assert!(warden.path_mob().warden_horizontal);
+
+        let mut mt = (*kind()).clone();
+        mt.id = "minecraft:cow".into();
+        mt.species = Species::Cow;
+        let cow = Mob::new(2, Arc::new(mt), Vec3::ZERO, 0.0);
+        assert!(!cow.path_mob().warden_horizontal);
     }
 }

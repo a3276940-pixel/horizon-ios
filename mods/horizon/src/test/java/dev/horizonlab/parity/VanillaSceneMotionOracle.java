@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 lacks MoveSimulationType, world.level.gamerules registry, server.waypoints/world.waypoints, world.attribute, ClientboundLevelParticlesPacket.RandomizationType and 26.3 ServerPlayer/LivingEntity tick helpers (aiStepWith/attributeTick/poseTick/checkMovementStatistics).
+ * 1.21.5 replacement plan: Retire the 511-line coupled fixture; keep the focused 1.21.5 oracles (LivingFall, rewritten EntityMove and PlayerTravel, attribute/health) and add narrowly scoped 1.21.5 server tick oracles only for remaining gaps; update scene_motion_probe separately.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 import com.google.gson.*;
 import java.io.*;
@@ -7,7 +12,7 @@ import java.nio.file.*;
 import java.util.*;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.effect.*;
 import net.minecraft.world.damagesource.*;
 import net.minecraft.sounds.*;
@@ -65,6 +70,7 @@ public final class VanillaSceneMotionOracle {
         @Override public void recordDamage(DamageSource source,float amount){actor.events.add(String.format("record-damage %08x",Float.floatToIntBits(amount)));}
     }
     static float single(JsonElement v){return Float.intBitsToFloat(Integer.parseUnsignedInt(v.getAsString(),16));}
+    static double dbl(JsonElement v){return Double.longBitsToDouble(Long.parseUnsignedLong(v.getAsString(),16));}
     static void write(Field f,Object o,Object value){try{f.set(o,value);}catch(Exception e){throw new AssertionError(e);}}
     static Field field(Class<?> c,String n)throws Exception{var f=c.getDeclaredField(n);f.setAccessible(true);return f;}
     static String blockPos(BlockPos p){return p.getX()+","+p.getY()+","+p.getZ();}
@@ -104,7 +110,7 @@ public final class VanillaSceneMotionOracle {
         @Override public net.minecraft.world.TickRateManager tickRateManager(){return TICK_RATE;}
         @Override public long getGameTime(){return time;}
         @Override public void broadcastDamageEvent(Entity actor,DamageSource source){this.actor.events.add("broadcast-damage");}
-        Level(){super(null,null,null,null,null,null,false,0L,List.of(),false);}
+        Level(){super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);}
         // LevelReader.containsAnyLiquid over the scene chunks (its section scan
         // needs level chunks): any fluid from the box's minimum block to its
         // maximum block, both included.
@@ -125,7 +131,20 @@ public final class VanillaSceneMotionOracle {
         @Override public void addParticle(net.minecraft.core.particles.ParticleOptions particle,double x,double y,double z,double xd,double yd,double zd){
             actor.events.add("splash-particle "+(particle==net.minecraft.core.particles.ParticleTypes.BUBBLE?"bubble":particle==net.minecraft.core.particles.ParticleTypes.SPLASH?"splash":"unknown")+" "+vectorBits(new Vec3(x,y,z))+" "+vectorBits(new Vec3(xd,yd,zd)));
         }
-        @Override public List<VoxelShape> getEntityCollisions(Entity e,AABB b){return List.of();}
+        // CollisionGetter.getEntityCollisions over the fixture's other entities,
+        // which the scene holds only as boxes: the 1e-7 query inflation, the
+        // degenerate-bounds shortcut and the per-entity shape, without needing
+        // Entity objects for bodies whose velocity the scene never compares.
+        // getPushableEntities stays empty: LivingEntity.pushEntities would push
+        // those bodies (and can cram the player), and the probe carries player
+        // state only, so the corpus does not claim the pushing half.
+        List<AABB> boxes=new ArrayList<>();
+        @Override public List<VoxelShape> getEntityCollisions(Entity e,AABB b){
+            if(b.getSize()<1e-7)return List.of();
+            var shapes=new ArrayList<VoxelShape>();
+            for(var box:boxes)if(box.intersects(b.inflate(1e-7)))shapes.add(Shapes.create(box));
+            return shapes;
+        }
         @Override public List<Entity> getPushableEntities(Entity e,AABB b){return List.of();}
         @Override public List<Entity> getEntities(Entity e,AABB b){return e!=actor&&b.intersects(actor.getBoundingBox())?List.of(actor):List.of();}
         @Override public WorldBorder getWorldBorder(){return border;}
@@ -230,7 +249,7 @@ public final class VanillaSceneMotionOracle {
             if(stat.getValue()!=net.minecraft.stats.Stats.JUMP)throw new AssertionError(stat);
             events.add("health-stat jump "+value);
         }
-        @Override public void awardStat(Identifier stat,int value){
+        @Override public void awardStat(ResourceLocation stat,int value){
             if(stat==net.minecraft.stats.Stats.FALL_ONE_CM){events.add("stat "+value);return;}
             String name=stat==net.minecraft.stats.Stats.DAMAGE_ABSORBED?"absorbed":stat==net.minecraft.stats.Stats.DAMAGE_TAKEN?"taken":stat==net.minecraft.stats.Stats.DAMAGE_RESISTED?"resisted":null;
             if(name==null){name=stat.getPath();if(!Set.of("swim_one_cm","walk_under_water_one_cm","walk_on_water_one_cm","climb_one_cm","sprint_one_cm","crouch_one_cm","walk_one_cm","aviate_one_cm","fly_one_cm").contains(name))throw new AssertionError(stat);}events.add("health-stat "+name+" "+value);
@@ -368,13 +387,13 @@ public final class VanillaSceneMotionOracle {
                 var row=JsonParser.parseString(line).getAsJsonObject();var p=(Actor)allocate.invoke(unsafe,Actor.class);p.configure(level);p.events=new ArrayList<>();level.actor=p;p.effectFlags=new HashSet<>();p.air=300;
                 // Entity.nextStep's initializer (allocation skips it): the first footstep or swim sound after a metre.
                 field(Entity.class,"nextStep").setFloat(p,1.0F);
-                write(field(Entity.class,"type"),p,EntityTypes.PLAYER);
+                write(field(Entity.class,"type"),p,EntityType.PLAYER);
                 p.scenePose=Pose.STANDING;
                 write(field(Entity.class,"passengers"),p,com.google.common.collect.ImmutableList.of());write(field(Entity.class,"dimensions"),p,p.getDefaultDimensions(Pose.STANDING));write(field(Entity.class,"eyeHeight"),p,1.62f);
                 write(field(Entity.class,"interpolationHandler"),p,InterpolationHandler.NO_OP);
                 var equipment=new EntityEquipment();write(field(LivingEntity.class,"equipment"),p,equipment);
                 write(field(Player.class,"inventory"),p,new Inventory(p,equipment));
-                p.attrs=new TrackedAttributes(VanillaEntityAttributeOracle.supplier(EntityTypes.PLAYER));write(field(LivingEntity.class,"attributes"),p,p.attrs);
+                p.attrs=new TrackedAttributes(VanillaEntityAttributeOracle.supplier(EntityType.PLAYER));write(field(LivingEntity.class,"attributes"),p,p.attrs);
                 write(field(Entity.class,"finalMovementsThisTick"),p,new ArrayList<>());write(field(Entity.class,"visitedBlocks"),p,new it.unimi.dsi.fastutil.longs.LongOpenHashSet());
                 write(field(Entity.class,"insideEffectCollector"),p,new net.minecraft.world.entity.InsideBlockEffectApplier.StepBasedCollector());
                 write(field(Entity.class,"fluidInteraction"),p,new net.minecraft.world.entity.EntityFluidInteraction(Set.of(net.minecraft.tags.FluidTags.WATER,net.minecraft.tags.FluidTags.LAVA)));
@@ -391,6 +410,9 @@ public final class VanillaSceneMotionOracle {
                 items[healthKey.id()]=p.healthItem=new SynchedEntityData.DataItem<Float>(healthKey,1f);items[absorptionKey.id()]=p.absorptionItem=new SynchedEntityData.DataItem<Float>(absorptionKey,0f);
                 write(field(Entity.class,"entityData"),p,dataCtor.newInstance(p,items));p.setHealth(p.getMaxHealth());p.events.clear();level.time=0;level.rules.regenerate=true;level.difficulty=net.minecraft.world.Difficulty.NORMAL;
                 p.setDeltaMovement(Vec3.ZERO);p.setPos(VanillaSceneCollisionOracle.vector(row.get("position")));
+                // The fixture's other entities as boxes: min xyz then max xyz, exact bits.
+                level.boxes=new ArrayList<>();
+                if(row.has("entities"))for(var box:row.getAsJsonArray("entities")){var c=box.getAsJsonArray();level.boxes.add(new AABB(dbl(c.get(0)),dbl(c.get(1)),dbl(c.get(2)),dbl(c.get(3)),dbl(c.get(4)),dbl(c.get(5))));}
                 for(var value:row.getAsJsonArray("ops")){
                     var op=value.getAsJsonObject();switch(op.get("mode").getAsString()){
                         case "shift"->p.setShiftKeyDown(op.get("value").getAsBoolean());
@@ -434,7 +456,7 @@ public final class VanillaSceneMotionOracle {
                         case "air"->p.air=op.get("value").getAsInt();
                         case "pitch"->p.setXRot(single(op.get("value")));
                         case "swimming"->p.setSwimming(op.get("value").getAsBoolean());
-                        case "effect"->{var e=BuiltInRegistries.MOB_EFFECT.wrapAsHolder(BuiltInRegistries.MOB_EFFECT.getValue(Identifier.parse(op.get("name").getAsString())));if(op.get("value").getAsBoolean())p.effectFlags.add(e);else p.effectFlags.remove(e);}
+                        case "effect"->{var e=BuiltInRegistries.MOB_EFFECT.wrapAsHolder(BuiltInRegistries.MOB_EFFECT.getValue(ResourceLocation.parse(op.get("name").getAsString())));if(op.get("value").getAsBoolean())p.effectFlags.add(e);else p.effectFlags.remove(e);}
                         case "travel"->p.travel(VanillaSceneCollisionOracle.vector(op.get("value")));
                         case "tick"->p.movementTick(VanillaSceneCollisionOracle.vector(op.get("value")));
                         case "player_tick"->p.playerMovementTick(VanillaSceneCollisionOracle.vector(op.get("value")),op.get("jumping").getAsBoolean());
@@ -461,13 +483,13 @@ public final class VanillaSceneMotionOracle {
                         case "frozen"->p.frozen=op.get("value").getAsInt();
                         case "portal_tick"->p.portalTick(op.get("creative").getAsBoolean());
                         case "weaving"->p.weaving=op.get("value").getAsBoolean();
-                        case "flying"->{var a=p.getAbilities();a.flying=op.get("value").getAsBoolean();a.mayfly=op.has("may_fly")?op.get("may_fly").getAsBoolean():a.flying;}
+                        case "flying"->{var a=p.getAbilities();a.flying=op.get("value").getAsBoolean();a.mayfly=op.has("may_fly")?op.get("may_fly").getAsBoolean():a.flying;if(op.has("speed"))a.setFlyingSpeed(single(op.get("speed")));}
                         case "trigger"->trigger.setInt(p,op.get("value").getAsInt());
                         case "delay"->delay.setInt(p,op.get("value").getAsInt());
                         case "ack_attributes"->{p.attrs.getAttributesToUpdate().clear();p.attrs.getAttributesToSync().clear();}
                         case "modifier"->{
-                            var holder=BuiltInRegistries.ATTRIBUTE.get(Identifier.parse(op.get("name").getAsString())).orElseThrow();
-                            var modifier=new AttributeModifier(Identifier.parse(op.get("id").getAsString()),number(op.get("value")),AttributeModifier.Operation.values()[op.get("operation").getAsInt()]);
+                            var holder=BuiltInRegistries.ATTRIBUTE.get(ResourceLocation.parse(op.get("name").getAsString())).orElseThrow();
+                            var modifier=new AttributeModifier(ResourceLocation.parse(op.get("id").getAsString()),number(op.get("value")),AttributeModifier.Operation.values()[op.get("operation").getAsInt()]);
                             if(op.get("permanent").getAsBoolean())p.getAttribute(holder).addPermanentModifier(modifier);else p.getAttribute(holder).addTransientModifier(modifier);
                         }
                         case "move"->p.move(MoverType.SELF,VanillaSceneCollisionOracle.vector(op.get("value")));
@@ -479,7 +501,7 @@ public final class VanillaSceneMotionOracle {
                         case "stuck"->write(stuck,p,VanillaSceneCollisionOracle.vector(op.get("value")));
                         case "fall"->p.fallDistance=number(op.get("value"));
                         case "jumping"->p.setJumping(op.get("value").getAsBoolean());
-                        case "attribute"->{var attr=BuiltInRegistries.ATTRIBUTE.wrapAsHolder(BuiltInRegistries.ATTRIBUTE.getValue(Identifier.parse(op.get("name").getAsString())));p.getAttribute(attr).setBaseValue(number(op.get("value")));}
+                        case "attribute"->{var attr=BuiltInRegistries.ATTRIBUTE.wrapAsHolder(BuiltInRegistries.ATTRIBUTE.getValue(ResourceLocation.parse(op.get("name").getAsString())));p.getAttribute(attr).setBaseValue(number(op.get("value")));}
                         default->throw new AssertionError(op);
                     }
                     snapshot(out,p);

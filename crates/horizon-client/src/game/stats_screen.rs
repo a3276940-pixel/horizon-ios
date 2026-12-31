@@ -162,15 +162,21 @@ pub(super) struct StatsUi {
     scroll: horizon_client::ui::Scroll,
     sort: Option<(usize, i32)>,
 }
-/// `MenuTabBar` geometry: three tabs over at most 400 pixels.
-fn tabs(w: f32) -> (f32, f32) {
-    let total = w.min(400.0) - 28.0;
-    let tab = ((total / 3.0) / 2.0).round() * 2.0;
-    let x0 = ((w - tab * 3.0) / 2.0).floor();
-    (x0, tab)
+/// StatsScreen.initButtons (1.21.5): HeaderAndFooterLayout(33, 58), the title in
+/// the header; in the footer a column (5 apart) of General, Items and Mobs (120
+/// wide, 5 apart) over Done (200), centred: 45 pixels high in 58.
+const HEADER: f32 = 33.0;
+const FOOTER: f32 = 58.0;
+const LIST_BUTTONS: [&str; 3] = ["stat.generalButton", "stat.itemsButton", "stat.mobsButton"];
+/// The three list buttons' corners and Done's.
+fn footer_buttons(w: f32, h: f32) -> ([(f32, f32); 3], (f32, f32)) {
+    let top = h - FOOTER + ((FOOTER - 45.0) / 2.0).floor();
+    let x0 = ((w - 370.0) / 2.0).floor();
+    (
+        [(x0, top), (x0 + 125.0, top), (x0 + 250.0, top)],
+        (((w - 200.0) / 2.0).floor(), top + 25.0),
+    )
 }
-const TAB_H: f32 = 24.0;
-const FOOTER: f32 = 33.0;
 impl Game<'_> {
     pub(super) fn open_stats(&mut self) {
         self.load_stats();
@@ -197,6 +203,15 @@ impl Game<'_> {
             0 => (14.0, CUSTOM.len()),
             1 => (22.0, self.stat_items().len() + 1),
             _ => (36.0, self.stat_mobs().len()),
+        }
+    }
+    /// Whether tab `i` can be chosen: the Items and Mobs tabs are active only
+    /// while their list has rows.
+    fn stats_tab_active(&self, i: usize) -> bool {
+        match i {
+            1 => !self.stat_items().is_empty(),
+            2 => !self.stat_mobs().is_empty(),
+            _ => true,
         }
     }
     /// Items (and block items) with any non-zero column.
@@ -230,43 +245,63 @@ impl Game<'_> {
         }
         mobs
     }
+    /// `MobRow`: the mob's name, its kills and killed-by lines, and their
+    /// colours (grey when none).
+    fn mob_row(&self, mob: &str) -> (Text, Text, Text, (u32, u32)) {
+        let name = Text::translate(&format!("entity.{}", mob.replace(':', ".")), &[]);
+        let kills = self.stats.get("killed", mob);
+        let by = self.stats.get("killed_by", mob);
+        let k = if kills == 0 {
+            Text::translate(
+                "stat_type.minecraft.killed.none",
+                std::slice::from_ref(&name),
+            )
+        } else {
+            Text::translate(
+                "stat_type.minecraft.killed",
+                &[Text::literal(kills.to_string()), name.clone()],
+            )
+        };
+        let b = if by == 0 {
+            Text::translate(
+                "stat_type.minecraft.killed_by.none",
+                std::slice::from_ref(&name),
+            )
+        } else {
+            Text::translate(
+                "stat_type.minecraft.killed_by",
+                &[name.clone(), Text::literal(by.to_string())],
+            )
+        };
+        let colors = (
+            if kills > 0 { 0xFFBA_BABA } else { 0xFF80_8080 },
+            if by > 0 { 0xFFBA_BABA } else { 0xFF80_8080 },
+        );
+        (name, k, b, colors)
+    }
     pub(super) fn draw_stats(&mut self, batch: &mut HudBatch) {
+        horizon_client::widgets::begin_screen(|| {
+            horizon_client::widgets::ScreenInfo::new(
+                "stats",
+                super::screen_info::tr("gui.stats", &[]),
+            )
+        });
         let (w, h) = (batch.width, batch.height);
         let atlas = &self.gui.atlas;
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
-        let (top, bottom) = (TAB_H, h - FOOTER);
+        let (top, bottom) = (HEADER, h - FOOTER);
         ui::separators(batch, atlas, top, bottom, true);
-        // The tab bar.
-        let (x0, tw) = tabs(w);
-        for (i, key) in ["stat.generalButton", "stat.itemsButton", "stat.mobsButton"]
-            .into_iter()
-            .enumerate()
-        {
-            let x = x0 + tw * i as f32;
-            let selected = self.stats_ui.tab == i;
-            let hover = ui::hovered(self.cursor, x, 0.0, tw, TAB_H);
-            let sprite = match (selected, hover) {
-                (true, true) => "gui/sprites/widget/tab_selected_highlighted",
-                (true, false) => "gui/sprites/widget/tab_selected",
-                (false, true) => "gui/sprites/widget/tab_highlighted",
-                (false, false) => "gui/sprites/widget/tab",
-            };
-            ui::nine_slice(batch, atlas, sprite, x, 0.0, tw, TAB_H, u32::MAX);
-            let label = Text::translate(key, &[]);
-            let lw = atlas.font.width_text(&label);
-            let color = if selected { u32::MAX } else { 0xFFA0_A0A0 };
-            batch.text_styled(
-                atlas,
-                &label,
-                (x + (tw - lw) / 2.0).floor(),
-                8.0,
-                color,
-                true,
-            );
-            if selected {
-                batch.fill(atlas, x + 2.0, TAB_H - 3.0, tw - 4.0, 1.0, u32::MAX);
-            }
-        }
+        // The header's title.
+        let title = Text::translate("gui.stats", &[]);
+        let tw = atlas.font.width_text(&title);
+        batch.text_styled(
+            atlas,
+            &title,
+            ((w - tw) / 2.0).floor(),
+            12.0,
+            u32::MAX,
+            true,
+        );
         // The list.
         let (row_h, rows) = self.stats_rows();
         let content = row_h * rows as f32 + 4.0;
@@ -275,6 +310,27 @@ impl Game<'_> {
         let scroll = self.stats_ui.scroll.amount;
         let row_y = |i: usize| top + 4.0 + i as f32 * row_h - scroll;
         let visible = |y: f32| y >= top && y + row_h <= bottom;
+        // The list's row under the mouse (`getHovered`).
+        let hovered_row = {
+            let (cx, cy) = self.cursor;
+            let i = ((cy - (top + 4.0) + scroll) / row_h).floor();
+            let inside = cy >= top && cy < bottom && cx >= left && cx < left + 280.0;
+            (inside && i >= 0.0 && (i as usize) < rows).then_some(i as usize)
+        };
+        let list_rect = [0.0, top, w, bottom - top];
+        let list_key = horizon_client::widgets::key_of(&("stats/list", self.stats_ui.tab));
+        let tr = super::screen_info::tr;
+        // GeneralStatisticsList and MobsStatisticsList: ObjectSelectionLists
+        // narrating the hovered row (none is selected).
+        let object_list = |narration: &dyn Fn(usize) -> String| {
+            horizon_client::widgets::narratable(|| {
+                use horizon_client::widgets::{ListKind, Narratable, Row};
+                let hovered = hovered_row.map(|i| Row::new(i, narration(i)));
+                Narratable::list(ListKind::Object, rows, hovered, None, list_rect).key(list_key)
+            });
+        };
+        // The hovered item's tooltip, drawn over the list.
+        let mut tip = None;
         match self.stats_ui.tab {
             0 => {
                 let mut sorted: Vec<(Text, String)> = CUSTOM
@@ -286,6 +342,10 @@ impl Game<'_> {
                     })
                     .collect();
                 sorted.sort_by_key(|(l, _)| l.plain());
+                object_list(&|i| {
+                    let (label, value) = &sorted[i];
+                    tr("narrator.select", &[&format!("{} {value}", label.plain())])
+                });
                 for (i, (label, value)) in sorted.iter().enumerate() {
                     let y = row_y(i);
                     if !visible(y) {
@@ -310,12 +370,35 @@ impl Game<'_> {
                 if items.is_empty() {
                     return self.draw_stats_footer(batch, w, h);
                 }
+                // ItemStatisticsList, a ContainerObjectSelectionList: the
+                // header's sort buttons and each row's item.
+                horizon_client::widgets::narratable(|| {
+                    horizon_client::widgets::Narratable::container_list(
+                        rows,
+                        hovered_row,
+                        list_rect,
+                    )
+                    .key(list_key)
+                });
                 // The header row of sort buttons.
                 let y = row_y(0);
                 if visible(y) {
-                    for (c, (_, sprite)) in COLUMNS.iter().enumerate() {
+                    for (c, (ty, sprite)) in COLUMNS.iter().enumerate() {
                         let x = left + 75.0 + 40.0 * c as f32 - 18.0;
                         let hover = ui::hovered(self.cursor, x, y + 1.0, 18.0, 18.0);
+                        // StatSortButton: an ImageButton named by its stat
+                        // type, which is its tooltip too.
+                        horizon_client::widgets::narratable(|| {
+                            let name = tr(&format!("stat_type.minecraft.{ty}"), &[]);
+                            horizon_client::widgets::Narratable::button(
+                                name.clone(),
+                                [x, y + 1.0, 18.0, 18.0],
+                                true,
+                            )
+                            .hint(name)
+                            .key(horizon_client::widgets::key_of(&("stats/sort", c)))
+                            .child_of(list_key, 0)
+                        });
                         let bg = if hover {
                             "gui/sprites/statistics/header"
                         } else {
@@ -341,6 +424,18 @@ impl Game<'_> {
                         continue;
                     }
                     let stack = ItemStack::new(item, 1);
+                    // ItemRowWidget, an ItemDisplayWidget: "Item: <name>".
+                    horizon_client::widgets::narratable(|| {
+                        let names = |id: &str| self.pack.names.display_item(id);
+                        let name = horizon_client::stations::hover_name(&names, &stack);
+                        horizon_client::widgets::Narratable::text(
+                            tr("narration.item", &[&name]),
+                            [left + 1.0, y + 1.0, 18.0, 18.0],
+                        )
+                        .key(horizon_client::widgets::key_of(&("stats/item", item)))
+                        .child_of(list_key, i + 1)
+                        .without_tooltip()
+                    });
                     batch.sprite(
                         &self.gui.atlas,
                         "gui/sprites/container/slot",
@@ -348,6 +443,10 @@ impl Game<'_> {
                         y + 1.0,
                     );
                     self.draw_item(batch, &stack, left + 2.0, y + 2.0);
+                    // `ItemRowWidget.extractTooltip`: the item's tooltip at the slot's corner.
+                    if ui::hovered(self.cursor, left + 1.0, y + 1.0, 18.0, 18.0) {
+                        tip = Some((stack.clone(), left + 19.0, y + 19.0));
+                    }
                     let atlas = &self.gui.atlas;
                     let color = if (i + 1) % 2 == 0 {
                         u32::MAX
@@ -373,41 +472,22 @@ impl Game<'_> {
                 }
             }
             _ => {
-                for (i, mob) in self.stat_mobs().iter().enumerate() {
+                let mobs = self.stat_mobs();
+                object_list(&|i| {
+                    let (_, kills, killed_by, _) = self.mob_row(&mobs[i]);
+                    let both = horizon_client::widgets::join_for_narration(&[
+                        &kills.plain(),
+                        &killed_by.plain(),
+                    ]);
+                    tr("narrator.select", &[&both])
+                });
+                for (i, mob) in mobs.iter().enumerate() {
                     let y = row_y(i);
                     if !visible(y) {
                         continue;
                     }
-                    let name = Text::translate(&format!("entity.{}", mob.replace(':', ".")), &[]);
+                    let (name, k, b, (ck, cb)) = self.mob_row(mob);
                     batch.text_styled(atlas, &name, left + 2.0, y + 1.0, u32::MAX, true);
-                    let kills = self.stats.get("killed", mob);
-                    let by = self.stats.get("killed_by", mob);
-                    let k = if kills == 0 {
-                        Text::translate(
-                            "stat_type.minecraft.killed.none",
-                            std::slice::from_ref(&name),
-                        )
-                    } else {
-                        Text::translate(
-                            "stat_type.minecraft.killed",
-                            &[Text::literal(kills.to_string()), name.clone()],
-                        )
-                    };
-                    let b = if by == 0 {
-                        Text::translate(
-                            "stat_type.minecraft.killed_by.none",
-                            std::slice::from_ref(&name),
-                        )
-                    } else {
-                        Text::translate(
-                            "stat_type.minecraft.killed_by",
-                            &[name.clone(), Text::literal(by.to_string())],
-                        )
-                    };
-                    let (ck, cb) = (
-                        if kills > 0 { 0xFFBA_BABA } else { 0xFF80_8080 },
-                        if by > 0 { 0xFFBA_BABA } else { 0xFF80_8080 },
-                    );
                     batch.text_styled(atlas, &k, left + 12.0, y + 10.0, ck, true);
                     batch.text_styled(atlas, &b, left + 12.0, y + 19.0, cb, true);
                 }
@@ -424,14 +504,34 @@ impl Game<'_> {
             self.stats_ui.scroll.amount,
         );
         self.draw_stats_footer(batch, w, h);
+        if let Some((stack, x, y)) = tip {
+            self.draw_stack_tooltip(batch, &stack, x, y);
+        }
     }
+    /// The footer: General, Items and Mobs (inactive while their list is empty) and Done.
     fn draw_stats_footer(&self, batch: &mut HudBatch, w: f32, h: f32) {
         let atlas = &self.gui.atlas;
-        let (bx, by) = ((w / 2.0 - 100.0).floor(), h - FOOTER + 6.0);
+        let (lists, (bx, by)) = footer_buttons(w, h);
+        for (i, ((x, y), key)) in lists.into_iter().zip(LIST_BUTTONS).enumerate() {
+            let active = self.stats_tab_active(i);
+            let hover = active && ui::hovered(self.cursor, x, y, 120.0, 20.0);
+            ui::button(
+                batch,
+                atlas,
+                x,
+                y,
+                120.0,
+                20.0,
+                &Text::translate(key, &[]),
+                active,
+                hover,
+            );
+        }
         let hover = ui::hovered(self.cursor, bx, by, 200.0, 20.0);
-        ui::button(
+        ui::action_button(
             batch,
             atlas,
+            horizon_client::widgets::Action::Done,
             bx,
             by,
             200.0,
@@ -448,11 +548,10 @@ impl Game<'_> {
         }
         let b = HudBatch::new(size);
         let (w, h) = (b.width, b.height);
-        let (x0, tw) = tabs(w);
-        for i in 0..3 {
-            if ui::hovered(self.cursor, x0 + tw * i as f32, 0.0, tw, TAB_H)
-                && self.stats_ui.tab != i
-            {
+        let (lists, (bx, by)) = footer_buttons(w, h);
+        for (i, (x, y)) in lists.into_iter().enumerate() {
+            // setActiveList: a click on an active button shows its list.
+            if ui::hovered(self.cursor, x, y, 120.0, 20.0) && self.stats_tab_active(i) {
                 self.stats_ui.tab = i;
                 self.stats_ui.scroll.amount = 0.0;
                 self.audio
@@ -460,13 +559,7 @@ impl Game<'_> {
                 return;
             }
         }
-        if ui::hovered(
-            self.cursor,
-            (w / 2.0 - 100.0).floor(),
-            h - FOOTER + 6.0,
-            200.0,
-            20.0,
-        ) {
+        if ui::hovered(self.cursor, bx, by, 200.0, 20.0) {
             self.audio
                 .play("minecraft:ui.button.click", None, 0.25, 1.0);
             self.screen = Screen::Paused;
@@ -474,7 +567,7 @@ impl Game<'_> {
         }
         if self.stats_ui.tab == 1 {
             let left = ((w - 280.0) / 2.0).floor();
-            let y = TAB_H + 4.0 - self.stats_ui.scroll.amount;
+            let y = HEADER + 4.0 - self.stats_ui.scroll.amount;
             for c in 0..COLUMNS.len() {
                 let x = left + 75.0 + 40.0 * c as f32 - 18.0;
                 if ui::hovered(self.cursor, x, y + 1.0, 18.0, 18.0) {
@@ -496,7 +589,7 @@ impl Game<'_> {
         let content = self.stats_content();
         self.stats_ui
             .scroll
-            .wheel(amount, row_h / 2.0, TAB_H, h - FOOTER, content);
+            .wheel(amount, row_h / 2.0, HEADER, h - FOOTER, content);
     }
     /// A press on the statistics list's scrollbar holds it
     /// (`AbstractSelectionList.updateScrolling`).
@@ -506,7 +599,7 @@ impl Game<'_> {
         let content = self.stats_content();
         self.stats_ui
             .scroll
-            .press(self.cursor, Self::stats_bar(w), TAB_H, h - FOOTER, content)
+            .press(self.cursor, Self::stats_bar(w), HEADER, h - FOOTER, content)
     }
     /// The pointer moved while the scrollbar is held.
     pub(super) fn stats_drag(&mut self) {
@@ -517,7 +610,7 @@ impl Game<'_> {
         let content = self.stats_content();
         self.stats_ui
             .scroll
-            .drag(self.cursor.1, TAB_H, h - FOOTER, content);
+            .drag(self.cursor.1, HEADER, h - FOOTER, content);
     }
     /// The button came up: the scrollbar lets go.
     pub(super) fn stats_release(&mut self) {

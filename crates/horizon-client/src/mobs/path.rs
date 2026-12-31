@@ -53,10 +53,10 @@ impl PathType {
             "WATER_BORDER" => Self::WaterBorder,
             "RAIL" => Self::Rail,
             "UNPASSABLE_RAIL" => Self::UnpassableRail,
-            "FIRE_IN_NEIGHBOR" => Self::FireInNeighbor,
-            "FIRE" => Self::Fire,
-            "DAMAGING_IN_NEIGHBOR" => Self::DamagingInNeighbor,
-            "DAMAGING" => Self::Damaging,
+            "FIRE_IN_NEIGHBOR" | "DANGER_FIRE" => Self::FireInNeighbor,
+            "FIRE" | "DAMAGE_FIRE" => Self::Fire,
+            "DAMAGING_IN_NEIGHBOR" | "DANGER_OTHER" => Self::DamagingInNeighbor,
+            "DAMAGING" | "DAMAGE_OTHER" => Self::Damaging,
             "DOOR_OPEN" => Self::DoorOpen,
             "DOOR_WOOD_CLOSED" => Self::DoorWoodClosed,
             "DOOR_IRON_CLOSED" => Self::DoorIronClosed,
@@ -65,7 +65,8 @@ impl PathType {
             "STICKY_HONEY" => Self::StickyHoney,
             "COCOA" => Self::Cocoa,
             "DAMAGE_CAUTIOUS" => Self::DamageCautious,
-            "ON_TOP_OF_TRAPDOOR" => Self::OnTopOfTrapdoor,
+            "ON_TOP_OF_TRAPDOOR" | "DANGER_TRAPDOOR" => Self::OnTopOfTrapdoor,
+            "DANGER_POWDER_SNOW" => Self::OnTopOfPowderSnow,
             "BIG_MOBS_CLOSE_TO_DANGER" => Self::BigMobsCloseToDanger,
             _ => Self::Blocked,
         }
@@ -96,7 +97,7 @@ impl MobWorld<'_> {
     /// WalkNodeEvaluator.getPathTypeStatic.
     pub fn path_type_static(&self, x: i32, y: i32, z: i32) -> PathType {
         let t = self.path_type_from_state(x, y, z);
-        if t == PathType::Open && y > MIN_Y {
+        if t == PathType::Open && y > self.world.bottom_y() {
             match self.path_type_from_state(x, y - 1, z) {
                 PathType::Open | PathType::Water | PathType::Lava | PathType::Walkable => {
                     PathType::Open
@@ -155,10 +156,28 @@ pub struct PathMob {
     pub can_walk_over_fences: bool,
     /// Striders stand on lava (`canStandOnFluid`).
     pub stands_on_lava: bool,
+    /// A creaking's heart position (`Creaking.getHomePos`), read by the home
+    /// node evaluator; `None` for every other mob and a heartless creaking.
+    pub home: Option<[i32; 3]>,
+    /// A frog's node evaluator (`Frog.FrogNodeEvaluator`): starts a water path
+    /// at the box corner and treats cells above `#frog_prefer_jump_to` as open.
+    pub frog: bool,
+    /// The Warden's path finder (`Warden$1$1`) overrides `PathFinder.distance`
+    /// to `Node.distanceToXZ`, so its step costs ignore height.
+    pub warden_horizontal: bool,
 }
 impl PathMob {
     pub fn malus(&self, t: PathType) -> f32 {
         self.malus[t as usize].unwrap_or_else(|| t.malus())
+    }
+    /// `PathFinder.distance(from, to)`: the Warden's path finder returns
+    /// `Node.distanceToXZ` there; every other mob uses `Node.distanceTo`.
+    fn path_distance(&self, from: &Node, to: &Node) -> f32 {
+        if self.warden_horizontal {
+            from.distance_to_xz(to.x, to.z)
+        } else {
+            from.distance(to.x, to.y, to.z)
+        }
     }
     pub fn bounds(&self) -> Aabb {
         let w = f64::from(self.width) / 2.0;
@@ -178,6 +197,19 @@ impl PathMob {
             self.position.z.floor() as i32,
         ]
     }
+}
+
+/// `Creaking.HomeNodeEvaluator.getPathType`: a node more than 32 blocks
+/// (squared distance over 1024) from the heart, and no nearer than the mob
+/// itself was to the heart, is blocked. A null home (`None`) leaves the
+/// walk evaluator's type alone.
+pub fn creaking_home_blocks(home: [i32; 3], mob: [i32; 3], x: i32, y: i32, z: i32) -> bool {
+    let dist_sqr = |a: [i32; 3], b: [i32; 3]| {
+        let d = [0, 1, 2].map(|i| f64::from(a[i] - b[i]));
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    };
+    let d = dist_sqr(home, [x, y, z]);
+    d > 1024.0 && d >= dist_sqr(home, mob)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,8 +260,24 @@ impl Node {
         );
         (dx * dx + dy * dy + dz * dz).sqrt()
     }
+    fn distance_to_xz(&self, x: i32, z: i32) -> f32 {
+        let (dx, dz) = ((x - self.x) as f32, (z - self.z) as f32);
+        (dx * dx + dz * dz).sqrt()
+    }
     fn manhattan(&self, x: i32, y: i32, z: i32) -> f32 {
         ((x - self.x).abs() + (y - self.y).abs() + (z - self.z).abs()) as f32
+    }
+    fn path_node(&self) -> PathNode {
+        PathNode {
+            x: self.x,
+            y: self.y,
+            z: self.z,
+            kind: self.kind,
+            walked_distance: self.walked,
+            cost_malus: self.cost_malus,
+            closed: self.closed,
+            f: self.f,
+        }
     }
 }
 
@@ -241,6 +289,7 @@ pub struct Path {
     pub target: [i32; 3],
     pub dist_to_target: f32,
     pub reached: bool,
+    pub debug: Option<PathDebug>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PathNode {
@@ -248,6 +297,24 @@ pub struct PathNode {
     pub y: i32,
     pub z: i32,
     pub kind: PathType,
+    pub walked_distance: f32,
+    pub cost_malus: f32,
+    pub closed: bool,
+    pub f: f32,
+}
+impl PathNode {
+    /// Vanilla node identity: position and type only (not A* search debug fields).
+    pub fn same_node(&self, other: &PathNode) -> bool {
+        self.x == other.x && self.y == other.y && self.z == other.z && self.kind == other.kind
+    }
+}
+/// The A* open set, closed set and requested target positions of the search that produced
+/// a path, captured only while the Servux debug path relay is active.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PathDebug {
+    pub open_set: Vec<PathNode>,
+    pub closed_set: Vec<PathNode>,
+    pub target_nodes: Vec<[i32; 3]>,
 }
 impl Path {
     fn new(nodes: Vec<PathNode>, target: [i32; 3], reached: bool) -> Self {
@@ -260,6 +327,7 @@ impl Path {
             target,
             dist_to_target,
             reached,
+            debug: None,
         }
     }
     pub fn is_done(&self) -> bool {
@@ -281,7 +349,35 @@ impl Path {
         Vec3::new(f64::from(n.x) + half, f64::from(n.y), f64::from(n.z) + half)
     }
     pub fn same_as(&self, other: Option<&Path>) -> bool {
-        other.is_some_and(|o| o.nodes == self.nodes)
+        other.is_some_and(|o| {
+            o.nodes.len() == self.nodes.len()
+                && o.nodes
+                    .iter()
+                    .zip(&self.nodes)
+                    .all(|(a, b)| a.x == b.x && a.y == b.y && a.z == b.z && a.kind == b.kind)
+        })
+    }
+    /// `PathNavigation.trimPath`: a node standing on a cauldron
+    /// (`BlockTags.CAULDRONS`) is raised onto its rim, and the node after it is
+    /// raised to the rim's height too when it is not above the cauldron, so a
+    /// route that ends on a cauldron (a leatherworker's job site) aims at the
+    /// top face instead of into the block.
+    pub fn raise_cauldron_nodes(&mut self, is_cauldron: impl Fn(i32, i32, i32) -> bool) {
+        for i in 0..self.nodes.len() {
+            let node = self.nodes[i];
+            if !is_cauldron(node.x, node.y, node.z) {
+                continue;
+            }
+            self.nodes[i].y = node.y + 1;
+            if let Some(&next) = self.nodes.get(i + 1)
+                && node.y >= next.y
+            {
+                self.nodes[i + 1] = PathNode {
+                    y: node.y + 1,
+                    ..next
+                };
+            }
+        }
     }
 }
 
@@ -312,8 +408,6 @@ pub struct Finder<'a, 'w> {
     entity_height: i32,
     entity_depth: i32,
 }
-
-const MIN_Y: i32 = crate::chunk::MIN_Y;
 
 impl<'a, 'w> Finder<'a, 'w> {
     pub fn new(w: &'a MobWorld<'w>, mob: &'a PathMob, eval: Evaluator) -> Self {
@@ -388,7 +482,8 @@ impl<'a, 'w> Finder<'a, 'w> {
         v
     }
     // --- path types -----------------------------------------------------
-    /// WalkNodeEvaluator.getPathTypeStatic (+ the fly/amphibious overrides).
+    /// `WalkNodeEvaluator.getPathTypeStatic` (+ the fly/amphibious overrides and
+    /// `Frog.FrogNodeEvaluator.getPathType`).
     /// The world doesn't change during a query, so each position's type is
     /// worked out once.
     fn path_type(&self, x: i32, y: i32, z: i32) -> PathType {
@@ -403,6 +498,10 @@ impl<'a, 'w> Finder<'a, 'w> {
         match self.eval {
             Evaluator::Fly => self.fly_path_type(x, y, z),
             Evaluator::Amphibious { .. } => {
+                let below = self.w.block_name(x, y - 1, z);
+                if self.mob.frog && self.w.has_tag("minecraft:frog_prefer_jump_to", below) {
+                    return PathType::Open;
+                }
                 let t = self.type_from_state(x, y, z);
                 if t == PathType::Water {
                     for (dx, dy, dz) in [
@@ -426,6 +525,11 @@ impl<'a, 'w> Finder<'a, 'w> {
         }
     }
     pub fn walk_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
+        if let Some(home) = self.mob.home
+            && creaking_home_blocks(home, self.mob.block_position(), x, y, z)
+        {
+            return PathType::Blocked;
+        }
         self.w.path_type_static(x, y, z)
     }
     fn check_neighbours(&self, x: i32, y: i32, z: i32, t: PathType) -> PathType {
@@ -433,7 +537,7 @@ impl<'a, 'w> Finder<'a, 'w> {
     }
     fn fly_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
         let mut t = self.type_from_state(x, y, z);
-        if t == PathType::Open && y > MIN_Y {
+        if t == PathType::Open && y > self.w.world.bottom_y() {
             let below = self.type_from_state(x, y - 1, z);
             t = match below {
                 PathType::Fire | PathType::Lava => PathType::Fire,
@@ -515,14 +619,11 @@ impl<'a, 'w> Finder<'a, 'w> {
             }
         }
         let current = self.path_type(x, y, z);
-        if self.entity_width > 1 {
-            let cheaper = self.malus(current) < highest_malus;
-            if cheaper && self.malus(PathType::BigMobsCloseToDanger) < highest_malus {
-                PathType::BigMobsCloseToDanger
-            } else {
-                highest
-            }
-        } else if current == PathType::Open && highest != PathType::Open && highest_malus == 0.0 {
+        if self.entity_width <= 1
+            && highest != PathType::Open
+            && highest_malus == 0.0
+            && current == PathType::Open
+        {
             PathType::Open
         } else {
             highest
@@ -588,6 +689,8 @@ impl<'a, 'w> Finder<'a, 'w> {
         }
         t != PathType::Open && self.malus(t) >= 0.0
     }
+    /// `Frog.FrogNodeEvaluator.getStart` for a frog in water (its box's minimum
+    /// corner); otherwise the swim, fly and `WalkNodeEvaluator.getStart` rules.
     fn start(&mut self) -> Option<u32> {
         let m = self.mob.clone();
         let p = m.position;
@@ -602,9 +705,14 @@ impl<'a, 'w> Finder<'a, 'w> {
                 ));
             }
             Evaluator::Amphibious { .. } if m.in_water => {
+                let y = if m.frog {
+                    lo.y.floor() as i32
+                } else {
+                    (lo.y + 0.5).floor() as i32
+                };
                 return Some(self.start_node(
                     lo.x.floor() as i32,
-                    (lo.y + 0.5).floor() as i32,
+                    y,
                     lo.z.floor() as i32,
                 ));
             }
@@ -648,7 +756,7 @@ impl<'a, 'w> Finder<'a, 'w> {
                 start_y = (p.y + 0.5).floor() as i32;
             } else {
                 let mut y = (p.y + 1.0).floor() as i32;
-                while y > MIN_Y {
+                while y > self.w.world.bottom_y() {
                     start_y = y;
                     y -= 1;
                     let s = self.w.world.block(bx, y, bz);
@@ -838,7 +946,7 @@ impl<'a, 'w> Finder<'a, 'w> {
         mut best: Option<u32>,
     ) -> Option<u32> {
         y -= 1;
-        while y > MIN_Y {
+        while y > self.w.world.bottom_y() {
             let t = self.cached(x, y, z);
             if t != PathType::Water {
                 return best;
@@ -851,7 +959,7 @@ impl<'a, 'w> Finder<'a, 'w> {
     }
     fn first_ground_below(&mut self, x: i32, y: i32, z: i32) -> u32 {
         let mut cy = y - 1;
-        while cy >= MIN_Y {
+        while cy >= self.w.world.bottom_y() {
             if y - cy > self.mob.max_fall_distance {
                 return self.blocked_node(x, cy, z);
             }
@@ -887,9 +995,6 @@ impl<'a, 'w> Finder<'a, 'w> {
             return false;
         }
         if e.kind == PathType::WalkableDoor || n.kind == PathType::WalkableDoor {
-            return false;
-        }
-        if self.mob.width > 1.0 && (e.cost_malus > 0.0 || n.cost_malus > 0.0) {
             return false;
         }
         let between_posts = n.kind == PathType::Fence
@@ -1005,28 +1110,29 @@ impl<'a, 'w> Finder<'a, 'w> {
         let malus =
             |s: &Self, n: Option<u32>| n.is_some_and(|n| s.nodes[n as usize].cost_malus >= 0.0);
         // Direction.values(): down, up, north, south, west, east.
-        let mut by_dir: FxHashMap<(i32, i32, i32), Option<u32>> = FxHashMap::default();
-        for (dx, dy, dz) in [
+        let dirs = [
             (0, -1, 0),
             (0, 1, 0),
             (0, 0, -1),
             (0, 0, 1),
             (-1, 0, 0),
             (1, 0, 0),
-        ] {
+        ];
+        let mut by_dir: [Option<u32>; 6] = [None; 6];
+        for (slot, (dx, dy, dz)) in by_dir.iter_mut().zip(dirs) {
             let n = self.swim_accepted(px + dx, py + dy, pz + dz);
-            by_dir.insert((dx, dy, dz), n);
+            *slot = n;
             if open(self, n) {
                 out.push(n.unwrap_or_default());
             }
         }
-        for ((dx, dz), (cx, cz)) in [
-            ((0, -1), (1, 0)),
-            ((1, 0), (0, 1)),
-            ((0, 1), (-1, 0)),
-            ((-1, 0), (0, -1)),
+        for (a, b, dx, dz, cx, cz) in [
+            (2usize, 5usize, 0i32, -1i32, 1i32, 0i32),
+            (5usize, 3usize, 1i32, 0i32, 0i32, 1i32),
+            (3usize, 4usize, 0i32, 1i32, -1i32, 0i32),
+            (4usize, 2usize, -1i32, 0i32, 0i32, -1i32),
         ] {
-            if malus(self, by_dir[&(dx, 0, dz)]) && malus(self, by_dir[&(cx, 0, cz)]) {
+            if malus(self, by_dir[a]) && malus(self, by_dir[b]) {
                 let d = self.swim_accepted(px + dx + cx, py, pz + dz + cz);
                 if open(self, d) {
                     out.push(d.unwrap_or_default());
@@ -1335,11 +1441,14 @@ impl<'a, 'w> Finder<'a, 'w> {
                 Evaluator::Fly => self.fly_neighbors(current, &mut neighbors),
             }
             for &neighbor in &neighbors {
-                let (cx, cy, cz, cg, cw) = {
+                let (cg, cw) = {
                     let c = &self.nodes[current as usize];
-                    (c.x, c.y, c.z, c.g, c.walked)
+                    (c.g, c.walked)
                 };
-                let distance = self.nodes[neighbor as usize].distance(cx, cy, cz);
+                let distance = self.mob.path_distance(
+                    &self.nodes[current as usize],
+                    &self.nodes[neighbor as usize],
+                );
                 let walked = cw + distance;
                 self.nodes[neighbor as usize].walked = walked;
                 let tentative = cg + distance + self.nodes[neighbor as usize].cost_malus;
@@ -1361,24 +1470,42 @@ impl<'a, 'w> Finder<'a, 'w> {
             }
         }
         let reached: Vec<&Target> = targets.iter().filter(|t| t.reached).collect();
+        let collect_debug = crate::lan::debug_relay_active();
+        let target_positions: Vec<[i32; 3]> = if collect_debug {
+            targets.iter().map(|t| t.pos).collect()
+        } else {
+            Vec::new()
+        };
         let build = |s: &Self, t: &Target, reached: bool| -> Option<Path> {
             let mut n = t.best?;
             let mut nodes = vec![];
             loop {
                 let node = &s.nodes[n as usize];
-                nodes.push(PathNode {
-                    x: node.x,
-                    y: node.y,
-                    z: node.z,
-                    kind: node.kind,
-                });
+                nodes.push(node.path_node());
                 match node.came_from {
                     Some(c) => n = c,
                     None => break,
                 }
             }
             nodes.reverse();
-            Some(Path::new(nodes, t.pos, reached))
+            let mut path = Path::new(nodes, t.pos, reached);
+            if collect_debug {
+                path.debug = Some(PathDebug {
+                    open_set: s
+                        .heap
+                        .iter()
+                        .map(|&i| s.nodes[i as usize].path_node())
+                        .collect(),
+                    closed_set: s
+                        .nodes
+                        .iter()
+                        .filter(|n| n.closed)
+                        .map(Node::path_node)
+                        .collect(),
+                    target_nodes: target_positions.clone(),
+                });
+            }
+            Some(path)
         };
         if !reached.is_empty() {
             reached
@@ -1395,5 +1522,313 @@ impl<'a, 'w> Finder<'a, 'w> {
                         .then(a.nodes.len().cmp(&b.nodes.len()))
                 })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(x: i32, y: i32, z: i32) -> PathNode {
+        PathNode {
+            x,
+            y,
+            z,
+            kind: PathType::Open,
+            walked_distance: 0.0,
+            cost_malus: 0.0,
+            closed: false,
+            f: 0.0,
+        }
+    }
+
+    fn path(nodes: Vec<PathNode>) -> Path {
+        Path {
+            nodes,
+            next: 0,
+            target: [0, 0, 0],
+            dist_to_target: 0.0,
+            reached: true,
+            debug: None,
+        }
+    }
+
+    /// The Servux debug path nodes carry the A* search's own per-node fields.
+    #[test]
+    fn a_node_carries_its_astar_fields_into_a_path_node() {
+        let mut n = Node::new(1, 2, 3);
+        n.kind = PathType::Walkable;
+        n.walked = 4.5;
+        n.cost_malus = -0.25;
+        n.closed = true;
+        n.f = 9.75;
+        assert_eq!(
+            n.path_node(),
+            PathNode {
+                x: 1,
+                y: 2,
+                z: 3,
+                kind: PathType::Walkable,
+                walked_distance: 4.5,
+                cost_malus: -0.25,
+                closed: true,
+                f: 9.75,
+            }
+        );
+    }
+
+    /// `PathNavigation.trimPath`: the node standing on a cauldron moves onto its
+    /// rim, and the node after it follows when it is not above the cauldron.
+    #[test]
+    fn a_node_on_a_cauldron_is_raised_onto_its_rim() {
+        let mut p = path(vec![
+            node(0, 63, 0),
+            node(1, 63, 0),
+            node(2, 63, 0),
+            node(2, 66, 0),
+        ]);
+        p.raise_cauldron_nodes(|x, y, _| x == 2 && y == 63);
+        assert_eq!(p.nodes[0], node(0, 63, 0), "a plain node keeps its height");
+        assert_eq!(p.nodes[1], node(1, 63, 0));
+        assert_eq!(
+            p.nodes[2],
+            node(2, 64, 0),
+            "the cauldron node is raised one block"
+        );
+        assert_eq!(
+            p.nodes[3],
+            node(2, 66, 0),
+            "a node above the cauldron is left alone"
+        );
+        assert_eq!(p.target, [0, 0, 0], "the requested target does not move");
+    }
+
+    /// The node after a cauldron is raised with it unless it is above it, so a
+    /// route that steps off a cauldron does not drop back into the block.
+    #[test]
+    fn the_node_after_a_cauldron_follows_it_up() {
+        let mut p = path(vec![node(0, 63, 0), node(1, 63, 0)]);
+        p.raise_cauldron_nodes(|_, y, _| y == 63);
+        // The closure still reports the original height, as the block under the
+        // raised node is the cauldron itself.
+        assert_eq!(p.nodes, vec![node(0, 64, 0), node(1, 64, 0)]);
+    }
+
+    /// A path with no cauldron under it is not touched.
+    #[test]
+    fn a_path_without_cauldrons_is_unchanged() {
+        let nodes = vec![node(0, 64, 0), node(1, 64, 0), node(1, 65, 0)];
+        let mut p = path(nodes.clone());
+        p.raise_cauldron_nodes(|_, _, _| false);
+        assert_eq!(p.nodes, nodes);
+    }
+
+    /// `Path.sameAs` compares node positions and types only; the A* debug
+    /// fields do not take part.
+    #[test]
+    fn same_as_compares_node_positions_and_kind_only() {
+        let a = path(vec![node(0, 64, 0), node(1, 64, 0)]);
+        let mut b = a.clone();
+        b.debug = Some(PathDebug::default());
+        b.nodes[0].closed = true;
+        b.nodes[1].walked_distance = 3.5;
+        b.nodes[1].f = 9.0;
+        assert!(a.same_as(Some(&b)));
+        let mut c = a.clone();
+        c.nodes[1].x = 2;
+        assert!(!a.same_as(Some(&c)));
+        assert!(!a.same_as(None));
+    }
+
+    #[test]
+    fn same_node_compares_positions_and_kind_only() {
+        let a = node(1, 64, 2);
+        let mut b = a;
+        b.walked_distance = 4.5;
+        b.cost_malus = 0.25;
+        b.closed = true;
+        b.f = 7.0;
+        assert!(a.same_node(&b));
+        b.y = 65;
+        assert!(!a.same_node(&b));
+    }
+}
+
+#[cfg(test)]
+mod frog_evaluator_tests {
+    use super::*;
+    use crate::mobs::Mob;
+
+    fn frog_mob(types: &crate::mobs::MobTypes) -> Mob {
+        let kind = std::sync::Arc::new(types.types["minecraft:frog"].clone());
+        Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0)
+    }
+
+    /// `Frog.FrogNodeEvaluator.getStart`: a frog in water starts at its box's
+    /// minimum corner, where the other amphibious mobs use `(lo.y + 0.5).floor()`.
+    #[test]
+    fn a_frog_in_water_starts_at_its_box_corner() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                for cx in -1..=0 {
+                    for cz in -1..=0 {
+                        world.chunks.insert(
+                            (cx, cz),
+                            std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                        );
+                    }
+                }
+                let water = registry.default_state("minecraft:water").unwrap();
+                for x in -1..=1 {
+                    for z in -1..=1 {
+                        for y in 63..=66 {
+                            world.set(x, y, z, water).unwrap();
+                        }
+                    }
+                }
+            },
+            |w, types| {
+                let mut m = frog_mob(types);
+                // 64.8 floors to 64, while (64.8 + 0.5).floor() is 65.
+                m.position = Vec3::new(0.5, 64.8, 0.5);
+                m.previous = m.position;
+                m.fluids.in_water = true;
+                let pm = m.path_mob();
+                assert!(pm.frog, "the frog marker reaches the path finder");
+                let mut finder =
+                    Finder::new(w, &pm, Evaluator::Amphibious { prefers_shallow: true });
+                let start = finder.start().expect("a start node");
+                let node = &finder.nodes[start as usize];
+                assert_eq!(
+                    (node.x, node.y, node.z),
+                    (0, 64, 0),
+                    "a frog in water starts at the box min corner"
+                );
+
+                // Another amphibious mob keeps the rounded start height.
+                let mut other = pm.clone();
+                other.frog = false;
+                let mut finder =
+                    Finder::new(w, &other, Evaluator::Amphibious { prefers_shallow: true });
+                let start = finder.start().expect("a start node");
+                let node = &finder.nodes[start as usize];
+                assert_eq!((node.x, node.y, node.z), (0, 65, 0));
+            },
+        );
+        // Skipped without the extracted vanilla data (CI's unit tests).
+        let _ = ran;
+    }
+
+    /// `Frog.FrogNodeEvaluator.getPathType`: cells above
+    /// `#minecraft:frog_prefer_jump_to` (lily pad, big dripleaf) are open.
+    #[test]
+    fn a_frog_paths_cells_above_lily_pads_and_dripleaf_as_open() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let lily = registry.default_state("minecraft:lily_pad").unwrap();
+                let dripleaf = registry.default_state("minecraft:big_dripleaf").unwrap();
+                world.set(0, 63, 0, lily).unwrap();
+                world.set(2, 63, 0, dripleaf).unwrap();
+            },
+            |w, types| {
+                let m = frog_mob(types);
+                let pm = m.path_mob();
+                assert!(pm.frog);
+                let finder = Finder::new(w, &pm, Evaluator::Amphibious { prefers_shallow: true });
+                assert_eq!(finder.compute_path_type(0, 64, 0), PathType::Open, "lily pad below");
+                assert_eq!(finder.compute_path_type(2, 64, 0), PathType::Open, "dripleaf below");
+            },
+        );
+        // Skipped without the extracted vanilla data (CI's unit tests).
+        let _ = ran;
+    }
+}
+
+#[cfg(test)]
+mod home_evaluator_tests {
+    use super::creaking_home_blocks;
+
+    /// `Creaking.HomeNodeEvaluator.getPathType`: only cells over 32 blocks
+    /// (squared distance > 1024) from the heart and at least as far from it as
+    /// the mob was are blocked; 32 blocks exact and nearer cells are not.
+    #[test]
+    fn a_creaking_is_blocked_past_its_hearts_radius_unless_already_further() {
+        let home = [0, 64, 0];
+        let near = [20, 64, 0];
+        assert!(!creaking_home_blocks(home, near, 32, 64, 0), "1024 exact");
+        assert!(creaking_home_blocks(home, near, 33, 64, 0), "1089 > 1024");
+        assert!(!creaking_home_blocks(home, near, 30, 64, 0), "inside 32");
+
+        // A mob already farther from its heart than a cell keeps that cell.
+        let far = [40, 64, 0];
+        assert!(!creaking_home_blocks(home, far, 33, 64, 0), "1089 < 1600");
+        assert!(creaking_home_blocks(home, far, 41, 64, 0), "1681 > 1600");
+        // Equal squared distance at the boundary blocks (>=).
+        assert!(creaking_home_blocks(home, [33, 64, 0], 33, 64, 0));
+        // The full 3D distance counts y too.
+        assert!(creaking_home_blocks(home, near, 0, 64 + 33, 0));
+    }
+}
+
+#[cfg(test)]
+mod warden_distance_tests {
+    use super::*;
+
+    fn path_mob(warden_horizontal: bool) -> PathMob {
+        PathMob {
+            position: Vec3::ZERO,
+            width: 0.6,
+            height: 1.95,
+            on_ground: true,
+            in_water: false,
+            max_up_step: 0.6,
+            max_fall_distance: 4,
+            malus: [None; PATH_TYPES],
+            can_float: false,
+            can_open_doors: false,
+            can_pass_doors: true,
+            can_walk_over_fences: false,
+            stands_on_lava: false,
+            home: None,
+            frog: false,
+            warden_horizontal,
+        }
+    }
+
+    /// `Node.distanceToXZ`: the horizontal length; the node's height is not
+    /// counted.
+    #[test]
+    fn node_distance_to_xz_is_the_horizontal_length() {
+        let from = Node::new(10, 200, -2);
+        assert_eq!(from.distance_to_xz(6, 1), 5.0, "-4 in x, 3 in z");
+        assert_eq!(from.distance_to_xz(10, -2), 0.0, "same column");
+        let to = Node::new(13, 64, 2);
+        assert_eq!(from.distance_to_xz(to.x, to.z), 5.0, "136 blocks below");
+        let expected = (3.0_f32 * 3.0 + 136.0 * 136.0 + 4.0 * 4.0).sqrt();
+        assert_eq!(from.distance(to.x, to.y, to.z), expected);
+        assert!(expected > 5.0, "the 3D distance counts the height");
+    }
+
+    /// `PathFinder.distance` for a Warden (`Warden$1$1`) is `Node.distanceToXZ`,
+    /// so its step cost ignores height; every other mob pays the 3D distance.
+    #[test]
+    fn a_wardens_path_step_is_horizontal_while_another_mobs_is_3d() {
+        let from = Node::new(0, 64, 0);
+        let to = Node::new(3, 100, 4);
+        let warden = path_mob(true);
+        let walker = path_mob(false);
+        assert_eq!(warden.path_distance(&from, &to), 5.0, "3-4-5 horizontally");
+        let expected = (3.0_f32 * 3.0 + 36.0 * 36.0 + 4.0 * 4.0).sqrt();
+        assert_eq!(walker.path_distance(&from, &to), expected);
+        assert!(expected > 5.0, "the 36-block climb counts in 3D");
+        let level = Node::new(3, 64, 4);
+        assert_eq!(warden.path_distance(&from, &level), 5.0);
+        assert_eq!(walker.path_distance(&from, &level), 5.0);
     }
 }

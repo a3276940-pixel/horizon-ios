@@ -13,7 +13,9 @@ trial spawners, vaults, hives, crafters, brewing stands, jukebox), with chests a
 which have no ticker, among them.
 """
 import argparse
+import json
 import os
+from pathlib import Path
 import random
 import subprocess
 import sys
@@ -117,10 +119,20 @@ def main():
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-nowarn', '-cp', dependencies,
          '-d', classes, *(PARITY / f'{n}.java' for n in ('ParityData', 'VanillaBlockEntityTickerOracle'))],
         'compile-java')
-    run(['java', '-Xmx1G', '-cp', str(classes) + os.pathsep + dependencies,
-         'dev.horizonlab.parity.VanillaBlockEntityTickerOracle', inputs, build / 'vanilla.txt'], 'vanilla')
-    run(['cargo', 'run', '--quiet', '--profile', 'fast', '-p', 'horizon-client', '--example',
-         'client_probe', '--', 'block_entity_tickers_fixture', inputs, build / 'rust.txt'], 'rust')
+    run(['cargo', 'build', '--quiet', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'],
+        'compile-rust')
+    metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
+                                                  cwd=lab.ROOT, text=True))
+    binary = Path(metadata['target_directory']) / 'fast/examples' / ('client_probe.exe' if os.name == 'nt' else 'client_probe')
+    try:
+        base.run_logged_parallel(build, [
+            ('vanilla', ['java', '-Xmx1G', '-cp', str(classes) + os.pathsep + dependencies,
+                         'dev.horizonlab.parity.VanillaBlockEntityTickerOracle', inputs, build / 'vanilla.txt']),
+            ('rust', [binary, 'block_entity_tickers_fixture', inputs, build / 'rust.txt']),
+        ])
+    except subprocess.CalledProcessError as error:
+        print((build / (error.job_name + '.log')).read_text()[-4000:])
+        sys.exit(f'{error.job_name} failed')
     matched = base.compare(build / 'vanilla.txt', build / 'rust.txt')
     ticks = sum(1 for line in lines if line == 'tick')
     listed = sum(len(line.split()) - 1 for line in (build / 'vanilla.txt').read_text().splitlines())

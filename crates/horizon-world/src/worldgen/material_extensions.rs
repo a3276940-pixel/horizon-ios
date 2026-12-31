@@ -2,7 +2,7 @@
 use super::biome_temperature::BiomeTemperature;
 use crate::registry::BlockStateId;
 use horizon_core::{
-    noise::Noise,
+    density::NoiseSource,
     position::BlockPos,
     random::{PositionalRandom, RandomSource},
 };
@@ -26,12 +26,12 @@ pub struct ExtensionBlocks {
 }
 #[derive(Clone, Debug)]
 pub struct ExtensionNoises {
-    pub badlands_surface: Arc<dyn Noise>,
-    pub badlands_pillar: Arc<dyn Noise>,
-    pub badlands_roof: Arc<dyn Noise>,
-    pub iceberg_surface: Arc<dyn Noise>,
-    pub iceberg_pillar: Arc<dyn Noise>,
-    pub iceberg_roof: Arc<dyn Noise>,
+    pub badlands_surface: Arc<dyn NoiseSource>,
+    pub badlands_pillar: Arc<dyn NoiseSource>,
+    pub badlands_roof: Arc<dyn NoiseSource>,
+    pub iceberg_surface: Arc<dyn NoiseSource>,
+    pub iceberg_pillar: Arc<dyn NoiseSource>,
+    pub iceberg_roof: Arc<dyn NoiseSource>,
 }
 #[derive(Debug)]
 pub enum ExtensionError<E> {
@@ -75,6 +75,9 @@ impl<P: PositionalRandom> MaterialExtensions<P> {
             sea_level,
         }
     }
+    pub fn default_block(&self) -> BlockStateId {
+        self.blocks.default
+    }
     pub fn eroded_badlands<C: MaterialColumn>(
         &self,
         column: &mut C,
@@ -86,15 +89,16 @@ impl<P: PositionalRandom> MaterialExtensions<P> {
         let x = f64::from(x);
         let z = f64::from(z);
         let amplitude = java_min(
-            (f64::from(self.noises.badlands_surface.get3(x, 0.0, z)) * 8.25).abs(),
-            f64::from(self.noises.badlands_pillar.get3(x * 0.2, 0.0, z * 0.2) * 15.0),
+            (self.noises.badlands_surface.get_value(x, 0.0, z) * 8.25).abs(),
+            self.noises.badlands_pillar.get_value(x * 0.2, 0.0, z * 0.2) * 15.0,
         );
         if amplitude <= 0.0 {
             return Ok(());
         }
-        let roof = (f64::from(self.noises.badlands_roof.get3(x * 0.75, 0.0, z * 0.75)) * 1.5).abs();
-        let top = (64.0 + java_min(amplitude * amplitude * 2.5, (roof * 50.0).ceil() + 24.0))
-            .floor() as i32;
+        let roof = (self.noises.badlands_roof.get_value(x * 0.75, 0.0, z * 0.75) * 1.5).abs();
+        let top = horizon_core::noise::v1215::mth_floor(
+            64.0 + java_min(amplitude * amplitude * 2.5, (roof * 50.0).ceil() + 24.0),
+        );
         if surface_y > top {
             return Ok(());
         }
@@ -152,23 +156,28 @@ impl<P: PositionalRandom> MaterialExtensions<P> {
         let dx = f64::from(x);
         let dz = f64::from(z);
         let amplitude = java_min(
-            (f64::from(self.noises.iceberg_surface.get3(dx, 0.0, dz)) * 8.25).abs(),
-            f64::from(self.noises.iceberg_pillar.get3(dx * 1.28, 0.0, dz * 1.28) * 15.0),
+            (self.noises.iceberg_surface.get_value(dx, 0.0, dz) * 8.25).abs(),
+            self.noises.iceberg_pillar.get_value(dx * 1.28, 0.0, dz * 1.28) * 15.0,
         );
         if amplitude <= 1.8 {
             return Ok(());
         }
-        let roof =
-            (f64::from(self.noises.iceberg_roof.get3(dx * 1.17, 0.0, dz * 1.17)) * 1.5).abs();
+        let roof = (self.noises.iceberg_roof.get_value(dx * 1.17, 0.0, dz * 1.17) * 1.5).abs();
         let mut height = java_min(amplitude * amplitude * 1.2, (roof * 40.0).ceil() + 14.0);
         if melt(BlockPos::new(x, self.sea_level, z), self.sea_level)? {
             height -= 2.0;
         }
-        if height <= 2.0 {
-            return Ok(());
-        }
-        let bottom = f64::from(self.sea_level) - height - 7.0;
-        let top = height + f64::from(self.sea_level);
+        // 1.21.5 still draws the snow heights and walks the column (reading
+        // blocks) when the computed height is <= 2.0; it only disables writes
+        // by using bottom = 0 and top = 0. (26.3 skipped the loop entirely.)
+        let (bottom, top) = if height > 2.0 {
+            (
+                f64::from(self.sea_level) - height - 7.0,
+                height + f64::from(self.sea_level),
+            )
+        } else {
+            (0.0, 0.0)
+        };
         let mut random = self.random.at(BlockPos::new(x, 0, z));
         let snow_limit = 2 + random.next_int_bound(4).unwrap();
         let snow_height = self
@@ -191,6 +200,7 @@ impl<P: PositionalRandom> MaterialExtensions<P> {
                 column.same_block(state, self.blocks.water)
                     && y > (bottom as i32)
                     && y < self.sea_level
+                    && bottom != 0.0
                     && random.next_double() > 0.15
             };
             if fill {

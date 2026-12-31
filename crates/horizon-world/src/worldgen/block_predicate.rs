@@ -32,6 +32,10 @@ pub trait PredicateBlockResolver {
     fn predicate_state(&self, _json: &str) -> Result<BlockStateId, DecodeError> {
         Err(DecodeError::Field("predicate block state registry"))
     }
+    /// Strict 1.21.5 `BlockState.CODEC` state (`Name`/`Properties`).
+    fn predicate_state_1215(&self, json: &str) -> Result<BlockStateId, DecodeError> {
+        self.predicate_state(json)
+    }
     fn predicate_property(
         &self,
         _property: BlockProperty,
@@ -119,6 +123,23 @@ impl BlockPredicate {
         remaining: &mut usize,
         blocks: Option<&dyn PredicateBlockResolver>,
     ) -> Result<Self, DecodeError> {
+        Self::decode_with_blocks_inner(json, depth, remaining, blocks, false)
+    }
+    pub(crate) fn decode_1215_with_blocks(
+        json: &str,
+        depth: usize,
+        remaining: &mut usize,
+        blocks: Option<&dyn PredicateBlockResolver>,
+    ) -> Result<Self, DecodeError> {
+        Self::decode_with_blocks_inner(json, depth, remaining, blocks, true)
+    }
+    fn decode_with_blocks_inner(
+        json: &str,
+        depth: usize,
+        remaining: &mut usize,
+        blocks: Option<&dyn PredicateBlockResolver>,
+        strict: bool,
+    ) -> Result<Self, DecodeError> {
         if depth > 256 || *remaining == 0 {
             return Err(DecodeError::Field("block predicate depth or node count"));
         }
@@ -127,16 +148,32 @@ impl BlockPredicate {
         let kind = identifier(&serde_json::from_str::<String>(
             required(&object, "type")?.get(),
         )?)?;
+        if strict
+            && matches!(
+                kind.as_str(),
+                "minecraft:matching_biomes" | "minecraft:height_range" | "minecraft:volume_match"
+            )
+        {
+            return Err(DecodeError::Field("1.21.5 block predicate type"));
+        }
         match kind.as_str() {
-            "minecraft:would_survive" => Ok(Self::WouldSurvive {
-                state: blocks
-                    .ok_or(DecodeError::Field("predicate block state registry"))?
-                    .predicate_state(required(&object, "state")?.get())?,
-                offset: optional(&object, "offset")
-                    .map(offset)
-                    .transpose()?
-                    .unwrap_or([0; 3]),
-            }),
+            "minecraft:would_survive" => {
+                let blocks =
+                    blocks.ok_or(DecodeError::Field("predicate block state registry"))?;
+                let raw_state = required(&object, "state")?;
+                let state = if strict {
+                    blocks.predicate_state_1215(raw_state.get())?
+                } else {
+                    blocks.predicate_state(raw_state.get())?
+                };
+                Ok(Self::WouldSurvive {
+                    state,
+                    offset: optional(&object, "offset")
+                        .map(offset)
+                        .transpose()?
+                        .unwrap_or([0; 3]),
+                })
+            }
             "minecraft:has_sturdy_face" => {
                 let name: String = serde_json::from_str(required(&object, "direction")?.get())?;
                 let direction = match name.as_str() {
@@ -222,20 +259,22 @@ impl BlockPredicate {
                 Ok(Self::Volume {
                     min,
                     max,
-                    predicate: Box::new(Self::decode_with_blocks(
+                    predicate: Box::new(Self::decode_with_blocks_inner(
                         required(&object, "match")?.get(),
                         depth + 1,
                         remaining,
                         blocks,
+                        strict,
                     )?),
                 })
             }
             "minecraft:true" => Ok(Self::True),
-            "minecraft:not" => Ok(Self::Not(Box::new(Self::decode_with_blocks(
+            "minecraft:not" => Ok(Self::Not(Box::new(Self::decode_with_blocks_inner(
                 required(&object, "predicate")?.get(),
                 depth + 1,
                 remaining,
                 blocks,
+                strict,
             )?))),
             "minecraft:all_of" | "minecraft:any_of" => {
                 let values: Vec<Box<RawValue>> =
@@ -245,7 +284,7 @@ impl BlockPredicate {
                 }
                 let values = values
                     .iter()
-                    .map(|v| Self::decode_with_blocks(v.get(), depth + 1, remaining, blocks))
+                    .map(|v| Self::decode_with_blocks_inner(v.get(), depth + 1, remaining, blocks, strict))
                     .collect::<Result<_, _>>()?;
                 Ok(if kind == "minecraft:all_of" {
                     Self::All(values)
@@ -369,7 +408,7 @@ fn vector(raw: &RawValue) -> Result<[i32; 3], DecodeError> {
 fn offset(raw: &RawValue) -> Result<[i32; 3], DecodeError> {
     let result = vector(raw)?;
     // Native Math.abs(MIN_VALUE) wraps and passes this codec.
-    if result.iter().any(|v| v.wrapping_abs() > 16) {
+    if result.iter().any(|v| v.wrapping_abs() > 15) {
         return Err(DecodeError::Field("predicate offset"));
     }
     Ok(result)

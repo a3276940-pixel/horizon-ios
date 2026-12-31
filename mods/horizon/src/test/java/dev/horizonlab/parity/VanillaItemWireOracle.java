@@ -23,9 +23,10 @@ import net.minecraft.core.component.TypedDataComponent;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.sounds.SoundEvents;
-import net.minecraft.world.entity.decoration.painting.PaintingVariant;
+import net.minecraft.world.entity.decoration.PaintingVariant;
+import net.minecraft.world.item.EitherHolder;
 import net.minecraft.world.item.JukeboxPlayable;
 import net.minecraft.world.item.JukeboxSong;
 import net.minecraft.world.item.component.MapPostProcessing;
@@ -78,12 +79,11 @@ public final class VanillaItemWireOracle {
             // Components without a persistent codec, direct holders item SNBT
             // can't name, and removals.
             ItemStack direct = new ItemStack(Items.STICK);
-            direct.set(DataComponents.ADDITIONAL_TRADE_COST, 4);
             direct.set(DataComponents.MAP_POST_PROCESSING, MapPostProcessing.SCALE);
-            direct.set(DataComponents.JUKEBOX_PLAYABLE, new JukeboxPlayable(Holder.direct(
-                new JukeboxSong(SoundEvents.ARMOR_EQUIP_CHAIN, Component.literal("S"), 10f, 3))));
+            direct.set(DataComponents.JUKEBOX_PLAYABLE, new JukeboxPlayable(new EitherHolder<>(
+                Holder.direct(new JukeboxSong(SoundEvents.ARMOR_EQUIP_CHAIN, Component.literal("S"), 10f, 3)))));
             direct.set(DataComponents.PAINTING_VARIANT, Holder.direct(new PaintingVariant(
-                2, 1, Identifier.withDefaultNamespace("kebab"), Optional.of(Component.literal("T")), Optional.empty())));
+                2, 1, ResourceLocation.withDefaultNamespace("kebab"), Optional.of(Component.literal("T")), Optional.empty())));
             print(out, "non-persistent and direct", direct);
             ItemStack locked = new ItemStack(Items.STONE);
             locked.set(DataComponents.CREATIVE_SLOT_LOCK, Unit.INSTANCE);
@@ -127,8 +127,8 @@ public final class VanillaItemWireOracle {
         StringBuilder kinds = new StringBuilder();
         StringBuilder removed = new StringBuilder();
         for (var e : Reference2ObjectMaps.fastIterable(patchMap(stack.getComponentsPatch()))) {
-            // Removed (package-private) marks a removal.
-            StringBuilder to = e.getValue().getClass().getName().equals("net.minecraft.core.component.Removed") ? removed : kinds;
+            // 1.21.5 stores a removal as Optional.empty() in the patch map.
+            StringBuilder to = e.getValue() instanceof Optional<?> optional && optional.isEmpty() ? removed : kinds;
             to.append(to.isEmpty() ? "" : ",").append(id(e.getKey()));
         }
         out.println("{\"label\":" + json(label) + ",\"hex\":\"" + hex + "\",\"added\":[" + kinds + "],\"removed\":[" + removed + "]}");

@@ -21,13 +21,13 @@ class WorldgenRunnerTests(unittest.TestCase):
             self.assertFalse(report.exists())
 
     def test_corpus_keeps_numeric_text_and_checks_all_sampling_modes(self):
-        resources = {"fixture":"{\"base_octave\":-7}"}
+        resources = {"fixture":'{"firstOctave":-7,"amplitudes":[1.0]}'}
         commands = list(parity.corpus(resources))
         self.assertEqual(commands,list(parity.corpus(resources)))
-        self.assertEqual(len(commands),599)
+        self.assertEqual(len(commands),593)
         self.assertEqual({tuple(line.split(" ",4)[2:4]) for line in commands}, {(str(a),str(b)) for a in [0,1] for b in [0,1]})
         text = "\n".join(commands)
-        for retained in ["4294967295","-4294967297.9","1.9999999999999999999","[-0]","[-0.0]","0.000009999999747378751","0.000009999999747378752"]:
+        for retained in ["4294967295","-4294967297.9","1.9999999999999999999","[-0]","[-0.0]","2147483648","1e999","-1e999","1e-999"]:
             self.assertIn(retained,text)
 
     def test_different_client_registry_is_rejected_before_building(self):
@@ -69,7 +69,12 @@ class WorldgenRunnerTests(unittest.TestCase):
         values = json.loads(commands[0].split(" ",2)[2])
         self.assertEqual([v["coordinates"][0] for v in values["entries"]],[[-10,-10],[10,10]])
         self.assertEqual([v[0] for v in values["targets"]],[10,0,-10,0,10,0])
-        self.assertEqual(json.loads(commands[-1].split(" ",2)[2])["entries"],[])
+        duplicates = json.loads(commands[1].split(" ",2)[2])["entries"]
+        self.assertEqual(len(duplicates),40)
+        self.assertTrue(all(v == {"coordinates":[[0,0]]*6,"offset":0} for v in duplicates))
+        empty = json.loads(commands[2].split(" ",2)[2])
+        self.assertEqual(empty["entries"],[])
+        self.assertEqual(empty["targets"],[[0]*6])
 
     def test_climate_codec_corpus_retains_precision_and_missing_fields(self):
         commands = list(parity.climate_codec_corpus())
@@ -81,12 +86,12 @@ class WorldgenRunnerTests(unittest.TestCase):
         self.assertTrue(any("offset" not in value for value in point_inputs))
 
     def test_settings_corpus_keeps_json_and_runtime_construction_separate(self):
-        resources = {"fixture":'{"noise":{"min_y":-64,"height":384}}'}
+        resources = {"fixture":'{"noise":{"min_y":-64,"height":384,"size_horizontal":1,"size_vertical":2}}'}
         commands = list(parity.settings_corpus(resources))
         self.assertEqual(commands,list(parity.settings_corpus(resources)))
-        self.assertEqual(len(commands),393)
+        self.assertEqual(len(commands),447)
         self.assertIn("settings_create -2147483648 -2147483648",commands)
-        self.assertIn('noise_settings {"min_y":16.9999999999999999999,"height":16}',commands)
+        self.assertIn('noise_settings {"min_y":16.9999999999999999999,"height":16,"size_horizontal":1,"size_vertical":2}',commands)
 
     def test_aquifer_corpus_keeps_nan_density_and_fluid_cutoff_boundaries(self):
         commands = list(parity.aquifer_corpus())

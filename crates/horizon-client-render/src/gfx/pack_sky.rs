@@ -4,6 +4,7 @@
 //! uniform (set 1) that the vertex inputs read. `gbuffers_skytextured` draws the frame's sun and
 //! moon quads, textured from the shared atlas.
 
+use horizon_core::geometry::trig;
 use std::ops::Range;
 
 use wgpu::util::DeviceExt;
@@ -82,9 +83,9 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
          }}\n    \
          hz_Vertex = vec4(hz_p, 1.0);\n    \
          hz_MultiTexCoord0 = vec4(0.0, 0.0, 0.0, 1.0);\n    \
-         hz_MultiTexCoord1 = vec4(0.0, 240.0, 0.0, 1.0);\n    \
+         hz_MultiTexCoord1 = vec4(240.0, 240.0, 0.0, 1.0);\n    \
          hz_MultiTexCoord2 = hz_MultiTexCoord1;\n    \
-         hz_Normal = vec3(0.0, 1.0, 0.0);\n"
+         hz_Normal = vec3(0.0, 0.0, 1.0);\n"
     );
     horizon_shaders::GbuffersInputs {
         declarations,
@@ -97,6 +98,7 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         // At the far plane: the sky shows only where nothing else drew, and it writes no depth.
         after: "    gl_Position.z = gl_Position.w;\n".into(),
         alpha_test: None,
+        item_id_declared: false,
     }
 }
 
@@ -109,7 +111,7 @@ pub fn celestial_inputs() -> horizon_shaders::GbuffersInputs {
                 .into(),
         body: "    hz_Vertex = vec4(hz_v_pos, 1.0);\n    \
              hz_MultiTexCoord0 = vec4(hz_v_uv, 0.0, 1.0);\n    \
-             hz_MultiTexCoord1 = vec4(0.0, 240.0, 0.0, 1.0);\n    \
+             hz_MultiTexCoord1 = vec4(240.0, 240.0, 0.0, 1.0);\n    \
              hz_MultiTexCoord2 = hz_MultiTexCoord1;\n    \
              hz_Color = hz_v_color;\n    \
              hz_Normal = vec3(0.0, 0.0, 1.0);\n"
@@ -122,6 +124,7 @@ pub fn celestial_inputs() -> horizon_shaders::GbuffersInputs {
         ],
         after: "    gl_Position.z = gl_Position.w;\n".into(),
         alpha_test: None,
+        item_id_declared: false,
     }
 }
 
@@ -136,9 +139,10 @@ pub(super) struct Part {
 fn disc(y: f32, kind: u32, out: &mut Vec<Vertex>) {
     let sign = y.signum();
     let rim = |i: i32| {
-        let a = (i as f32).to_radians();
+        // SkyRenderer.buildSkyDisc: Mth.cos/Mth.sin(i * DEG_TO_RAD).
+        let a = f64::from(i as f32 * trig::DEG_TO_RAD);
         Vertex {
-            pos: [sign * 512.0 * a.cos(), y, 512.0 * a.sin()],
+            pos: [sign * 512.0 * trig::cos(a), y, 512.0 * trig::sin(a)],
             kind,
         }
     };
@@ -148,6 +152,15 @@ fn disc(y: f32, kind: u32, out: &mut Vec<Vertex>) {
     };
     for i in (-180..180).step_by(45) {
         out.extend([centre, rim(i), rim(i + 45)]);
+    }
+}
+/// One rim vertex of the sunset fan: `pos.xy` is (Mth.sin, Mth.cos) of its angle.
+fn sunset_rim(i: u32) -> Vertex {
+    let a = i as f32 * std::f32::consts::TAU / 16.0;
+    let a = f64::from(a);
+    Vertex {
+        pos: [trig::sin(a), trig::cos(a), 0.0],
+        kind: SUNSET_RIM,
     }
 }
 
@@ -170,15 +183,8 @@ impl PackSky {
             pos: [0.0; 3],
             kind: SUNSET_APEX,
         };
-        let rim = |i: u32| {
-            let a = i as f32 * std::f32::consts::TAU / 16.0;
-            Vertex {
-                pos: [a.sin(), a.cos(), 0.0],
-                kind: SUNSET_RIM,
-            }
-        };
         for i in 0..16 {
-            v.extend([apex, rim(i), rim(i + 1)]);
+            v.extend([apex, sunset_rim(i), sunset_rim(i + 1)]);
         }
         let sunset = sky.end..v.len() as u32;
         v.extend(
@@ -259,17 +265,22 @@ impl PackSky {
     /// and stars turn with it (7.1).
     pub fn prepare(&self, queue: &wgpu::Queue, frame: &super::Frame, tilt: f32) -> Vec<Part> {
         let turn = super::pack_uniforms::tilt_matrix(tilt);
-        let sun_angle = frame.sky.sun_angle.to_radians();
         // The fan turns to the other horizon in the afternoon (terrain.wgsl's sunrise_weight).
-        let flip = if sun_angle.sin() < 0.0 { 180f32 } else { 0.0 };
-        let theta = (flip + 90.0).to_radians();
+        let flip = if trig::sin(f64::from(frame.sky.sun_angle_radians)) < 0.0 {
+            180f32
+        } else {
+            0.0
+        };
+        let theta = (flip + 90.0) * trig::DEG_TO_RAD;
+        let theta_sin = crate::camera::joml::sin(theta);
+        let theta_cos = crate::camera::joml::cos_from_sin(theta_sin, theta);
         let (rotation, brightness) = frame.stars.unwrap_or_default();
         let [r, g, b] = frame.sky.sky_color;
         let uniform = Uniform {
             stars: (turn * rotation).to_cols_array_2d(),
             color: [r, g, b, 1.0],
             sunrise: frame.sky.sunrise_color,
-            sun: [theta.cos(), theta.sin(), brightness.clamp(0.0, 1.0), 0.0],
+            sun: [theta_cos, theta_sin, brightness.clamp(0.0, 1.0), 0.0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         // The sun's quad, then the moon's (Game::celestial_geometry), as triangles.
@@ -319,5 +330,39 @@ impl PackSky {
             pass.set_bind_group(1, &self.group, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `SkyRenderer.buildSkyDisc` uses `Mth.cos/Mth.sin(i * DEG_TO_RAD)`:
+    /// at -180 degrees the table's cos is exactly -1 and sin is +1.22e-16.
+    #[test]
+    fn sky_disc_uses_the_mth_sine_table() {
+        let mut v = Vec::new();
+        disc(16.0, SKY, &mut v);
+        // centre, rim(-180), rim(-135)
+        assert_eq!(v[1].pos[0], -512.0);
+        assert_eq!(v[1].pos[1], 16.0);
+        assert!(v[1].pos[2].abs() < 1e-12, "{:?}", v[1].pos);
+        let s = f32::from_bits(0xbf35_04f3); // -0.70710677
+        assert_eq!(v[2].pos, [s * 512.0, 16.0, s * 512.0]);
+    }
+
+    /// The sunset fan's rim is `(Mth.sin, Mth.cos)` of 22.5 degrees.
+    #[test]
+    fn sunset_rim_uses_the_mth_sine_table() {
+        let rim = sunset_rim(1);
+        assert_eq!(rim.kind, SUNSET_RIM);
+        assert_eq!(
+            rim.pos,
+            [
+                f32::from_bits(0x3ec3_ef15),
+                f32::from_bits(0x3f6c_835e),
+                0.0
+            ]
+        );
     }
 }

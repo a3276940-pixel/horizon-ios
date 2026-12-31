@@ -1,5 +1,5 @@
-//! The eight terrain-router fields used by Java Edition 26.3.
-use super::{DecodeError, Object, climate::ClimateSampler, density::DensityRegistry, required};
+//! The eight terrain-router fields used by Java Edition 1.21.5 and prepared 26.3.
+use super::{DecodeError, Object, climate::ClimateSampler, density::DensityRegistry, optional};
 use horizon_core::density::{
     DensitySampler,
     graph::{CompileError, DensityCompiler, FunctionId},
@@ -57,7 +57,15 @@ impl NoiseRouter {
         let object: Object = serde_json::from_str(json)?;
         let inputs = RouterField::ALL
             .iter()
-            .map(|field| required(&object, field.name()).map(|raw| raw.get()))
+            .map(|field| {
+                let raw = match field {
+                    RouterField::ChunkSurfaceLevel => optional(&object, "initial_density_without_jaggedness")
+                        .or_else(|| optional(&object, "chunk_surface_level")),
+                    _ => optional(&object, field.name()),
+                };
+                raw.map(|raw| raw.get())
+                    .ok_or_else(|| DecodeError::Field(field.name()))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let functions = registry
             .decode_functions(&inputs)?
@@ -165,4 +173,37 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn native_1215_router_reads_initial_density_without_jaggedness() {
+        let mut registry = DensityRegistry::from_json(
+            &BTreeMap::new(),
+            &BTreeMap::from([("minecraft:c".into(), "0.5".into())]),
+        )
+        .unwrap();
+        let mut fields: BTreeMap<&str, &str> = RouterField::ALL
+            .iter()
+            .map(|field| (field.name(), "minecraft:c"))
+            .collect();
+        fields.remove("chunk_surface_level");
+        fields.insert("initial_density_without_jaggedness", "minecraft:c");
+        fields.insert("vein_toggle", "minecraft:c");
+        fields.insert("vein_ridged", "minecraft:c");
+        fields.insert("vein_gap", "minecraft:c");
+        let json = serde_json::to_string(&fields).unwrap();
+        let router = NoiseRouter::from_json(&json, &mut registry).unwrap();
+        let expected = registry.reference("minecraft:c").unwrap();
+        for field in RouterField::ALL {
+            assert_eq!(router.function(field), expected);
+        }
+        // The prepared 26.3 chunk_surface_level alias still works.
+        let mut legacy: BTreeMap<&str, &str> = RouterField::ALL
+            .iter()
+            .map(|field| (field.name(), "minecraft:c"))
+            .collect();
+        legacy.remove("chunk_surface_level");
+        legacy.insert("chunk_surface_level", "minecraft:c");
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(NoiseRouter::from_json(&legacy_json, &mut registry).is_ok());
+    }
+
 }

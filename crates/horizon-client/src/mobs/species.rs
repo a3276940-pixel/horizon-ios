@@ -140,7 +140,7 @@ pub const ALL: &[Def] = &[
         A::Quadruped,
         ["entity.pig.ambient", "entity.pig.hurt", "entity.pig.death"],
         Some("entity.pig.step"),
-        Baby::Abs(0.45, 0.45, 0.40625)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Cow,
@@ -150,7 +150,7 @@ pub const ALL: &[Def] = &[
         A::Quadruped,
         ["entity.cow.ambient", "entity.cow.hurt", "entity.cow.death"],
         Some("entity.cow.step"),
-        Baby::Abs(0.45, 0.7, 0.69)
+        Baby::Scale(0.5, Some(0.665))
     ),
     def!(
         Mooshroom,
@@ -160,7 +160,7 @@ pub const ALL: &[Def] = &[
         A::Quadruped,
         ["entity.cow.ambient", "entity.cow.hurt", "entity.cow.death"],
         Some("entity.cow.step"),
-        Baby::Abs(0.45, 0.7, 0.69)
+        Baby::Scale(0.5, Some(0.665))
     ),
     def!(
         Sheep,
@@ -174,7 +174,7 @@ pub const ALL: &[Def] = &[
             "entity.sheep.death"
         ],
         Some("entity.sheep.step"),
-        Baby::Abs(0.45, 0.65, 0.65625)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Chicken,
@@ -188,7 +188,7 @@ pub const ALL: &[Def] = &[
             "entity.chicken.death"
         ],
         Some("entity.chicken.step"),
-        Baby::Abs(0.3, 0.4, 0.28125)
+        Baby::Scale(0.5, Some(0.2975))
     ),
     def!(
         Rabbit,
@@ -202,7 +202,7 @@ pub const ALL: &[Def] = &[
             "entity.rabbit.death"
         ],
         None,
-        Baby::Abs(0.24, 0.4, 0.39)
+        Baby::Scale(0.5, None)
     ),
     def!(
         ZombieHorse,
@@ -216,7 +216,7 @@ pub const ALL: &[Def] = &[
             "entity.zombie_horse.death"
         ],
         Some("entity.horse.step"),
-        Baby::Scale(0.7, None)
+        Baby::Scale(0.5, None)
     ),
     def!(
         SkeletonHorse,
@@ -230,7 +230,7 @@ pub const ALL: &[Def] = &[
             "entity.skeleton_horse.death"
         ],
         Some("entity.horse.step"),
-        Baby::Scale(0.7, None)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Giant,
@@ -254,7 +254,7 @@ pub const ALL: &[Def] = &[
             "entity.horse.death"
         ],
         Some("entity.horse.step"),
-        Baby::Scale(0.7, None)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Donkey,
@@ -324,7 +324,7 @@ pub const ALL: &[Def] = &[
             "entity.goat.death"
         ],
         Some("entity.goat.step"),
-        Baby::Abs(0.45, 0.65, 0.59375)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Panda,
@@ -338,7 +338,7 @@ pub const ALL: &[Def] = &[
             "entity.panda.death"
         ],
         Some("entity.panda.step"),
-        Baby::Scale(0.5, Some(0.28125))
+        Baby::Scale(0.5, None)
     ),
     def!(
         PolarBear,
@@ -352,7 +352,7 @@ pub const ALL: &[Def] = &[
             "entity.polar_bear.death"
         ],
         Some("entity.polar_bear.step"),
-        Baby::Abs(0.7, 0.7, 0.34375)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Fox,
@@ -362,7 +362,7 @@ pub const ALL: &[Def] = &[
         A::Fox,
         ["entity.fox.ambient", "entity.fox.hurt", "entity.fox.death"],
         None,
-        Baby::Scale(0.6, Some(0.34375))
+        Baby::Scale(0.5, Some(0.2975))
     ),
     def!(
         Wolf,
@@ -376,7 +376,7 @@ pub const ALL: &[Def] = &[
             "entity.wolf.death"
         ],
         Some("entity.wolf.step"),
-        Baby::Abs(0.3, 0.425, 0.34375)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Cat,
@@ -386,7 +386,7 @@ pub const ALL: &[Def] = &[
         A::Feline,
         ["entity.cat.ambient", "entity.cat.hurt", "entity.cat.death"],
         None,
-        Baby::Abs(0.3, 0.35, 0.34375)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Ocelot,
@@ -400,7 +400,7 @@ pub const ALL: &[Def] = &[
             "entity.ocelot.death"
         ],
         None,
-        Baby::Abs(0.3, 0.35, 0.34375)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Parrot,
@@ -452,7 +452,7 @@ pub const ALL: &[Def] = &[
             "entity.armadillo.death"
         ],
         Some("entity.armadillo.step"),
-        Baby::Scale(0.6, Some(0.21875))
+        Baby::Scale(0.6, None)
     ),
     def!(
         Frog,
@@ -480,7 +480,7 @@ pub const ALL: &[Def] = &[
             "entity.axolotl.death"
         ],
         None,
-        Baby::Abs(0.375, 0.21, 0.09375)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Squid,
@@ -494,7 +494,7 @@ pub const ALL: &[Def] = &[
             "entity.squid.death"
         ],
         None,
-        Baby::Abs(0.5, 0.5, 0.37)
+        Baby::Scale(0.5, None)
     ),
     def!(
         GlowSquid,
@@ -508,7 +508,7 @@ pub const ALL: &[Def] = &[
             "entity.glow_squid.death"
         ],
         None,
-        Baby::Abs(0.5, 0.5, 0.37)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Tadpole,
@@ -564,7 +564,11 @@ pub const ALL: &[Def] = &[
         "pufferfish_big#main",
         "entity/fish/pufferfish",
         A::Pufferfish,
-        ["", "entity.puffer_fish.hurt", "entity.puffer_fish.death"],
+        [
+            "entity.puffer_fish.ambient",
+            "entity.puffer_fish.hurt",
+            "entity.puffer_fish.death"
+        ],
         None,
         Baby::None
     ),
@@ -580,7 +584,7 @@ pub const ALL: &[Def] = &[
             "entity.dolphin.death"
         ],
         None,
-        Baby::Scale(0.65, Some(0.093_75))
+        Baby::Scale(0.65, None)
     ),
     def!(
         Bat,
@@ -604,7 +608,7 @@ pub const ALL: &[Def] = &[
             "entity.villager.death"
         ],
         None,
-        Baby::Abs(0.49, 0.98, 0.63)
+        Baby::Scale(0.5, None)
     ),
     def!(
         WanderingTrader,
@@ -618,7 +622,7 @@ pub const ALL: &[Def] = &[
             "entity.wandering_trader.death"
         ],
         None,
-        Baby::None
+        Baby::Scale(0.5, None)
     ),
     def!(
         IronGolem,
@@ -666,7 +670,7 @@ pub const ALL: &[Def] = &[
             "entity.zombie.death"
         ],
         Some("entity.zombie.step"),
-        Baby::Abs(0.49, 0.98, 0.775)
+        Baby::Scale(0.5, Some(0.93))
     ),
     def!(
         Husk,
@@ -680,7 +684,7 @@ pub const ALL: &[Def] = &[
             "entity.husk.death"
         ],
         Some("entity.husk.step"),
-        Baby::Abs(0.49, 0.98, 0.825)
+        Baby::Scale(0.5, Some(0.93))
     ),
     def!(
         Drowned,
@@ -694,7 +698,7 @@ pub const ALL: &[Def] = &[
             "entity.drowned.death"
         ],
         Some("entity.drowned.step"),
-        Baby::Abs(0.49, 0.98, 0.775)
+        Baby::Scale(0.5, Some(0.93))
     ),
     def!(
         ZombieVillager,
@@ -708,7 +712,7 @@ pub const ALL: &[Def] = &[
             "entity.zombie_villager.death"
         ],
         Some("entity.zombie_villager.step"),
-        Baby::Abs(0.49, 0.98, 0.67)
+        Baby::Scale(0.5, Some(0.93))
     ),
     def!(
         Skeleton,
@@ -976,7 +980,7 @@ pub const ALL: &[Def] = &[
             "entity.camel.death"
         ],
         Some("entity.camel.step"),
-        Baby::Abs(0.95, 1.4, 1.38)
+        Baby::Scale(0.45, None)
     ),
     def!(
         HappyGhast,
@@ -1140,7 +1144,7 @@ pub const ALL: &[Def] = &[
             "entity.piglin.death"
         ],
         Some("entity.piglin.step"),
-        Baby::Abs(0.49, 0.98, 0.78)
+        Baby::Scale(0.5, Some(0.97))
     ),
     def!(
         PiglinBrute,
@@ -1168,7 +1172,7 @@ pub const ALL: &[Def] = &[
             "entity.zombified_piglin.death"
         ],
         None,
-        Baby::Abs(0.49, 0.98, 0.78)
+        Baby::Scale(0.5, Some(0.97))
     ),
     def!(
         Hoglin,
@@ -1182,7 +1186,7 @@ pub const ALL: &[Def] = &[
             "entity.hoglin.death"
         ],
         Some("entity.hoglin.step"),
-        Baby::Abs(0.75, 0.85, 0.625)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Zoglin,
@@ -1196,7 +1200,7 @@ pub const ALL: &[Def] = &[
             "entity.zoglin.death"
         ],
         Some("entity.zoglin.step"),
-        Baby::Abs(0.75, 0.85, 0.625)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Ghast,
@@ -1238,7 +1242,7 @@ pub const ALL: &[Def] = &[
             "entity.strider.death"
         ],
         Some("entity.strider.step"),
-        Baby::Abs(0.45, 0.85, 0.4375)
+        Baby::Scale(0.5, None)
     ),
     def!(
         Warden,
@@ -1324,13 +1328,23 @@ pub const ALL: &[Def] = &[
 pub fn def(s: Species) -> &'static Def {
     ALL.iter().find(|d| d.species == s).unwrap_or(&ALL[0])
 }
+/// The vanilla entity type of a species, `minecraft:` and its [`Def::name`].
+pub fn vanilla_id(s: Species) -> &'static str {
+    static IDS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        ALL.iter()
+            .map(|d| format!("minecraft:{}", d.name))
+            .collect()
+    });
+    let index = ALL.iter().position(|d| d.species == s).unwrap_or(0);
+    &IDS[index]
+}
 impl Def {
     /// Model layer families to load for this entity (adult, baby, variants).
     pub fn layer_prefixes(&self) -> Vec<&'static str> {
         let base = self.model.split('#').next().unwrap_or(self.name);
         let mut v = vec![base];
         let extra: &[&str] = match self.species {
-            Species::Pig => &["pig_baby", "cold_pig"],
+            Species::Pig => &["pig_baby", "cold_pig", "cold_pig_baby"],
             Species::Mannequin => &["player_slim"],
             Species::Cow => &[
                 "cow_baby",
@@ -1341,7 +1355,7 @@ impl Def {
             ],
             Species::Mooshroom => &["mooshroom_baby"],
             Species::Sheep => &["sheep_baby"],
-            Species::Chicken => &["chicken_baby", "cold_chicken"],
+            Species::Chicken => &["chicken_baby", "cold_chicken", "cold_chicken_baby"],
             Species::Rabbit => &["rabbit_baby"],
             Species::Horse => &["horse_baby", "horse_armor"],
             Species::Donkey => &["donkey_baby"],
@@ -1352,7 +1366,7 @@ impl Def {
             Species::Panda => &["panda_baby"],
             Species::PolarBear => &["polar_bear_baby"],
             Species::Fox => &["fox_baby"],
-            Species::Wolf => &["wolf_baby", "wolf_armor"],
+            Species::Wolf => &["wolf_baby", "wolf_armor", "wolf_baby_armor"],
             Species::Sniffer => &["sniffer_baby"],
             Species::HappyGhast => &[
                 "happy_ghast_baby",
@@ -1435,23 +1449,24 @@ impl Def {
         );
         Flags {
             aquatic_swimmer: aquatic,
+            // 1.21.5's #minecraft:fall_damage_immune.
             fall_immune: matches!(
                 s,
-                S::Chicken
-                    | S::Bat
-                    | S::Parrot
-                    | S::Bee
-                    | S::Ghast
-                    | S::HappyGhast
-                    | S::Blaze
-                    | S::Phantom
-                    | S::IronGolem
-                    | S::Cat
-                    | S::Ocelot
-                    | S::Slime
-                    | S::MagmaCube
-                    | S::Wither
+                S::IronGolem
+                    | S::SnowGolem
+                    | S::Shulker
                     | S::Allay
+                    | S::Bat
+                    | S::Bee
+                    | S::Blaze
+                    | S::Cat
+                    | S::Chicken
+                    | S::Ghast
+                    | S::Phantom
+                    | S::MagmaCube
+                    | S::Ocelot
+                    | S::Parrot
+                    | S::Wither
                     | S::Breeze
             ),
             flying: matches!(s, S::Ghast | S::Phantom | S::HappyGhast),
@@ -1470,20 +1485,25 @@ impl Def {
                         | S::Zoglin
                         | S::Wither
                 ),
+            // The `burn_in_daylight` entity type tag.
             burns_in_day: matches!(
                 s,
                 S::Zombie
+                    | S::ZombieHorse
                     | S::Drowned
                     | S::ZombieVillager
                     | S::Skeleton
                     | S::Stray
                     | S::Bogged
-                    | S::Parched
+                    | S::WitherSkeleton
                     | S::Phantom
                     | S::ZombieNautilus
             ),
             undead,
-            breathes_water: aquatic
+            // `#can_breathe_under_water`, and the iron golem, whose
+            // `decreaseAirSupply` keeps its air. Not the dolphin: it holds its
+            // breath (4800 ticks) and surfaces for air.
+            breathes_water: (aquatic && s != S::Dolphin)
                 || undead
                 || matches!(
                     s,
@@ -1493,13 +1513,13 @@ impl Def {
                         | S::Guardian
                         | S::ElderGuardian
                         | S::IronGolem
-                        | S::SnowGolem
-                        | S::Ghast
-                        | S::Blaze
+                        | S::CopperGolem
                         | S::Nautilus
                 ),
-            // Nautilus.handleAirSupply: it dries out on land.
-            needs_water: aquatic || s == S::Nautilus,
+            // WaterAnimal.handleAirSupply: it dries out on land; Nautilus's
+            // does the same. Dolphin.handleAirSupply is empty, so a dolphin
+            // takes LivingEntity.baseTick's air like a land mob.
+            needs_water: (aquatic && s != S::Dolphin) || s == S::Nautilus,
             water_sensitive: matches!(s, S::Enderman | S::Blaze | S::SnowGolem | S::Strider),
             animal: !matches!(s, S::Bat | S::SulfurCube | S::Mannequin)
                 && !self.hostile_class()
@@ -1713,4 +1733,75 @@ pub fn body_slot(s: Species) -> bool {
             | Species::SulfurCube
             | Species::Wolf
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Baby, Species, def};
+
+    fn scale(s: Species) -> (f64, Option<f64>) {
+        match def(s).baby {
+            Baby::Scale(scale, eye) => (scale, eye),
+            other => panic!("expected a scaled baby box, got {other:?}"),
+        }
+    }
+
+    fn assert_scaled(species: &[Species], expected: (f64, Option<f64>)) {
+        for &s in species {
+            assert_eq!(scale(s), expected, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn baby_dimensions_match_vanilla_1_21_5() {
+        assert_scaled(
+            &[
+                Species::Pig,
+                Species::Sheep,
+                Species::Rabbit,
+                Species::Goat,
+                Species::PolarBear,
+                Species::Wolf,
+                Species::Cat,
+                Species::Ocelot,
+                Species::Axolotl,
+                Species::Villager,
+                Species::Squid,
+                Species::GlowSquid,
+                Species::Bee,
+                Species::Sniffer,
+                Species::Hoglin,
+                Species::Zoglin,
+                Species::Strider,
+                Species::Panda,
+                Species::Horse,
+                Species::SkeletonHorse,
+                Species::ZombieHorse,
+                Species::Donkey,
+                Species::Mule,
+                Species::Llama,
+                Species::TraderLlama,
+            ],
+            (0.5, None),
+        );
+        assert_scaled(&[Species::Cow, Species::Mooshroom], (0.5, Some(0.665)));
+        assert_scaled(&[Species::Chicken, Species::Fox], (0.5, Some(0.2975)));
+        assert_scaled(&[Species::Turtle], (0.3, None));
+        assert_scaled(&[Species::Armadillo], (0.6, None));
+        assert_scaled(&[Species::Dolphin], (0.65, None));
+        assert_scaled(&[Species::Camel], (0.45, None));
+        assert_scaled(
+            &[
+                Species::Zombie,
+                Species::Husk,
+                Species::Drowned,
+                Species::ZombieVillager,
+            ],
+            (0.5, Some(0.93)),
+        );
+        assert_scaled(
+            &[Species::Piglin, Species::ZombifiedPiglin],
+            (0.5, Some(0.97)),
+        );
+    }
 }
