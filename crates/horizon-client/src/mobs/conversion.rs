@@ -37,6 +37,7 @@ pub fn single(from: &Mob, to: &mut Mob, params: Params) {
     to.velocity = from.velocity;
     to.extra.mount = from.extra.mount;
     to.extra.passenger = from.extra.passenger;
+    to.extra.vehicle_body_yaw = from.extra.vehicle_body_yaw;
     if params.keep_equipment {
         // Every slot, copyAndClear, and setDropChance from the old mob.
         to.extra.set_main_hand(from.extra.main_hand.clone());
@@ -90,6 +91,7 @@ pub fn single(from: &Mob, to: &mut Mob, params: Params) {
     // COMPONENTS_TO_COPY: the custom name.
     to.custom_name = from.custom_name.clone();
     to.custom_name_text = from.custom_name_text.clone();
+    super::illager::note_custom_name(to);
     // A zombie that turns into another zombie keeps canBreakDoors.
     if super::doors::is_zombie(from.species()) && super::doors::is_zombie(to.species()) {
         super::doors::set_can_break_doors(to, from.extra.can_break_doors);

@@ -73,6 +73,8 @@ pub(crate) struct TestLevel {
     pub shulker_closed: HashMap<BlockPos, bool>,
     /// Alternate Current's `update-order`, when switched on.
     pub ac: Option<horizon_server_mods::active::AcUpdateOrder>,
+    /// Carpet's `fastRedstoneDust` rule (off by default).
+    pub fast_redstone_dust: bool,
     /// Every neighbour update and block change, in order, when `trace_on` is set.
     pub trace: std::cell::RefCell<Vec<String>>,
     pub trace_on: bool,
@@ -100,6 +102,7 @@ impl TestLevel {
             opener_rechecks: Vec::new(),
             shulker_closed: HashMap::new(),
             ac: None,
+            fast_redstone_dust: false,
             trace: Default::default(),
             trace_on: false,
             dust_trapdoor: false,
@@ -115,6 +118,9 @@ impl LevelAccess for TestLevel {
     }
     fn alternate_current(&self) -> Option<horizon_server_mods::active::AcUpdateOrder> {
         self.ac
+    }
+    fn fast_redstone_dust(&self) -> bool {
+        self.fast_redstone_dust
     }
     fn observe_block_changed(&self, pos: BlockPos, _old: BlockStateId, _new: BlockStateId) {
         if self.trace_on {
@@ -1142,6 +1148,168 @@ fn waterlogged_blocks_schedule_water() {
         w.tick();
     }
     assert_eq!(w.prop(BlockPos::new(1, 1, 0), "level"), "1");
+}
+
+/// `FlowingFluid.canHoldAnyFluid`: liquid containers, `blocksMotion()` and
+/// vanilla's explicit non-motion exceptions.
+#[test]
+fn fluids_hold_by_blocks_motion_and_exceptions() {
+    use crate::fluid::FluidKind;
+    let mut w = world!();
+    let stone = w.id("stone", &[]);
+    let slab = w.id("oak_slab", &[]);
+    let waterlogged = w.id("oak_slab", &[("waterlogged", "true")]);
+    let door = w.id(
+        "oak_door",
+        &[
+            ("facing", "north"),
+            ("half", "lower"),
+            ("hinge", "left"),
+            ("open", "false"),
+            ("powered", "false"),
+        ],
+    );
+    let sign = w.id("oak_sign", &[("rotation", "0"), ("waterlogged", "false")]);
+    let wall_sign = w.id(
+        "oak_wall_sign",
+        &[("facing", "north"), ("waterlogged", "false")],
+    );
+    let hanging_sign = w.id(
+        "oak_hanging_sign",
+        &[
+            ("attached", "false"),
+            ("rotation", "0"),
+            ("waterlogged", "false"),
+        ],
+    );
+    let ladder = w.id("ladder", &[("facing", "north"), ("waterlogged", "false")]);
+    let sugar_cane = w.id("sugar_cane", &[("age", "0")]);
+    let bubble_column = w.id("bubble_column", &[("drag", "false")]);
+    let nether_portal = w.id("nether_portal", &[("axis", "x")]);
+    let end_portal = w.id("end_portal", &[]);
+    let end_gateway = w.id("end_gateway", &[]);
+    let structure_void = w.id("structure_void", &[]);
+    let cobweb = w.id("cobweb", &[]);
+    let bamboo_sapling = w.id("bamboo_sapling", &[]);
+    let air = w.b().air();
+
+    let b = w.b();
+    for state in [stone, slab, waterlogged, door, sign, wall_sign, hanging_sign] {
+        assert!(b.blocks_motion(state), "motion of {state:?}");
+    }
+    for state in [
+        air,
+        cobweb,
+        bamboo_sapling,
+        ladder,
+        sugar_cane,
+        bubble_column,
+        nether_portal,
+        end_portal,
+        end_gateway,
+        structure_void,
+    ] {
+        assert!(!b.blocks_motion(state), "motion of {state:?}");
+    }
+
+    let mut sim = w.b().sim(&mut w.level, &mut w.ticks);
+    // Non-containers that block motion or are not in the exception list hold
+    // any fluid; this includes cobweb and bamboo sapling.
+    for state in [air, stone, door, cobweb, bamboo_sapling] {
+        assert!(sim.can_hold_any_fluid(state), "holding {state:?}");
+        assert!(sim.can_hold_fluid(state, FluidKind::Water), "water {state:?}");
+        assert!(sim.can_hold_fluid(state, FluidKind::Lava), "lava {state:?}");
+    }
+    // Waterlogged blocks are liquid containers: water goes in, lava does not.
+    for state in [slab, waterlogged, sign, wall_sign, hanging_sign, ladder] {
+        assert!(sim.can_hold_any_fluid(state), "holding {state:?}");
+        assert!(sim.can_hold_fluid(state, FluidKind::Water), "water {state:?}");
+        assert!(!sim.can_hold_fluid(state, FluidKind::Lava), "lava {state:?}");
+    }
+    // Non-motion states in vanilla's exception list hold no fluid.
+    for state in [
+        sugar_cane,
+        bubble_column,
+        nether_portal,
+        end_portal,
+        end_gateway,
+        structure_void,
+    ] {
+        assert!(!sim.can_hold_any_fluid(state), "holding {state:?}");
+        assert!(!sim.can_hold_fluid(state, FluidKind::Water), "water {state:?}");
+        assert!(!sim.can_hold_fluid(state, FluidKind::Lava), "lava {state:?}");
+    }
+}
+
+/// `FlowingFluid.getFlow` looks below an empty neighbour only when that
+/// neighbour does not block motion: a sign stops the search, cobweb does not.
+#[test]
+fn fluid_flow_reads_blocks_motion_of_empty_neighbors() {
+    use crate::fluid::{FluidKind, FluidState};
+    use crate::fluid_flow::{FluidFlowWorld, flow_at};
+    use std::convert::Infallible;
+
+    struct FlowView<'a> {
+        b: &'a Behaviours,
+        states: &'a HashMap<BlockPos, BlockStateId>,
+    }
+    impl FluidFlowWorld for FlowView<'_> {
+        type Error = Infallible;
+        type Block = BlockStateId;
+        fn fluid(&mut self, p: BlockPos) -> Result<FluidState, Infallible> {
+            let state = self.states.get(&p).copied().unwrap_or_else(|| self.b.air());
+            Ok(self.b.fluid(state))
+        }
+        fn block(&mut self, p: BlockPos) -> Result<BlockStateId, Infallible> {
+            Ok(self.states.get(&p).copied().unwrap_or_else(|| self.b.air()))
+        }
+        fn blocks_motion(&self, state: BlockStateId) -> bool {
+            self.b.blocks_motion(state)
+        }
+        fn is_ice_class(&self, state: BlockStateId) -> bool {
+            self.b.instance_of(state, crate::level::classes::Class::Ice)
+        }
+        fn is_face_sturdy(
+            &mut self,
+            state: BlockStateId,
+            _: BlockPos,
+            direction: Direction,
+        ) -> Result<bool, Infallible> {
+            Ok(self.b.is_face_sturdy(state, direction))
+        }
+    }
+
+    let mut w = world!();
+    let origin = BlockPos::new(0, 1, 0);
+    let east = BlockPos::new(1, 1, 0);
+    let below_east = BlockPos::new(1, 0, 0);
+    let water = w.id("water", &[]);
+    let air = w.b().air();
+    let source = w.b().fluid(water);
+    assert_eq!(source.kind(), FluidKind::Water);
+    let cobweb = w.id("cobweb", &[]);
+    let sign = w.id("oak_sign", &[("rotation", "0"), ("waterlogged", "false")]);
+    let mut states = HashMap::new();
+    states.insert(origin, water);
+    states.insert(below_east, water);
+    let flow = |neighbor: BlockStateId| {
+        let mut states = states.clone();
+        states.insert(east, neighbor);
+        let mut view = FlowView {
+            b: w.b(),
+            states: &states,
+        };
+        flow_at(&mut view, source, origin).unwrap()
+    };
+    for open in [air, cobweb] {
+        let v = flow(open);
+        assert!(
+            v.x > 0.0 && v.y == 0.0 && v.z == 0.0,
+            "flow {v:?} beside {open:?}"
+        );
+    }
+    let v = flow(sign);
+    assert_eq!((v.x, v.y, v.z), (0.0, 0.0, 0.0));
 }
 
 #[test]
@@ -3986,3 +4154,5 @@ mod ac_order_tests;
 mod ac_tests;
 
 mod dust_trapdoor_tests;
+
+mod wire_turbo_tests;

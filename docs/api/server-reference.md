@@ -105,7 +105,7 @@ Horizon server settings (docs/server.md). The server writes them into server.pro
 
 ### `[properties]`
 
-Any other server.properties key, spelled as vanilla spells it, for example: spawn-protection = 16
+Any other server.properties key, spelled as vanilla spells it, for example: spawn-protection = 16 horizon-server-mods = "carpet,alternate-current"   # built-in server mods (docs/server-mods.md)
 
 ### `[engine]`
 
@@ -115,6 +115,7 @@ Any other server.properties key, spelled as vanilla spells it, for example: spaw
 | `resources` | `""` |  | the prepared game files; empty: resources/ here, else the usual places |
 | `restart_on_crash` | `true` |  | start the game again when it crashes |
 | `low_memory` | `false` |  | true: no transparent huge pages, ~60 MB less idle for ~1 % more tick time |
+| `files_in_ram` | `false` |  | true: keep the world's save files in RAM; reads come from memory, saves still go to disk |
 
 ### `[backups]`
 

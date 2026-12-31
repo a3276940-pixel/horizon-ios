@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: needs 26.3 renderer/model pipeline (BlockModelFeatureRenderer.putPartQuads, QuadInstance, ChunkSectionLayer, SheetedDecalTextureGenerator/sheeted decal path, renderer.feature, resources.model.sprite and block.dispatch) and also inherits 38 compile errors from helper VanillaSectionMeshOracle (both-source failure).
+ * 1.21.5 replacement plan: Retire with VanillaSectionMeshOracle; if breaking-decal parity remains after the Rust backport, write a standalone 1.21.5 oracle using ModelBlockRenderer/SheetedDecalTextureGenerator and a recording VertexConsumer.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

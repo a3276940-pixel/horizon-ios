@@ -8,9 +8,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.function.Predicate;
-import net.minecraft.advancements.predicates.entity.EntityPredicate;
+import net.minecraft.advancements.critereon.EntityPredicate;
 import net.minecraft.core.*;
 import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryOps;
@@ -20,9 +21,10 @@ import net.minecraft.util.RandomSource;
 import net.minecraft.world.DifficultyInstance;
 import net.minecraft.world.damagesource.DamageSources;
 import net.minecraft.world.entity.*;
+import net.minecraft.world.item.EitherHolder;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityTypeTest;
-import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.GameRules;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -50,17 +52,13 @@ public final class VanillaEntityComponentsOracle {
         RegistryAccess registries;
         GameRules rules;
         @Override public net.minecraft.server.MinecraftServer getServer() { return fake; }
-        int next = 1;
         @Override public RegistryAccess registryAccess() { return registries; }
         @Override public net.minecraft.world.Difficulty getDifficulty() { return net.minecraft.world.Difficulty.NORMAL; }
         @Override public long getGameTime() { return 0L; }
-        @Override public int getNextEntityId() { return next++; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags(); }
         @Override public GameRules getGameRules() { return rules; }
         @Override public boolean addFreshEntity(Entity entity) { return true; }
         @Override public <T extends Entity> List<T> getEntities(EntityTypeTest<Entity, T> type, AABB bb, Predicate<? super T> selector) { return new ArrayList<>(); }
-        net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() { return attributes; }
         @Override public int getSeaLevel() { return 63; }
         @Override public DifficultyInstance getCurrentDifficultyAt(BlockPos pos) { return new DifficultyInstance(net.minecraft.world.Difficulty.NORMAL, 0L, 0L, 0.0F); }
     }
@@ -77,12 +75,10 @@ public final class VanillaEntityComponentsOracle {
         RegistryAccess access = ParityData.access;
         Lvl level = (Lvl) allocate.invoke(unsafe, Lvl.class);
         level.registries = access;
-        // A server that only answers debug subscribers (PathNavigation asks).
+        // A server stand-in (PathNavigation asks).
         var server = (net.minecraft.server.MinecraftServer) allocate.invoke(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
-        put(server, net.minecraft.server.MinecraftServer.class, "debugSubscribers", allocate.invoke(unsafe, net.minecraft.util.debug.ServerDebugSubscribers.class));
         level.fake = server;
         put(level, ServerLevel.class, "server", server);
-        level.attributes = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().build();
         level.rules = new GameRules(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
         put(level, Level.class, "damageSources", new DamageSources(access));
         put(level, Level.class, "random", RandomSource.create(0L));
@@ -102,7 +98,9 @@ public final class VanillaEntityComponentsOracle {
                     var component = (DataComponentType) BuiltInRegistries.DATA_COMPONENT_TYPE.getValue(ResourceLocation.parse("minecraft:" + species + "/variant"));
                     ResourceKey<Registry<Object>> registry = ResourceKey.createRegistryKey(ResourceLocation.parse("minecraft:" + species + "_variant"));
                     var holder = access.lookupOrThrow(registry).getOrThrow(ResourceKey.create(registry, ResourceLocation.parse(c.get("variant").getAsString())));
-                    entity.setComponent(component, holder);
+                    Object value = holder;
+                    if (component == DataComponents.CHICKEN_VARIANT) value = new EitherHolder<>(holder);
+                    entity.setComponent(component, value);
                 }
                 entity.setPos(0.5, 64.0, 0.5);
                 for (var p : c.getAsJsonArray("predicates")) {

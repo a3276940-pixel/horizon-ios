@@ -50,6 +50,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Vanilla's server-side disconnect during login is a JSON component.
 fn login_disconnect(c: &mut Connection, reason: &horizon_world::nbt::Tag) {
     let json = component_json(reason);
+    super::count_packet_out();
     let _ =
         c.send(&login::Clientbound::Disconnect(login::Disconnect { reason_json: json }).encode());
 }
@@ -286,6 +287,7 @@ impl PlayerSender {
         if is_absent(&body) {
             return;
         }
+        super::count_packet_out();
         self.pending.fetch_add(body.len(), Ordering::Relaxed);
         if HOLDING.get() {
             self.held().push(body);
@@ -306,6 +308,7 @@ impl PlayerSender {
         }
         let mut held = self.held();
         for body in bodies.into_iter().filter(|body| !is_absent(body)) {
+            super::count_packet_out();
             self.pending.fetch_add(body.len(), Ordering::Relaxed);
             held.push(body);
         }
@@ -325,9 +328,15 @@ impl PlayerSender {
     pub fn disconnect(&self, reason: horizon_world::nbt::Tag) {
         self.flush();
         match &self.to {
-            To::Channel(tx) => drop(tx.send(Out::Disconnect(reason))),
+            To::Channel(tx) => {
+                super::count_packet_out();
+                drop(tx.send(Out::Disconnect(reason)));
+            }
             To::Pool(outbox, _) => {
                 let body = play::Clientbound::Disconnect(cfg::Disconnect { reason }).encode();
+                if !is_absent(&body) {
+                    super::count_packet_out();
+                }
                 self.pending.fetch_add(body.len(), Ordering::Relaxed);
                 outbox.send(vec![body], Some(io_pool::End::Disconnect));
             }
@@ -506,6 +515,7 @@ fn serve_connection(
                     "{{\"translate\":\"{key}\",\"with\":[\"{}\"]}}",
                     horizon_protocol::GAME_VERSION
                 );
+                super::count_packet_out();
                 let _ = c.send(
                     &login::Clientbound::Disconnect(login::Disconnect { reason_json: json })
                         .encode(),
@@ -755,6 +765,7 @@ fn serve_login(
             Ok(Err(reason)) => {
                 let text = "This server is behind a proxy: join through the proxy.";
                 let json = format!("{{\"text\":\"{text}\"}}");
+                super::count_packet_out();
                 let _ = c.send(
                     &login::Clientbound::Disconnect(login::Disconnect { reason_json: json })
                         .encode(),
@@ -862,6 +873,42 @@ struct Parts {
     properties: Vec<login::Property>,
     info: ClientInformation,
     brand: String,
+    client_channels: Vec<String>,
+}
+
+/// Applies a plugin-channel payload a client sent during configuration:
+/// Fabric's `c:version` / `c:register` and vanilla's `minecraft:register` /
+/// `minecraft:unregister` channel lists.
+fn apply_config_plugin_payload(p: &cfg::CustomPayload, client_channels: &mut Vec<String>) {
+    match p.channel.as_str() {
+        "c:version" => {
+            let _ = super::plugin_channels::parse_common_version(&p.data);
+        }
+        "c:register" => {
+            if let Ok((_version, phase, channels)) =
+                super::plugin_channels::parse_common_register(&p.data)
+                && phase == "play"
+            {
+                for channel in channels {
+                    if !client_channels.contains(&channel) {
+                        client_channels.push(channel);
+                    }
+                }
+            }
+        }
+        "minecraft:register" => {
+            for channel in horizon_server_mods::servux::protocol::decode_channels(&p.data) {
+                if !client_channels.contains(&channel) {
+                    client_channels.push(channel);
+                }
+            }
+        }
+        "minecraft:unregister" => {
+            let removed = horizon_server_mods::servux::protocol::decode_channels(&p.data);
+            client_channels.retain(|channel| !removed.contains(channel));
+        }
+        _ => {}
+    }
 }
 
 fn login_and_configure(
@@ -947,19 +994,42 @@ fn login_and_configure(
     )?;
     let mut info = ClientInformation::new(10);
     let mut brand = String::from("vanilla");
+    let mut client_channels: Vec<String> = Vec::new();
     let known_pack = loop {
         let (id, payload) = c.recv().map_err(e)?;
-        match decode_config(id, &payload).map_err(e)? {
+        match decode_config_packet(id, &payload).map_err(e)? {
             cfg::Serverbound::ClientInformation(i) => info = i,
             cfg::Serverbound::CustomPayload(p) if p.channel == "minecraft:brand" => {
                 brand = horizon_protocol::buf::Reader::new(&p.data)
                     .string(32767)
                     .unwrap_or(brand);
             }
+            cfg::Serverbound::CustomPayload(p) => {
+                apply_config_plugin_payload(&p, &mut client_channels);
+            }
             cfg::Serverbound::SelectKnownPacks(p) => break p.packs == vec![core.clone()],
             _ => {}
         }
     };
+    // Fabric's common networking handshake: the versions and channels this
+    // server speaks. Vanilla clients discard unknown configuration payloads.
+    let server_channels = super::plugin_channels::server_channels();
+    if !server_channels.is_empty() {
+        send(
+            c,
+            cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                channel: "c:version".into(),
+                data: super::plugin_channels::common_version_payload(),
+            }),
+        )?;
+        send(
+            c,
+            cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                channel: "c:register".into(),
+                data: super::plugin_channels::common_register_payload(1, "play", &server_channels),
+            }),
+        )?;
+    }
     // Custom component IDs need Horizon's registry check. The server may also
     // require Horizon clients even when it has no custom components.
     if brand != "horizon"
@@ -972,6 +1042,7 @@ fn login_and_configure(
             crate::content_identity::MISMATCH
         };
         let reason = horizon_world::nbt::Tag::String(horizon_world::nbt::JavaString::from(text));
+        super::count_packet_out();
         let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
         if let Some(log) = &shared.config.log {
             let line =
@@ -1028,11 +1099,14 @@ fn login_and_configure(
         let mut client_mods = Vec::new();
         loop {
             let (id, payload) = c.recv().map_err(e)?;
-            match decode_config(id, &payload).map_err(e)? {
+            match decode_config_packet(id, &payload).map_err(e)? {
                 cfg::Serverbound::CustomPayload(p)
                     if p.channel == horizon_protocol::mod_list::CHANNEL =>
                 {
                     client_mods = horizon_protocol::mod_list::decode(&p.data).unwrap_or_default();
+                }
+                cfg::Serverbound::CustomPayload(p) => {
+                    apply_config_plugin_payload(&p, &mut client_channels);
                 }
                 cfg::Serverbound::Pong(p) if p.id == 1 => break,
                 cfg::Serverbound::ClientInformation(i) => info = i,
@@ -1045,6 +1119,7 @@ fn login_and_configure(
             let reason = horizon_world::nbt::Tag::String(horizon_world::nbt::JavaString::from(
                 text.as_str(),
             ));
+            super::count_packet_out();
             let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
             lost(shared, &format!("{name} ({})", uuid_string(uuid)), &text);
             return Ok(None);
@@ -1064,11 +1139,14 @@ fn login_and_configure(
         let mut content_match = false;
         loop {
             let (id, payload) = c.recv().map_err(e)?;
-            match decode_config(id, &payload).map_err(e)? {
+            match decode_config_packet(id, &payload).map_err(e)? {
                 cfg::Serverbound::CustomPayload(p)
                     if p.channel == crate::content_identity::CHANNEL =>
                 {
                     content_match = p.data == hash;
+                }
+                cfg::Serverbound::CustomPayload(p) => {
+                    apply_config_plugin_payload(&p, &mut client_channels);
                 }
                 cfg::Serverbound::Pong(p) if p.id == 0 => break,
                 cfg::Serverbound::ClientInformation(i) => info = i,
@@ -1079,6 +1157,7 @@ fn login_and_configure(
             let reason = horizon_world::nbt::Tag::String(horizon_world::nbt::JavaString::from(
                 crate::content_identity::MISMATCH,
             ));
+            super::count_packet_out();
             let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
             lost(
                 shared,
@@ -1093,9 +1172,10 @@ fn login_and_configure(
     }
     send(c, cfg::Clientbound::UpdateTags(sync.tags.clone()))?;
     if let Some(pack) = &shared.config.resource_pack
-        && let Some(rejected) = offer_pack(c, pack, &mut info)?
+        && let Some(rejected) = offer_pack(c, pack, &mut info, &mut client_channels)?
     {
         let (reason, text) = pack_rejected(shared, name, rejected);
+        super::count_packet_out();
         let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
         lost(shared, &format!("{name} ({})", uuid_string(uuid)), &text);
         return Ok(None);
@@ -1103,9 +1183,12 @@ fn login_and_configure(
     send(c, cfg::Clientbound::FinishConfiguration(Empty))?;
     loop {
         let (id, payload) = c.recv().map_err(e)?;
-        match decode_config(id, &payload).map_err(e)? {
+        match decode_config_packet(id, &payload).map_err(e)? {
             cfg::Serverbound::FinishConfiguration(_) => break,
             cfg::Serverbound::ClientInformation(i) => info = i,
+            cfg::Serverbound::CustomPayload(p) => {
+                apply_config_plugin_payload(&p, &mut client_channels);
+            }
             _ => {}
         }
     }
@@ -1115,6 +1198,7 @@ fn login_and_configure(
         properties,
         info,
         brand,
+        client_channels,
     }))
 }
 
@@ -1164,6 +1248,7 @@ fn offer_pack(
     c: &mut Connection,
     pack: &crate::server::properties::ResourcePackInfo,
     info: &mut ClientInformation,
+    client_channels: &mut Vec<String>,
 ) -> Result<Option<u128>, String> {
     let e = |e: horizon_protocol::Error| e.to_string();
     let push = cfg::ResourcePackPush {
@@ -1182,6 +1267,10 @@ fn offer_pack(
         }
         Ok(cfg::Serverbound::ClientInformation(i)) => {
             *info = i;
+            None
+        }
+        Ok(cfg::Serverbound::CustomPayload(p)) => {
+            apply_config_plugin_payload(&p, client_channels);
             None
         }
         Ok(_) => None,
@@ -1207,11 +1296,12 @@ fn wait_alive<T>(
                 if writer.send(&keep_alive.encode()).is_err() {
                     break;
                 }
+                super::count_packet_out();
             }
         });
         let result = loop {
             let packet = match c.reader.recv() {
-                Ok((id, payload)) => decode_config(id, &payload).map_err(|e| e.to_string()),
+                Ok((id, payload)) => decode_config_packet(id, &payload).map_err(|e| e.to_string()),
                 Err(err) => break Err(err.to_string()),
             };
             if let Some(result) = answer(packet) {
@@ -1226,12 +1316,16 @@ fn wait_alive<T>(
 fn play(
     c: Connection,
     shared: &Arc<Shared>,
-    parts: Parts,
+    mut parts: Parts,
     address: std::net::SocketAddr,
     counted: Option<super::Counted>,
     expected: bool,
 ) {
     shared.entered_play();
+    super::plugin_channels::set_client_channels(
+        parts.uuid,
+        std::mem::take(&mut parts.client_channels),
+    );
     let conn = shared.next_id();
     let pending = Arc::new(AtomicUsize::new(0));
     let outbox = match io_pool::Outbox::new(pending.clone()) {
@@ -1288,6 +1382,7 @@ fn play(
         .send(NetEvent::Joined(Box::new(joined)))
         .is_err()
     {
+        super::plugin_channels::clear_client_channels(session.uuid);
         session.left("server closed".to_owned());
         session.closed();
         return;
@@ -1318,8 +1413,10 @@ impl io_pool::Session for PlayConn {
     /// required resource pack declined, a rate-limit excess, a malformed packet.
     fn packet(&mut self, id: i32, payload: Vec<u8>) -> io_pool::Verdict {
         use io_pool::Verdict;
+        super::count_packet_in();
         let kick = |(reason, text): (horizon_world::nbt::Tag, String)| {
             let body = play::Clientbound::Disconnect(cfg::Disconnect { reason }).encode();
+            super::count_packet_out();
             Verdict::Kick(text, body)
         };
         let now = Instant::now();
@@ -1352,7 +1449,10 @@ impl io_pool::Session for PlayConn {
                 }
             }
             // A malformed packet disconnects like vanilla's decoder exception.
-            Err(e) => Verdict::Close(format!("Invalid packet {id}: {e}")),
+            Err(e) => {
+                crate::crash::report_packet_error(&play_packet_type(id), &e);
+                Verdict::Close(format!("Invalid packet {id}: {e}"))
+            }
         }
     }
     /// ServerCommonPacketListenerImpl.keepConnectionAlive: a keep-alive 15 s
@@ -1365,7 +1465,9 @@ impl io_pool::Session for PlayConn {
         let id = i64::try_from(self.watch.start.elapsed().as_millis()).unwrap_or(0);
         self.sent_at = Some((id, now));
         self.next_keep_alive = now + KEEP_ALIVE_EVERY;
-        Some(play::Clientbound::KeepAlive(cfg::KeepAlive { id }).encode())
+        let body = play::Clientbound::KeepAlive(cfg::KeepAlive { id }).encode();
+        super::count_packet_out();
+        Some(body)
     }
     fn left(&mut self, reason: String) {
         let _ = self.shared.events.send(NetEvent::Left(self.conn, reason));
@@ -1428,6 +1530,20 @@ fn too_large() -> String {
     format!("Payload may not be larger than {MAX_PAYLOAD} bytes")
 }
 
+/// The protocol type name of a serverbound play packet id, for a packet error
+/// report: `minecraft:<name>`, or `play packet <id>` when the protocol lacks it.
+fn play_packet_type(id: i32) -> String {
+    horizon_protocol::ids::name(
+        horizon_protocol::State::Play,
+        horizon_protocol::Direction::Serverbound,
+        id,
+    )
+    .map_or_else(
+        || format!("play packet {id}"),
+        |name| format!("minecraft:{name}"),
+    )
+}
+
 /// A play packet as vanilla's decoders read it.
 fn checked_play(packet: play::Serverbound) -> horizon_protocol::Result<play::Serverbound> {
     match &packet {
@@ -1454,6 +1570,26 @@ fn decode_config(id: i32, payload: &[u8]) -> horizon_protocol::Result<cfg::Serve
         }
         packet => Ok(packet),
     }
+}
+
+/// A configuration packet decoded for the server: a malformed one is kept for
+/// the crash report's packet error detail, as `ServerCommonPacketListenerImpl`
+/// inherits `onPacketError`.
+fn decode_config_packet(id: i32, payload: &[u8]) -> horizon_protocol::Result<cfg::Serverbound> {
+    let decoded = decode_config(id, payload);
+    if let Err(e) = &decoded {
+        let name = horizon_protocol::ids::name(
+            horizon_protocol::State::Configuration,
+            horizon_protocol::Direction::Serverbound,
+            id,
+        )
+        .map_or_else(
+            || format!("configuration packet {id}"),
+            |name| format!("minecraft:{name}"),
+        );
+        crate::crash::report_packet_error(&name, e);
+    }
+    decoded
 }
 
 /// Packet bodies at least this large are compressed once for every
@@ -1555,6 +1691,35 @@ impl SharedFrames {
     }
 }
 
+/// Minimum packet body of a TISCM speed-test payload (`SpeedTestCompressionSkipper`'s
+/// `SIZE_PER_PACKET - 200`).
+const TISCM_SPEED_TEST_MIN_BODY: usize =
+    horizon_server_mods::tiscm::SPEED_TEST_PACKET_BYTES as usize - 200;
+
+/// Whether `body` is a TISCM speed-test custom payload (play `CUSTOM_PAYLOAD` on
+/// `tiscm:network/v1` with the download or upload payload id). These are kept uncompressed
+/// so `/speedtest` measures payload throughput, as Carpet TIS Addition does.
+fn is_tiscm_speed_test_payload(body: &[u8]) -> bool {
+    if body.len() < TISCM_SPEED_TEST_MIN_BODY {
+        return false;
+    }
+    let mut r = horizon_protocol::buf::Reader::new(body);
+    if r.varint().ok() != Some(horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD) {
+        return false;
+    }
+    let Ok(channel) = r.string(32767) else {
+        return false;
+    };
+    if channel != horizon_server_mods::tiscm::CHANNEL {
+        return false;
+    }
+    let Ok(id) = r.string(32767) else {
+        return false;
+    };
+    id == horizon_server_mods::tiscm::S2C_SPEED_TEST_DOWNLOAD_PAYLOAD
+        || id == horizon_server_mods::tiscm::C2S_SPEED_TEST_UPLOAD_PAYLOAD
+}
+
 /// Frame one packet body into `out`: a large one compressed through
 /// [`SharedFrames`], so a chunk column sent to fifty players is compressed
 /// once, not fifty times. The bytes on the wire are the same.
@@ -1563,6 +1728,11 @@ pub(super) fn frame_body(
     body: &[u8],
     out: &mut Vec<u8>,
 ) -> horizon_protocol::Result<()> {
+    if is_tiscm_speed_test_payload(body) {
+        let contents = horizon_protocol::frame::uncompressed_contents(body, writer.threshold)?;
+        writer.frame_into(&contents, out);
+        return Ok(());
+    }
     match writer.threshold {
         Some(t) if body.len() >= t.max(SHARED_FRAME_MIN) => {
             writer.frame_into(&SharedFrames::get().contents(body, t)?, out);
@@ -1873,6 +2043,50 @@ mod tests {
         assert!(cache.bytes <= first * 2);
     }
 
+    /// TISCM `/speedtest` payloads stay uncompressed even when compression is on, so the
+    /// test measures payload throughput instead of zlib.
+    #[test]
+    fn tiscm_speed_test_payloads_are_kept_uncompressed() {
+        use horizon_server_mods::tiscm;
+        let data = |id: &str| tiscm::encode_payload(id, &tiscm::speed_test_payload_nbt());
+        let body = |channel: &str, data: Vec<u8>| {
+            play::Clientbound::CustomPayload(cfg::CustomPayload {
+                channel: channel.into(),
+                data,
+            })
+            .encode()
+        };
+        let download = body(tiscm::CHANNEL, data(tiscm::S2C_SPEED_TEST_DOWNLOAD_PAYLOAD));
+        assert!(download.len() >= TISCM_SPEED_TEST_MIN_BODY);
+        assert!(is_tiscm_speed_test_payload(&download));
+        assert!(is_tiscm_speed_test_payload(&body(
+            tiscm::CHANNEL,
+            data(tiscm::C2S_SPEED_TEST_UPLOAD_PAYLOAD),
+        )));
+        // Too short, with the right channel and packet id.
+        assert!(!is_tiscm_speed_test_payload(&body(
+            tiscm::CHANNEL,
+            vec![0; 10]
+        )));
+        // Right size and id, wrong channel.
+        let wrong_channel = body(
+            "minecraft:brands",
+            data(tiscm::S2C_SPEED_TEST_DOWNLOAD_PAYLOAD),
+        );
+        assert_eq!(wrong_channel.len(), download.len());
+        assert!(!is_tiscm_speed_test_payload(&wrong_channel));
+        // Right channel, wrong packet id, still over the minimum size.
+        let wrong_id = body(tiscm::CHANNEL, data(tiscm::S2C_SPEED_TEST_PING));
+        assert!(wrong_id.len() >= TISCM_SPEED_TEST_MIN_BODY);
+        assert!(!is_tiscm_speed_test_payload(&wrong_id));
+        // Same size, another play packet.
+        let mut other = horizon_protocol::buf::Writer::new();
+        other.varint(horizon_protocol::ids::play::clientbound::KEEP_ALIVE);
+        other.bytes(&download[1..]);
+        assert_eq!(other.data.len(), download.len());
+        assert!(!is_tiscm_speed_test_payload(&other.data));
+    }
+
     #[test]
     fn held_packets_go_together_and_in_order() {
         let (tx, rx) = channel();
@@ -1894,6 +2108,55 @@ mod tests {
         sender.flush();
         assert_eq!(bodies(&rx), [vec![vec![5]], vec![b"disconnect".to_vec()]]);
         assert_eq!(sender.pending.load(Ordering::Relaxed), 5);
+    }
+
+    /// A play connection counts the keep-alive it sends itself and the
+    /// disconnect body of a rate-limit kick (Carpet's `packets` logger).
+    #[test]
+    fn play_connection_counts_keep_alives_and_kicks() {
+        let t0 = Instant::now();
+        let config = crate::lan::NetConfig {
+            announce: false,
+            listen: false,
+            ..crate::lan::NetConfig::lan(0, "Counts".into(), 8)
+        };
+        let lan =
+            crate::lan::Lan::start_with(Arc::new(crate::lan::data::SyncData::empty()), config)
+                .unwrap();
+        let watch = Arc::new(KeepAliveWatch {
+            start: t0,
+            alive: Arc::new(AtomicI64::new(-1)),
+        });
+        let mut play = PlayConn {
+            conn: 1,
+            shared: lan.shared.clone(),
+            uuid: 1,
+            name: "Alex".into(),
+            required_pack: false,
+            rate: None,
+            watch,
+            latency: Arc::new(AtomicI32::new(0)),
+            sent_at: None,
+            next_keep_alive: t0,
+            counted: None,
+        };
+        crate::lan::reset_packet_counts();
+        let body = play.tick(t0).expect("a keep-alive is due");
+        assert!(!body.is_empty());
+        let (_, outgoing) = crate::lan::take_packet_counts();
+        assert!(outgoing >= 1, "keep-alive counted: {outgoing}");
+        // A rate-limit kick builds its disconnect body and counts it once.
+        play.rate = Some(PacketRate {
+            limit: 1.0,
+            received: 50,
+            average: 0.0,
+            next: t0,
+        });
+        let verdict = play.packet(0, Vec::new());
+        assert!(matches!(verdict, super::io_pool::Verdict::Kick(..)));
+        let (incoming, outgoing) = crate::lan::take_packet_counts();
+        assert!(incoming >= 1, "packet counted in: {incoming}");
+        assert!(outgoing >= 1, "kick counted out: {outgoing}");
     }
 
     /// A client that answers no keep-alive is timed out 30 s after the last

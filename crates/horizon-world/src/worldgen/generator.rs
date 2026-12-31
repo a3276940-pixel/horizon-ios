@@ -20,7 +20,7 @@ use super::{
     biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
     carver::{CarverCatalog, WorldCarver, generate_carving_mask},
     carving::{CarvingBlocks, apply_carving_mask_shared},
-    climate::{ClimateSampler, decode_parameter, quantize},
+    climate::{ClimateSampler, decode_parameter, decode_parameter_point, quantize},
     decode_noise,
     density::DensityRegistry,
     generator_structures::Starts,
@@ -31,12 +31,16 @@ use super::{
     material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
     material_stage::{SurfaceInputs, TopMaterialInputs, build_surface_shared},
     material_surface::{ClayBandBlocks, MaterialSurface},
+    ore_veinifier::{OreVeinifier, VeinBlocks},
     overrides::{self, WorldgenOverrides},
     router::{NoiseRouter, RouterField, RouterSamplers},
     settings::NoiseSettings,
     spawn_finder::{SpawnTargetPoint, find_spawn_position},
     tags::TagDefinitions,
-    terrain::{PreLightChunkStage, TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise},
+    terrain::{
+        PreLightChunkStage, TerrainAquifer, TerrainBlockStates, TerrainChunk, TerrainVeinifier,
+        fill_noise_cells_with_veinifier,
+    },
 };
 use crate::{
     heightmap::{HeightmapState, HeightmapType},
@@ -44,8 +48,8 @@ use crate::{
 };
 use horizon_core::{
     biome::{BiomeZoom, obfuscate_seed},
-    density::{DensitySampler, SamplerContext},
-    noise::{DensityVolume, Noise},
+    density::{ConstantSampler, DensitySampler, NoiseSource, SampleError, SamplerContext},
+    noise::{DensityVolume, v1215::NormalNoise},
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, PositionalRandom, RandomSource, XoroshiroRandom},
 };
@@ -98,6 +102,68 @@ fn stage<E: std::fmt::Display>(name: &'static str) -> impl FnOnce(E) -> Generato
 }
 fn resource(message: impl Into<String>) -> GeneratorError {
     GeneratorError::Resource(message.into())
+}
+/// One `spawn_target` entry. Native 1.21.5 settings use `Climate.ParameterPoint`
+/// objects (`temperature`, `humidity`, `continentalness`, `erosion`, `depth`,
+/// `weirdness`, `offset`); prepared 26.3 settings map named density functions to
+/// intervals. A native point samples the router's climate fields and fixes depth
+/// to 0, as `Climate$SpawnFinder.getSpawnPositionAndFitness` does.
+fn spawn_target_point(
+    point: &Value,
+    router: &RouterSamplers,
+    library: &mut MaterialRuleLibrary,
+) -> Result<SpawnTargetPoint, GeneratorError> {
+    let Value::Object(fields) = point else {
+        return Err(resource("spawn_target point"));
+    };
+    let native = fields.iter().any(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "temperature"
+                | "humidity"
+                | "continentalness"
+                | "erosion"
+                | "depth"
+                | "weirdness"
+                | "offset"
+        )
+    });
+    if native {
+        let decoded = decode_parameter_point(&point.to_string())
+            .map_err(|e| resource(format!("spawn_target point: {e}")))?;
+        let samplers = [
+            Some(router.get(RouterField::Temperature).clone()),
+            Some(router.get(RouterField::Vegetation).clone()),
+            Some(router.get(RouterField::Continents).clone()),
+            Some(router.get(RouterField::Erosion).clone()),
+            // `getSpawnPositionAndFitness` replaces the sampled depth with 0.
+            None,
+            Some(router.get(RouterField::Ridges).clone()),
+        ];
+        let parameters = samplers
+            .into_iter()
+            .zip(decoded.coordinates)
+            .map(|(sampler, parameter)| (sampler, parameter))
+            .collect();
+        Ok(SpawnTargetPoint {
+            parameters,
+            offset: decoded.offset,
+        })
+    } else {
+        let parameters = fields
+            .iter()
+            .map(|(name, interval)| {
+                Ok((
+                    Some(library.named_density(name)?),
+                    decode_parameter(&interval.to_string())?,
+                ))
+            })
+            .collect::<Result<_, GeneratorError>>()?;
+        Ok(SpawnTargetPoint {
+            parameters,
+            offset: 0,
+        })
+    }
 }
 
 /// Heightmap-relevant block behavior, one entry per registry state.
@@ -580,6 +646,11 @@ impl GeneratorData {
             _ => None,
         };
         let behaviours = joined(behaviours);
+        let noises = read_bundle(dir, ov, "noises")?;
+        let densities = read_bundle(dir, ov, "densities")?;
+        let mut rules = read_bundle(dir, ov, "rules")?;
+        let mut settings = read_bundle(dir, ov, "settings")?;
+        overrides::adapt_native_settings(&mut settings, &mut rules).map_err(resource)?;
         Ok(Arc::new(Self {
             behaviours,
             structure_resources,
@@ -587,10 +658,10 @@ impl GeneratorData {
             registry,
             states: GenBlockStates(states.into()),
             integers,
-            noises: read_bundle(dir, ov, "noises")?,
-            densities: read_bundle(dir, ov, "densities")?,
-            rules: read_bundle(dir, ov, "rules")?,
-            settings: read_bundle(dir, ov, "settings")?,
+            noises,
+            densities,
+            rules,
+            settings,
             world_presets: read_bundle(dir, ov, "world_presets")?,
             dimensions: ov.apply(overrides::DIMENSIONS, BTreeMap::new()),
             dimension_types: ov.apply(overrides::DIMENSION_TYPES, BTreeMap::new()),
@@ -930,6 +1001,186 @@ impl ProtoChunk {
     }
 }
 
+/// 1.21.5 `NoiseChunk.preliminarySurfaceLevel(x, z)`: snap to the quart block
+/// coordinate, cache by that column, then scan from `minY + height` down to
+/// `minY` in `cellHeight` steps for the first
+/// `initialDensityWithoutJaggedness.compute(SinglePointContext) > 0.390625`,
+/// answering `Integer.MAX_VALUE` when none matches.
+#[derive(Debug)]
+struct PreliminarySurfaceSampler {
+    density: Arc<dyn DensitySampler>,
+    min_y: i32,
+    height: i32,
+    cell_height: i32,
+    cache: Mutex<HashMap<(i32, i32), i32>>,
+}
+impl PreliminarySurfaceSampler {
+    fn new(density: Arc<dyn DensitySampler>, min_y: i32, height: i32, cell_height: i32) -> Self {
+        Self {
+            density,
+            min_y,
+            height,
+            cell_height,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+    fn level(&self, context: &mut SamplerContext, x: i32, z: i32) -> Result<i32, SampleError> {
+        let qx = (x >> 2) << 2;
+        let qz = (z >> 2) << 2;
+        if let Some(level) = self.cache.lock().unwrap().get(&(qx, qz)) {
+            return Ok(*level);
+        }
+        let mut y = self.min_y.wrapping_add(self.height);
+        let mut level = i32::MAX;
+        while y >= self.min_y {
+            if self.density.sample_value(context, [qx, y, qz])? > 0.390625 {
+                level = y;
+                break;
+            }
+            y = y.wrapping_sub(self.cell_height);
+            if self.cell_height <= 0 {
+                break;
+            }
+        }
+        self.cache.lock().unwrap().insert((qx, qz), level);
+        Ok(level)
+    }
+}
+impl DensitySampler for PreliminarySurfaceSampler {
+    fn sample_value(
+        &self,
+        context: &mut SamplerContext,
+        position: [i32; 3],
+    ) -> Result<f64, SampleError> {
+        Ok(f64::from(self.level(context, position[0], position[2])?))
+    }
+}
+/// Extract 26.3's prepared `find_top_surface` initial-density child:
+/// `add(left = initialDensityWithoutJaggedness, right = -0.390625)`. Returns
+/// the child's JSON and the find-top-surface cell height (quart-aligned cells).
+fn prepared_preliminary_density(text: &str) -> Option<(String, i32)> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("minecraft:find_top_surface") {
+        return None;
+    }
+    let cell_height = value.get("cell_height").and_then(Value::as_i64)? as i32;
+    let density = value.get("density")?;
+    if density.get("type").and_then(Value::as_str) != Some("minecraft:add") {
+        return None;
+    }
+    if density.get("right").and_then(Value::as_f64) != Some(-0.390625) {
+        return None;
+    }
+    let left = density.get("left")?;
+    Some((left.to_string(), cell_height))
+}
+
+/// Numeric corrections from prepared 26.3 density/number data to the exact
+/// double values 1.21.5 uses. 26.3 serialized many 1.21.5 Java float/double
+/// literals as shortened decimals (some f32-rounded, some exact-decimal where
+/// 1.21.5 promotes a float literal). Names are the prepared density registry
+/// keys; values are the corresponding 1.21.5 native doubles.
+fn density_constant_patches(name: &str) -> Option<&'static [(f64, f64)]> {
+    const OFFSET: &[(f64, f64)] = &[(-0.50375, -0.5037500262260437)];
+    const RIDGES_FOLDED: &[(f64, f64)] = &[
+        (-0.6666667, -0.6666666666666666),
+        (-0.33333334, -0.3333333333333333),
+    ];
+    const SPAGHETTI_THICKNESS: &[(f64, f64)] = &[(-0.34999996, -0.35000000000000003)];
+    const NOODLE: &[(f64, f64)] = &[(-0.075, -0.07500000000000001)];
+    const ENTRANCES: &[(f64, f64)] = &[(-0.011500001, -0.011499999999999996)];
+    // 1.21.5 OreVeinifier's float literals promoted to double: 0.4F, -0.4F,
+    // 0.6F, -0.3F, 0.08F, 0.7F.
+    const ORE_VEIN: &[(f64, f64)] = &[
+        (0.4, 0.4000000059604645),
+        (-0.4, -0.4000000059604645),
+        (0.6, 0.6000000238418579),
+        (-0.3, -0.30000001192092896),
+        (0.08, 0.07999999821186066),
+        (0.7, 0.699999988079071),
+    ];
+    match name {
+        "minecraft:overworld/offset"
+        | "minecraft:overworld_amplified/offset"
+        | "minecraft:overworld_large_biomes/offset" => Some(OFFSET),
+        "minecraft:overworld/ridges_folded" => Some(RIDGES_FOLDED),
+        "minecraft:overworld/caves/spaghetti_2d_thickness_modulator" => Some(SPAGHETTI_THICKNESS),
+        "minecraft:overworld/caves/noodle" => Some(NOODLE),
+        "minecraft:overworld/caves/entrances" => Some(ENTRANCES),
+        name if name.starts_with("minecraft:overworld/ore_vein/") => Some(ORE_VEIN),
+        _ => None,
+    }
+}
+fn replace_density_constants(value: &mut Value, patches: &[(f64, f64)]) -> bool {
+    match value {
+        Value::Number(number) => {
+            let Some(current) = number.as_f64() else {
+                return false;
+            };
+            if let Some((_, target)) = patches.iter().find(|(from, _)| *from == current) {
+                *number = serde_json::Number::from_f64(*target).expect("finite constant");
+                return true;
+            }
+            false
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= replace_density_constants(item, patches);
+            }
+            changed
+        }
+        Value::Object(fields) => {
+            let mut changed = false;
+            for value in fields.values_mut() {
+                changed |= replace_density_constants(value, patches);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+fn patch_prepared_density(name: &str, text: &str) -> Option<String> {
+    let patches = density_constant_patches(name)?;
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    let mut changed = replace_density_constants(&mut value, patches);
+    // 1.21.5 OreVeinifier's y bounds are inclusive (`maxY - y >= 0`), while
+    // the 26.3 rewrite's outer y range_choice excluded maxY: iron maxY -8 is
+    // the exclusive bound -7, copper maxY 50 is the exclusive bound 51.
+    let iron = name == "minecraft:overworld/ore_vein/iron_density";
+    let copper = name == "minecraft:overworld/ore_vein/copper_density";
+    if (iron || copper)
+        && let Value::Object(fields) = &mut value
+    {
+        if let Some((_, max)) = fields
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == "max_exclusive")
+        {
+            let (old, new) = if iron { (-8.0, -7.0) } else { (50.0, 51.0) };
+            if max.as_f64() == Some(old) {
+                *max = serde_json::Number::from_f64(new)
+                    .expect("finite constant")
+                    .into();
+                changed = true;
+            }
+        }
+    }
+    changed
+        .then(|| serde_json::to_string(&value).ok())
+        .flatten()
+}
+/// Deep-dark thresholds in 1.21.5 `OverworldBiomeBuilder.isDeepDarkRegion` are
+/// the float literals -0.225F and 0.9F promoted to double.
+fn patch_prepared_aquifers(settings: &mut Value) {
+    const DEEP_DARK: &[(f64, f64)] = &[(-0.225, -0.22499999403953552), (0.9, 0.8999999761581421)];
+    if let Some(exclusion) = settings
+        .get_mut("aquifers")
+        .and_then(|aquifers| aquifers.get_mut("exclusion"))
+    {
+        replace_density_constants(exclusion, DEEP_DARK);
+    }
+}
+
 /// Per-noise-settings values resolved from the dimension's generator JSON.
 struct Settings {
     noise_min_y: i32,
@@ -943,6 +1194,11 @@ struct Settings {
     default_block: BlockStateId,
     default_fluid: BlockStateId,
     legacy: bool,
+    /// 1.21.5 noise settings block cell sizes (`4 * size_horizontal` and
+    /// `4 * size_vertical`), used for `NoiseBasedChunkGenerator.doFill` write
+    /// order; prepared settings without the size fields use 1 and 2.
+    cell_width: i32,
+    cell_height: i32,
 }
 
 /// The seed-bound pipeline for one random-source kind.
@@ -952,13 +1208,20 @@ struct Pipeline<R: RandomSource> {
     settings: Settings,
     root: R::Positional,
     router: RouterSamplers,
+    /// 1.21.5 `OreVeinifier` for settings with `ore_veins_enabled` (native 1.21.5 data).
+    veinifier: Option<OreVeinifier<R::Positional>>,
     climate: ClimateSampler,
     aquifer: Option<[Arc<dyn DensitySampler>; 6]>,
     rule: MaterialRule,
-    preliminary: Arc<dyn DensitySampler>,
+    /// 1.21.5 `initialDensityWithoutJaggedness` plus the noise settings that
+    /// define each chunk's preliminary-surface scan.
+    preliminary_density: Arc<dyn DensitySampler>,
+    preliminary_min_y: i32,
+    preliminary_height: i32,
+    preliminary_cell_height: i32,
     source: ResolvedBiomeSource,
     surface: MaterialSurface<R::Positional>,
-    noises: BTreeMap<String, Arc<dyn Noise>>,
+    noises: BTreeMap<String, Arc<dyn NoiseSource>>,
     extensions: MaterialExtensions<R::Positional>,
     picker: GlobalFluidPicker,
     zoom: BiomeZoom,
@@ -1079,6 +1342,17 @@ impl<R: RandomSource + 'static> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
 {
+    /// One chunk's shared `NoiseChunk.preliminarySurfaceLevel` cache: the
+    /// aquifer and the surface/carving material contexts of that chunk share
+    /// this sampler, just as they share one vanilla `NoiseChunk`.
+    fn preliminary_sampler(&self) -> Arc<dyn DensitySampler> {
+        Arc::new(PreliminarySurfaceSampler::new(
+            self.preliminary_density.clone(),
+            self.preliminary_min_y,
+            self.preliminary_height,
+            self.preliminary_cell_height,
+        ))
+    }
     fn new(
         data: Arc<GeneratorData>,
         seed: i64,
@@ -1088,6 +1362,9 @@ where
         with_structures: bool,
         level: Option<(i32, i32)>,
     ) -> Result<Self, GeneratorError> {
+        let mut settings_json = settings_json.clone();
+        patch_prepared_aquifers(&mut settings_json);
+        let settings_json = &settings_json;
         let registry = data.registry;
         let noise = &settings_json["noise"];
         let min_y = noise["min_y"]
@@ -1113,11 +1390,52 @@ where
             legacy: settings_json["legacy_random_source"]
                 .as_bool()
                 .unwrap_or(false),
+            cell_width: noise
+                .get("size_horizontal")
+                .and_then(Value::as_i64)
+                .map_or(4, |size| (size as i32).wrapping_mul(4)),
+            cell_height: noise
+                .get("size_vertical")
+                .and_then(Value::as_i64)
+                .map_or(8, |size| (size as i32).wrapping_mul(4)),
         };
         let root = random.fork_positional();
         let codec = crate::registry::BlockStateJsonCodec::new(registry, data.integers.clone())
             .map_err(|e| resource(e.to_string()))?;
-        let mut densities = DensityRegistry::from_json(&data.noises, &data.densities)?;
+        let native_preliminary = settings_json
+            .get("noise_router")
+            .and_then(|router| router.get("initial_density_without_jaggedness"))
+            .is_some();
+        let mut density_json = data.densities.clone();
+        for (name, text) in density_json.iter_mut() {
+            if let Some(patched) = patch_prepared_density(name, text) {
+                *text = patched;
+            }
+        }
+        let mut prepared_density_root: Option<String> = None;
+        let mut preliminary_cell_height = settings_json
+            .get("noise")
+            .and_then(|noise| noise.get("size_vertical"))
+            .and_then(Value::as_i64)
+            .map(|size| (size as i32).wrapping_mul(4));
+        if !native_preliminary
+            && let Some(surface) = settings_json
+                .get("noise_router")
+                .and_then(|router| router.get("chunk_surface_level"))
+                .and_then(Value::as_str)
+            && let Some(prefix) = surface.strip_suffix("/chunk_surface_level")
+        {
+            let name = format!("{prefix}/preliminary_surface_level");
+            if let Some(text) = density_json.get(&name)
+                && let Some((density, cell_height)) = prepared_preliminary_density(text)
+            {
+                density_json.insert("horizon:preliminary_surface_density".to_owned(), density);
+                prepared_density_root = Some("horizon:preliminary_surface_density".to_owned());
+                preliminary_cell_height = Some(cell_height);
+            }
+        }
+        let preliminary_cell_height = preliminary_cell_height.unwrap_or(8).max(1);
+        let mut densities = DensityRegistry::from_json(&data.noises, &density_json)?;
         let router =
             NoiseRouter::from_json(&settings_json["noise_router"].to_string(), &mut densities)?;
         let aquifers = settings_json
@@ -1125,6 +1443,36 @@ where
             .filter(|v| !v.is_null())
             .map(|v| AquiferConfig::from_json(&v.to_string(), &mut densities))
             .transpose()?;
+        // 1.21.5 applies ore veins during noise fill when the settings enable them: decode the
+        // router's three vein densities into the same registry (native settings only; prepared
+        // 26.3 settings have no `ore_veins_enabled` and keep their material-rule veins).
+        let ore_veins = settings_json
+            .get("ore_veins_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let vein_roots = if ore_veins {
+            let router_json = settings_json
+                .get("noise_router")
+                .ok_or_else(|| resource("noise_router"))?;
+            let mut roots = Vec::with_capacity(3);
+            for field in ["vein_toggle", "vein_ridged", "vein_gap"] {
+                let value = router_json
+                    .get(field)
+                    .ok_or_else(|| resource(format!("noise_router.{field}")))?;
+                roots.push(value.to_string());
+            }
+            let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+            let ids = densities.decode_functions(&roots)?;
+            Some([ids[0], ids[1], ids[2]])
+        } else {
+            None
+        };
+        // Native 1.21.5 `interpolated` markers are pass-through in the raw density codec; in a
+        // `NoiseChunk` every such node is a block interpolator over the settings' noise cells.
+        if settings.cell_width <= 0 || settings.cell_height <= 0 {
+            return Err(resource("noise cell size"));
+        }
+        densities.resolve_interpolated_markers(settings.cell_width, settings.cell_height);
         let mut library = MaterialRuleLibrary::from_json(
             &data.rules,
             &data.conditions,
@@ -1138,30 +1486,41 @@ where
             .map(|config| library.compile_aquifer(config))
             .transpose()?
             .map(|samplers| AquiferField::ALL.map(|field| samplers.get(field).clone()));
+        let veinifier = match vein_roots {
+            Some([toggle, ridged, gap]) => {
+                let blocks = VeinBlocks::from_registry(registry).map_err(resource)?;
+                let toggle = library.function_sampler(toggle)?;
+                let ridged = library.function_sampler(ridged)?;
+                let gap = library.function_sampler(gap)?;
+                let mut ore_random = root.from_hash_of("minecraft:ore");
+                Some(OreVeinifier::new(
+                    toggle,
+                    ridged,
+                    gap,
+                    ore_random.fork_positional(),
+                    blocks,
+                ))
+            }
+            None => None,
+        };
         let rule_name = settings_json["material_rule"]
             .as_str()
             .ok_or_else(|| resource("material_rule"))?;
         let rule = library.rule(rule_name)?;
-        let preliminary = router.get(RouterField::ChunkSurfaceLevel).clone();
+        let preliminary_density: Arc<dyn DensitySampler> = if native_preliminary {
+            router.get(RouterField::ChunkSurfaceLevel).clone()
+        } else if let Some(root) = &prepared_density_root {
+            library.named_density(root)?
+        } else {
+            // 1.21.5's settings with `initial_density_without_jaggedness = 0.0`
+            // scan to Integer.MAX_VALUE.
+            Arc::new(ConstantSampler(0.0))
+        };
         let spawn_target = match settings_json.get("spawn_target") {
             Some(Value::Array(points)) => points
                 .iter()
-                .map(|point| {
-                    let Value::Object(fields) = point else {
-                        return Err(resource("spawn_target point"));
-                    };
-                    let parameters = fields
-                        .iter()
-                        .map(|(name, interval)| {
-                            Ok((
-                                library.named_density(name)?,
-                                decode_parameter(&interval.to_string())?,
-                            ))
-                        })
-                        .collect::<Result<_, GeneratorError>>()?;
-                    Ok(SpawnTargetPoint { parameters })
-                })
-                .collect::<Result<_, GeneratorError>>()?,
+                .map(|point| spawn_target_point(point, &router, &mut library))
+                .collect::<Result<Vec<_>, GeneratorError>>()?,
             _ => Vec::new(),
         };
         let source_json = generator["biome_source"].to_string();
@@ -1185,16 +1544,14 @@ where
             }
         }
         let climate = router.climate_sampler();
-        let mut noises = BTreeMap::new();
+        let mut noises: BTreeMap<String, Arc<dyn NoiseSource>> = BTreeMap::new();
         for (name, json) in &data.noises {
-            let noise: Arc<dyn Noise> = Arc::new(
-                decode_noise(json)?
-                    .create(&mut root.from_hash_of(name))
-                    .map_err(DecodeError::from)?,
-            );
+            let mut source = root.from_hash_of(name);
+            let noise: Arc<dyn NoiseSource> =
+                Arc::new(NormalNoise::create(&mut source, decode_noise(json)?));
             noises.insert(name.clone(), noise);
         }
-        let noise = |name: &str| -> Result<Arc<dyn Noise>, GeneratorError> {
+        let noise = |name: &str| -> Result<Arc<dyn NoiseSource>, GeneratorError> {
             noises
                 .get(name)
                 .cloned()
@@ -1243,10 +1600,14 @@ where
             settings,
             root,
             router,
+            veinifier,
             climate,
             aquifer,
             rule,
-            preliminary,
+            preliminary_density,
+            preliminary_min_y: min_y,
+            preliminary_height: height,
+            preliminary_cell_height,
             source,
             surface,
             noises,
@@ -1608,7 +1969,7 @@ where
         )
         .map_err(stage("noise"))?;
         chunk.set_generation_stage(PreLightChunkStage::Biomes);
-        let (references, own_starts) = match &self.structures {
+        let (references, mut own_starts) = match &self.structures {
             Some(structures) => {
                 let mut queries = StructureQueries {
                     pipeline: self,
@@ -1622,6 +1983,15 @@ where
             }
             None => (Vec::new(), Starts::default()),
         };
+        if chunk.below_zero_retrogen().is_some() {
+            own_starts = Arc::new(
+                own_starts
+                    .iter()
+                    .filter(|start| chunk.accepts_structure_start(start))
+                    .cloned()
+                    .collect(),
+            );
+        }
         // `FlatLevelSource.buildTerrain`: the layers, and nothing else (no noise, surface or carvers).
         if let Some(flat) = &self.flat {
             for (i, &state) in flat.states.iter().enumerate() {
@@ -1673,6 +2043,7 @@ where
             [1; 3],
         )
         .map_err(stage("noise"))?;
+        let preliminary = self.preliminary_sampler();
         let blender = self.blender_at(pos);
         let beard = self
             .structures
@@ -1707,32 +2078,40 @@ where
         worker.timings.structures += lap(&mut clock);
         worker.timings.noise += lap(&mut clock);
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
-            Some(samplers) => Box::new(
-                NoiseBasedAquifer::new(
-                    AquiferSamplers::new(samplers.clone()),
-                    self.picker,
-                    self.root
-                        .from_hash_of("minecraft:aquifer")
-                        .fork_positional(),
-                    RegistryAquiferBlockStates::new(data.registry).map_err(stage("aquifer"))?,
-                    volume,
-                    context,
+            Some(samplers) => {
+                let mut fields = samplers.clone();
+                fields[AquiferField::SurfaceLevel as usize] = preliminary.clone();
+                Box::new(
+                    NoiseBasedAquifer::new_chunk(
+                        AquiferSamplers::new(fields),
+                        self.picker,
+                        self.root
+                            .from_hash_of("minecraft:aquifer")
+                            .fork_positional(),
+                        RegistryAquiferBlockStates::new(data.registry).map_err(stage("aquifer"))?,
+                        pos,
+                        self.settings.noise_min_y,
+                        self.settings.noise_height,
+                    )
+                    .map_err(stage("aquifer"))?,
                 )
-                .map_err(stage("aquifer"))?,
-            ),
+            }
             None => Box::new(DisabledAquifer::new(
                 self.picker,
                 data.registry.default_state("minecraft:air").unwrap(),
             )),
         };
         worker.timings.noise += lap(&mut clock);
-        fill_noise(
+        fill_noise_cells_with_veinifier(
             &mut chunk,
             volume,
             self.router.get(RouterField::FinalDensity).as_ref(),
             context,
             aquifer.as_mut(),
             self.settings.default_block,
+            self.settings.cell_width,
+            self.settings.cell_height,
+            self.veinifier.as_ref().map(|v| v as &dyn TerrainVeinifier),
         )
         .map_err(stage("noise"))?;
         let generation = self.generation();
@@ -1763,10 +2142,11 @@ where
                         )),
                         possible: Some(possible),
                     },
-                    preliminary_surface: self.preliminary.clone(),
+                    preliminary_surface: preliminary.clone(),
                     density_context: context,
                     write_min_y: min,
                     write_max_y: min + height - 1,
+                    legacy: self.settings.legacy,
                 },
                 &self.extensions,
             )
@@ -1801,7 +2181,7 @@ where
                         uniform_biomes: None,
                         possible: None,
                     },
-                    preliminary_surface: self.preliminary.clone(),
+                    preliminary_surface: preliminary.clone(),
                     density_context: context,
                 },
                 aquifer.as_mut(),
@@ -1943,24 +2323,37 @@ where
         };
         let mut context = SamplerContext::cached();
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
-            Some(samplers) => match RegistryAquiferBlockStates::new(self.data.registry)
-                .ok()
-                .and_then(|blocks| {
-                    NoiseBasedAquifer::new(
-                        AquiferSamplers::new(samplers.clone()),
-                        self.picker,
-                        self.root
-                            .from_hash_of("minecraft:aquifer")
-                            .fork_positional(),
-                        blocks,
-                        volume,
-                        &mut context,
-                    )
+            Some(samplers) => {
+                // Native 1.21.5 settings synthesize `aquifers.surface_level`
+                // as a 0.0 placeholder; every aquifer site must use the
+                // column's preliminary surface instead, as `generate` does.
+                let mut fields = samplers.clone();
+                fields[AquiferField::SurfaceLevel as usize] =
+                    Arc::new(PreliminarySurfaceSampler::new(
+                        self.preliminary_density.clone(),
+                        self.preliminary_min_y,
+                        self.preliminary_height,
+                        self.preliminary_cell_height,
+                    ));
+                match RegistryAquiferBlockStates::new(self.data.registry)
                     .ok()
-                }) {
-                Some(aquifer) => Box::new(aquifer),
-                None => return,
-            },
+                    .and_then(|blocks| {
+                        NoiseBasedAquifer::new(
+                            AquiferSamplers::new(fields),
+                            self.picker,
+                            self.root
+                                .from_hash_of("minecraft:aquifer")
+                                .fork_positional(),
+                            blocks,
+                            volume,
+                            &mut context,
+                        )
+                        .ok()
+                    }) {
+                    Some(aquifer) => Box::new(aquifer),
+                    None => return,
+                }
+            }
             None => Box::new(DisabledAquifer::new(
                 self.picker,
                 self.data.registry.default_state("minecraft:air").unwrap(),
@@ -2315,7 +2708,7 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
             .band([p.x, p.y, p.z])
             .ok_or(MaterialRuleError::InvalidBandIndex)
     }
-    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn Noise>, DecodeError> {
+    fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn NoiseSource>, DecodeError> {
         self.pipeline
             .noises
             .get(&super::tags::identifier(name)?)
@@ -2901,7 +3294,7 @@ where
         let sources = MaterialDensitySources::new(
             queries,
             volume,
-            self.preliminary.clone(),
+            self.preliminary_sampler(),
             SamplerContext::default(),
         )
         .ok()?;
@@ -3049,8 +3442,8 @@ where
         );
         // Interpolate the supplied lattice, never the physical bounding volume.
         let value = |wx: i32, iy: usize, wz: i32| {
-            let rx = (wx - ox) as f32 / step_xz as f32;
-            let rz = (wz - oz) as f32 / step_xz as f32;
+            let rx = (wx - ox) as f64 / step_xz as f64;
+            let rz = (wz - oz) as f64 / step_xz as f64;
             let ix = rx.floor() as usize;
             let iz = rz.floor() as usize;
             let at = |dx: usize, dz: usize| {
@@ -3062,11 +3455,11 @@ where
                     ])
                     .unwrap()]
             };
-            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
             mix(
-                mix(at(0, 0), at(1, 0), rx - ix as f32),
-                mix(at(0, 1), at(1, 1), rx - ix as f32),
-                rz - iz as f32,
+                mix(at(0, 0), at(1, 0), rx - ix as f64),
+                mix(at(0, 1), at(1, 1), rx - ix as f64),
+                rz - iz as f64,
             )
         };
         let mut profile = vec![0.; ny as usize];
@@ -3098,10 +3491,10 @@ where
                 }
                 for y in (band_min..band_max).rev() {
                     let iy = ((y - band_min) / step_y) as usize;
-                    let alpha = ((y - band_min) % step_y) as f32 / step_y as f32;
+                    let alpha = ((y - band_min) % step_y) as f64 / step_y as f64;
                     let density = profile[iy] + (profile[iy + 1] - profile[iy]) * alpha;
                     let state = aquifer
-                        .compute_substance([wx, y, wz], f64::from(density))
+                        .compute_substance([wx, y, wz], density)
                         .unwrap_or(self.settings.default_block);
                     let properties = self.data.states.get(state);
                     if !properties.is_air() {
@@ -3174,7 +3567,7 @@ where
         let sources = MaterialDensitySources::new(
             queries,
             volume,
-            self.preliminary.clone(),
+            self.preliminary_sampler(),
             SamplerContext::cached(),
         )
         .map_err(stage("far material"))?;
@@ -4389,6 +4782,254 @@ mod tests {
         Some(GeneratorData::load(&root.join("worldgen"), registry).expect("worldgen data"))
     }
 
+    /// Loads every native 1.21.5 noise settings file through `GeneratorData::load` and
+    /// `Pipeline::new`: inline surface rules adapt against the empty rules/conditions bundles,
+    /// aquifers/ore veins/spawn targets come from the native fields, and noise cell sizes set
+    /// the interpolation and preliminary-surface cadence.
+    #[test]
+    fn all_native_1_21_5_settings_load_and_pin_cell_and_router_features() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        assert_eq!(data.rules.len(), 7, "one adapted surface rule per settings file");
+        assert_eq!(data.conditions.entries().count(), 0);
+        let normal: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        // (name, preset generator, legacy random, aquifers, ore veins, spawn targets,
+        //  cell width, cell height, preliminary cell height)
+        let cases: [(&str, Option<(&str, &str)>, bool, bool, bool, usize, i32, i32, i32); 7] = [
+            ("overworld", Some(("minecraft:normal", "minecraft:overworld")), false, true, true, 2, 4, 8, 8),
+            ("large_biomes", Some(("minecraft:large_biomes", "minecraft:overworld")), false, true, true, 2, 4, 8, 8),
+            ("amplified", Some(("minecraft:amplified", "minecraft:overworld")), false, true, true, 2, 4, 8, 8),
+            ("nether", Some(("minecraft:normal", "minecraft:the_nether")), true, false, false, 0, 4, 8, 8),
+            ("end", Some(("minecraft:normal", "minecraft:the_end")), true, false, false, 0, 8, 4, 4),
+            ("caves", None, true, false, false, 0, 4, 8, 8),
+            ("floating_islands", None, true, false, false, 0, 8, 4, 4),
+        ];
+        fn check<R: RandomSource + 'static>(
+            pipeline: &Pipeline<R>,
+            aquifers: bool,
+            veins: bool,
+            spawn_targets: usize,
+            cell_width: i32,
+            cell_height: i32,
+            preliminary_cell_height: i32,
+            name: &str,
+        ) where
+            R::Positional: Clone + Send + Sync,
+        {
+            assert_eq!(pipeline.aquifer.is_some(), aquifers, "{name} aquifers");
+            assert_eq!(pipeline.veinifier.is_some(), veins, "{name} ore veins");
+            assert_eq!(pipeline.settings.cell_width, cell_width, "{name} cell width");
+            assert_eq!(pipeline.settings.cell_height, cell_height, "{name} cell height");
+            assert_eq!(
+                pipeline.preliminary_cell_height, preliminary_cell_height,
+                "{name} preliminary cell height"
+            );
+            assert_eq!(pipeline.spawn_target.len(), spawn_targets, "{name} spawn targets");
+            for point in &pipeline.spawn_target {
+                assert_eq!(point.parameters.len(), 6, "{name} spawn point axes");
+                // Climate$SpawnFinder fixes depth to 0 instead of sampling router.depth.
+                assert!(point.parameters[4].0.is_none(), "{name} depth target");
+                assert!(
+                    point.parameters.iter().enumerate().all(|(i, (s, _))| (i == 4) != s.is_some()),
+                    "{name} spawn point samplers"
+                );
+                assert_eq!(point.offset, 0, "{name} spawn offset");
+            }
+        }
+        for (name, preset, legacy, aquifers, veins, spawn_targets, cell_width, cell_height, preliminary_cell_height) in cases {
+            let id = format!("minecraft:{name}");
+            let settings_json: Value = serde_json::from_str(&data.settings[&id]).unwrap();
+            // The runtime adaptation replaced the inline surface rule with a named rule.
+            assert!(settings_json.get("surface_rule").is_none(), "{name}");
+            assert!(
+                settings_json["material_rule"]
+                    .as_str()
+                    .is_some_and(|rule| rule.starts_with("horizon:pack_surface/")),
+                "{name} material_rule"
+            );
+            let generator = match preset {
+                Some((preset, dimension)) => {
+                    let data: Value = serde_json::from_str(&data.world_presets[preset]).unwrap();
+                    data["dimensions"][dimension]["generator"].clone()
+                }
+                None => {
+                    let mut generator = normal["dimensions"]["minecraft:overworld"]["generator"].clone();
+                    generator["settings"] = Value::String(id.clone());
+                    generator
+                }
+            };
+            if legacy {
+                let pipeline = Pipeline::new(
+                    data.clone(),
+                    123,
+                    LegacyRandom::new(123),
+                    &generator,
+                    &settings_json,
+                    false,
+                    None,
+                )
+                .unwrap();
+                check(
+                    &pipeline,
+                    aquifers,
+                    veins,
+                    spawn_targets,
+                    cell_width,
+                    cell_height,
+                    preliminary_cell_height,
+                    name,
+                );
+            } else {
+                let pipeline = Pipeline::new(
+                    data.clone(),
+                    123,
+                    XoroshiroRandom::new(123),
+                    &generator,
+                    &settings_json,
+                    false,
+                    None,
+                )
+                .unwrap();
+                check(
+                    &pipeline,
+                    aquifers,
+                    veins,
+                    spawn_targets,
+                    cell_width,
+                    cell_height,
+                    preliminary_cell_height,
+                    name,
+                );
+            }
+        }
+    }
+
+    /// 1.21.5 `NoiseChunk` adds the Beardifier marker to the router's
+    /// `final_density` (`DensityFunctions.add(router.finalDensity(),
+    /// BeardifierMarker.INSTANCE)`). Native settings omit that add, so adapting
+    /// them must supply it; otherwise structure pieces (e.g. trial chambers)
+    /// would not shape terrain and their surroundings stay water or air.
+    #[test]
+    fn native_final_density_includes_the_beardifier() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        let generator_json = &preset["dimensions"]["minecraft:overworld"]["generator"];
+        let settings: Value = serde_json::from_str(
+            &data.settings[generator_json["settings"].as_str().unwrap()],
+        )
+        .unwrap();
+        let pipeline = Pipeline::new(
+            data,
+            12345,
+            XoroshiroRandom::new(12345),
+            generator_json,
+            &settings,
+            false,
+            Some((-64, 384)),
+        )
+        .unwrap();
+        let final_density = pipeline.router.get(RouterField::FinalDensity);
+        let position = [1822, -20, -4833];
+        let mut plain = horizon_core::density::SamplerContext::default();
+        let without = final_density
+            .sample_value(&mut plain, position)
+            .unwrap();
+        let fields = horizon_core::density::WorldFields::default().with_field(
+            horizon_core::density::WorldField::Beardifier,
+            Arc::new(horizon_core::density::ConstantSampler(42.0)),
+        );
+        let mut bearded = horizon_core::density::SamplerContext::default().with_world_fields(fields);
+        let with_beard = final_density
+            .sample_value(&mut bearded, position)
+            .unwrap();
+        assert_eq!(with_beard, without + 42.0);
+    }
+
+    /// Native 1.21.5 settings only carry the 0.0 placeholder for
+    /// `aquifers.surface_level`; height queries (`noise_column`, used by
+    /// structure starts and placement) must still use the column's
+    /// preliminary surface, as chunk generation does. With a preliminary
+    /// surface of 320 and floodedness 0, a fluid query at y=40 is dry air;
+    /// reading the 0.0 placeholder would take the above-surface shortcut and
+    /// answer water.
+    #[test]
+    fn height_queries_use_the_preliminary_surface_for_aquifers() {
+        let root = std::env::var_os("HORIZON_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/1.21.5")
+            });
+        if !root.join("worldgen/world_presets.json").exists() {
+            eprintln!("skipping: no worldgen bundle at {}", root.display());
+            return;
+        }
+        let registry: &'static BlockRegistry = Box::leak(Box::new(
+            crate::level::data::load_registry(&root).expect("registry"),
+        ));
+        let settings = serde_json::json!({
+            "aquifers_enabled": true,
+            "ore_veins_enabled": false,
+            "disable_mob_generation": true,
+            "legacy_random_source": false,
+            "sea_level": 63,
+            "default_block": "minecraft:stone",
+            "default_fluid": "minecraft:water",
+            "spawn_target": [],
+            "noise": {"min_y": -64, "height": 384, "size_horizontal": 1, "size_vertical": 2},
+            "noise_router": {
+                "temperature": 0.0,
+                "vegetation": 0.0,
+                "continents": 0.0,
+                "erosion": 1.0,
+                "depth": 1.0,
+                "ridges": 0.0,
+                "barrier": 0.0,
+                "fluid_level_floodedness": 0.0,
+                "fluid_level_spread": 0.0,
+                "lava": 0.0,
+                "final_density": -1.0,
+                "initial_density_without_jaggedness": 1.0,
+                "vein_toggle": 0.0,
+                "vein_ridged": 0.0,
+                "vein_gap": 0.0
+            },
+            "surface_rule": {"type": "minecraft:block", "result_state": "minecraft:stone"}
+        });
+        let mut overrides = WorldgenOverrides::default();
+        overrides.set("settings", "minecraft:overworld", settings.to_string());
+        let data = GeneratorData::load_with(&root.join("worldgen"), registry, &overrides)
+            .expect("worldgen data");
+        let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        let generator_json = &preset["dimensions"]["minecraft:overworld"]["generator"];
+        let settings: Value = serde_json::from_str(&data.settings["minecraft:overworld"]).unwrap();
+        let pipeline = Pipeline::new(
+            data,
+            12345,
+            XoroshiroRandom::new(12345),
+            generator_json,
+            &settings,
+            false,
+            Some((-64, 384)),
+        )
+        .unwrap();
+        // preliminary_surface_level scans from min_y + height = 320 and the
+        // constant initial density 1.0 exceeds 0.390625 there.
+        let mut context = horizon_core::density::SamplerContext::default();
+        let preliminary = pipeline
+            .preliminary_sampler()
+            .sample_value(&mut context, [0, 0, 0])
+            .unwrap();
+        assert_eq!(preliminary, 320.0);
+        let column = pipeline.noise_blocks(0, 0);
+        assert_eq!(
+            column.get(40),
+            super::super::structure::start::NoiseBlock::Air
+        );
+    }
+
     /// A superflat world decorates with what `adjustGenerationSettings` keeps of its biome
     /// (26.3 bytecode): the lava lakes of `createLakesList` in the lakes step (0 and 1) when
     /// `lakes` is on; the biome's own features with `features` on, but those of the two
@@ -4916,5 +5557,357 @@ mod tests {
         assert!(normal.iter().all(|height| (0..384).contains(height)));
         assert_ne!(normal, surface("minecraft:amplified"));
         assert_ne!(normal, surface("minecraft:large_biomes"));
+    }
+
+    struct ProbeSurface {
+        sampler: Arc<dyn DensitySampler>,
+        context: SamplerContext,
+        depth: Arc<std::sync::atomic::AtomicI32>,
+    }
+    impl MaterialSurfaceQueries for ProbeSurface {
+        fn preliminary_surface(&mut self, position: BlockPos) -> Result<f64, MaterialRuleError> {
+            self.sampler
+                .sample_value(&mut self.context, [position.x, 0, position.z])
+                .map_err(|_| MaterialRuleError::MissingDensityProvider)
+        }
+        fn surface_depth(&mut self, _: i32, _: i32) -> i32 {
+            self.depth.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn surface_secondary(&mut self, _: i32, _: i32) -> f64 {
+            0.0
+        }
+    }
+    trait Probe {
+        fn pre(&self, x: i32, z: i32) -> i32;
+        fn min_surface(&self, x: i32, z: i32, depth: i32) -> i32;
+    }
+    impl<R> Probe for Pipeline<R>
+    where
+        R: RandomSource + 'static,
+        R::Positional: Clone + Send + Sync + 'static,
+    {
+        fn pre(&self, x: i32, z: i32) -> i32 {
+            self.preliminary_sampler()
+                .sample_value(&mut SamplerContext::cached(), [x, 0, z])
+                .unwrap() as i32
+        }
+        fn min_surface(&self, x: i32, z: i32, depth: i32) -> i32 {
+            let surface = ProbeSurface {
+                sampler: self.preliminary_sampler(),
+                context: SamplerContext::cached(),
+                depth: Arc::new(std::sync::atomic::AtomicI32::new(depth)),
+            };
+            let mut material =
+                MaterialConditions::<R, _>::new(self.generation(), self.root.clone(), surface);
+            material.update_xz(x, z, 0, 0);
+            material.minimum_surface_level().unwrap()
+        }
+    }
+    fn probe_pipeline(
+        data: &Arc<GeneratorData>,
+        generator: &Value,
+        settings: &Value,
+        seed: i64,
+    ) -> Box<dyn Probe> {
+        if settings["legacy_random_source"].as_bool().unwrap_or(false) {
+            Box::new(
+                Pipeline::new(
+                    data.clone(),
+                    seed,
+                    LegacyRandom::new(seed),
+                    generator,
+                    settings,
+                    false,
+                    None,
+                )
+                .unwrap(),
+            )
+        } else {
+            Box::new(
+                Pipeline::new(
+                    data.clone(),
+                    seed,
+                    XoroshiroRandom::new(seed),
+                    generator,
+                    settings,
+                    false,
+                    None,
+                )
+                .unwrap(),
+            )
+        }
+    }
+
+    /// Values computed by the 1.21.5 Java classes from the jar's native noise
+    /// settings and density functions (`NoiseChunk.preliminarySurfaceLevel`
+    /// and `SurfaceRules.Context.getMinSurfaceLevel`), for chunks at the
+    /// origin, negative coordinates and the +-30M border. Each entry is the
+    /// preliminary level at the chunk-relative column offsets
+    /// (0,0), (3,4), (15,15), (-1,-1), (16,16).
+    #[test]
+    fn preliminary_surface_matches_1_21_5_oracle() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        let preset: Value = serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+        let generator = preset["dimensions"]["minecraft:overworld"]["generator"].clone();
+        let pre_cases: &[(&str, i64, i32, i32, [i32; 5])] = &[
+            ("minecraft:overworld", 12345, 0, 0, [32, 32, 32, 32, 32]),
+            ("minecraft:overworld", 12345, -1, -3, [32, 32, 32, 32, 32]),
+            (
+                "minecraft:overworld",
+                12345,
+                1875000,
+                -1875000,
+                [56, 56, 56, 56, 48],
+            ),
+            ("minecraft:overworld", 0, 0, 0, [40, 48, 48, 48, 48]),
+            ("minecraft:overworld", 0, -1, -3, [48, 48, 48, 48, 48]),
+            (
+                "minecraft:overworld",
+                0,
+                1875000,
+                -1875000,
+                [56, 56, 56, 56, 56],
+            ),
+            ("minecraft:amplified", 12345, 0, 0, [32, 32, 32, 32, 32]),
+            (
+                "minecraft:amplified",
+                12345,
+                1875000,
+                -1875000,
+                [-24, -32, -32, -32, -32],
+            ),
+            ("minecraft:amplified", 0, 0, 0, [-8, 0, 8, 0, 8]),
+            ("minecraft:amplified", 0, -1, -3, [-16, -16, -16, -16, -24]),
+            ("minecraft:large_biomes", 12345, 0, 0, [24, 24, 24, 24, 24]),
+            (
+                "minecraft:large_biomes",
+                0,
+                1875000,
+                -1875000,
+                [32, 32, 32, 32, 32],
+            ),
+            ("minecraft:caves", 12345, 0, 0, [i32::MAX; 5]),
+            ("minecraft:nether", 0, -1, -3, [i32::MAX; 5]),
+            ("minecraft:end", 12345, 1875000, -1875000, [i32::MAX; 5]),
+            ("minecraft:floating_islands", 0, 0, 0, [i32::MAX; 5]),
+        ];
+        let offsets = [(0, 0), (3, 4), (15, 15), (-1, -1), (16, 16)];
+        for &(name, seed, cx, cz, expected) in pre_cases {
+            let settings: Value = serde_json::from_str(&data.settings[name]).unwrap();
+            let probe = probe_pipeline(&data, &generator, &settings, seed);
+            let base_x = cx << 4;
+            let base_z = cz << 4;
+            let actual: Vec<i32> = offsets
+                .iter()
+                .map(|&(dx, dz)| probe.pre(base_x + dx, base_z + dz))
+                .collect();
+            assert_eq!(actual, expected, "{name} seed {seed} chunk {cx} {cz}");
+        }
+        // getMinSurfaceLevel at (chunk-relative point, depth):
+        // (0,0,0), (1,7,3), (15,15,8), (-1,-1,12), (16,16,-5).
+        let min_points = [
+            (0, 0, 0),
+            (1, 7, 3),
+            (15, 15, 8),
+            (-1, -1, 12),
+            (16, 16, -5),
+        ];
+        let min_cases: &[(&str, [i32; 5])] = &[
+            ("minecraft:overworld", [24, 27, 32, 36, 19]),
+            ("minecraft:amplified", [24, 27, 32, 36, 19]),
+            ("minecraft:large_biomes", [16, 19, 24, 28, 11]),
+            (
+                "minecraft:caves",
+                [2147483639, 2147483642, 2147483647, -2147483645, 2147483634],
+            ),
+            (
+                "minecraft:nether",
+                [2147483639, 2147483642, 2147483647, -2147483645, 2147483634],
+            ),
+        ];
+        for &(name, expected) in min_cases {
+            let settings: Value = serde_json::from_str(&data.settings[name]).unwrap();
+            let probe = probe_pipeline(&data, &generator, &settings, 12345);
+            for (i, &(x, z, depth)) in min_points.iter().enumerate() {
+                assert_eq!(
+                    probe.min_surface(x, z, depth),
+                    expected[i],
+                    "{name} point ({x},{z}) depth {depth}"
+                );
+            }
+        }
+        // Non-16-aligned columns interpolate the four corners and add depth - 8.
+        let settings: Value = serde_json::from_str(&data.settings["minecraft:overworld"]).unwrap();
+        let probe = probe_pipeline(&data, &generator, &settings, 12345);
+        assert_eq!(probe.min_surface(1, 7, 3), 27);
+        assert_eq!(probe.min_surface(15, 15, 8), 32);
+    }
+
+    #[derive(Debug)]
+    struct ScanDensity {
+        calls: Mutex<Vec<[i32; 3]>>,
+        accept_y: i32,
+        value: f64,
+        fail_once: std::sync::atomic::AtomicBool,
+    }
+    impl DensitySampler for ScanDensity {
+        fn sample_value(
+            &self,
+            _: &mut SamplerContext,
+            position: [i32; 3],
+        ) -> Result<f64, SampleError> {
+            self.calls.lock().unwrap().push(position);
+            if self
+                .fail_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(SampleError::ZeroGradientPeriod);
+            }
+            Ok(if position[1] == self.accept_y {
+                self.value
+            } else {
+                0.0
+            })
+        }
+    }
+    fn scan_density(accept_y: i32, value: f64) -> Arc<ScanDensity> {
+        Arc::new(ScanDensity {
+            calls: Mutex::new(Vec::new()),
+            accept_y,
+            value,
+            fail_once: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    #[test]
+    fn preliminary_surface_scan_snaps_caches_steps_and_thresholds() {
+        let density = scan_density(-56, f64::from_bits(0.390625f64.to_bits() + 1));
+        let scanner = PreliminarySurfaceSampler::new(density.clone(), -64, 24, 8);
+        let mut context = SamplerContext::cached();
+        assert_eq!(scanner.level(&mut context, -1, 3).unwrap(), -56);
+        assert_eq!(
+            *density.calls.lock().unwrap(),
+            vec![[-4, -40, 0], [-4, -48, 0], [-4, -56, 0]]
+        );
+        // Adjacent columns in the same quart cell reuse the cached level.
+        assert_eq!(scanner.level(&mut context, -2, 2).unwrap(), -56);
+        assert_eq!(density.calls.lock().unwrap().len(), 3);
+
+        // The threshold is strictly greater than 0.390625; a full scan with no
+        // hit answers Integer.MAX_VALUE, scanning down to minY inclusive.
+        let exact = scan_density(-64, 0.390625);
+        let scanner = PreliminarySurfaceSampler::new(exact.clone(), -64, 24, 8);
+        assert_eq!(scanner.level(&mut context, 0, 0).unwrap(), i32::MAX);
+        assert_eq!(
+            *exact.calls.lock().unwrap(),
+            vec![[0, -40, 0], [0, -48, 0], [0, -56, 0], [0, -64, 0]]
+        );
+
+        // Sampling failures propagate and are not cached.
+        let failing = scan_density(-48, 1.0);
+        failing
+            .fail_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let scanner = PreliminarySurfaceSampler::new(failing.clone(), -64, 24, 8);
+        assert!(scanner.level(&mut context, 7, 9).is_err());
+        assert_eq!(scanner.level(&mut context, 7, 9).unwrap(), -48);
+    }
+
+    #[test]
+    fn prepared_preliminary_density_extracts_the_initial_density_child() {
+        let (density, cell) = prepared_preliminary_density(
+            r#"{"type":"minecraft:find_top_surface","cell_height":8,"density":{"type":"minecraft:add","left":{"type":"minecraft:constant","argument":1.0},"right":-0.390625}}"#,
+        )
+        .unwrap();
+        assert_eq!(cell, 8);
+        assert!(density.contains("minecraft:constant"));
+        assert!(
+            prepared_preliminary_density(
+                r#"{"type":"minecraft:find_top_surface","cell_height":8,"density":{"type":"minecraft:add","left":1.0,"right":-0.3}}"#,
+            )
+            .is_none()
+        );
+        assert!(prepared_preliminary_density(r#"{"type":"minecraft:add"}"#).is_none());
+    }
+
+    #[test]
+    fn prepared_constant_patches_use_1_21_5_native_doubles() {
+        let patched = patch_prepared_density(
+            "minecraft:overworld/ridges_folded",
+            r#"{"a":-0.6666667,"b":-0.33333334,"keep":0.08}"#,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(
+            value["a"].as_f64().unwrap().to_bits(),
+            (-0.6666666666666666f64).to_bits()
+        );
+        assert_eq!(
+            value["b"].as_f64().unwrap().to_bits(),
+            (-0.3333333333333333f64).to_bits()
+        );
+        assert_eq!(value["keep"].as_f64().unwrap(), 0.08);
+        // Same literal in another density function stays untouched.
+        assert!(
+            patch_prepared_density("minecraft:overworld/caves/spaghetti_2d", r#"{"left":0.08}"#,)
+                .is_none()
+        );
+        let ore = patch_prepared_density(
+            "minecraft:overworld/ore_vein/mask",
+            r#"{"min":-0.4,"max":0.4,"left":0.08,"keep":1000000.0}"#,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&ore).unwrap();
+        assert_eq!(
+            value["min"].as_f64().unwrap().to_bits(),
+            (-0.4000000059604645f64).to_bits()
+        );
+        assert_eq!(
+            value["max"].as_f64().unwrap().to_bits(),
+            (0.4000000059604645f64).to_bits()
+        );
+        assert_eq!(
+            value["left"].as_f64().unwrap().to_bits(),
+            (0.07999999821186066f64).to_bits()
+        );
+        assert_eq!(value["keep"].as_f64().unwrap(), 1000000.0);
+        for (name, old, new) in [
+            ("minecraft:overworld/ore_vein/iron_density", -8.0, -7.0),
+            ("minecraft:overworld/ore_vein/copper_density", 50.0, 51.0),
+        ] {
+            let text = format!(
+                r#"{{"type":"minecraft:range_choice","input":"minecraft:y","min_inclusive":0.0,"max_exclusive":{old},"inner":{{"left":{old}}}}}"#
+            );
+            let patched = patch_prepared_density(name, &text).unwrap();
+            let value: Value = serde_json::from_str(&patched).unwrap();
+            assert_eq!(value["max_exclusive"].as_f64().unwrap(), new, "{name}");
+            assert_eq!(value["inner"]["left"].as_f64().unwrap(), old, "{name}");
+        }
+
+        let mut settings: Value = serde_json::from_str(
+            r#"{"aquifers":{"exclusion":{"left":{"left":-0.225,"right":0.9},"keep":1.0},"barrier":0.9}}"#,
+        )
+        .unwrap();
+        patch_prepared_aquifers(&mut settings);
+        assert_eq!(
+            settings["aquifers"]["exclusion"]["left"]["left"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            (-0.22499999403953552f64).to_bits()
+        );
+        assert_eq!(
+            settings["aquifers"]["exclusion"]["left"]["right"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            (0.8999999761581421f64).to_bits()
+        );
+        assert_eq!(
+            settings["aquifers"]["exclusion"]["keep"].as_f64().unwrap(),
+            1.0
+        );
+        assert_eq!(settings["aquifers"]["barrier"].as_f64().unwrap(), 0.9);
     }
 }

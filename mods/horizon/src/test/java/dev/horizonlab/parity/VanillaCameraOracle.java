@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no ClientAvatarState, GameRenderState, CameraRenderState, Camera.alignWithEntity/setEntity/position/forwardVector/upVector/leftVector/xRot or Attributes.CAMERA_DISTANCE; camera motion is Camera.setup(BlockGetter,Entity,boolean,boolean,float)/tick, FOV is private GameRenderer.tickFov/getFov, and bob methods take (PoseStack,float) with old player fields.
+ * 1.21.5 replacement plan: Replace the 25k-case 26.3 render-state corpus with a smaller 1.21.5 oracle around Camera.setup/tick, GameRenderer.getProjectionMatrix(float), AbstractClientPlayer.getFieldOfViewModifier(boolean,float) and reflection for the private bobHurt/bobView methods, using a new fixture schema; otherwise keep camera out of the 1.21.5 gate until the Rust camera port is updated.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
@@ -15,7 +20,6 @@ import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.core.*;
 import net.minecraft.util.Mth;
-import net.minecraft.world.attribute.EnvironmentAttributeProbe;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.ai.attributes.*;
 import net.minecraft.world.entity.player.*;
@@ -102,10 +106,6 @@ public final class VanillaCameraOracle {
         @Override public FluidState getFluidState(BlockPos p) { return Fluids.EMPTY.defaultFluidState(); }
     }
 
-    static final class NoProbe extends EnvironmentAttributeProbe {
-        @Override public void tick(net.minecraft.world.level.Level level, Vec3 position) { }
-    }
-
     static final class StubCamera extends Camera {
         net.minecraft.world.level.material.FogType fluid = net.minecraft.world.level.material.FogType.NONE;
 
@@ -122,7 +122,7 @@ public final class VanillaCameraOracle {
         Vec3 motion = Vec3.ZERO;
 
         StubPlayer() {
-            super(null, null, null, null, null, Input.EMPTY, false, null, null);
+            super(null, null, null, null, null, false, false);
         }
 
         @Override public AttributeMap getAttributes() { return attributes; }
@@ -248,7 +248,6 @@ public final class VanillaCameraOracle {
         options.fovEffectScale().set(d(c.get("effect")));
         options.setCameraType(CameraType.values()[c.get("type").getAsInt()]);
         var camera = new StubCamera();
-        field(Camera.class, "attributeProbe").set(camera, new NoProbe());
         field(Camera.class, "level").set(camera, level);
         GameRenderer renderer = make(GameRenderer.class);
         field(GameRenderer.class, "mainCamera").set(renderer, camera);

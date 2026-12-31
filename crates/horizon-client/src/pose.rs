@@ -87,6 +87,7 @@ impl PlayerMotion {
             self.auto_spin_attack_ticks -= 1;
             if self.auto_spin_attack_ticks <= 0 {
                 self.auto_spin_attack_dmg = 0.0;
+                self.auto_spin_attack_item = None;
             }
         }
     }

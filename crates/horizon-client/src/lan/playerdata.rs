@@ -58,7 +58,14 @@ pub fn exists(world: &Path, uuid: u128) -> bool {
 /// between its two renames leaves, `write_dat`).
 pub fn load(guest: &mut Guest, world: &Path) -> bool {
     let file = path(world, guest.uuid);
-    let Some(tag) = read_dat(&file).or_else(|| read_dat(&file.with_extension("dat_old"))) else {
+    // `PlayerDataStorage.load`: a `.dat` that does not read is copied aside
+    // (`<uuid>_corrupted_<time>.dat`) before the `.dat_old` is tried, so the
+    // player's next save does not bury the only copy of it.
+    let main = read_dat(&file);
+    if main.is_none() {
+        crate::save::back_up_unreadable_player(&file);
+    }
+    let Some(tag) = main.or_else(|| read_dat(&file.with_extension("dat_old"))) else {
         return false;
     };
     let mut level = Level {
@@ -73,8 +80,8 @@ pub fn load(guest: &mut Guest, world: &Path) -> bool {
     true
 }
 
-/// `PlayerList.loadPlayerData` for the world's single-player owner: the file
-/// level.dat names (`singleplayer_uuid`), as the world opening read it into
+/// `PlayerList.loadPlayerData` for the world's single-player owner: the
+/// player in level.dat (`Data.Player`), as the world opening read it into
 /// `saved`, before the owner's own file. Builds that save the owner to the
 /// named file alone (0.2.93) leave the own file behind, stale (#5351). The
 /// own file is for a world whose named file is missing; then the player the
@@ -83,6 +90,12 @@ pub fn load(guest: &mut Guest, world: &Path) -> bool {
 /// been in this world before.
 pub fn load_owner(guest: &mut Guest, world: &Path, saved: Option<&Level>) -> bool {
     if let Some(level) = saved.filter(|l| l.singleplayer_file) {
+        // The saved player loaded from level.dat, but the owner's own file —
+        // the one their saves write — may be corrupt or stale. Copy an
+        // unreadable own file aside at load too (`PlayerDataStorage.load` on
+        // an actual load), so a later save cannot bury the only copy of it.
+        // An already-copied identical backup is not duplicated.
+        crate::save::back_up_unreadable_player(&path(world, guest.uuid));
         apply(guest, level);
         return level.position.is_some();
     }
@@ -96,15 +109,24 @@ pub fn load_owner(guest: &mut Guest, world: &Path, saved: Option<&Level>) -> boo
 }
 
 /// Save the world's single-player owner: its state into `level` (`store`),
-/// then to the file level.dat names, which it loads ([`load_owner`]), and to
-/// its own file, so that the one it loads is never the older of the two.
+/// then to level.dat's inline `Player` (the file the owner loads,
+/// [`load_owner`]), and to its own `playerdata/<uuid>.dat`, so that the one it
+/// loads is never the older of the two.
 pub fn save_owner(guest: &Guest, level: &mut Level, world: &Path) {
-    // `MinecraftServer.saveAllChunks`: `singleplayer_uuid` is the integrated server's own profile,
-    // never another player's file the world happened to hold.
+    // `MinecraftServer.saveAllChunks`: the integrated server's own profile is
+    // the world's single-player owner, never another player's file the world
+    // happened to hold.
     level.player_uuid.get_or_insert(uuid_ints(guest.uuid));
     store(guest, level, None);
+    // Safety net (see `Level::write_player`): a destination no load reached
+    // has an unreadable file copied aside before this save replaces it; one
+    // already copied at load is not copied again.
+    crate::save::back_up_unreadable_player(&path(world, guest.uuid));
     if let Err(e) = level.write_player(world) {
         log::warn!("Horizon: the owner's playerdata is not saved: {e}");
+    }
+    if let Err(e) = level.write_inline_player(world) {
+        log::warn!("Horizon: level.dat's player is not saved: {e}");
     }
     save(guest, world);
 }
@@ -130,6 +152,11 @@ pub fn apply(guest: &mut Guest, level: &Level) {
     guest.pitch = level.rotation[1];
     guest.head_yaw = guest.yaw;
     guest.on_ground = level.on_ground;
+    // LivingEntity.readAdditionalSaveData: a saved `sleeping_pos` puts the
+    // player back asleep in its bed; the sleep tick wakes it if the bed is
+    // gone, as on its first tick after any load.
+    guest.bed = level.sleeping_pos;
+    guest.sleeping = level.sleeping_pos.is_some();
     guest.health = level.health;
     guest.saved_absorption = Some(level.absorption);
     guest.food = level.food;
@@ -417,6 +444,8 @@ pub fn store(guest: &Guest, level: &mut Level, vehicle: Option<Tag>) {
     level.spawn = guest.spawn.map(|s| [s[0] - 0.5, s[1], s[2] - 0.5]);
     level.respawn_elsewhere = guest.respawn_elsewhere.clone();
     level.on_ground = guest.on_ground;
+    // LivingEntity.addAdditionalSaveData: `sleeping_pos` while the bed stands.
+    level.sleeping_pos = guest.bed;
     level.seen_credits = guest.seen_credits;
     level.post_effects.clone_from(&guest.post_effects);
     level.last_death = guest.last_death.clone();
@@ -627,7 +656,7 @@ mod tests {
     fn autosave_failures_recover_and_drop_drains_writes() {
         let dir = world("async-error");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("players"), b"not a directory").unwrap();
+        std::fs::write(dir.join("playerdata"), b"not a directory").unwrap();
         let mut saves = Autosaves::default();
         saves.enqueue(&holding(1, "minecraft:diamond", 5), &dir);
         assert!(saves.completed(true).is_empty());
@@ -635,7 +664,7 @@ mod tests {
         assert!(saves.completed(false).is_empty());
         assert!(saves.writes_finished().unwrap());
         drop(saves);
-        std::fs::remove_file(dir.join("players")).unwrap();
+        std::fs::remove_file(dir.join("playerdata")).unwrap();
         let mut saves = Autosaves::default();
         saves.enqueue(&holding(1, "minecraft:diamond", 5), &dir);
         for uuid in 2..=150 {
@@ -661,7 +690,7 @@ mod tests {
         let good = world("mixed-good");
         let reference = world("mixed-reference");
         std::fs::create_dir_all(&bad).unwrap();
-        std::fs::write(bad.join("players"), b"not a directory").unwrap();
+        std::fs::write(bad.join("playerdata"), b"not a directory").unwrap();
         let mut saves = Autosaves::default();
         let g = holding(2, "minecraft:emerald", 9);
         saves.enqueue(&holding(1, "minecraft:diamond", 5), &bad);
@@ -676,7 +705,7 @@ mod tests {
             read_dat(&path(&good, 2)).unwrap(),
             read_dat(&path(&reference, 2)).unwrap()
         );
-        std::fs::remove_file(bad.join("players")).unwrap();
+        std::fs::remove_file(bad.join("playerdata")).unwrap();
         saves.enqueue(&g, &bad);
         assert_eq!(saves.completed(true).len(), 1);
         assert!(saves.writes_finished().unwrap());
@@ -785,7 +814,9 @@ mod tests {
     fn a_save_cut_off_between_its_renames_loads_the_dat_old() {
         // PlayerDataStorage.load: a file `write_dat` moved to `.dat_old` and
         // did not replace (the game stopped between the two renames) is read
-        // instead, for the owner's named file and for anyone's own file.
+        // instead, for the owner's own file and for anyone else's. The owner's
+        // inline `Data.Player` is absent here (as in a server world), so the
+        // owner's load reads their own file too.
         let owner = horizon_protocol::crypto::offline_uuid("Player46606");
         let dir = world("dat-old");
         let mut level = Level::default();
@@ -799,8 +830,16 @@ mod tests {
             std::fs::remove_file(file).unwrap();
             assert!(file.with_extension("dat_old").is_file());
         }
+        // 1.21.5 stores the single-player owner inline in level.dat rather than
+        // naming a playerdata file; strip it to exercise the playerdata path.
+        let level_path = dir.join("level.dat");
+        let mut root = read_dat(&level_path).unwrap();
+        if let Some(Tag::Compound(data)) = root.get_mut("Data") {
+            data.remove(&"Player".into());
+        }
+        write_dat(&level_path, root).unwrap();
         let saved = Level::read(&dir).unwrap();
-        assert!(saved.singleplayer_file, "the named file's .dat_old counts");
+        assert!(!saved.singleplayer_file);
         let mut g = guest();
         g.uuid = owner;
         assert!(load_owner(&mut g, &dir, Some(&saved)));
@@ -809,14 +848,19 @@ mod tests {
         g.uuid = owner;
         assert!(load(&mut g, &dir), "a guest's own file falls back too");
         assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
+        let mut g = guest();
+        g.uuid = ints_uuid(level.player_uuid.unwrap());
+        assert!(load(&mut g, &dir), "the named file's .dat_old counts");
+        assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_owner_leaving_saves_the_file_it_loads() {
-        // The last autosave wrote both files with a diamond; the owner leaves
-        // with gold and the game stops before the world's own save. The file
-        // the owner loads holds the gold, as its own file does.
+        // The last autosave wrote the inline Player and both files with a
+        // diamond; the owner leaves with gold and the game stops before the
+        // world's own save. The file the owner loads holds the gold, as its own
+        // file does.
         let owner = horizon_protocol::crypto::offline_uuid("Player46606");
         let dir = world("leave");
         let mut level = Level::default();
@@ -1203,8 +1247,8 @@ mod tests {
 
     #[test]
     fn a_world_without_singleplayer_uuid_gives_the_owner_a_new_player_not_anothers() {
-        // A world from a vanilla server: no `singleplayer_uuid`, and the players' files are other
-        // people's. The owner has none: vanilla starts them new (PlayerList.loadPlayerData).
+        // A world from a vanilla server: no `Player` in level.dat, and the players' files are
+        // other people's. The owner has none: vanilla starts them new (PlayerList.load).
         let owner = horizon_protocol::crypto::offline_uuid("Owner");
         let friend = horizon_protocol::crypto::offline_uuid("Friend");
         let dir = world("server-world");
@@ -1214,7 +1258,7 @@ mod tests {
         let _ = std::fs::remove_file(dir.join("level.dat_old"));
         let mut tag = read_dat(&dir.join("level.dat")).unwrap();
         if let Some(Tag::Compound(data)) = tag.get_mut("Data") {
-            data.remove(&"singleplayer_uuid".into());
+            data.remove(&"Player".into());
         }
         write_dat(&dir.join("level.dat"), tag).unwrap();
         let read = Level::read(&dir).unwrap();
@@ -1230,5 +1274,162 @@ mod tests {
         assert_eq!(level.player_uuid, Some(uuid_ints(owner)));
         assert_eq!(std::fs::read(path(&dir, friend)).unwrap(), before);
         assert!(exists(&dir, owner));
+    }
+
+    fn corrupted_backups(dir: &Path, uuid: u128) -> Vec<PathBuf> {
+        let stem = format!("{}_corrupted_", uuid_string(uuid));
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path(dir, uuid).parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// `PlayerDataStorage.load`: a player's `.dat` that does not read is
+    /// copied aside at load, with no save, before the `.dat_old` fallback;
+    /// the following save does not copy the same broken bytes again.
+    #[test]
+    fn a_corrupted_player_file_is_copied_aside_at_load() {
+        let owner = 45;
+        let dir = world("corrupted-load");
+        let g = holding(owner, "minecraft:diamond", 5);
+        save(&g, &dir);
+        let file = path(&dir, owner);
+        std::fs::copy(&file, file.with_extension("dat_old")).unwrap();
+        // The broken `.dat` is copied aside by the load itself, before any
+        // save, and the readable `.dat_old` still loads.
+        std::fs::write(&file, b"cut short").unwrap();
+        let mut back = guest();
+        back.uuid = owner;
+        assert!(load(&mut back, &dir));
+        assert_eq!(first_item(&back), Some(("minecraft:diamond", 5)));
+        let kept = corrupted_backups(&dir, owner);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"cut short");
+        // The owner's save writes over the broken file without a second copy:
+        // the load already copied these bytes aside.
+        let mut level = Level::default();
+        save_owner(&back, &mut level, &dir);
+        assert_eq!(corrupted_backups(&dir, owner).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The named `Data.Player` loads for the owner, but their own file — the
+    /// one their saves write — is a different, unreadable file: `load_owner`
+    /// copies that one aside at load too, with the named data's precedence
+    /// unchanged.
+    #[test]
+    fn a_corrupted_own_file_is_copied_aside_when_the_named_player_loads() {
+        let owner = horizon_protocol::crypto::offline_uuid("Player46606");
+        let dir = world("corrupted-own");
+        save(&holding(owner, "minecraft:diamond", 5), &dir);
+        let mut level = Level::default();
+        store(&holding(owner, "minecraft:gold_ingot", 7), &mut level, None);
+        level.write(&dir).unwrap();
+        assert_ne!(ints_uuid(level.player_uuid.unwrap()), owner);
+        std::fs::write(path(&dir, owner), b"cut short").unwrap();
+        let saved = Level::read(&dir).unwrap();
+        assert!(saved.singleplayer_file);
+        assert!(corrupted_backups(&dir, owner).is_empty());
+        let mut g = guest();
+        g.uuid = owner;
+        assert!(load_owner(&mut g, &dir, Some(&saved)));
+        assert_eq!(first_item(&g), Some(("minecraft:gold_ingot", 7)));
+        let kept = corrupted_backups(&dir, owner);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"cut short");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `write_player` on a destination no load backed up copies an unreadable
+    /// file aside before replacing it; a load that already copied it is not
+    /// duplicated by the save.
+    #[test]
+    fn write_player_copies_aside_a_destination_no_load_backed_up() {
+        let owner = 48;
+        let dir = world("corrupted-write-player");
+        let mut level = Level::default();
+        store(&holding(owner, "minecraft:diamond", 5), &mut level, None);
+        level.player_uuid = Some(uuid_ints(owner));
+        level.write(&dir).unwrap();
+        std::fs::write(path(&dir, owner), b"cut short").unwrap();
+        assert!(corrupted_backups(&dir, owner).is_empty());
+        let mut writer = Level {
+            player_uuid: Some(uuid_ints(owner)),
+            ..Level::default()
+        };
+        writer.write_player(&dir).unwrap();
+        let kept = corrupted_backups(&dir, owner);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"cut short");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Loaded first (copy made at load): the save adds no second copy.
+        let owner = 49;
+        let dir = world("corrupted-write-player-loaded");
+        let mut level = Level::default();
+        store(&holding(owner, "minecraft:diamond", 5), &mut level, None);
+        level.player_uuid = Some(uuid_ints(owner));
+        level.write(&dir).unwrap();
+        let file = path(&dir, owner);
+        std::fs::copy(&file, file.with_extension("dat_old")).unwrap();
+        std::fs::write(&file, b"cut short").unwrap();
+        let mut loaded = guest();
+        loaded.uuid = owner;
+        assert!(load(&mut loaded, &dir));
+        assert_eq!(corrupted_backups(&dir, owner).len(), 1);
+        let mut level = Level {
+            player_uuid: Some(uuid_ints(owner)),
+            ..Level::default()
+        };
+        save_owner(&loaded, &mut level, &dir);
+        assert_eq!(corrupted_backups(&dir, owner).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `LivingEntity.addAdditionalSaveData` writes `sleeping_pos` while the
+    /// player sleeps and `readAdditionalSaveData` puts them back asleep in
+    /// the bed: a player saved in bed loads in bed, and an awake player's
+    /// save carries no stale bed.
+    #[test]
+    fn a_saved_sleep_comes_back() {
+        let mut g = guest();
+        g.bed = Some([3, 64, -7]);
+        g.sleeping = true;
+        let (tag, back) = round_trip(&g);
+        assert_eq!(
+            tag.get("sleeping_pos"),
+            Some(&Tag::IntArray(vec![3, 64, -7]))
+        );
+        assert_eq!(back.bed, Some([3, 64, -7]));
+        assert!(back.sleeping);
+        // Awake: no key, however the file being written over held one.
+        let mut awake = guest();
+        awake.saved = Some(Tag::compound([(
+            "sleeping_pos",
+            Tag::IntArray(vec![3, 64, -7]),
+        )]));
+        let (tag, back) = round_trip(&awake);
+        assert_eq!(tag.get("sleeping_pos"), None);
+        assert_eq!(back.bed, None);
+        assert!(!back.sleeping);
+    }
+
+    /// A `sleeping_pos` that is not a 3-int array leaves the player awake.
+    #[test]
+    fn a_malformed_sleeping_pos_loads_awake() {
+        let mut level = Level::default();
+        store(&guest(), &mut level, None);
+        let mut tag = level.player_tag();
+        put(&mut tag, "sleeping_pos", Tag::IntArray(vec![3, 64]));
+        let mut read = Level::default();
+        read.read_player(&tag);
+        assert_eq!(read.sleeping_pos, None);
+        let mut back = guest();
+        apply(&mut back, &read);
+        assert_eq!(back.bed, None);
+        assert!(!back.sleeping);
     }
 }

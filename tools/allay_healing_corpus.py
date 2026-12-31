@@ -43,7 +43,7 @@ def allay_healing(cmd, setup):
 
     check('/tick freeze')
     check('/execute if dimension minecraft:overworld')
-    check('/gamerule minecraft:spawn_mobs', 0)
+    check('/gamerule doMobSpawning', 0)
     out.extend(setup('/forceload remove 0 0 63 63'))
     check('/forceload add 0 0 63 63', 16)
     out.append({'op': 'settle'})

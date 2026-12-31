@@ -1,6 +1,6 @@
 //! Java text conventions the vanilla option files depend on: shortest-digit
 //! `Double.toString`/`Float.toString`, Gson's HTML-safe string escaping and a
-//! reader for Gson's lenient JSON (`JsonParser.parseString`).
+//! reader for Gson's lenient JSON (`JsonParser.parseReader(JsonReader)`).
 
 /// Digits and decimal exponent of the shortest round-trip form.
 fn shortest(text: &str) -> (String, i32) {
@@ -426,9 +426,10 @@ impl Reader {
     }
 }
 
-/// `JsonParser.parseString`: one lenient value and nothing after it.
+/// `JsonParser.parseReader(new JsonReader(reader))`: one lenient value; any
+/// trailing content is never read (unlike `parseReader(Reader)`/`parseString`,
+/// which reject a document that was not fully consumed).
 pub fn parse_lenient(text: &str) -> Result<Json, SyntaxError> {
-    let text = text.strip_prefix(")]}'\n").unwrap_or(text);
     let mut reader = Reader {
         chars: text.chars().collect(),
         pos: 0,
@@ -436,17 +437,15 @@ pub fn parse_lenient(text: &str) -> Result<Json, SyntaxError> {
     if reader.skip()?.is_none() {
         return Ok(Json::Null);
     }
-    let value = reader.value()?;
-    // The trailing check runs after Gson restored its legacy-strict mode:
-    // only whitespace may follow the value.
-    if value != Json::Null
-        && reader.chars[reader.pos..]
-            .iter()
-            .any(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
-    {
-        return Err(SyntaxError);
+    // Gson's lenient top-level consumeNonExecutePrefix: after leading
+    // whitespace/comments, only the exact `)]}'\n` sequence is stripped.
+    if reader.chars[reader.pos..].starts_with(&[')', ']', '}', '\'', '\n']) {
+        reader.pos += 5;
+        if reader.skip()?.is_none() {
+            return Ok(Json::Null);
+        }
     }
-    Ok(value)
+    reader.value()
 }
 
 impl Reader {
@@ -605,8 +604,29 @@ mod tests {
         assert_eq!(parse_lenient("fast").unwrap(), Json::String("fast".into()));
         assert_eq!(parse_lenient("TRUE").unwrap(), Json::Bool(true));
         assert_eq!(parse_lenient("007").unwrap(), Json::String("007".into()));
-        assert!(parse_lenient("1 2").is_err());
+        assert_eq!(parse_lenient("1 2").unwrap(), Json::Number("1".into()));
+        assert_eq!(parse_lenient("1,2").unwrap(), Json::Number("1".into()));
+        assert_eq!(parse_lenient("true false").unwrap(), Json::Bool(true));
+        assert_eq!(
+            parse_lenient("0.5 # note").unwrap(),
+            Json::Number("0.5".into())
+        );
+        assert_eq!(
+            parse_lenient("0.5 // note").unwrap(),
+            Json::Number("0.5".into())
+        );
+        assert_eq!(parse_lenient("0.5;").unwrap(), Json::Number("0.5".into()));
+        assert_eq!(
+            parse_lenient(")]}'").unwrap(),
+            Json::String(")".into())
+        );
+        assert_eq!(
+            parse_lenient(")]}'\n0.5").unwrap(),
+            Json::Number("0.5".into())
+        );
         assert!(parse_lenient("\"abc").is_err());
+        assert!(parse_lenient("{").is_err());
+        assert!(parse_lenient("]").is_err());
         assert_eq!(parse_lenient("  ").unwrap(), Json::Null);
         assert_eq!(gson_string("a=b"), "\"a\\u003db\"");
     }

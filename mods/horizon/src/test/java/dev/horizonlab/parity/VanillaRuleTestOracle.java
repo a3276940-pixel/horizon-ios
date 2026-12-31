@@ -26,7 +26,7 @@ public final class VanillaRuleTestOracle {
                     out.println("decode ok");int index=0;var heights=f.getAsJsonArray("heights");
                     for(int repeat=0;repeat<f.get("repeats").getAsInt();repeat++)for(var state:f.getAsJsonArray("states")) {
                         int y=heights.get(index++%heights.size()).getAsInt();
-                        boolean result=decoded.get().test(Block.stateById(state.getAsInt()),new BlockPos(17,y,-33),random);
+                        boolean result=decoded.get().test(Block.stateById(state.getAsInt()),random);
                         out.println("test "+result+" "+random.nextLong());
                     }
                 }

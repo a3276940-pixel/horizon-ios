@@ -172,6 +172,9 @@ pub struct ArrowState {
     pub pickup: Pickup,
     /// Its entity type is `SpectralArrow` (the type is its own, not the pickup item's).
     pub spectral: bool,
+    /// `SpectralArrow.duration`: ticks of Glowing a spectral arrow gives the entity it hits
+    /// (`doPostHurtEffects`; 200 when freshly shot or loaded without a `Duration`).
+    pub duration: i32,
     /// `pickupItemStack`: what picking the arrow up gives.
     pub pickup_item: crate::items::ItemStack,
     /// `AbstractArrow.firedFromWeapon`: the crossbow or bow it was shot from.
@@ -240,6 +243,7 @@ impl ArrowState {
             last_state: None,
             pickup: Pickup::Disallowed,
             spectral: false,
+            duration: 200,
             pickup_item: crate::items::ItemStack::new("minecraft:arrow", 1),
             fired_from_weapon: None,
             no_physics: false,
@@ -264,11 +268,11 @@ impl ArrowState {
             spawn_rot: None,
         }
     }
-    /// `Arrow.getColor` of the server's own arrow: the colour of the potion on
-    /// its pickup item, None for a plain arrow (`PotionContents.EMPTY`).
+    /// `Arrow.getColor` of the server's own arrow: the colour of the potion
+    /// contents of its pickup item (a potion id or custom effects, an optional
+    /// custom colour), None for a plain arrow (`PotionContents.EMPTY`).
     pub fn potion_color(&self) -> Option<u32> {
-        let potion = self.pickup_item.potion()?;
-        Some(crate::brewing::potion_color(Some(potion)))
+        crate::entity_nbt::item_potion_color(&self.pickup_item)
     }
     /// The `AbstractArrow` constructor's `pickupItemStack`: the drawn ammo
     /// (one item). Ammo drawn without being used up (`INTANGIBLE_PROJECTILE`)
@@ -743,7 +747,13 @@ impl Ticker<'_, '_, '_, '_> {
                     id: self.p.id,
                     color,
                 });
+                // The effect is carried by the pickup item's potion contents in
+                // 1.21.5; the arrow becomes a plain one (no component, no
+                // lasting effect) from now on.
                 self.st.pickup_item = crate::items::ItemStack::new("minecraft:arrow", 1);
+                if let ProjectileKind::Arrow { effect, .. } = &mut self.p.kind {
+                    *effect = None;
+                }
             }
             return Hit::None;
         }
@@ -1512,8 +1522,8 @@ impl FluidFlowWorld for Ticker<'_, '_, '_, '_> {
     fn block(&mut self, p: BlockPos) -> Result<BlockStateId, Error> {
         Ok(self.scene.block(p))
     }
-    fn blocks_fluid_flow(&self, s: BlockStateId) -> bool {
-        self.scene.fluids.blocks_flow(s)
+    fn blocks_motion(&self, s: BlockStateId) -> bool {
+        self.scene.fluids.blocks_motion(s)
     }
     fn is_ice_class(&self, s: BlockStateId) -> bool {
         self.scene.fluids.ice(s)

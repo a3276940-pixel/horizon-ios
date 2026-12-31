@@ -589,6 +589,14 @@ impl Game<'_> {
                 pos[2].floor() as i32
             )
         });
+        if self.remote.is_none() && horizon_client::lan::debug_relay_active() {
+            let data = horizon_server_mods::servux::debug::game_event_payload(event, pos);
+            horizon_client::lan::push_debug_relay_event(
+                self.dim.id(),
+                horizon_server_mods::servux::debug::VANILLA_DEBUG_GAME_EVENT,
+                data,
+            );
+        }
         if self.remote.is_some() || !self.sculk.tables.built {
             return;
         }
@@ -898,6 +906,16 @@ impl Game<'_> {
                 if let Some((info, travel)) = tick.started {
                     self.vibration_particle(info.pos, center(key), travel);
                 }
+                if let Some(reload) = tick.reload {
+                    let to = center(key);
+                    let from = reload.start(to);
+                    if self.vibration_reaches_player(from) {
+                        self.vibration_particle(from, to, reload.ticks);
+                        if let Some(e) = self.sculk_entity(key) {
+                            e.vibration.set_reload_vibration_particle(false);
+                        }
+                    }
+                }
                 if let Some(info) = tick.received {
                     self.sculk_receive(key, info)?;
                 }
@@ -1196,7 +1214,7 @@ impl Game<'_> {
             let yaw = horizon_client::camera::wrap_degrees(self.world.random.next_float() * 360.0);
             self.next_entity += 1;
             let mut mob = Mob::new(
-                self.next_entity,
+                self.next_entity.get(),
                 kind.clone(),
                 horizon_core::geometry::Vec3::new(spot[0], spot[1], spot[2]),
                 yaw,
@@ -1295,8 +1313,9 @@ impl Game<'_> {
     pub(super) fn darkness_lighting(&self, partial: f32) -> (f32, f32) {
         let scale = self.settings.file.double("darknessEffectScale") as f32;
         let modifier = self.darkness_blend(partial) * scale;
-        let pulse = ((self.visual_ticks() as f32 - partial) * std::f32::consts::PI * 0.025).cos()
-            * 0.45
+        let pulse = horizon_core::geometry::trig::float::cos(
+            (self.visual_ticks() as f32 - partial) * std::f32::consts::PI * 0.025,
+        ) * 0.45
             * modifier;
         (modifier, pulse.max(0.0) * scale)
     }
@@ -1310,7 +1329,9 @@ impl Game<'_> {
             return if e.duration < 0 || e.duration > 200 {
                 1.0
             } else {
-                0.7 + ((e.duration as f32 - partial) * std::f32::consts::PI * 0.2).sin() * 0.3
+                0.7 + horizon_core::geometry::trig::float::sin(
+                    (e.duration as f32 - partial) * std::f32::consts::PI * 0.2,
+                ) * 0.3
             };
         }
         if self.potions.effects.get("conduit_power").is_some()
@@ -1561,6 +1582,16 @@ impl Game<'_> {
 
     fn vibration_particle(&mut self, from: [f64; 3], to: [f64; 3], ticks: i32) {
         self.particles.vibration(from, to, ticks);
+    }
+    /// `ServerLevel.sendParticles` delivers to a player whose block centre is
+    /// within 32 blocks of the particle's position.
+    fn vibration_reaches_player(&self, at: [f64; 3]) -> bool {
+        sculk::reaches_player(
+            self.level_players()
+                .iter()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
+            at,
+        )
     }
     /// A vibration travelling to a warden (`MobEvent::Vibration`).
     pub(super) fn mob_vibration_particle(&mut self, from: [f64; 3], to: [f64; 3], ticks: i32) {

@@ -1,6 +1,7 @@
 //! Potions and the brewing stand: the `Potions` / `MobEffects` registries (code
 //! in vanilla, ported as tables), data-driven `minecraft:brewing` recipes from
-//! `data/minecraft/recipe/brewing`, potion colours and tooltips, and
+//! `data/minecraft/recipe/brewing` (or 1.21.5's hardcoded `PotionBrewing` mixes
+//! when that folder does not exist), potion colours and tooltips, and
 //! `BrewingStandBlockEntity.serverTick`.
 pub use crate::chunk::block_entity::BrewingStand;
 use crate::{
@@ -158,6 +159,135 @@ pub struct Brewing {
     /// Items accepted in the bottle slots (`PotionIngredient.isPotionInput`).
     pub inputs: HashSet<String>,
 }
+/// The bottle items of `PotionBrewing.addVanillaMixes`, in registry order.
+const VANILLA_1215_CONTAINERS: [&str; 3] = ["potion", "splash_potion", "lingering_potion"];
+/// `PotionBrewing.addVanillaMixes`'s potion mixes in order, as
+/// `(from potion, reagent item, to potion)` without the `minecraft:` namespace.
+/// `addStartMix(item, to)` is expanded to its two mixes:
+/// `water + item -> mundane` and `awkward + item -> to`.
+const VANILLA_1215_POTION_MIXES: [(&str, &str, &str); 63] = [
+    ("water", "glowstone_dust", "thick"),
+    ("water", "redstone", "mundane"),
+    ("water", "nether_wart", "awkward"),
+    ("water", "breeze_rod", "mundane"),
+    ("awkward", "breeze_rod", "wind_charged"),
+    ("water", "slime_block", "mundane"),
+    ("awkward", "slime_block", "oozing"),
+    ("water", "stone", "mundane"),
+    ("awkward", "stone", "infested"),
+    ("water", "cobweb", "mundane"),
+    ("awkward", "cobweb", "weaving"),
+    ("awkward", "golden_carrot", "night_vision"),
+    ("night_vision", "redstone", "long_night_vision"),
+    ("night_vision", "fermented_spider_eye", "invisibility"),
+    (
+        "long_night_vision",
+        "fermented_spider_eye",
+        "long_invisibility",
+    ),
+    ("invisibility", "redstone", "long_invisibility"),
+    ("water", "magma_cream", "mundane"),
+    ("awkward", "magma_cream", "fire_resistance"),
+    ("fire_resistance", "redstone", "long_fire_resistance"),
+    ("water", "rabbit_foot", "mundane"),
+    ("awkward", "rabbit_foot", "leaping"),
+    ("leaping", "redstone", "long_leaping"),
+    ("leaping", "glowstone_dust", "strong_leaping"),
+    ("leaping", "fermented_spider_eye", "slowness"),
+    ("long_leaping", "fermented_spider_eye", "long_slowness"),
+    ("slowness", "redstone", "long_slowness"),
+    ("slowness", "glowstone_dust", "strong_slowness"),
+    ("awkward", "turtle_helmet", "turtle_master"),
+    ("turtle_master", "redstone", "long_turtle_master"),
+    ("turtle_master", "glowstone_dust", "strong_turtle_master"),
+    ("swiftness", "fermented_spider_eye", "slowness"),
+    ("long_swiftness", "fermented_spider_eye", "long_slowness"),
+    ("water", "sugar", "mundane"),
+    ("awkward", "sugar", "swiftness"),
+    ("swiftness", "redstone", "long_swiftness"),
+    ("swiftness", "glowstone_dust", "strong_swiftness"),
+    ("awkward", "pufferfish", "water_breathing"),
+    ("water_breathing", "redstone", "long_water_breathing"),
+    ("water", "glistering_melon_slice", "mundane"),
+    ("awkward", "glistering_melon_slice", "healing"),
+    ("healing", "glowstone_dust", "strong_healing"),
+    ("healing", "fermented_spider_eye", "harming"),
+    ("strong_healing", "fermented_spider_eye", "strong_harming"),
+    ("harming", "glowstone_dust", "strong_harming"),
+    ("poison", "fermented_spider_eye", "harming"),
+    ("long_poison", "fermented_spider_eye", "harming"),
+    ("strong_poison", "fermented_spider_eye", "strong_harming"),
+    ("water", "spider_eye", "mundane"),
+    ("awkward", "spider_eye", "poison"),
+    ("poison", "redstone", "long_poison"),
+    ("poison", "glowstone_dust", "strong_poison"),
+    ("water", "ghast_tear", "mundane"),
+    ("awkward", "ghast_tear", "regeneration"),
+    ("regeneration", "redstone", "long_regeneration"),
+    ("regeneration", "glowstone_dust", "strong_regeneration"),
+    ("water", "blaze_powder", "mundane"),
+    ("awkward", "blaze_powder", "strength"),
+    ("strength", "redstone", "long_strength"),
+    ("strength", "glowstone_dust", "strong_strength"),
+    ("water", "fermented_spider_eye", "weakness"),
+    ("weakness", "redstone", "long_weakness"),
+    ("awkward", "phantom_membrane", "slow_falling"),
+    ("slow_falling", "redstone", "long_slow_falling"),
+];
+/// `PotionBrewing.Builder.addContainerRecipe`'s two container mixes, as
+/// `(from item, reagent item, to item)` without the `minecraft:` namespace.
+/// They keep the input potion on the new container item and apply to every
+/// potion, including `luck` (which has no potion mixes).
+const VANILLA_1215_CONTAINER_MIXES: [(&str, &str, &str); 2] = [
+    ("potion", "gunpowder", "splash_potion"),
+    ("splash_potion", "dragon_breath", "lingering_potion"),
+];
+fn item_only_ingredient(item: String) -> PotionIngredient {
+    PotionIngredient {
+        items: [item].into_iter().collect(),
+        potions: None,
+    }
+}
+fn potion_only_ingredient(container: &str, potion: &str) -> PotionIngredient {
+    PotionIngredient {
+        items: [format!("minecraft:{container}")].into_iter().collect(),
+        potions: Some([format!("minecraft:{potion}")].into_iter().collect()),
+    }
+}
+/// The recipes `PotionBrewing.bootstrap` registers in 1.21.5: each potion mix
+/// applies to every potion bottle item (keeping the item), and each container
+/// mix applies to every registered potion (keeping the potion), expanded into
+/// the same per-container shape as 26.3's data-driven files.
+fn vanilla_1215_recipes() -> Vec<BrewingRecipe> {
+    let mut recipes = Vec::with_capacity(
+        VANILLA_1215_POTION_MIXES.len() * VANILLA_1215_CONTAINERS.len()
+            + VANILLA_1215_CONTAINER_MIXES.len() * POTIONS.len(),
+    );
+    for &(from, reagent, to) in &VANILLA_1215_POTION_MIXES {
+        for container in VANILLA_1215_CONTAINERS {
+            recipes.push(BrewingRecipe {
+                id: format!("minecraft:brewing/{container}_{from}_{reagent}"),
+                input: potion_only_ingredient(container, from),
+                reagent: item_only_ingredient(format!("minecraft:{reagent}")),
+                output: ItemStack::new(&format!("minecraft:{container}"), 1)
+                    .with_potion(&format!("minecraft:{to}")),
+            });
+        }
+    }
+    for &(from, reagent, to) in &VANILLA_1215_CONTAINER_MIXES {
+        for potion in POTIONS {
+            let potion_id = format!("minecraft:{}", potion.id);
+            recipes.push(BrewingRecipe {
+                id: format!("minecraft:brewing/{from}_{}_{reagent}", potion.id),
+                input: potion_only_ingredient(from, potion.id),
+                reagent: item_only_ingredient(format!("minecraft:{reagent}")),
+                output: ItemStack::new(&format!("minecraft:{to}"), 1).with_potion(&potion_id),
+            });
+        }
+    }
+    recipes.sort_by(|a, b| a.id.cmp(&b.id));
+    recipes
+}
 /// The files right in `recipe/brewing/`, parsed, by id: taken from the whole
 /// recipe folder's read when another table holds it (the start loads them
 /// together), else read alone. A file that doesn't parse is left out.
@@ -215,7 +345,14 @@ impl Brewing {
         let filters = horizon_items::recipe_filters::RecipeFilters::load(root, overlay);
         sources.retain_mut(|(id, v)| conditions_hold(v) && filters.apply(id, v));
         sources.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut recipes = Vec::new();
+        // 26.3's brewing recipes are data files under `recipe/brewing/`;
+        // 1.21.5 has no such folder: `PotionBrewing.bootstrap` hardcodes them.
+        let data_driven = root.join("data/minecraft/recipe/brewing").is_dir();
+        let mut recipes = if data_driven {
+            Vec::new()
+        } else {
+            vanilla_1215_recipes()
+        };
         for (id, v) in sources {
             if v["type"] != "minecraft:brewing" {
                 continue;
@@ -229,12 +366,20 @@ impl Brewing {
             {
                 output = output.with_potion(potion);
             }
-            recipes.push(BrewingRecipe {
+            let pasted = BrewingRecipe {
                 id,
                 input: PotionIngredient::parse(&v["input"], items),
                 reagent: PotionIngredient::parse(&v["reagent"], items),
                 output,
-            });
+            };
+            // A pack may replace a vanilla hardcoded recipe by its id.
+            match recipes.iter_mut().find(|r| r.id == pasted.id) {
+                Some(slot) => *slot = pasted,
+                None => recipes.push(pasted),
+            }
+        }
+        if !data_driven {
+            recipes.sort_by(|a, b| a.id.cmp(&b.id));
         }
         let reagents = recipes
             .iter()
@@ -384,6 +529,251 @@ pub fn brewing_fuel(items: &Items, stack: &ItemStack) -> Option<(Value, Value)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vanilla_1215_brewing_recipes() {
+        let items = Items::for_tests(std::collections::HashMap::new());
+        let brewing = Brewing::load(Path::new(""), &items, &PackOverlay::NONE);
+        // 63 potion mixes over the three potion containers, plus the two
+        // container mixes over all 46 potions (including the unbrewable luck).
+        assert_eq!(brewing.recipes.len(), 281);
+        let item = |id: &str| ItemStack::new(&format!("minecraft:{id}"), 1);
+        let potion = |kind: &str, id: &str| {
+            ItemStack::new(&format!("minecraft:{kind}"), 1).with_potion(&format!("minecraft:{id}"))
+        };
+        let check = |kind: &str, from: &str, reagent: &str, out_kind: &str, out_potion: &str| {
+            let r = brewing
+                .find(&potion(kind, from), &item(reagent))
+                .unwrap_or_else(|| panic!("{kind} {from} + {reagent} has no mix"));
+            assert_eq!(&*r.output.item, out_kind, "{kind} {from} + {reagent}");
+            assert_eq!(
+                r.output.potion(),
+                Some(out_potion),
+                "{kind} {from} + {reagent}"
+            );
+        };
+        check(
+            "potion",
+            "water",
+            "nether_wart",
+            "minecraft:potion",
+            "minecraft:awkward",
+        );
+        check(
+            "splash_potion",
+            "water",
+            "nether_wart",
+            "minecraft:splash_potion",
+            "minecraft:awkward",
+        );
+        check(
+            "lingering_potion",
+            "water",
+            "nether_wart",
+            "minecraft:lingering_potion",
+            "minecraft:awkward",
+        );
+        check(
+            "potion",
+            "water",
+            "glowstone_dust",
+            "minecraft:potion",
+            "minecraft:thick",
+        );
+        check(
+            "potion",
+            "water",
+            "redstone",
+            "minecraft:potion",
+            "minecraft:mundane",
+        );
+        check(
+            "potion",
+            "water",
+            "spider_eye",
+            "minecraft:potion",
+            "minecraft:mundane",
+        );
+        check(
+            "potion",
+            "awkward",
+            "golden_carrot",
+            "minecraft:potion",
+            "minecraft:night_vision",
+        );
+        check(
+            "potion",
+            "night_vision",
+            "redstone",
+            "minecraft:potion",
+            "minecraft:long_night_vision",
+        );
+        check(
+            "potion",
+            "night_vision",
+            "fermented_spider_eye",
+            "minecraft:potion",
+            "minecraft:invisibility",
+        );
+        check(
+            "potion",
+            "swiftness",
+            "fermented_spider_eye",
+            "minecraft:potion",
+            "minecraft:slowness",
+        );
+        check(
+            "potion",
+            "healing",
+            "fermented_spider_eye",
+            "minecraft:potion",
+            "minecraft:harming",
+        );
+        check(
+            "potion",
+            "awkward",
+            "turtle_helmet",
+            "minecraft:potion",
+            "minecraft:turtle_master",
+        );
+        check(
+            "potion",
+            "turtle_master",
+            "glowstone_dust",
+            "minecraft:potion",
+            "minecraft:strong_turtle_master",
+        );
+        check(
+            "potion",
+            "turtle_master",
+            "redstone",
+            "minecraft:potion",
+            "minecraft:long_turtle_master",
+        );
+        for (reagent, to) in [
+            ("breeze_rod", "wind_charged"),
+            ("slime_block", "oozing"),
+            ("stone", "infested"),
+            ("cobweb", "weaving"),
+            ("phantom_membrane", "slow_falling"),
+        ] {
+            check(
+                "potion",
+                "awkward",
+                reagent,
+                "minecraft:potion",
+                &format!("minecraft:{to}"),
+            );
+        }
+        check(
+            "splash_potion",
+            "awkward",
+            "blaze_powder",
+            "minecraft:splash_potion",
+            "minecraft:strength",
+        );
+        check(
+            "lingering_potion",
+            "swiftness",
+            "redstone",
+            "minecraft:lingering_potion",
+            "minecraft:long_swiftness",
+        );
+        check(
+            "potion",
+            "swiftness",
+            "gunpowder",
+            "minecraft:splash_potion",
+            "minecraft:swiftness",
+        );
+        check(
+            "splash_potion",
+            "swiftness",
+            "dragon_breath",
+            "minecraft:lingering_potion",
+            "minecraft:swiftness",
+        );
+        check(
+            "potion",
+            "luck",
+            "gunpowder",
+            "minecraft:splash_potion",
+            "minecraft:luck",
+        );
+        assert!(
+            brewing
+                .find(&potion("splash_potion", "water"), &item("gunpowder"))
+                .is_none()
+        );
+        assert!(
+            brewing
+                .find(&potion("potion", "water"), &item("dragon_breath"))
+                .is_none()
+        );
+        assert!(
+            brewing
+                .find(&potion("lingering_potion", "water"), &item("gunpowder"))
+                .is_none()
+        );
+        let reagents = [
+            "blaze_powder",
+            "breeze_rod",
+            "cobweb",
+            "dragon_breath",
+            "fermented_spider_eye",
+            "ghast_tear",
+            "glistering_melon_slice",
+            "glowstone_dust",
+            "golden_carrot",
+            "gunpowder",
+            "magma_cream",
+            "nether_wart",
+            "phantom_membrane",
+            "pufferfish",
+            "rabbit_foot",
+            "redstone",
+            "slime_block",
+            "spider_eye",
+            "stone",
+            "sugar",
+            "turtle_helmet",
+        ];
+        assert_eq!(brewing.reagents.len(), reagents.len());
+        for r in reagents {
+            assert!(brewing.is_reagent(&item(r)), "{r}");
+        }
+        for b in [
+            "potion",
+            "splash_potion",
+            "lingering_potion",
+            "glass_bottle",
+        ] {
+            assert!(brewing.is_bottle(&item(b)), "{b}");
+        }
+        assert!(!brewing.is_bottle(&item("nether_wart")));
+        assert!(!brewing.is_reagent(&item("glass_bottle")));
+    }
+
+    #[test]
+    fn brewing_stand_brews_with_vanilla_1215_recipes() {
+        let items = Items::for_tests(std::collections::HashMap::new());
+        let brewing = Brewing::load(Path::new(""), &items, &PackOverlay::NONE);
+        let providers = Providers::empty();
+        let mut stand = BrewingStand::new();
+        stand.fuel = 1;
+        stand.items[0] =
+            Some(ItemStack::new("minecraft:potion", 1).with_potion("minecraft:swiftness"));
+        stand.items[3] = Some(ItemStack::new("minecraft:gunpowder", 1));
+        for _ in 0..=400 {
+            stand.tick(&brewing, &items, &providers);
+        }
+        let out = stand.items[0].as_ref().unwrap();
+        assert_eq!(
+            (&*out.item, out.potion()),
+            ("minecraft:splash_potion", Some("minecraft:swiftness"))
+        );
+        assert!(stand.items[3].is_none());
+    }
 
     #[test]
     fn potion_colours_and_names() {

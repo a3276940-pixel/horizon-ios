@@ -264,7 +264,7 @@ impl Game<'_> {
             return false;
         }
         self.next_entity += 1;
-        let id = self.next_entity;
+        let id = self.next_entity.get();
         // `BlockAttachedEntity.setPos`: `BlockPos.containing(position)`.
         let attached = [
             position.x.floor() as i32,

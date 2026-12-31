@@ -19,9 +19,9 @@ SteppedInterpolationHandler.InterpolationData.addStep	port	crates/horizon-world/
 SteppedInterpolationHandler.InterpolationData.addSteps	port	crates/horizon-world/src/stepped_interpolation.rs::add_steps	
 SteppedInterpolationHandler.InterpolationData.getInterpolationTicks	inline	crates/horizon-world/src/stepped_interpolation.rs::add_steps	the sum of the steps' ticks
 SteppedInterpolationHandler.InterpolationData.getNewPositionAndRotation	port	crates/horizon-world/src/stepped_interpolation.rs::new_position	
-SteppedInterpolationTracker.addStep	missing		minor: a LAN host never builds stepped paths; lan/entity.rs always sends a linear position, so guests interpolate each move over the update interval instead of replaying the host's step timing
-SteppedInterpolationTracker.updateTracking	missing		minor: same, the host keeps no tracked steps
-SteppedInterpolationTracker.getPositionPath	missing		minor: same, only PositionPath::Linear is sent
+SteppedInterpolationTracker.addStep	skip:java		26.3-only: SteppedInterpolationTracker is absent from the 1.21.5 named jars (1.21.5 has InterpolationHandler/InterpolationData only, no PositionPath/PositionStep), so 1.21.5 has no such method
+SteppedInterpolationTracker.updateTracking	skip:java		26.3-only: absent from the 1.21.5 named jars (1.21.5 uses InterpolationHandler.interpolateTo, not a server-side step tracker)
+SteppedInterpolationTracker.getPositionPath	skip:java		26.3-only: absent from the 1.21.5 named jars (no PositionPath class in 1.21.5)
 SulfurCubeArchetype.AttributeEntry.add	skip:data		archetype attribute modifiers are constants in mobs/sulfur_cube.rs ARCHETYPES
 SulfurCubeArchetype.AttributeEntry.multiply	skip:data		same table
 SulfurCubeArchetypes.bootstrap	skip:data		the 12 archetypes are the ARCHETYPES table in mobs/sulfur_cube.rs
@@ -73,9 +73,9 @@ AttributeMap.onAttributeModified	port	crates/horizon-world/src/attribute_map.rs:
 AttributeMap.getBaseValue	port	crates/horizon-world/src/attribute_map.rs::value	ValueKind::Base
 AttributeMap.addTransientAttributeModifiers	port	crates/horizon-world/src/attributes/live.rs::add_effect_modifiers	effect modifiers: remove the old one by id, then add transient
 AttributeMap.removeAttributeModifiers	port	crates/horizon-world/src/attributes/live.rs::remove_effect_modifiers	
-AttributeMap.assignAllValues	missing		minor: the player is rebuilt from default attributes when respawning out of the End (PlayerMotion::new), so values and modifiers carried by keepAll are lost
-AttributeMap.assignBaseValues	missing		minor: base values changed by /attribute (max_health, speed) reset on respawn because the player's attributes are rebuilt
-AttributeMap.assignPermanentModifiers	missing		minor: permanent modifiers added by /attribute are lost on respawn out of the End
+AttributeMap.assignAllValues	port	crates/horizon-world/src/attributes/live.rs::assign_all_values	LiveAttributes for players: every source instance replaces base, modifiers and permanent modifiers via AttributeInstance::replaceFrom, creating target instances the entity has; server respawn also carries attributes through motion.rs carried_attributes/apply_saved_attributes
+AttributeMap.assignBaseValues	port	crates/horizon-world/src/attributes/live.rs::assign_base_values	copies the base value of each instantiated source attribute without modifiers; server respawn uses new_body(false) + carried_attributes/apply_saved_attributes inline (never copies permanent modifiers)
+AttributeMap.assignPermanentModifiers	port	crates/horizon-world/src/attributes/live.rs::assign_permanent_modifiers	adds each source instance's permanent modifiers only, leaving base and transient modifiers alone; server respawn uses new_body(true) + carried_attributes/apply_saved_attributes inline
 AttributeMap.resetBaseValue	port	crates/horizon-world/src/attribute_map.rs::reset_base	live.rs reset_base for the player
 AttributeMap.apply	inline	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	gap: minor: of a mob's saved attributes only max_health, movement_speed, attack_damage, jump_strength bases and the follow range bonus are read; other bases and permanent modifiers are dropped, and a player's saved attributes are kept raw in player_extra but not applied on load
 AttributeSupplier.getAttributeInstance	port	crates/horizon-world/src/attributes/entity.rs::instance	EntityAttributes::instance
@@ -94,7 +94,7 @@ AnimalMakeLove.stop	port	crates/horizon-client/src/mobs/animal_brain.rs::do_stop
 AnimalMakeLove.hasBreedTargetOfRightType	inline	crates/horizon-client/src/mobs/animal_brain.rs::can_mate_with	same-species test on the remembered partner
 AnimalPanic.checkExtraStartConditions	inline	crates/horizon-client/src/mobs/animal_brain.rs::try_start	hurt by a panic cause, or already panicking
 AnimalPanic.start	port	crates/horizon-client/src/mobs/animal_brain.rs::try_start	panic memory set, walk target cleared, navigation stopped
-AnimalPanic.lookForWater	missing		minor: a burning brain animal (sniffer, ghastling) does not run for nearby water; goal-driven animals do (goals.rs Panic)
+AnimalPanic.lookForWater	port	crates/horizon-client/src/mobs/world.rs::look_for_water	5 x / 1 y Manhattan search from the mob's block position in BlockPos.withinManhattan order (+z before -z), all four square blocks for a mob whose width ceils to 2, empty when the mob's own block has a collision shape; panic_pos checks it first when on fire and maps the block with atBottomCenterOf
 BabyFollowAdult.create	port	crates/horizon-client/src/mobs/animal_brain.rs::trigger	B::FollowAdult for the ghastling; goat, camel, armadillo, axolotl and hoglin babies use the FollowParent goal
 BackUpIfTooClose.create	inline	crates/horizon-client/src/mobs/piglin.rs::too_close	goal stand-in for the piglin brain (no tick parity: the probe has no piglin brain); only a crossbow piglin, and the backward strafe is BackUpIfTooClose's Goal::tick
 BecomePassiveIfMemoryPresent.create	port	crates/horizon-client/src/mobs/piglin.rs::hoglin_repellent	a hoglin near a repellent is pacified for 200 ticks and drops its target

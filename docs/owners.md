@@ -58,7 +58,7 @@ These belong to `horizon-server`, not to the game:
 
 | `server.toml` | Meaning |
 |---|---|
-| `[engine] path`, `resources`, `restart_on_crash` | Which game program and prepared files to run, and whether to restart it after a crash. |
+| `[engine] path`, `resources`, `restart_on_crash`, `files_in_ram` | Which game program and prepared files to run, whether to restart it after a crash, and whether the world's save files are kept in RAM. |
 | `[backups] every`, `keep` | Automatic backups (`"6h"`, `"0"` turns them off) and how many to keep. |
 | `[updates] keep` | Other releases kept besides the one in use and the one rollback goes to. |
 | `[panel] bind`, `allow_public` | The web panel's address (`""` turns it off) and whether it may listen on a public address. |

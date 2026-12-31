@@ -61,8 +61,9 @@ impl Game<'_> {
             None if effect.instant => 1,
             None => 600,
         };
+        let targets = self.living_targets(ctx)?;
         let mut tracker = Tracker::default();
-        for t in self.living_targets(ctx)? {
+        for &t in &targets {
             let changed = match t {
                 Target::Player | Target::Guest(_) => {
                     let mut instance = EffectInstance::new(effect.id, duration, amplifier);
@@ -86,8 +87,12 @@ impl Game<'_> {
             };
             tracker.track(t, changed);
         }
-        let message = match tracker.changed.as_slice() {
-            [] => return Err(err("commands.effect.give.failed", &[])),
+        if tracker.total == 0 {
+            return Err(err("commands.effect.give.failed", &[]));
+        }
+        // EffectCommands.giveEffect picks single/multiple feedback by the
+        // selected target collection, not by the count that changed.
+        let message = match targets.as_slice() {
             [one] => Text::translate(
                 "commands.effect.give.success.single",
                 &[
@@ -115,8 +120,9 @@ impl Game<'_> {
         } else {
             None
         };
+        let targets = self.living_targets(ctx)?;
         let mut tracker = Tracker::default();
-        for t in self.living_targets(ctx)? {
+        for &t in &targets {
             let changed = match (t, effect) {
                 (Target::Player | Target::Guest(_), None) => self
                     .for_player(t, |g| {
@@ -155,9 +161,20 @@ impl Game<'_> {
             };
             tracker.track(t, changed);
         }
-        let message = match (tracker.changed.as_slice(), effect) {
-            ([], None) => return Err(err("commands.effect.clear.everything.failed", &[])),
-            ([], Some(_)) => return Err(err("commands.effect.clear.specific.failed", &[])),
+        // EffectCommands.clearEffects/clearEffect: the error and return value
+        // use the count that changed, while the single/multiple feedback is
+        // chosen by the selected target collection (naming its first target).
+        if tracker.total == 0 {
+            return Err(err(
+                if effect.is_none() {
+                    "commands.effect.clear.everything.failed"
+                } else {
+                    "commands.effect.clear.specific.failed"
+                },
+                &[],
+            ));
+        }
+        let message = match (targets.as_slice(), effect) {
             ([one], None) => Text::translate(
                 "commands.effect.clear.everything.success.single",
                 &[self.target_name(*one)],

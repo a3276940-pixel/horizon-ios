@@ -14,7 +14,7 @@ ChatComponent.defaultUnfocusedPct	inline	crates/horizon-client-render/src/chat.r
 ChatComponent.getLineHeight	port	crates/horizon-client-render/src/chat.rs::ChatOptions::line_height	9 * (line spacing + 1)
 ChatComponent.saveAsDraft	port	crates/horizon-client/src/game/chat.rs::Game::keep_chat_draft	the text left in the box becomes the draft unless the screen was closed on purpose without Save Chat Drafts or the text was sent
 ChatComponent.createScreen	port	crates/horizon-client/src/game/chat.rs::Game::open_chat_method	T or / opens the chat with the draft kept last time, a command draft only for /, else with its prefix, and records whether the box starts on a draft
-ChatComponent.preserveCurrentChatScreen	missing		minor: unsure: Horizon keeps no chat screen across a dimension change; game/nether_portal.rs:577 only leaves Chat alone during a portal effect, the change path was not checked
+ChatComponent.preserveCurrentChatScreen	skip:java		26.3-only: absent from the 1.21.5 named client jar (javap: ChatComponent ends at storeState/restoreState, no preserveCurrentChatScreen); 1.21.5 has no preserved chat screen to restore across a dimension change
 ChatComponent.storeState	inline	crates/horizon-client/src/game/remote.rs::Game::poll_remote	no snapshot: the Reconfigured arm only resets boss bars and registries, so the chat survives a reconfigure without a copy
 ChatComponent.restoreState	inline	crates/horizon-client/src/game/remote.rs::Game::poll_remote	no restore: the chat is never cleared on Reconfigured, so there is nothing to put back
 ChatComponent.ClickableTextOnlyGraphicsAccess.updatePose	skip:ui		pose bookkeeping of the text collector; chat draws with its own scale and translate
@@ -27,8 +27,8 @@ ChatComponent.DrawingFocusedGraphicsAccess.handleMessage	port	crates/horizon-cli
 ChatComponent.DrawingFocusedGraphicsAccess.isMouseOver	inline	crates/horizon-client-render/src/chat.rs::Chat::focused_tags	the cursor test of the tag bar and its icons, folded into the tag lookup
 ChatComponent.DrawingFocusedGraphicsAccess.handleTagIcon	port	crates/horizon-client-render/src/chat.rs::Chat::focused_tags	the modified-message tags under the cursor: the tooltip of the bar or icon, and the icons of the message the cursor is over
 ChatComponent.DrawingFocusedGraphicsAccess.showTooltip	port	crates/horizon-client/src/game/chat.rs::Game::draw_chat_screen	gap: minor: every indicator shows the systemSinglePlayer text as its tooltip
-Checkbox.adjustWidth	missing		minor: the checkbox width is never capped or its label wrapped; dialog_screen.rs:137 sets the width to the full label
-Checkbox.overflowsRowLimit	missing		minor: no tooltip for a label that wraps past two rows; Horizon dialog labels never wrap
+Checkbox.adjustWidth	skip:java		26.3-only: absent from the 1.21.5 named client jar; 1.21.5 Checkbox privately has getAdjustedWidth (min of default width and maxWidth) and getAdjustedHeight, and wraps its label through MultiLineTextWidget.setMaxWidth
+Checkbox.overflowsRowLimit	skip:java		26.3-only: absent from the 1.21.5 named client jar; 1.21.5 Checkbox has no row-limit test or tooltip for a wrapped label
 Checkbox.onPress	port	crates/horizon-client/src/game/dialogs.rs::Game::dialog_click	toggles the boolean input value (dialogs.rs:448)
 Checkbox.updateWidgetNarration	inline	crates/horizon-client/src/screen_narrator.rs::narrate	narrate's checkbox arm: gui.narrate.button(message), then narration.checkbox.usage.{focused,hovered}.{check,uncheck} while the widget is active
 Checkbox.extractContents	port	crates/horizon-client/src/game/dialogs.rs::Game::draw_dialog	box sprite for checked and focused states, then the label (Part::Check)
@@ -38,7 +38,7 @@ CommandSuggestions.mouseScrolled	port	crates/horizon-client-render/src/chat.rs::
 CommandSuggestions.mouseClicked	port	crates/horizon-client-render/src/chat.rs::ChatScreen::click	click on a suggestion row uses it, else the input box
 CommandSuggestions.getUsageNarration	port	crates/horizon-client-render/src/chat.rs::ChatScreen::suggestions_usage	narration.suggestion.usage.{cycle,fill}.{hidable,fixed} while the list shows; Game::draw_command_block passes it as the screen's usage
 CommandSuggestions.sortSuggestions	port	crates/horizon-client-render/src/chat.rs::ChatScreen::show_suggestions	suggestions starting with the typed word first, including the minecraft: prefix
-CommandSuggestions.hasMessageArguments	missing		minor: a /say or /msg style command with a message argument counts as a command here; Horizon's parse keeps no argument kinds (see update_usage_info comment)
+CommandSuggestions.hasMessageArguments	skip:java		26.3-only: absent from the 1.21.5 named client jar (no occurrence in any class); 1.21.5 CommandSuggestions only parses with Brigadier and its ChatAbilities classify commands separately
 CommandSuggestions.getExceptionMessage	port	crates/horizon-client-render/src/chat.rs::ChatScreen::update_usage_info	parse errors shown with their context (e.with_context)
 CommandSuggestions.fillNodeUsage	port	crates/horizon-client-render/src/chat.rs::ChatScreen::update_usage_info	smart usage lines, without the literal nodes
 CommandSuggestions.recomputeUsageBoxWidth	port	crates/horizon-client-render/src/chat.rs::ChatScreen::update_usage_info	usage width is the widest line
@@ -55,10 +55,10 @@ CommandSuggestions.SuggestionsList.cycle	port	crates/horizon-client-render/src/c
 CommandSuggestions.SuggestionsList.getNarrationMessage	port	crates/horizon-client-render/src/chat.rs::suggestion_narration	narration.suggestion, or narration.suggestion.tooltip when the entry has one, over the position, the count and the text; SuggestionList::narration_message marks lastNarratedEntry
 ComponentRenderUtils.stripColor	port	crates/horizon-client-render/src/chat.rs::Chat::displayed	with Chat Colors off the section codes are stripped before wrapping
 ContainerObjectSelectionList.nextFocusPath	port	crates/horizon-client-input/src/gamepad.rs::focus_step	gap: minor: picks the nearest target by geometry, not row by row with a wrap to the next entry
-ContainerObjectSelectionList.setFocused	missing		minor: unsure: no list focus model beyond gamepad focus_step; losing focus does not clear a selection here
+ContainerObjectSelectionList.setFocused	skip:other		Horizon's immediate-mode UI has no GuiEventListener focus tree; key_focus/gamepad rectangle focus, and losing list focus does not clear a selection here
 ContainerObjectSelectionList.updateWidgetNarration	inline	crates/horizon-client/src/screen_narrator.rs::narrate	narrate's container-list arm: the row under the mouse for the mouse and the system, else the focused one, then narrator.position.list; the row's own widgets one level deeper (narrate_row)
-ContainerObjectSelectionList.Entry.setFocused	missing		minor: unsure: focus inside a row is not tracked; focus_step works on target rectangles
-ContainerObjectSelectionList.Entry.focusPathAtIndex	missing		minor: unsure: no per-row focus path; see focus_step
+ContainerObjectSelectionList.Entry.setFocused	skip:other		Horizon's immediate-mode UI has no GuiEventListener focus tree; focus_step works on target rectangles
+ContainerObjectSelectionList.Entry.focusPathAtIndex	skip:other		Horizon's immediate-mode UI has no GuiEventListener focus tree; no per-row focus path (see focus_step)
 ContainerObjectSelectionList.Entry.nextFocusPath	port	crates/horizon-client-input/src/gamepad.rs::focus_step	gap: minor: moves by nearest target rectangle, not by child index within the row
 ContainerObjectSelectionList.Entry.updateNarration	port	crates/horizon-client/src/screen_narrator.rs::narrate_row	the row widget findNarratableWidget picks (inactive ones too), with narrator.position.object_list when the row has more than one
 CycleButton.extractContents	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::draw	option button sprite and its label
@@ -91,7 +91,7 @@ DebugScreenOverlay.toggleNetworkCharts	port	crates/horizon-client/src/debug_char
 DebugScreenOverlay.toggleFpsCharts	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::toggle_fps	toggles the fps chart and clears the others
 DebugScreenOverlay.toggleLightmapTexture	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::toggle_lightmap	toggles the lightmap and clears the others
 DebugScreenOverlay.toggleProfilerChart	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::toggle_fps	the chart key turns the FPS chart on (and the F3 overlay with it), turning the network and lightmap charts off
-DebugScreenOverlay.logRemoteSample	missing		minor: unsure: the debug_sample packet is only named in horizon-protocol/src/ids.rs, so a server's samples are not logged
+DebugScreenOverlay.logRemoteSample	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::log_remote_sample	TICK_TIME feeds tick_times via SampleLogger::log_full_sample, the only RemoteDebugSampleType in 1.21.5; gap: ClientPacketListener.handleDebugSample and the debug_sample packet are not ported (debug_sample is only named in horizon-protocol/src/ids.rs), so the handler has no caller yet
 EditBox.createNarrationMessage	inline	crates/horizon-client/src/screen_narrator.rs::narrate	narrate's edit-box arm: gui.narrate.editBox(message, value); Narratable::edit_box is recorded by ui::EditBox::draw and screen_draw's field
 EditBox.getHighlighted	port	crates/horizon-client-render/src/ui.rs::EditBox::selected_text	the text between cursor and highlight
 EditBox.moveCursorTo	port	crates/horizon-client-render/src/ui.rs::EditBox::set_cursor	sets the cursor and keeps the highlight unless extending
@@ -103,7 +103,7 @@ EditBox.applyFormat	port	crates/horizon-client-render/src/ui.rs::EditBox::draw	t
 EditBox.updateTextPosition	port	crates/horizon-client-render/src/ui.rs::EditBox::text_x	text_x of the shown part; text_y is its sibling
 EditBox.setMaxLength	port	crates/horizon-client-render/src/ui.rs::Caret::sync	gap: minor: sets the limit only; a longer value is not cut to it
 EditBox.setFocused	port	crates/horizon-client-render/src/ui.rs::Caret::draw	focus restarts the blink clock here; gap: minor: no IME or narration side effects
-EditBox.setEditable	missing		minor: unsure: no read-only flag on the box in ui.rs; a box vanilla locks would accept typing
+EditBox.setEditable	port	crates/horizon-client-render/src/ui.rs::EditBox::set_editable	gates typing, Backspace/Delete and paste/cut while cursor movement, Select All and Copy still work; draw uses text_color_uneditable; the command block previous-output box is uneditable and the anvil name box follows its input slot; gap: minor: screen_draw::TextField (chat/command input/pack search) has no editable flag because those boxes are always editable
 EditBox.setHighlightPos	port	crates/horizon-client-render/src/ui.rs::EditBox::set_cursor	sets the highlight and scrolls
 EditBox.setHint	inline	crates/horizon-client/src/title/create_world.rs::Title::create_field	the hint is passed when the box is made and drawn while it is empty and unfocused
 FittingMultiLineTextWidget.setWidth	skip:ui		layout: wrap width
@@ -114,7 +114,7 @@ FocusableTextWidget.extractWidgetRenderState	port	crates/horizon-client/src/game
 FocusableTextWidget.updateWidth	skip:ui		layout: width from the message
 FocusableTextWidget.updateHeight	skip:ui		layout: height from the wrapped lines
 FocusableTextWidget.setMessage	skip:ui		layout: size follows the message
-FocusableTextWidget.keyPressed	missing		minor: unsure: keyboard does not activate a clickable style in a focused text line; no such focus in Horizon
+FocusableTextWidget.keyPressed	skip:java		26.3-only: absent from the 1.21.5 named client jar (javap: FocusableTextWidget declares only constructors, containWithin, updateWidgetNarration, renderWidget and playDownSound; keyPressed is the no-op GuiEventListener default)
 FocusableTextWidget.builder	skip:java		builder
 FriendsButton.refreshIncomingRequestCount	skip:service		Microsoft friend requests; Horizon's friends use its own invite codes (multiplayer.rs:90)
 FriendsButton.extractContents	skip:service		draws the request badge; Horizon has no incoming request count

@@ -87,9 +87,8 @@ impl CaveCarver {
             return Err(DecodeError::Field("carver thickness"));
         }
         let floor_level = provider("floor_level")?;
-        if floor_level.bounds()[0] < -1. || floor_level.bounds()[1] > 1. {
-            return Err(DecodeError::Field("carver floor"));
-        }
+        FloatProvider::validate(&floor_level, -1., 1.)
+            .map_err(|_| DecodeError::Field("carver floor"))?;
         Ok(Self {
             probability,
             y: HeightProvider::from_json(required(&object, "y")?.get())?,

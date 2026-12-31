@@ -438,7 +438,7 @@ impl Goal for FollowOwner {
             if far {
                 teleport_to_owner(m, cx.w);
             } else {
-                m.nav_move_to_entity(cx.w, [at.x, at.y, at.z], 0, self.speed);
+                m.nav_move_to_entity(cx.w, [at.x, at.y, at.z], 1, self.speed);
             }
         }
     }
@@ -592,7 +592,7 @@ fn valid_player_target(w: &MobWorld) -> bool {
         && w.difficulty.id != 0
 }
 /// `NeutralMob.stopBeingAngry`.
-fn stop_being_angry(m: &mut Mob) {
+pub(super) fn stop_being_angry(m: &mut Mob) {
     // setLastHurtByMob(null) also stamps the time.
     m.ai.last_hurt_by = None;
     m.ai.last_hurt_by_time = m.age as i32;
@@ -609,16 +609,17 @@ pub fn forgive_dead_player(m: &mut Mob) {
 /// `NeutralMob.updatePersistentAnger(level, true)` from `Wolf.aiStep` and
 /// `IronGolem.aiStep`: any target (the attacker, a pack-mate's attacker the
 /// `HurtByTargetGoal` alert gave it, prey, the owner's enemy, a golem's
-/// monster) is the anger's target, and the 20 to 39 seconds of
-/// `PERSISTENT_ANGER_TIME` (the same for both) start over every tick it is held.
-/// Without a target the anger runs out (`extra.anger` counts down to the end
-/// time), and anger at a mob ends when that mob dies.
+/// monster) becomes the anger's target and starts the 20 to 39 seconds of
+/// `PERSISTENT_ANGER_TIME` only when it differs from the remembered target.
+/// The countdown runs while the target is absent or not a player; anger at a
+/// mob ends when that mob dies.
 pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     let angry_at = m.extra.angry_at;
-    if let Some(target @ Who::Mob(id)) = m.ai.target
-        && w.seen(id).is_none_or(|s| !s.alive)
-        && angry_at == Some(target)
-    {
+    let dead = |who: Who| match who {
+        Who::Mob(id) => w.seen(id).is_none_or(|s| !s.alive),
+        Who::Player => false,
+    };
+    if m.ai.target.is_none_or(dead) && matches!(angry_at, Some(Who::Mob(_))) {
         stop_being_angry(m);
         return;
     }
@@ -629,28 +630,18 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
                 .as_ref()
                 .is_some_and(|p| !p.creative && !p.spectator)
     });
-    if let Some(target) = target {
+    if let Some(target) = target
+        && angry_at != Some(target)
+    {
         m.extra.angry_at = Some(target);
         // Wolf.startPersistentAngerTimer: TimeUtil.rangeOfSeconds(20, 39).
         m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
-    } else if m.extra.anger > 0 {
+    }
+    if m.extra.anger > 0 && target.is_none_or(|t| t != Who::Player) {
         m.extra.anger -= 1;
-    }
-    if angry_at.is_some()
-        && m.extra.anger == 0
-        && !(target == Some(Who::Player) && valid_player_target(w))
-    {
-        stop_being_angry(m);
-    }
-    // The anger's target as it was when the tick began, once it is found: a
-    // player who is not here yet (a reloaded wolf ticks before the player
-    // joins) keeps the anger.
-    if angry_at == Some(Who::Player)
-        && w.player
-            .as_ref()
-            .is_some_and(|p| p.creative || p.spectator || w.difficulty.id == 0)
-    {
-        stop_being_angry(m);
+        if m.extra.anger == 0 {
+            stop_being_angry(m);
+        }
     }
 }
 /// The part of `Wolf.tick` both sides run: `interestedAngle` eases toward 1
@@ -1453,7 +1444,7 @@ impl Goal for OcelotAttack {
         } else {
             0.8
         };
-        m.nav_move_to_entity(cx.w, [t.position.x, t.position.y, t.position.z], 0, speed);
+        m.nav_move_to_entity(cx.w, [t.position.x, t.position.y, t.position.z], 1, speed);
         self.attack_time = (self.attack_time - 1).max(0);
         if d2 <= melee && self.attack_time <= 0 {
             self.attack_time = 20;

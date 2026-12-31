@@ -15,8 +15,6 @@ import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.ai.attributes.*;
 import net.minecraft.world.level.Level;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.waypoints.ServerWaypointManager;
-import net.minecraft.world.waypoints.WaypointTransmitter;
 import net.minecraft.network.syncher.*;
 
 /** Native entity updates and notifications with actual registered attribute maps. */
@@ -35,13 +33,14 @@ public final class VanillaLiveAttributeUpdatesOracle {
         VanillaLiveAttributesOracle.Effect effect = new VanillaLiveAttributesOracle.Effect();
         SynchedEntityData[] stores = new SynchedEntityData[2];
         List<SynchedEntityData.DataItem<Float>> items = new ArrayList<>();
-        Manager[] managers = new Manager[2];
         Actor actor; EffectLevel level; PrintWriter out; JsonObject op;
         int selection, direct, data, manager, calls;
         boolean server = true, client;
         Holder<Attribute> key(JsonObject op) {
             int index = op.get("attribute").getAsInt();
-            return index < 0 ? null : attributes.get(index);
+            // 1.21.5 has only its 32 registered attributes; 26.x-only Compat1215 catalog
+            // entries past the registry are treated as absent.
+            return index < 0 || index >= attributes.size() ? null : attributes.get(index);
         }
         void controls(JsonObject c) throws Exception {
             if (c.has("selection")) selection = c.get("selection").getAsInt();
@@ -70,6 +69,7 @@ public final class VanillaLiveAttributeUpdatesOracle {
             var map = maps[op.get("target").getAsInt()];
             var key = key(op);
             String mode = op.get("mode").getAsString();
+            if (key == null && !mode.equals("controls") && !mode.equals("clear-updates") && !mode.equals("clear-sync") && !mode.equals("null-update") && !mode.equals("dirty") && !mode.equals("effect-add") && !mode.equals("effect-remove")) return "absent";
             var modifier = new AttributeModifier(ResourceLocation.parse(op.get("id").getAsString()), number(op.get("amount")), AttributeModifier.Operation.values()[op.get("operation").getAsInt()]);
             switch (mode) {
                 case "controls": controls(op.getAsJsonObject("changes")); return "ok";
@@ -122,12 +122,6 @@ public final class VanillaLiveAttributeUpdatesOracle {
     static final class EffectLevel extends ServerLevel {
         Data d; EffectLevel() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
         @Override public boolean isClientSide() { d.event("client"); return d.client; }
-        @Override public ServerWaypointManager getWaypointManager() { d.event("manager"); return d.managers[d.manager]; }
-    }
-    static final class Manager extends ServerWaypointManager {
-        Data d; int id;
-        @Override public void trackWaypoint(WaypointTransmitter actor) { if (actor != d.actor) throw new AssertionError(); d.event("waypoint " + id + " true"); }
-        @Override public void untrackWaypoint(WaypointTransmitter actor) { if (actor != d.actor) throw new AssertionError(); d.event("waypoint " + id + " false"); }
     }
     @SuppressWarnings("unchecked")
     public static void main(String[] args) throws Exception {
@@ -153,7 +147,6 @@ public final class VanillaLiveAttributeUpdatesOracle {
                     var map = new VanillaLiveAttributesOracle.Data(); d.maps[i] = map;
                     map.attributes = new VanillaLiveAttributesOracle.Attrs(map, supplier(entity));
                     map.map = (Map<Holder<Attribute>,AttributeInstance>)VanillaLiveAttributesOracle.storage.get(map.attributes);
-                    d.managers[i] = make(Manager.class); d.managers[i].d = d; d.managers[i].id = i;
                     var items = new SynchedEntityData.DataItem<?>[healthKey.id() + 1];
                     for (int j = 0; j < items.length; j++) items[j] = new SynchedEntityData.DataItem<Float>(new EntityDataAccessor<Float>(j, EntityDataSerializers.FLOAT), 0f);
                     var health = new SynchedEntityData.DataItem<Float>(healthKey, single(f.getAsJsonArray("health").get(i)));

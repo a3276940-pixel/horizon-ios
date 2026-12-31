@@ -18,10 +18,10 @@ except ImportError:
 
 
 def feature_resources(jar):
-    """Vanilla configured features and named state providers from the authenticated JAR."""
+    """Vanilla 1.21.5 configured/placed features from the authenticated JAR (providers are inline)."""
     result={'features':{},'providers':{},'placed':{}}
     with zipfile.ZipFile(jar) as archive:
-        for kind,key in [('feature','features'),('block_state_provider','providers'),('placed_feature','placed')]:
+        for kind,key in [('configured_feature','features'),('placed_feature','placed')]:
             prefix=f'data/minecraft/worldgen/{kind}/'
             for name in sorted(archive.namelist()):
                 if name.startswith(prefix) and name.endswith('.json'):
@@ -30,8 +30,8 @@ def feature_resources(jar):
 
 
 def fixture_hashes(paths):
-    # Build outputs may live behind a linked private directory outside ROOT.
-    return {path.name:lab.digest(path,'sha256') for path in paths}
+    # Repo-relative keys, matching base.source_hashes and phase4-report-check.py.
+    return base.source_hashes(paths)
 
 
 def corpus(facts,resources):
@@ -117,6 +117,9 @@ def main():
     def java(main_class,side,mode,path):run(['java','-Xmx2G','-cp',os.pathsep.join([str(classes),str(jars[side]),dependency_path]),'dev.horizonlab.parity.'+main_class,mode,path],side+'-'+mode)
     tags=worldgen.tag_resources(jars['server']);fluid_tags=survival.fluid_tag_resources(jars['server']);resources=feature_resources(jars['server'])
     if tags!=worldgen.tag_resources(jars['client']) or fluid_tags!=survival.fluid_tag_resources(jars['client']) or resources!=feature_resources(jars['client']):raise ValueError('reference resources differ')
+    compat=json.loads((lab.ROOT/'crates/horizon-prepare/src/compat_tags.json').read_text(encoding='utf-8'))
+    for name,text in compat.items():
+        if name not in tags:tags[name]=text
     for name,value in [('tags.json',tags),('fluid-tags.json',fluid_tags),('vanilla-features.json',resources)]:(build/name).write_text(json.dumps(value,separators=(',',':')))
     run(['javac','--release',lock['minecraft']['java_major'],'-proc:none','-sourcepath',str(lab.ROOT/'mods/horizon/src/test/java'),'-cp',str(jars['server'])+os.pathsep+dependency_path,'-d',classes,oracle,exporter,*helpers],'compile-java')
     for side in jars:
@@ -135,9 +138,9 @@ def main():
             output.write(json.dumps(fixture,separators=(',',':'))+'\n');count+=1
     fixtures=[inputs,*sorted(build.glob('*.nbt')),*[p for p in sorted(build.glob('*.json')) if p.name!='report.json']];tested_fixtures=fixture_hashes(fixtures)
     print(f'Prepared {count:,} feature fixtures',flush=True)
-    run(['cargo','build','--release','-p','horizon-world','--example','world_probe'],'compile-rust')
+    run(['cargo','build','--profile','fast','-p','horizon-world','--example','world_probe'],'compile-rust')
     metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True))
-    binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
+    binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
     run([binary,'tree_feature_fixture',build],'rust');references=[]
     for side,jar in jars.items():
         java('VanillaTreeFeatureOracle',side,side,build);matched=base.compare(build/(side+'.txt'),build/'rust.txt');print(f'{side}: {matched:,} tree/ore output lines match Rust',flush=True)
@@ -146,7 +149,7 @@ def main():
     if fixture_hashes(fixtures)!=tested_fixtures:raise ValueError('fixtures changed during the run')
     report={'schema':1,'minecraft':lock['minecraft']['version'],'manifest_sha1':lock['minecraft']['manifest_sha1'],'platform':platform.platform(),'java':subprocess.check_output(['java','--version'],text=True).splitlines()[0],
             'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),'fixtures':count,'sources_sha256':tested_sources,'fixtures_sha256':tested_fixtures,'rust_output_sha256':lab.digest(build/'rust.txt','sha256'),'references':references,
-            'scope':'Every vanilla 26.3 minecraft:tree (except pale-moss decorated), minecraft:fallen_tree, minecraft:ore and minecraft:scattered_ore configured feature, decoded from the authenticated JAR data, placed with both random kinds over layered synthetic worlds (open ground, leaf/stone/vine obstacles, flooded mud, near the build limit, podzol with grass) backed by native proto-chunk sections. Ordered level writes and flags, beehive occupants, post-processing marks, results, random tails and the final block diff of every touched chunk are compared, including native leaf distances and edge shape updates. Pale-moss ground patches, real WorldGenRegion write policy, heightmaps and decoration scheduling remain covered elsewhere or pending.'}
+            'scope':'Every vanilla 1.21.5 minecraft:tree (except pale-moss decorated), minecraft:fallen_tree, minecraft:ore and minecraft:scattered_ore configured feature, plus the other non-template/non-fossil/non-freeze configured features, decoded from the authenticated 1.21.5 JAR data (raw configured_feature/placed_feature resources and legacy block-state facts with compat tags), placed with both random kinds over layered synthetic worlds (open ground, leaf/stone/vine obstacles, flooded mud, near the build limit, podzol with grass) backed by native proto-chunk sections. Ordered level writes and flags, beehive occupants, post-processing marks, results, random tails and the final block diff of every touched chunk are compared, including native leaf distances and edge shape updates. Pale-moss ground patches, real WorldGenRegion write policy, heightmaps and decoration scheduling remain covered elsewhere or pending.'}
     lab.write_json(report_path,report);print(f'Scoped tree/ore feature parity passed: {report_path}',flush=True)
 
 

@@ -72,7 +72,7 @@ struct Flags {
         std::collections::HashMap<&'static str, Arc<horizon_client::vanillagen::VanillaTerrain>>,
     >,
     /// What the server's `LevelLoadListener` reports, for the window's
-    /// `LevelLoadingScreen` (`LevelLoadTracker.serverProgress/statusView`).
+    /// `LevelLoadingScreen` (its chunk status map and progress).
     load: Arc<horizon_client::level_loading::ServerLoadView>,
     /// What the world's upgrade has done (`UpgradeProgress`): the window shows it on
     /// `FileFixerProgressScreen` while the file fixers run, and its Cancel stops them.
@@ -301,9 +301,6 @@ pub(super) struct Starting {
     player: String,
     /// The save's folder in `saves/`, for the world icon once joined.
     folder: String,
-    /// `Minecraft.doWorldLoad`'s `newWorld`: the loading screen stays 500 ms
-    /// once the level is ready.
-    new_world: bool,
 }
 
 /// The world to open and the player who owns it.
@@ -352,7 +349,6 @@ impl Game<'_> {
         let player = auth
             .as_ref()
             .map_or_else(|| self.options.player_name(), |a| a.name.clone());
-        let new_world = create.is_some();
         let launch = Launch {
             folder: folder.to_owned(),
             name: name.map(str::to_owned),
@@ -451,7 +447,6 @@ impl Game<'_> {
             ready,
             player,
             folder: folder.to_owned(),
-            new_world,
         });
         // Harnesses, control scripts and runs without a window go on with the world open.
         if self.window.is_none() || super::synchronous_startup(&self.options) {
@@ -496,7 +491,6 @@ impl Game<'_> {
             mut handle,
             player,
             folder,
-            new_world,
             ..
         }) = self.integrated_starting.take()
         else {
@@ -505,14 +499,6 @@ impl Game<'_> {
         handle.world_name = world_name;
         self.server_packs_world_pack(&folder);
         self.connect_local(pipe, &player)?;
-        if let Some(r) = self.remote.as_mut() {
-            // `new LevelLoadTracker(newWorld ? 500L : 0L)`.
-            r.level_load = horizon_client::level_loading::LevelLoadTracker::new(if new_world {
-                horizon_client::level_loading::LEVEL_LOAD_CLOSE_DELAY_MS
-            } else {
-                0
-            });
-        }
         // IntegratedServer.getWorldScreenshotFile: the client grabs the frame
         // the Select World list shows, and needs the save folder for it.
         self.world_icon = Some(WorldIcon {
@@ -631,50 +617,72 @@ impl Game<'_> {
             let stopped = self.stop_integrated();
             return result.and(stopped);
         }
-        let mut next = Instant::now();
-        let mut was_paused = false;
-        while !flags.stop.load(Ordering::Relaxed) {
-            self.run_tasks();
-            if self.agent.hold_server {
-                // Keep servicing control requests so the fixture can release the barrier.
-                // Unlike /tick freeze, no player's queued packets are applied here.
-                self.wait_for_next_server_tick(&mut next, true);
-                continue;
-            }
-            let paused = flags.paused.load(Ordering::Relaxed);
-            if paused && !was_paused {
-                // IntegratedServer.tickServer: the tick the game pauses saves
-                // everything (saveEverything, without flushing), as an
-                // autosave does.
-                log::info!("Saving and pausing game...");
-                self.save_game_with(false)?;
-            }
-            was_paused = paused;
-            if paused {
-                // Only the connections run.
-                self.tick_server_timed(true)?;
-            } else {
-                self.follow_distances(&flags);
-                let started = Instant::now();
-                self.tick_server_timed(false)?;
-                // MinecraftServer.tickServer's tick times, for /tick query.
-                self.clock.record(started.elapsed());
-                self.debug_charts.log_tick(started, started.elapsed());
-                flags.smoothed_tick_ms.store(
-                    self.debug_charts.smoothed_tick_ms.to_bits(),
-                    Ordering::Relaxed,
-                );
-                if let (Some(terrain), Ok(mut terrains)) =
-                    (self.end.locator(), flags.terrain.lock())
-                {
-                    terrains.insert(self.dim.id(), terrain);
+        // The per-dimension level workers live as long as the tick loop:
+        // scoped threads borrowing the shared resources.
+        let (res, pack, options, settings) = (
+            self.res.clone(),
+            self.pack.clone(),
+            self.options.clone(),
+            self.settings.clone(),
+        );
+        std::thread::scope(|scope| -> Result<()> {
+            self.level_workers = Some(super::level_threads::LevelWorkers::spawn(
+                scope,
+                &res,
+                pack,
+                options,
+                settings,
+                &mut self.next_entity,
+            ));
+            let result = (|| -> Result<()> {
+                let mut next = Instant::now();
+                let mut was_paused = false;
+                while !flags.stop.load(Ordering::Relaxed) {
+                    self.run_tasks();
+                    if self.agent.hold_server {
+                        // Keep servicing control requests so the fixture can release the barrier.
+                        // Unlike /tick freeze, no player's queued packets are applied here.
+                        self.wait_for_next_server_tick(&mut next, true);
+                        continue;
+                    }
+                    let paused = flags.paused.load(Ordering::Relaxed);
+                    if paused && !was_paused {
+                        // IntegratedServer.tickServer: the tick the game pauses saves
+                        // everything (saveEverything, without flushing), as an
+                        // autosave does.
+                        log::info!("Saving and pausing game...");
+                        self.save_game_with(false)?;
+                    }
+                    was_paused = paused;
+                    if paused {
+                        // Only the connections run.
+                        self.tick_server_timed(true)?;
+                    } else {
+                        self.follow_distances(&flags);
+                        let started = Instant::now();
+                        self.tick_server_timed(false)?;
+                        // MinecraftServer.tickServer's tick times, for /tick query.
+                        self.clock.record(started.elapsed());
+                        self.debug_charts.log_tick(started, started.elapsed());
+                        flags.smoothed_tick_ms.store(
+                            self.debug_charts.smoothed_tick_ms.to_bits(),
+                            Ordering::Relaxed,
+                        );
+                        if let (Some(terrain), Ok(mut terrains)) =
+                            (self.end.locator(), flags.terrain.lock())
+                        {
+                            terrains.insert(self.dim.id(), terrain);
+                        }
+                    }
+                    self.apply_publish();
+                    self.publish_load_view();
+                    self.wait_for_next_server_tick(&mut next, paused);
                 }
-            }
-            self.apply_publish();
-            self.publish_load_view();
-            self.wait_for_next_server_tick(&mut next, paused);
-        }
-        self.stop_integrated()
+                self.stop_integrated()
+            })();
+            self.level_workers = None;
+            result
+        })
     }
 
     /// After the level of `dim` ticked: the window's debug entries' server

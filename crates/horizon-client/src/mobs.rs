@@ -470,8 +470,34 @@ fn culls_back_faces(key: &str) -> bool {
     matches!(key, "minecraft:bat#main" | "minecraft:turtle_baby#main")
 }
 
+/// `entity-types.json` facts for any entity kind, living or not: the default
+/// dimensions, `MobCategory` ordinal and fire immunity. Used by the Java mod
+/// host's entity snapshot, which carries types the mob system does not load.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityTypeFact {
+    pub width: f32,
+    pub height: f32,
+    pub eye_height: f32,
+    /// `MobCategory` ordinal: 0 monster .. 7 misc (vanilla declaration order).
+    pub category: u8,
+    pub fire_immune: bool,
+}
+fn category_id(name: &str) -> u8 {
+    match name {
+        "monster" => 0,
+        "creature" => 1,
+        "ambient" => 2,
+        "axolotls" => 3,
+        "underground_water_creature" => 4,
+        "water_creature" => 5,
+        "water_ambient" => 6,
+        _ => 7,
+    }
+}
+
 pub struct MobTypes {
     pub types: HashMap<String, MobType>,
+    pub entity_facts: HashMap<String, EntityTypeFact>,
 }
 impl MobTypes {
     pub fn load(root: &Path) -> crate::Result<Self> {
@@ -488,6 +514,26 @@ impl MobTypes {
     fn load_with_models(root: &Path, models_needed: bool) -> crate::Result<Self> {
         let bytes = fs::read(root.join("entity-types.json"))?;
         let types: Value = serde_json::from_slice(&bytes)?;
+        let entity_facts: HashMap<String, EntityTypeFact> = types
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(id, row)| {
+                let width = row["width"].as_f64().unwrap_or(0.6) as f32;
+                let height = row["height"].as_f64().unwrap_or(1.8) as f32;
+                let eye_height = row["eye_height"]
+                    .as_f64()
+                    .unwrap_or(f64::from(height) * 0.85) as f32;
+                let fact = EntityTypeFact {
+                    width,
+                    height,
+                    eye_height,
+                    category: category_id(row["category"].as_str().unwrap_or("misc")),
+                    fire_immune: row["fire_immune"].as_bool().unwrap_or(false),
+                };
+                (id.clone(), fact)
+            })
+            .collect();
         let exact = exact_attributes(&bytes);
         let models = models_needed
             .then(|| -> crate::Result<Value> {
@@ -642,7 +688,10 @@ impl MobTypes {
                 },
             );
         }
-        Ok(Self { types: out })
+        Ok(Self {
+            types: out,
+            entity_facts,
+        })
     }
 }
 pub use horizon_client_core::who::Who;
@@ -1173,6 +1222,9 @@ pub struct Extra {
     /// `Hoglin`'s `CannotBeHunted` save flag: a bastion's own hoglins have it,
     /// so its piglins leave them alone (`Hoglin.canBeHunted`).
     pub cannot_be_hunted: bool,
+    /// `Vindicator.isJohnny`: latched once the custom name is Johnny, saved
+    /// as `Johnny`, and read by the Johnny target goal.
+    pub johnny: bool,
     /// `AbstractHorse.allowStandSliding`: the rider's jump sets it, and a
     /// horse still rearing then goes on with the rider's keys until the rear
     /// ends (`tick` clears it).
@@ -1233,6 +1285,11 @@ pub struct Extra {
     /// `getFirstPassenger`).
     pub mount: Option<u32>,
     pub rider: Option<u32>,
+    /// The living-mob vehicle's body yaw, `(previous, current)` (`yBodyRotO`,
+    /// `yBodyRot`), for `LivingEntityRenderer.solveBodyRot`: set by
+    /// `game/passengers.rs::position_riders`, None when not riding a living
+    /// mob.
+    pub vehicle_body_yaw: Option<(f32, f32)>,
     /// `Entity.boardingCooldown`: ticks after leaving a boat before a boat
     /// can pick this mob up again.
     pub boarding_cooldown: i32,
@@ -1249,7 +1306,8 @@ pub struct Extra {
     /// `Mob.leftHanded`.
     pub left_handed: bool,
     /// The sound variant: index in the species' `*_sound_variant` registry
-    /// (`finalize::sound_variants`); None is the default, `classic`.
+    /// (`finalize::sound_variants`); None is the default, `classic`. Only
+    /// wolves have sound variants in 1.21.5, and so save and read one.
     pub sound_variant: Option<u8>,
     /// `Zombie.canBreakDoors`.
     pub can_break_doors: bool,
@@ -1709,9 +1767,11 @@ pub enum MobEvent {
         from: [f64; 3],
         kind: &'static str,
     },
-    /// `ElderGuardian`'s curse on players within 50 blocks; a silent elder's
+    /// `ElderGuardian`'s curse (`MobEffectUtil.addEffectToPlayersAround` with
+    /// the elder as source) on players within 50 blocks; a silent elder's
     /// shows the apparition without the curse sound.
     ElderCurse {
+        mob: u32,
         at: [f64; 3],
         silent: bool,
     },
@@ -1846,6 +1906,11 @@ pub enum MobEvent {
     SetTarget {
         mob: u32,
         target: Who,
+    },
+    /// `PiglinAi.broadcastUniversalAnger`: the adult piglin picks the nearest
+    /// visible attackable player on its next tick.
+    UniversalAnger {
+        mob: u32,
     },
     /// `StartHuntingHoglin` for a nearby adult piglin: it takes the hoglin as
     /// its anger target (when it has none) and starts its `HUNTED_RECENTLY` wait.
@@ -2068,6 +2133,9 @@ pub enum MobEvent {
         /// A llama's baby, drawn from the parent's random as
         /// `Llama.getBreedOffspring` does.
         llama: Option<Box<super::mobs::llama::Offspring>>,
+        /// A sniffer egg's initial velocity `[vx, 0.2, vz]`, drawn from the
+        /// level random by `new ItemEntity` during the parent's tick.
+        egg_velocity: Option<[f64; 3]>,
     },
     /// Replace a block by name (sheep turning grass to dirt), optionally with
     /// the destroy effect.
@@ -2117,6 +2185,13 @@ pub enum MobEvent {
     /// yet: the level rolls them (the brain has no trade data), so the
     /// behaviour that asked reads them from the next tick on.
     VillagerOffers {
+        mob: u32,
+    },
+    /// `WorkAtPoi.start`'s restock for a villager whose offers are not made
+    /// yet: vanilla's `shouldRestock` asks `getOffers` first, so the level
+    /// rolls them and runs the restock counters and catch-up demand there,
+    /// all within the tick.
+    VillagerRestock {
         mob: u32,
     },
     /// Two villagers make a baby (`VillagerMakeLove.tryToGiveBirth`): the
@@ -2698,6 +2773,12 @@ pub fn apply_brain_events(mobs: &mut [Mob], events: &mut Vec<MobEvent>, from: us
                 }
                 events.remove(i);
             }
+            MobEvent::UniversalAnger { mob } => {
+                if let Some(m) = mobs.iter_mut().find(|m| m.id == mob) {
+                    m.extra.piglin.pending_universal_anger = true;
+                }
+                events.remove(i);
+            }
             MobEvent::StartRiding { rider, vehicle } => {
                 riders::start_riding(mobs, rider, vehicle);
                 events.remove(i);
@@ -3175,17 +3256,12 @@ impl Mob {
         self.extra.main_hand_left || self.extra.left_handed
     }
     /// The player hit this mob (melee): LivingEntity.hurt with knockback.
-    pub fn hurt(
-        &mut self,
-        amount: f32,
-        from: Option<[f64; 3]>,
-        _random: &mut LegacyRandom,
-    ) -> bool {
+    pub fn hurt(&mut self, amount: f32, from: Option<[f64; 3]>, random: &mut LegacyRandom) -> bool {
         let source = match from {
             Some(f) => Damage::player(f),
             None => Damage::of(DamageKind::Generic),
         };
-        self.damage(amount, source)
+        self.damage_with_player_context(amount, source, None, None, Some(random))
     }
     /// LivingEntity.hurtServer: invulnerability frames, armor, knockback and
     /// the last-hurt-by bookkeeping goals read.
@@ -3251,7 +3327,7 @@ impl Mob {
         source: Damage,
         armor_effectiveness: Option<&mut dyn FnMut(f32) -> f32>,
     ) -> bool {
-        self.damage_with_player_context(amount, source, armor_effectiveness, None)
+        self.damage_with_player_context(amount, source, armor_effectiveness, None, None)
     }
     /// The same damage pipeline with a verified causing-player UUID. Unresolved
     /// callers keep using `damage_with`, including its legacy Allay filter.
@@ -3262,18 +3338,21 @@ impl Mob {
         uuid: [i32; 4],
         armor_effectiveness: Option<&mut dyn FnMut(f32) -> f32>,
     ) -> bool {
-        self.damage_with_player_context(amount, source, armor_effectiveness, Some(uuid))
+        self.damage_with_player_context(amount, source, armor_effectiveness, Some(uuid), None)
     }
     /// `LivingEntity.hurtServer`'s shared partial mob adapter. The optional
     /// identity only selects the species filter; the health pipeline is shared.
+    /// `level_random` is the level's random source (`Axolotl.hurtServer`'s
+    /// play-dead rolls draw from it, not the mob's own).
     fn damage_with_player_context(
         &mut self,
         amount: f32,
         source: Damage,
         armor_effectiveness: Option<&mut dyn FnMut(f32) -> f32>,
         player_uuid: Option<[i32; 4]>,
+        level_random: Option<&mut LegacyRandom>,
     ) -> bool {
-        axolotl::before_damage(self, amount, &source);
+        axolotl::before_damage(self, amount, &source, level_random);
         raider::note_hurt(self);
         // SulfurCube.hurtServer: the priming and a block's immune knockback
         // come before LivingEntity's checks, so a primed (invulnerable) cube
@@ -3459,9 +3538,12 @@ impl Mob {
         if let Some(who) = source.attacker {
             self.ai.last_hurt_by = Some(who);
             self.ai.last_hurt_by_time = self.age as i32;
+            // A new attacker replaces any loaded persistent-anger reference.
+            self.ai.angry_at_ref = None;
             if who == Who::Player {
                 self.ai.last_hurt_by_player = 100;
             }
+            ai::queue_hurt_by(self, who, player_uuid);
         }
         // dealDefaultKnockback, unless the damage type is tagged no_knockback;
         // a source without a position knocks in a random direction.
@@ -3677,7 +3759,13 @@ impl Mob {
         // LivingEntity.tick: CombatTracker.recheckStatus.
         let alive = self.alive();
         self.combat.recheck(alive, self.age);
-        ai::tick(self, w, level_random, events)
+        let keep = ai::tick(self, w, level_random, events);
+        if !self.removed {
+            // Entity.setPosRaw's level callback moves the entity's section during
+            // travel, before the next mob ticks: other mobs' queries see it there.
+            self.track_section();
+        }
+        keep
     }
     /// The section the mob is in, noted when it changes (`EntitySection` lists).
     fn track_section(&mut self) {
@@ -5429,13 +5517,16 @@ mod effect_refusal_tests {
         );
         // Spider.canBeAffected and CaveSpider's inheritance: poison is refused, and a
         // nautilus refuses it too (AbstractNautilus.canBeAffected), the zombie one
-        // through the same override, an ordinary mob not at all.
-        for spider in [
-            "minecraft:spider",
-            "minecraft:cave_spider",
-            "minecraft:nautilus",
-        ] {
+        // through the same override, an ordinary mob not at all. Nautiluses are
+        // 26.3-only and absent from the 1.21.5 prepared data.
+        for spider in ["minecraft:spider", "minecraft:cave_spider"] {
             assert_eq!(refused(spider, "minecraft:poison"), (false, 0), "{spider}");
+        }
+        if types.types.contains_key("minecraft:nautilus") {
+            assert_eq!(
+                refused("minecraft:nautilus", "minecraft:poison"),
+                (false, 0)
+            );
         }
         assert_eq!(refused("minecraft:cow", "minecraft:poison"), (true, 1));
         // WitherBoss.addEffect returns false: the boss takes no effect at all.
@@ -5462,15 +5553,18 @@ mod effect_refusal_tests {
             (true, 1)
         );
         assert_eq!(refused("minecraft:zombie", "minecraft:wither"), (true, 1));
-        // Parched.canBeAffected: weakness only, slowness takes.
-        assert_eq!(
-            refused("minecraft:parched", "minecraft:weakness"),
-            (false, 0)
-        );
-        assert_eq!(
-            refused("minecraft:parched", "minecraft:slowness"),
-            (true, 1)
-        );
+        // Parched.canBeAffected: weakness only, slowness takes. Parched is
+        // 26.3-only and absent from the 1.21.5 prepared data.
+        if types.types.contains_key("minecraft:parched") {
+            assert_eq!(
+                refused("minecraft:parched", "minecraft:weakness"),
+                (false, 0)
+            );
+            assert_eq!(
+                refused("minecraft:parched", "minecraft:slowness"),
+                (true, 1)
+            );
+        }
     }
 
     /// Squid.hurtServer reports a hit only when a living entity dealt it, so

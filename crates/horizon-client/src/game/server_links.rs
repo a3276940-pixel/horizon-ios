@@ -44,6 +44,16 @@ pub(super) fn valid_untrusted_uri(uri: &str) -> bool {
     }
     !uri.chars().any(|c| c.is_control() || c == ' ')
 }
+/// `ServerLinks.findKnownType`: the first entry whose kind is the requested
+/// known link type; custom labels never match. 1.21.5 calls it with
+/// `BUG_REPORT` when building disconnection details.
+#[allow(dead_code)] // the disconnect screen does not show the server's bug-report link yet
+pub(super) fn find_known_type(links: &[ServerLink], kind: i32) -> Option<&ServerLink> {
+    links
+        .iter()
+        .find(|l| matches!(l.kind, ServerLinkKind::Known(id) if id == kind))
+}
+
 /// `ClientCommonPacketListenerImpl.handleServerLinks`: keep only the links
 /// that validate, warning about the dropped ones.
 pub(super) fn trusted(links: Vec<ServerLink>) -> Vec<ServerLink> {
@@ -409,6 +419,37 @@ mod tests {
             confirm_link_labels(false),
             ["gui.yes", "gui.copy_link_to_clipboard", "gui.no"]
         );
+    }
+
+    #[test]
+    fn find_known_type_returns_first_matching_known_link() {
+        let links = vec![
+            ServerLink {
+                kind: ServerLinkKind::Custom(horizon_protocol::text::literal("Custom")),
+                link: "https://custom.example".into(),
+            },
+            ServerLink {
+                kind: ServerLinkKind::Known(1),
+                link: "https://status.example".into(),
+            },
+            ServerLink {
+                kind: ServerLinkKind::Known(1),
+                link: "https://second.example".into(),
+            },
+            ServerLink {
+                kind: ServerLinkKind::Known(0),
+                link: "https://bugs.example".into(),
+            },
+        ];
+        assert_eq!(
+            find_known_type(&links, 1).map(|l| l.link.as_str()),
+            Some("https://status.example")
+        );
+        assert_eq!(
+            find_known_type(&links, 0).map(|l| l.link.as_str()),
+            Some("https://bugs.example")
+        );
+        assert!(find_known_type(&links, 2).is_none());
     }
 
     #[test]

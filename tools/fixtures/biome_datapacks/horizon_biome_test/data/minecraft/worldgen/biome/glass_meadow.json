@@ -1,30 +1,22 @@
 {
-  "attributes": {
-    "minecraft:gameplay/natural_mob_spawns": {
-      "argument": {
-        "spawn_costs": {},
-        "spawns_by_category": {
-          "creature": [
-            { "type": "minecraft:pig", "count": 4, "weight": 10 },
-            { "type": "minecraft:cow", "count": 4, "weight": 8 }
-          ],
-          "monster": [
-            { "type": "minecraft:zombie", "count": 4, "weight": 95 },
-            { "type": "minecraft:skeleton", "count": 4, "weight": 100 }
-          ]
-        }
-      },
-      "modifier": "overlay"
-    },
-    "minecraft:visual/fog_color": "#ffd0f0",
-    "minecraft:visual/sky_color": "#ff9ad5"
-  },
-  "carvers": ["minecraft:cave"],
+  "carvers": [
+    "minecraft:cave"
+  ],
   "downfall": 0.8,
   "effects": {
-    "foliage_color": "#ff40c0",
-    "grass_color": "#40e0ff",
-    "water_color": "#2ae0c8"
+    "fog_color": 16765168,
+    "sky_color": 16751317,
+    "water_color": 2810056,
+    "water_fog_color": 329011,
+    "foliage_color": 16728256,
+    "grass_color": 4251903,
+    "mood_sound": {
+      "block_search_extent": 8,
+      "offset": 2.0,
+      "sound": "minecraft:ambient.cave",
+      "tick_delay": 6000
+    },
+    "music_volume": 1.0
   },
   "features": [
     [],
@@ -33,12 +25,56 @@
     [],
     [],
     [],
-    ["minecraft:ore_dirt", "minecraft:ore_coal_upper"],
+    [
+      "minecraft:ore_dirt",
+      "minecraft:ore_coal_upper"
+    ],
     [],
     [],
-    ["minecraft:trees_plains", "minecraft:flower_plains", "minecraft:patch_grass_plain"],
+    [
+      "minecraft:trees_plains",
+      "minecraft:flower_plains",
+      "minecraft:patch_grass_plain"
+    ],
     []
   ],
   "has_precipitation": true,
+  "spawn_costs": {},
+  "spawners": {
+    "ambient": [],
+    "axolotls": [],
+    "creature": [
+      {
+        "type": "minecraft:pig",
+        "maxCount": 4,
+        "minCount": 4,
+        "weight": 10
+      },
+      {
+        "type": "minecraft:cow",
+        "maxCount": 4,
+        "minCount": 4,
+        "weight": 8
+      }
+    ],
+    "misc": [],
+    "monster": [
+      {
+        "type": "minecraft:zombie",
+        "maxCount": 4,
+        "minCount": 4,
+        "weight": 95
+      },
+      {
+        "type": "minecraft:skeleton",
+        "maxCount": 4,
+        "minCount": 4,
+        "weight": 100
+      }
+    ],
+    "underground_water_creature": [],
+    "water_ambient": [],
+    "water_creature": []
+  },
   "temperature": 0.7
 }

@@ -5,14 +5,17 @@
 //! a few percent of arguments. Vanilla's own results differ between machines
 //! too, because HotSpot replaces some `Math` methods with intrinsics:
 //!
-//! - `atan2`, `atan`, `asin`, `acos` and `hypot` are `StrictMath`'s (fdlibm)
-//!   everywhere.
-//! - On x86-64, `sin`, `cos`, `tan`, `exp`, `log`, `log10` and `pow` are
-//!   Intel's libm stubs, which round like glibc for nearly every argument;
-//!   there they use the platform libm, as before. Windows' libm (Microsoft's)
-//!   rounds `sin` and `cos` differently for about 3% of arguments, so there
-//!   they are correctly rounded instead ([`exact`]), as Intel's stubs are for
-//!   all but about 0.1%.
+//! - `atan2`, `atan`, `asin`, `acos`, `hypot` and `tan` are `StrictMath`'s
+//!   (fdlibm) everywhere.
+//! - On x86-64, `sin` and `cos` are Intel's libm stubs: [`x86_64`] ports
+//!   the stub's table-driven main range, the tiny/subnormal branches and
+//!   the NaN/Infinity behaviour bit for bit; arguments outside that main
+//!   range (`|x| >= 90112`) fall back to the platform, as the AArch64 stub
+//!   does beyond its reduced range. `exp`, `log`, `log10` and `pow`
+//!   still use the platform libm. Elsewhere, Windows' libm (Microsoft's)
+//!   rounds `sin` and `cos` differently for about 3% of arguments, so
+//!   there they are correctly rounded instead ([`exact`]), as Intel's stubs
+//!   are for all but about 0.1%.
 //! - On AArch64 only `sin` and `cos` are intrinsics: fdlibm's kernels
 //!   evaluated with fused multiply-adds (`macroAssembler_aarch64_trig.cpp`).
 //!   Everything else is `StrictMath`.
@@ -37,10 +40,15 @@ pub fn round_f32(a: f32) -> i32 {
     }
 }
 
+/// `Math.sin` and `Math.cos` on x86-64 HotSpot.
+pub mod x86_64;
+
 /// `Math.sin`.
 pub fn sin(x: f64) -> f64 {
     if cfg!(target_arch = "aarch64") {
         aarch64::sin(x)
+    } else if cfg!(target_arch = "x86_64") {
+        x86_64::sin(x)
     } else if cfg!(windows) {
         exact::sin(x)
     } else {
@@ -52,6 +60,8 @@ pub fn sin(x: f64) -> f64 {
 pub fn cos(x: f64) -> f64 {
     if cfg!(target_arch = "aarch64") {
         aarch64::cos(x)
+    } else if cfg!(target_arch = "x86_64") {
+        x86_64::cos(x)
     } else if cfg!(windows) {
         exact::cos(x)
     } else {
@@ -59,13 +69,9 @@ pub fn cos(x: f64) -> f64 {
     }
 }
 
-/// `Math.tan`.
+/// `Math.tan`: `StrictMath.tan`'s fdlibm result on every platform.
 pub fn tan(x: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
-        libm::tan(x)
-    } else {
-        x.tan()
-    }
+    libm::tan(x)
 }
 
 /// `Math.exp`.
@@ -794,7 +800,7 @@ pub mod exact {
 
 #[cfg(test)]
 mod tests {
-    use super::{aarch64, exact, fdlibm, round_f32};
+    use super::{aarch64, exact, fdlibm, round_f32, x86_64};
 
     #[test]
     fn round_f32_is_exact_like_java() {
@@ -870,6 +876,29 @@ mod tests {
         assert_eq!(exact::sin(std::f64::consts::FRAC_PI_2), 1.0);
         assert_eq!(exact::cos(std::f64::consts::PI), -1.0);
         assert_eq!(exact::sin(3.0e6), 3.0e6f64.sin());
+    }
+
+    /// OpenJDK 21 x86-64 HotSpot's `Math.sin`/`Math.cos` stubs.
+    #[test]
+    fn matches_hotspot_on_x86_64() {
+        for (x, sin, cos) in x86_64::X86_64_VECTORS {
+            let x = f64::from_bits(x);
+            assert_eq!(x86_64::sin(x).to_bits(), sin, "sin({x:e})");
+            assert_eq!(x86_64::cos(x).to_bits(), cos, "cos({x:e})");
+        }
+        assert_eq!(x86_64::sin(0.0).to_bits(), 0);
+        assert_eq!(x86_64::sin(-0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(x86_64::cos(0.0), 1.0);
+        assert_eq!(x86_64::cos(-0.0), 1.0);
+        assert_eq!(x86_64::sin(1e-300), 1e-300);
+        assert_eq!(x86_64::cos(1e-300), 1.0);
+        assert_eq!(x86_64::sin(f64::INFINITY).to_bits(), 0xfff8_0000_0000_0000);
+        assert_eq!(
+            x86_64::cos(f64::NEG_INFINITY).to_bits(),
+            0xfff8_0000_0000_0000
+        );
+        assert!(x86_64::sin(f64::NAN).is_nan());
+        assert!(x86_64::cos(f64::NAN).is_nan());
     }
 
     fn check1(f: fn(f64) -> f64, (x, expected): (u64, u64)) {

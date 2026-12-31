@@ -15,7 +15,7 @@ use horizon_client::world_primitives::{
 /// A frame's primitives as the renderer draws them, depth tested and through walls.
 #[derive(Default)]
 pub(super) struct PrimitiveGeometry {
-    quads: [Vec<Vertex>; 2],
+    pub(super) quads: [Vec<Vertex>; 2],
     lines: [Vec<[f32; 8]>; 2],
 }
 
@@ -27,6 +27,25 @@ impl PrimitiveGeometry {
             lines: &self.lines[0],
             lines_through: &self.lines[1],
         }
+    }
+
+    /// Appends camera-relative line segments from a Java world mesh, clipped at the near plane
+    /// like the native lines, in the depth-tested or through-walls bucket.
+    pub(super) fn push_world_lines(&mut self, through: bool, lines: &[Line], view: glam::Mat4) {
+        if lines.is_empty() {
+            return;
+        }
+        self.lines[usize::from(through)]
+            .extend(gizmos::camera_relative(lines, [0.0; 3], view));
+    }
+
+    /// Appends one triangle from a Java world mesh (camera-relative world corners) as a quad
+    /// whose fourth corner repeats the third: the quad pipeline draws two triangles and the second
+    /// is degenerate.
+    pub(super) fn push_world_triangle(&mut self, through: bool, corners: [Vertex; 3]) {
+        let quads = &mut self.quads[usize::from(through)];
+        quads.extend(corners);
+        quads.push(corners[2]);
     }
 }
 
@@ -42,118 +61,119 @@ impl Game<'_> {
         let mut primitives = WorldPrimitives::default();
         self.native_world_primitives(alpha as f32, camera.to_array(), &mut primitives);
         let mut out = PrimitiveGeometry::default();
-        if primitives.is_empty() {
-            return out;
-        }
-        let atlas = &self.gui.atlas;
-        let white = horizon_client::gfx::lightning::white_uv(&atlas.font.white());
-        let beam_sprite = atlas.sprites.get("entity/beacon_beam").copied();
-        // BeaconRenderer's animation time: game time mod 40 plus the partial tick.
-        let time = self.world.game_time.rem_euclid(40) as f32 + alpha as f32;
-        let relative = |p: [f64; 3]| (glam::DVec3::from_array(p) - camera).as_vec3();
-        let mut lines: [Vec<Line>; 2] = Default::default();
-        let mut texts = Vec::new();
-        for primitive in primitives.iter() {
-            let through = usize::from(primitive.through_walls);
-            let quads = &mut out.quads[through];
-            match &primitive.shape {
-                PrimitiveShape::Line {
-                    from,
-                    to,
-                    color,
-                    width,
-                } if finite(from) && finite(to) && width.is_finite() => {
-                    lines[through].push(Line {
-                        start: *from,
-                        end: *to,
-                        color: *color,
-                        width: *width,
-                    });
-                }
-                PrimitiveShape::BoxOutline {
-                    min,
-                    max,
-                    color,
-                    width,
-                } if finite(min) && finite(max) && width.is_finite() => {
-                    let mut edges = Gizmos::default();
-                    edges.cuboid(*min, *max, *color, *width);
-                    lines[through].extend(edges.lines);
-                }
-                PrimitiveShape::FilledBox { min, max, color } if finite(min) && finite(max) => {
-                    let color = vertex_color(*color, 255);
-                    for quad in gizmos::cuboid_fill_quads(*min, *max) {
-                        quads.extend(quad.map(|corner| plain(relative(corner), white, color)));
+        if !primitives.is_empty() {
+            let atlas = &self.gui.atlas;
+            let white = horizon_client::gfx::lightning::white_uv(&atlas.font.white());
+            let beam_sprite = atlas.sprites.get("entity/beacon_beam").copied();
+            // BeaconRenderer's animation time: game time mod 40 plus the partial tick.
+            let time = self.world.game_time.rem_euclid(40) as f32 + alpha as f32;
+            let relative = |p: [f64; 3]| (glam::DVec3::from_array(p) - camera).as_vec3();
+            let mut lines: [Vec<Line>; 2] = Default::default();
+            let mut texts = Vec::new();
+            for primitive in primitives.iter() {
+                let through = usize::from(primitive.through_walls);
+                let quads = &mut out.quads[through];
+                match &primitive.shape {
+                    PrimitiveShape::Line {
+                        from,
+                        to,
+                        color,
+                        width,
+                    } if finite(from) && finite(to) && width.is_finite() => {
+                        lines[through].push(Line {
+                            start: *from,
+                            end: *to,
+                            color: *color,
+                            width: *width,
+                        });
                     }
-                }
-                PrimitiveShape::Beam {
-                    base,
-                    height,
-                    color,
-                } if finite(base) => {
-                    let Some(sprite) = beam_sprite else {
-                        continue;
-                    };
-                    // `beam` draws around the block's centre, half a block in from its corner.
-                    let corner = relative(*base) - glam::Vec3::new(0.5, 0.0, 0.5);
-                    let start = quads.len();
-                    beam(
-                        glam::Mat4::from_translation(corner),
-                        BeamShape {
-                            scale: 1.0,
-                            time,
-                            start: 0,
-                            height: (*height).min(MAX_BEAM_HEIGHT) as i32,
-                            color: color & 0xFF_FFFF,
-                            solid_radius: 0.2,
-                            glow_radius: 0.25,
-                        },
-                        sprite,
-                        quads,
-                    );
-                    // The colour's alpha scales the beacon's own (the core's 255, the glow's 32).
-                    for v in &mut quads[start..] {
-                        let a = (v.color >> 24) * (color >> 24) / 255;
-                        v.color = a << 24 | v.color & 0xFF_FFFF;
+                    PrimitiveShape::BoxOutline {
+                        min,
+                        max,
+                        color,
+                        width,
+                    } if finite(min) && finite(max) && width.is_finite() => {
+                        let mut edges = Gizmos::default();
+                        edges.cuboid(*min, *max, *color, *width);
+                        lines[through].extend(edges.lines);
                     }
-                }
-                PrimitiveShape::Text {
-                    at,
-                    text,
-                    color,
-                    scale,
-                    scale_with_distance,
-                    background,
-                } if finite(at) => {
-                    let o = glam::DVec3::from_array(*at) - camera;
-                    let unit = text_unit(*scale, *scale_with_distance, o.length());
-                    if unit > 0.0 {
-                        texts.push((through, o, text.clone(), *color, unit, *background));
+                    PrimitiveShape::FilledBox { min, max, color } if finite(min) && finite(max) => {
+                        let color = vertex_color(*color, 255);
+                        for quad in gizmos::cuboid_fill_quads(*min, *max) {
+                            quads.extend(quad.map(|corner| plain(relative(corner), white, color)));
+                        }
                     }
+                    PrimitiveShape::Beam {
+                        base,
+                        height,
+                        color,
+                    } if finite(base) => {
+                        let Some(sprite) = beam_sprite else {
+                            continue;
+                        };
+                        // `beam` draws around the block's centre, half a block in from its corner.
+                        let corner = relative(*base) - glam::Vec3::new(0.5, 0.0, 0.5);
+                        let start = quads.len();
+                        beam(
+                            glam::Mat4::from_translation(corner),
+                            BeamShape {
+                                scale: 1.0,
+                                time,
+                                start: 0,
+                                height: (*height).min(MAX_BEAM_HEIGHT) as i32,
+                                color: color & 0xFF_FFFF,
+                                solid_radius: 0.2,
+                                glow_radius: 0.25,
+                            },
+                            sprite,
+                            quads,
+                        );
+                        // The colour's alpha scales the beacon's own (the core's 255, the glow's 32).
+                        for v in &mut quads[start..] {
+                            let a = (v.color >> 24) * (color >> 24) / 255;
+                            v.color = a << 24 | v.color & 0xFF_FFFF;
+                        }
+                    }
+                    PrimitiveShape::Text {
+                        at,
+                        text,
+                        color,
+                        scale,
+                        scale_with_distance,
+                        background,
+                    } if finite(at) => {
+                        let o = glam::DVec3::from_array(*at) - camera;
+                        let unit = text_unit(*scale, *scale_with_distance, o.length());
+                        if unit > 0.0 {
+                            texts.push((through, o, text.clone(), *color, unit, *background));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            for (through, o, text, color, unit, background) in texts {
+                // A line of text is 9 font pixels tall, hung below its anchor: lift it by half.
+                let line = [(
+                    Text::colored(text, color & 0xFF_FFFF),
+                    f64::from(unit * 4.5),
+                )];
+                let patches = self.name_tag_quads(
+                    o,
+                    &line,
+                    color >> 24,
+                    background,
+                    0,
+                    0,
+                    unit,
+                    &mut out.quads[through],
+                );
+                self.map_patches.extend(patches);
+            }
+            let at = camera.to_array();
+            out.lines = lines.map(|lines| gizmos::camera_relative(&lines, at, view));
         }
-        for (through, o, text, color, unit, background) in texts {
-            // A line of text is 9 font pixels tall, hung below its anchor: lift it by half.
-            let line = [(
-                Text::colored(text, color & 0xFF_FFFF),
-                f64::from(unit * 4.5),
-            )];
-            let patches = self.name_tag_quads(
-                o,
-                &line,
-                color >> 24,
-                background,
-                0,
-                0,
-                unit,
-                &mut out.quads[through],
-            );
-            self.map_patches.extend(patches);
-        }
-        let at = camera.to_array();
-        out.lines = lines.map(|lines| gizmos::camera_relative(&lines, at, view));
+        // Java mods' world draws (MaLiLib/Litematica), into the same buckets.
+        self.java_host_world_geometry(camera, view, &mut out);
         out
     }
 }

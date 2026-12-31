@@ -14,6 +14,7 @@ use super::{
     brain::{Timed, living_near},
     path::{Path, PathNode},
 };
+use crate::merchant::Trader;
 use horizon_core::{
     geometry::Vec3,
     random::{LegacyRandom, RandomSource},
@@ -444,6 +445,15 @@ pub struct Bx<'a, 'w> {
 
 /// `Brain.tick` (from `Villager.customServerAiStep`).
 pub fn tick(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<MobEvent>) {
+    // `Villager.customServerAiStep`'s deferred trade level-up: while the
+    // villager is not trading, the 40-tick timer counts down. The level-up
+    // itself (next offers, regeneration) is the game's, when the timer is 0.
+    if !m.extra.flag2
+        && let Some(t) = m.extra.trade.as_mut()
+        && t.update_merchant_timer > 0
+    {
+        t.update_merchant_timer -= 1;
+    }
     if brain(m).is_none() {
         let seed = i64::from(m.id);
         init(m, w.game_time, w.day_time, seed);
@@ -1732,7 +1742,7 @@ impl B {
                         pos: site,
                     });
                 }
-                restock_if_due(m, cx.w);
+                restock_if_due(m, cx.w, cx.events);
                 true
             }
             B::HarvestFarmland {
@@ -1812,7 +1822,7 @@ impl B {
                     return false;
                 }
                 let next = path.next_node();
-                if *last_node == Some(next) {
+                if last_node.as_ref().is_some_and(|last| last.same_node(&next)) {
                     *cooldown = 20;
                 } else {
                     *cooldown -= 1;
@@ -1931,18 +1941,15 @@ impl B {
             ),
             B::GoToWantedItem(r) => one(
                 || {
+                    // `GoToWantedItem.create`: `body.canPickUpLoot()` and
+                    // `item.closerThan(body, 4)`.
+                    let Some(at) = wanted_item_target(m) else {
+                        return false;
+                    };
                     let mm = mem(m);
                     if mm.walk_target.present() {
                         return false;
                     }
-                    let Some(at) = mm.nearest_wanted_item.value() else {
-                        return false;
-                    };
-                    // item.closerThan(body, 4); a villager can pick up loot.
-                    if m.position.distance_squared(Vec3::new(at[0], at[1], at[2])) >= 16.0 {
-                        return false;
-                    }
-                    let mm = mem(m);
                     // The item's eye height is 0.2125.
                     mm.look_target
                         .set(Tracker::Point([at[0], at[1] + 0.2125, at[2]]));
@@ -2877,10 +2884,11 @@ impl B {
             } => {
                 let still = path.is_some()
                     && last_target.is_some()
-                    && mem(m)
-                        .walk_target
-                        .value()
-                        .is_some_and(|walk| !m.ai.nav.is_done() && !reached(m, cx.w, &walk));
+                    && mem(m).walk_target.value().is_some_and(|walk| {
+                        !m.ai.nav.is_done()
+                            && !reached(m, cx.w, &walk)
+                            && !is_walk_target_spectator(cx.w, &walk)
+                    });
                 if now > t.end || !still {
                     self.do_stop(m, cx);
                     return;
@@ -3355,7 +3363,7 @@ fn manhattan_sq(a: [i32; 3], b: [i32; 3]) -> i64 {
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
+        (Some(a), Some(b)) => a.same_as(Some(b)) && a.target == b.target,
         _ => false,
     }
 }
@@ -3380,6 +3388,14 @@ pub(super) fn reached(m: &Mob, w: &MobWorld, walk: &WalkTarget) -> bool {
     walk.target
         .block(w)
         .is_some_and(|p| manhattan(p, block_of(m.position)) <= walk.close)
+}
+/// `MoveToTargetSink.isWalkTargetSpectator`: the walk target follows an
+/// entity that is a player in spectator mode.
+pub(super) fn is_walk_target_spectator(w: &MobWorld, walk: &WalkTarget) -> bool {
+    match walk.target {
+        Tracker::Entity(who, _) => w.target_info(who).is_some_and(|t| t.spectator),
+        _ => false,
+    }
 }
 /// `MoveToTargetSink.tryComputePath`, for the brains on these memories
 /// (villager, monster, warden): `cant_reach` is the brain's
@@ -3486,10 +3502,37 @@ fn play_work_sound(m: &mut Mob, cx: &mut Bx) {
     }
 }
 /// `WorkAtPoi.start`'s restock.
-fn restock_if_due(m: &mut Mob, w: &MobWorld) {
-    let day = w.day_time.div_euclid(24000);
+fn restock_if_due(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    if m.species() != Species::Villager {
+        return;
+    }
+    // `shouldRestock` asks `getOffers`, which rolls a never-traded villager's
+    // offers on the spot — but only on a new day (catch-up demand) or when
+    // restocking is allowed (`needsToRestock`); otherwise it returns without
+    // rolling. The level does that roll (the brain has no trade data) and
+    // runs the counters and catch-up demand on them there.
+    if m.extra.trade.as_ref().is_none_or(|t| t.unset) {
+        let trade = m
+            .extra
+            .trade
+            .get_or_insert_with(|| {
+                Box::new(Trader {
+                    unset: true,
+                    ..Default::default()
+                })
+            })
+            .as_mut();
+        trade.unset = true;
+        if trade.restock_rolls_offers(w.game_time, w.day_time) {
+            events.push(MobEvent::VillagerRestock { mob: m.id });
+        } else {
+            // `shouldRestock` stamps the check day time even when it never asks.
+            trade.check_day = w.day_time;
+        }
+        return;
+    }
     if let Some(t) = m.extra.trade.as_mut()
-        && t.should_restock(w.game_time, day)
+        && t.should_restock(w.game_time, w.day_time)
     {
         t.restock(w.game_time);
     }
@@ -3518,11 +3561,11 @@ fn farmland_around(m: &Mob, w: &MobWorld) -> Vec<[i32; 3]> {
     }
     valid
 }
-/// Farmland subclasses include mod templates.
+/// Farmland subclasses include mod templates (1.21.5 `FarmBlock`).
 fn farmland(w: &MobWorld, p: [i32; 3]) -> bool {
     w.facts
         .get(w.world.block(p[0], p[1], p[2]))
-        .has_class("FarmlandBlock")
+        .has_class("FarmBlock")
 }
 /// `HarvestFarmland.validPos`: a ripe CropBlock or air above farmland.
 fn farmland_valid(w: &MobWorld, p: [i32; 3]) -> bool {
@@ -3652,14 +3695,39 @@ impl PoiMem {
             PoiMem::Meeting => mm.meeting_point.value(),
         }
     }
+    /// `Villager.releasePoi`: Horizon has no PoiManager ticket table; the
+    /// tickets are derived from the villagers' memories (`tickets`,
+    /// `others_tickets`), so dropping the memory releases the claim. The
+    /// mob's saved/seen copies (`extra.home` for the job site, `extra.bed` for
+    /// home, `extra.meeting`) are cleared at once too.
     fn clear(self, m: &mut Mob) {
-        let mm = mem(m);
-        match self {
-            PoiMem::Job => mm.job_site.clear(),
-            PoiMem::Potential => mm.potential_job_site.clear(),
-            PoiMem::Home => mm.home.clear(),
-            PoiMem::Meeting => mm.meeting_point.clear(),
+        if let Some(e) = super::villager::ext_mut(m).brain.as_deref_mut() {
+            let mm = &mut e.mem;
+            match self {
+                PoiMem::Job => mm.job_site.clear(),
+                PoiMem::Potential => mm.potential_job_site.clear(),
+                PoiMem::Home => mm.home.clear(),
+                PoiMem::Meeting => mm.meeting_point.clear(),
+            }
         }
+        match self {
+            PoiMem::Job => m.extra.home = None,
+            PoiMem::Home => m.extra.bed = None,
+            PoiMem::Meeting => m.extra.meeting = None,
+            PoiMem::Potential => {}
+        }
+    }
+}
+/// `Villager.releaseAllPois`: home, job site, potential job site and meeting
+/// point. `PoiMem::clear` releases each memory's derived ticket as well.
+pub fn release_all_pois(m: &mut Mob) {
+    for which in [
+        PoiMem::Home,
+        PoiMem::Job,
+        PoiMem::Potential,
+        PoiMem::Meeting,
+    ] {
+        which.clear(m);
     }
 }
 fn dist_sqr(a: [i32; 3], b: [i32; 3]) -> i64 {
@@ -4541,6 +4609,201 @@ pub fn take_item_scan(m: &mut Mob) -> bool {
 pub fn set_wanted_item(m: &mut Mob, at: Option<[f64; 3]>) {
     mem(m).nearest_wanted_item.set_opt(at);
 }
+/// `GoToWantedItem.create`: `body.canPickUpLoot()` and
+/// `item.closerThan(body, 4)`. In vanilla the sensor behind this
+/// (`NearestItemSensor` via `Villager.wantsToPickUp`) has no
+/// `canPickUpLoot` check, unlike `Piglin.wantsToPickUp`, so a stale
+/// `NEAREST_VISIBLE_WANTED_ITEM` memory is ignored here, not targeted.
+fn wanted_item_target(m: &Mob) -> Option<[f64; 3]> {
+    if !m.can_pick_up_loot() {
+        return None;
+    }
+    let at = mem_ref(m)?.nearest_wanted_item.value()?;
+    (m.position.distance_squared(Vec3::new(at[0], at[1], at[2])) < 16.0).then_some(at)
+}
+
+#[cfg(test)]
+mod release_poi_tests {
+    use super::*;
+
+    #[test]
+    fn releasing_a_poi_clears_its_memory_and_the_mobs_saved_copy() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = Species::Villager;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        m.extra.home = Some([1, 2, 3]);
+        m.extra.bed = Some([4, 5, 6]);
+        m.extra.meeting = Some([7, 8, 9]);
+        {
+            let mm = mem(&mut m);
+            mm.job_site.set([1, 2, 3]);
+            mm.potential_job_site.set([10, 11, 12]);
+            mm.home.set([4, 5, 6]);
+            mm.meeting_point.set([7, 8, 9]);
+        }
+        // ReleasePoi of the job site frees only that claim.
+        PoiMem::Job.clear(&mut m);
+        assert_eq!(m.extra.home, None);
+        assert_eq!(mem_ref(&m).unwrap().job_site.value(), None);
+        assert_eq!(m.extra.bed, Some([4, 5, 6]));
+        assert_eq!(m.extra.meeting, Some([7, 8, 9]));
+        // ReleaseAllPois releases home, job site, potential job site and meeting.
+        release_all_pois(&mut m);
+        assert_eq!(m.extra.bed, None);
+        assert_eq!(m.extra.meeting, None);
+        let mm = mem_ref(&m).unwrap();
+        assert_eq!(mm.home.value(), None);
+        assert_eq!(mm.potential_job_site.value(), None);
+        assert_eq!(mm.meeting_point.value(), None);
+        assert_eq!(mm.job_site.value(), None);
+    }
+
+    #[test]
+    fn releasing_pois_without_a_brain_leaves_no_brain_behind() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = Species::Villager;
+        let mut m = Mob::new(2, kind, Vec3::ZERO, 0.0);
+        m.extra.home = Some([1, 2, 3]);
+        release_all_pois(&mut m);
+        assert_eq!(m.extra.home, None);
+        assert!(crate::mobs::villager::ext(&m).is_none_or(|e| e.brain.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod wanted_item_target_tests {
+    use super::*;
+
+    #[test]
+    fn a_villager_that_cannot_pick_up_loot_does_not_target_wanted_items() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = Species::Villager;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        mem(&mut m).nearest_wanted_item.set([1.0, 0.0, 0.0]);
+        assert_eq!(wanted_item_target(&m), Some([1.0, 0.0, 0.0]));
+        m.extra.pick_up_loot = false;
+        assert_eq!(wanted_item_target(&m), None);
+        // A stale memory is not targeted when loot pickup is off.
+        assert_eq!(
+            mem_ref(&m).and_then(|mm| mm.nearest_wanted_item.value()),
+            Some([1.0, 0.0, 0.0])
+        );
+        // ...and the same memory is targeted again once the flag is back on.
+        m.extra.pick_up_loot = true;
+        assert_eq!(wanted_item_target(&m), Some([1.0, 0.0, 0.0]));
+    }
+}
+
+#[cfg(test)]
+mod restock_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `WorkAtPoi.start` on a villager whose offers were never rolled:
+    /// `shouldRestock` asks `getOffers`, so the tick asks the level to roll
+    /// them (`VillagerRestock`) instead of skipping the restock altogether.
+    /// A profession change before the first roll keeps the experience.
+    #[test]
+    #[ignore = "daily"]
+    fn work_site_asks_the_level_to_roll_a_never_traded_villagers_offers() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
+        );
+        let ran = crate::mobs::world::with_resource_test_world(
+            &root,
+            &[],
+            true,
+            |_, _| {},
+            |world, types| {
+                let mut world = world.clone();
+                world.game_time = 6000;
+                world.day_time = 2000;
+                let mut mob = Mob::new(
+                    78,
+                    Arc::new(types.types["minecraft:villager"].clone()),
+                    Vec3::ZERO,
+                    0.0,
+                );
+                let mut events = Vec::new();
+                restock_if_due(&mut mob, &world, &mut events);
+                assert!(
+                    matches!(events[..], [MobEvent::VillagerRestock { mob: 78 }]),
+                    "{events:?}"
+                );
+                let trade = mob.extra.trade.as_ref().unwrap();
+                assert!(trade.unset && trade.offers.is_empty() && trade.xp == 0);
+
+                let mut mob = Mob::new(
+                    79,
+                    Arc::new(types.types["minecraft:villager"].clone()),
+                    Vec3::ZERO,
+                    0.0,
+                );
+                mob.extra.trade = Some(Box::new(Trader {
+                    xp: 20,
+                    unset: true,
+                    ..Default::default()
+                }));
+                let mut events = Vec::new();
+                restock_if_due(&mut mob, &world, &mut events);
+                assert!(matches!(
+                    events[..],
+                    [MobEvent::VillagerRestock { mob: 79 }]
+                ));
+                let trade = mob.extra.trade.as_ref().unwrap();
+                assert!(trade.unset && trade.xp == 20);
+
+                // Vanilla `shouldRestock` asks for the offers only on a new
+                // day or when restocking is allowed: an unrolled villager
+                // already at two restocks (or one inside the cooldown) is
+                // not rolled, but the check day time is still stamped. A new
+                // day rolls it even from two restocks.
+                for (mob_id, restocks, last, check_day, now, day_time, rolls) in [
+                    (80, 2, 26_000, 0, 26_000, 26_000, false),
+                    (81, 1, 26_000, 0, 26_000, 26_000, false),
+                    (82, 2, 49_000, 25_000, 50_000, 50_000, true),
+                ] {
+                    world.game_time = now;
+                    world.day_time = day_time;
+                    let mut mob = Mob::new(
+                        mob_id,
+                        Arc::new(types.types["minecraft:villager"].clone()),
+                        Vec3::ZERO,
+                        0.0,
+                    );
+                    mob.extra.trade = Some(Box::new(Trader {
+                        xp: 20,
+                        unset: true,
+                        last_restock: last,
+                        restocks_today: restocks,
+                        check_day,
+                        ..Default::default()
+                    }));
+                    let mut events = Vec::new();
+                    restock_if_due(&mut mob, &world, &mut events);
+                    if rolls {
+                        assert!(
+                            matches!(&events[..], [MobEvent::VillagerRestock { mob }] if *mob == mob_id),
+                            "{events:?}"
+                        );
+                    } else {
+                        assert!(events.is_empty(), "{events:?}");
+                        let trade = mob.extra.trade.as_ref().unwrap();
+                        assert_eq!(trade.check_day, day_time, "the check day time is stamped");
+                        assert_eq!(trade.last_restock, last);
+                        assert_eq!(trade.restocks_today, restocks);
+                    }
+                    let trade = mob.extra.trade.as_ref().unwrap();
+                    assert!(trade.unset && trade.offers.is_empty() && trade.xp == 20);
+                }
+            },
+        );
+        assert!(
+            ran,
+            "the prepared resource fixture must execute all controls"
+        );
+    }
+}
 /// What other villagers see of this one's brain.
 pub fn potential_job_site(m: &Mob) -> Option<[i32; 3]> {
     mem_ref(m).and_then(|mm| mm.potential_job_site.value())
@@ -4575,4 +4838,82 @@ pub fn seen_memories(
         mm.golem_detected_recently.present(),
         mm.last_slept.value(),
     )
+}
+
+#[cfg(test)]
+mod spectator_walk_target_tests {
+    use super::*;
+    use crate::mobs::path::PathType;
+    use crate::mobs::world::{test_player, with_test_world};
+    use std::sync::Arc;
+
+    /// `MoveToTargetSink.isWalkTargetSpectator`: a running walk on a player in
+    /// spectator mode stops and drops the walk target; on a survival player
+    /// the walk goes on.
+    #[test]
+    fn a_walk_target_on_a_spectator_player_is_dropped() {
+        let ran = with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:villager"].clone());
+            let walking = |spectator: bool| {
+                let mut w = w.clone();
+                let mut player = test_player(Vec3::new(5.5, 64.0, 0.5));
+                player.spectator = spectator;
+                w.player = Some(player);
+                let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let path = Path {
+                    nodes: vec![PathNode {
+                        x: 5,
+                        y: 64,
+                        z: 0,
+                        kind: PathType::Walkable,
+                        walked_distance: 0.0,
+                        cost_malus: 0.0,
+                        closed: false,
+                        f: 0.0,
+                    }],
+                    next: 0,
+                    target: [5, 64, 0],
+                    dist_to_target: 0.0,
+                    reached: true,
+                    debug: None,
+                };
+                m.ai.nav.path = Some(path.clone());
+                mem(&mut m).walk_target.set(WalkTarget {
+                    target: Tracker::Entity(Who::Player, false),
+                    speed: 0.5,
+                    close: 1,
+                });
+                let now = w.game_time;
+                let mut t = Timed::new(150, 250);
+                t.running = true;
+                t.end = now + 100;
+                let mut b = B::MoveToTargetSink {
+                    t,
+                    cooldown: 0,
+                    path: Some(path),
+                    last_target: Some([5, 64, 0]),
+                    speed: 0.5,
+                };
+                let mut lr = LegacyRandom::new(0);
+                let mut events = Vec::new();
+                let mut cx = Bx {
+                    w: &w,
+                    lr: &mut lr,
+                    events: &mut events,
+                    now,
+                    refresh: false,
+                };
+                b.tick_or_stop(&mut m, &mut cx);
+                assert_eq!(
+                    b.running(),
+                    !spectator,
+                    "the sink stopped on a spectator: {spectator}"
+                );
+                mem_ref(&m).is_some_and(|mm| mm.walk_target.present())
+            };
+            assert!(!walking(true), "a spectator target is dropped");
+            assert!(walking(false), "a survival target is kept");
+        });
+        let _ = ran;
+    }
 }

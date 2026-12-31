@@ -220,7 +220,6 @@ fn single_saplings_grow() {
     grow("jungle_sapling", "dirt", &[(0, 0)], "jungle_log");
     grow("acacia_sapling", "dirt", &[(0, 0)], "acacia_log");
     grow("cherry_sapling", "grass_block", &[(0, 0)], "cherry_log");
-    grow("poplar_sapling", "grass_block", &[(0, 0)], "poplar_log");
 }
 #[test]
 fn two_by_two_saplings_grow() {
@@ -231,13 +230,19 @@ fn two_by_two_saplings_grow() {
     grow("jungle_sapling", "grass_block", &square, "jungle_log");
 }
 #[test]
-fn lone_dark_oak_sapling_cannot_grow() {
+fn lone_dark_oak_sapling_never_grows_a_tree() {
     let Some(f) = fixture() else { return };
     let mut w = World::new(f, 1);
     w.floor("grass_block", 4);
+    let pos = BlockPos::new(0, 64, 0);
     let sapling = w.id("dark_oak_sapling", &[]);
-    w.put(BlockPos::new(0, 64, 0), sapling);
-    assert!(!w.bone_meal(BlockPos::new(0, 64, 0)));
+    w.put(pos, sapling);
+    // 1.21.5 SaplingBlock.isValidBonemealTarget is always true; only the
+    // 2x2 check in TreeGrower stops a lone dark oak from growing.
+    for _ in 0..16 {
+        assert!(w.bone_meal(pos), "a sapling is a bone meal target");
+    }
+    assert_eq!(w.count("dark_oak_log"), 0);
 }
 #[test]
 fn bone_meal_on_a_client_succeeds_only_where_its_level_can_tell() {
@@ -718,6 +723,175 @@ fn sniffer_eggs_crack_twice_then_hatch_a_snifflet() {
         }
     )));
 }
+#[test]
+fn crops_and_stems_survive_only_on_farmland() {
+    let Some(f) = fixture() else { return };
+    let plants = [
+        "wheat",
+        "carrots",
+        "potatoes",
+        "beetroots",
+        "torchflower_crop",
+        "pumpkin_stem",
+        "melon_stem",
+        "attached_pumpkin_stem",
+        "attached_melon_stem",
+    ];
+    for ground in ["farmland", "dirt", "coarse_dirt", "grass_block", "stone"] {
+        let mut w = World::new(f, 1);
+        let pos = BlockPos::new(0, 64, 0);
+        w.put(BlockPos::new(0, 63, 0), w.id(ground, &[]));
+        for name in plants {
+            let state = w.id(name, &[]);
+            assert_eq!(
+                f.behaviours
+                    .can_survive(&mut w.level, &mut w.ticks, pos, state),
+                ground == "farmland",
+                "{name} on {ground}"
+            );
+        }
+        let lower = w.id("pitcher_crop", &[("half", "lower")]);
+        let upper = w.id("pitcher_crop", &[("half", "upper")]);
+        assert_eq!(
+            f.behaviours
+                .can_survive(&mut w.level, &mut w.ticks, pos, lower),
+            ground == "farmland",
+            "pitcher crop lower half on {ground}"
+        );
+        w.put(pos, lower);
+        let upper_pos = BlockPos::new(0, 65, 0);
+        assert!(
+            f.behaviours
+                .can_survive(&mut w.level, &mut w.ticks, upper_pos, upper),
+            "pitcher crop upper half rests on its lower half ({ground})"
+        );
+        let air = w.level.air;
+        w.put(pos, air);
+        assert!(
+            !f.behaviours
+                .can_survive(&mut w.level, &mut w.ticks, upper_pos, upper),
+            "pitcher crop upper half needs its lower half ({ground})"
+        );
+    }
+}
+
+#[test]
+fn crop_growth_speed_counts_farmland_moisture_and_neighbours() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 1);
+    let pos = BlockPos::new(0, 64, 0);
+    let block = f.behaviours.block(w.id("wheat", &[]));
+    fn fill(w: &mut World, ground: &str, moisture: &str) {
+        for x in -1..=1 {
+            for z in -1..=1 {
+                let state = if ground == "farmland" {
+                    w.id("farmland", &[("moisture", moisture)])
+                } else {
+                    w.id(ground, &[])
+                };
+                w.put(BlockPos::new(x, 63, z), state);
+            }
+        }
+    }
+    fill(&mut w, "dirt", "");
+    let speed = f
+        .behaviours
+        .sim(&mut w.level, &mut w.ticks)
+        .crop_growth_speed(block, pos);
+    assert_eq!(speed, 1.0);
+    fill(&mut w, "farmland", "0");
+    let speed = f
+        .behaviours
+        .sim(&mut w.level, &mut w.ticks)
+        .crop_growth_speed(block, pos);
+    assert_eq!(speed, 4.0);
+    fill(&mut w, "farmland", "7");
+    let speed = f
+        .behaviours
+        .sim(&mut w.level, &mut w.ticks)
+        .crop_growth_speed(block, pos);
+    assert_eq!(speed, 10.0);
+}
+
+#[test]
+fn stem_fruit_needs_farmland_or_dirt_below() {
+    let Some(f) = fixture() else { return };
+    for (stem, fruit, attached) in [
+        ("pumpkin_stem", "pumpkin", "attached_pumpkin_stem"),
+        ("melon_stem", "melon", "attached_melon_stem"),
+    ] {
+        for ground in ["farmland", "dirt", "stone"] {
+            let mut w = World::new(f, 7);
+            w.floor(ground, 1);
+            let pos = BlockPos::new(0, 64, 0);
+            let ripe = w.id(stem, &[("age", "7")]);
+            w.put(pos, ripe);
+            for _ in 0..2000 {
+                if w.count(fruit) > 0 {
+                    break;
+                }
+                f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+            }
+            let fruits = ground != "stone";
+            assert_eq!(w.count(fruit) > 0, fruits, "{stem} fruit on {ground}");
+            if fruits {
+                assert_eq!(
+                    w.name(pos),
+                    format!("minecraft:{attached}"),
+                    "{stem} became {attached} on {ground}"
+                );
+            } else {
+                assert_eq!(w.level.block_state(pos), ripe);
+            }
+        }
+    }
+}
+
+#[test]
+fn farmland_can_survive_and_turns_to_dirt_when_dry() {
+    let Some(f) = fixture() else { return };
+    let pos = BlockPos::new(0, 64, 0);
+    let above = BlockPos::new(0, 65, 0);
+    let dry = {
+        let w = World::new(f, 1);
+        w.id("farmland", &[("moisture", "0")])
+    };
+    for (block, survives) in [
+        ("stone", false),
+        ("oak_fence_gate", true),
+        ("moving_piston", true),
+    ] {
+        let mut w = World::new(f, 1);
+        w.put(pos, dry);
+        w.put(above, w.id(block, &[]));
+        assert_eq!(
+            f.behaviours
+                .can_survive(&mut w.level, &mut w.ticks, pos, dry),
+            survives,
+            "{block} above farmland"
+        );
+    }
+    // Dry farmland with air above turns to dirt on a random tick.
+    let mut w = World::new(f, 1);
+    w.put(pos, dry);
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.name(pos), "minecraft:dirt");
+    // A crop keeps dry farmland from turning to dirt.
+    let mut w = World::new(f, 1);
+    w.put(pos, dry);
+    w.put(above, w.id("wheat", &[]));
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.name(pos), "minecraft:farmland");
+    // Moisture falls one step without water or rain.
+    let wet = w.id("farmland", &[("moisture", "7")]);
+    w.put(pos, wet);
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(
+        w.level.block_state(pos),
+        w.id("farmland", &[("moisture", "6")])
+    );
+}
+
 #[test]
 fn a_non_strict_template_updates_its_shapes_and_neighbours() {
     use crate::worldgen::structure::{BlockInfo, Mirror, Rotation, StructureTemplate, save_nbt};

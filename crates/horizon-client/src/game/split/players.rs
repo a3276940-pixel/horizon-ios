@@ -477,8 +477,8 @@ impl Split<'_> {
             // The pack its own game loads, from its profile.
             crate::game::shader_packs::picked_pack_draws_flat(&guest.settings),
             (
-                guest.settings.file.int("textureFiltering"),
-                guest.settings.file.int("maxAnisotropyBit"),
+                i32::from(guest.settings.texture_filtering),
+                guest.settings.anisotropy_bit,
             ),
         )?);
         guest.window = Some(window);

@@ -20,13 +20,14 @@ use horizon_client::{
     projectiles::ProjectileKind,
     text::Text,
 };
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::position::BlockPos;
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::{LegacyRandom, RandomSource},
 };
 use horizon_protocol::entity_data::Value;
-use horizon_world::nbt::Tag;
+use horizon_world::nbt::{Compound, Tag};
 
 /// `HealOrHarmMobEffect.applyInstantaneousEffect` at an `AreaEffectCloud`'s
 /// 0.5 scale: `(int) (scale * (6 << amplifier) + 0.5)`.
@@ -52,9 +53,20 @@ fn cloud_hits(at: [f64; 3], radius: f32, bounds: Aabb, pos: Vec3) -> bool {
 const BREATH_WAIT: i32 = 20;
 
 /// `AreaEffectCloud.serverTick`: discarded once `tickCount - waitTime >=
-/// duration`, so the wait does not count against the duration.
+/// duration`, so the wait does not count against the duration. Duration -1
+/// never expires.
+pub(super) fn breath_expired_with_wait(age: i32, wait_time: i32, duration: i32) -> bool {
+    if duration == -1 {
+        return false;
+    }
+    if wait_time == BREATH_WAIT {
+        breath_expired(age, duration)
+    } else {
+        age.wrapping_sub(wait_time) >= duration
+    }
+}
 pub(super) fn breath_expired(age: i32, duration: i32) -> bool {
-    age - BREATH_WAIT >= duration
+    duration != -1 && age.wrapping_sub(BREATH_WAIT) >= duration
 }
 
 /// `AreaEffectCloud.serverTick` victims: every 5 ticks after the wait, drop
@@ -363,10 +375,32 @@ pub(super) struct Dragon {
     pub previous: Vec3,
     velocity: Vec3,
     pub yaw: f32,
+    pub pitch: f32,
     pub previous_yaw: f32,
     yaw_accel: f32,
     pub health: f32,
     pub hurt_time: i32,
+    /// `LivingEntity.deathTime` (`DeathTime`): separate from the dragon's
+    /// death flight timer.
+    pub death_time: i32,
+    /// `LivingEntity.absorptionAmount` (`AbsorptionAmount`).
+    pub absorption: f32,
+    /// `LivingEntity.fallFlying` (`FallFlying`).
+    pub fall_flying: bool,
+    /// `Mob.canPickUpLoot` (`CanPickUpLoot`) and `Mob.persistenceRequired`
+    /// (`PersistenceRequired`).
+    pub can_pick_up_loot: bool,
+    pub persistent: bool,
+    /// `Mob.isLeftHanded` (`LeftHanded`).
+    pub left_handed: bool,
+    /// `LivingEntity.sleepingPos` (`sleeping_pos`), kept from the save.
+    pub sleeping_pos: Option<[i32; 3]>,
+    /// `LivingEntity.lastHurtByPlayer` / `lastHurtByMob` UUIDs and their
+    /// saved memory timers.
+    pub last_hurt_by_player: Option<[i32; 4]>,
+    pub last_hurt_by_player_memory_time: i32,
+    pub last_hurt_by_mob: Option<[i32; 4]>,
+    pub ticks_since_last_hurt_by_mob: i32,
     /// `LivingEntity.damageCooldownTime` and `lastHurt`: within the window
     /// only damage above the last hit lands, and only the excess.
     invulnerable: i32,
@@ -374,8 +408,12 @@ pub(super) struct Dragon {
     /// `lastHurtByPlayer` with its 100 tick memory: the player credited with
     /// the kill, and the dragon tick of their last hit.
     hurt_by_player: Option<(FightWho, i32)>,
+    /// `LivingEntity.lastHurtByMobTimestamp` (`HurtByTimestamp`): kept from a
+    /// save when no live player hit is remembered.
+    hurt_by_timestamp: i32,
     pub last_source: Option<(&'static str, Option<i32>, Option<i32>)>,
-    pub death_time: i32,
+    /// `EnderDragon.dragonDeathTime` (`DragonDeathTime`): the death flight.
+    pub dragon_death_time: i32,
     pub flap: f32,
     pub old_flap: f32,
     in_wall: bool,
@@ -491,7 +529,40 @@ const ADJACENCY: [u32; 24] = [
     3166214, 2138120, 6373424, 4358208, 12910976, 9044480, 9706496, 15216640, 13688832, 11763712,
     8257536,
 ];
+/// One entity `ServerExplosion.hurtEntities` hits on the dragon: the dragon
+/// itself (`part` 2, `whole`), at its position with its 16x8x16 box, and each
+/// of its eight parts with its own box, in `Level.getEntities` order.
+struct ExplosionTarget {
+    part: usize,
+    pos: Vec3,
+    bounds: Aabb,
+    /// `Entity.getEyeY() - getY()`: where the blast's push aims.
+    eye_height: f64,
+    whole: bool,
+}
 impl Dragon {
+    fn explosion_targets(&self) -> Vec<ExplosionTarget> {
+        let p = self.position;
+        let whole = self.whole_box();
+        std::iter::once(ExplosionTarget {
+            part: 2,
+            pos: p,
+            bounds: whole,
+            eye_height: f64::from(8.0f32 * 0.85f32),
+            whole: true,
+        })
+        .chain((0..8).map(|i| {
+            let (_, height) = PART_SIZES[i];
+            ExplosionTarget {
+                part: i,
+                pos: self.parts[i].0,
+                bounds: self.part_box(i),
+                eye_height: f64::from((height as f32) * 0.85f32),
+                whole: false,
+            }
+        }))
+        .collect()
+    }
     fn new(position: Vec3, yaw: f32, seed: i64) -> Self {
         Self {
             id: 0,
@@ -499,15 +570,28 @@ impl Dragon {
             previous: position,
             velocity: Vec3::ZERO,
             yaw,
+            pitch: 0.0,
             previous_yaw: yaw,
             yaw_accel: 0.0,
             health: MAX_HEALTH,
             hurt_time: 0,
+            death_time: 0,
+            absorption: 0.0,
+            fall_flying: false,
+            can_pick_up_loot: false,
+            persistent: false,
+            left_handed: false,
+            sleeping_pos: None,
+            last_hurt_by_player: None,
+            last_hurt_by_player_memory_time: 0,
+            last_hurt_by_mob: None,
+            ticks_since_last_hurt_by_mob: 0,
             invulnerable: 0,
             last_hurt: 0.0,
             hurt_by_player: None,
+            hurt_by_timestamp: 0,
             last_source: None,
-            death_time: 0,
+            dragon_death_time: 0,
             flap: 0.0,
             old_flap: 0.0,
             in_wall: false,
@@ -751,24 +835,15 @@ impl Dragon {
         exposure: impl Fn(Aabb) -> f32,
     ) -> Vec<(usize, f32)> {
         let diameter = f64::from(radius * 2.0);
-        let dist = |p: Vec3| {
-            ((p.x - center[0]).powi(2) + (p.y - center[1]).powi(2) + (p.z - center[2]).powi(2))
-                .sqrt()
-                / diameter
-        };
-        let p = self.position;
-        let whole = Aabb::new(
-            Vec3::new(p.x - 8.0, p.y, p.z - 8.0),
-            Vec3::new(p.x + 8.0, p.y + 8.0, p.z + 8.0),
-        );
-        std::iter::once((2, p, whole))
-            .chain((0..8).map(|i| (i, self.parts[i].0, self.part_box(i))))
-            .filter_map(|(part, at, b)| {
-                let d = dist(at);
-                (d <= 1.0).then(|| {
-                    let pow = (1.0 - d) * f64::from(exposure(b));
+        self.explosion_targets()
+            .into_iter()
+            .filter_map(|target| {
+                let at = target.pos;
+                let dist = super::explosion::blast_distance(center, [at.x, at.y, at.z]) / diameter;
+                (dist <= 1.0).then(|| {
+                    let pow = (1.0 - dist) * f64::from(exposure(target.bounds));
                     (
-                        part,
+                        target.part,
                         ((pow * pow + pow) / 2.0 * 7.0 * diameter + 1.0) as f32,
                     )
                 })
@@ -1024,6 +1099,25 @@ impl Game<'_> {
     fn acting_player(&self) -> FightWho {
         self.lan_acting.map_or(FightWho::Host, FightWho::Guest)
     }
+    /// The UUID of the fight player `who` (for last_hurt_by_player): the
+    /// acting player's, a guest's from the hub, or the host's.
+    fn fight_who_uuid(&mut self, who: FightWho) -> Option<[i32; 4]> {
+        match who {
+            FightWho::Host if self.lan_acting.is_none() => Some(self.acting_player_uuid()),
+            FightWho::Host => self.level.player_uuid,
+            FightWho::Guest(conn) => {
+                if self.lan_acting == Some(conn) {
+                    self.lan_acting_uuid
+                        .map(horizon_client::lan::playerdata::uuid_ints)
+                } else {
+                    self.lan
+                        .as_ref()
+                        .and_then(|h| h.hub.guest(conn).map(|g| g.uuid))
+                        .map(horizon_client::lan::playerdata::uuid_ints)
+                }
+            }
+        }
+    }
     /// Names the acting player behind the blast about to go off (a large
     /// fireball they shot), or no one, for the dragon's kill credit.
     pub(super) fn set_blast_by_player(&mut self, by_player: bool) {
@@ -1146,14 +1240,13 @@ impl Game<'_> {
         if let Some(d) = self.dragon.as_mut()
             && d.id == 0
         {
-            d.id = self.next_entity + 1;
-            self.next_entity += 9;
+            d.id = horizon_client::entity_counter::alloc_first(&mut self.next_entity, 9);
         }
         // The spikes' crystals too (EndCrystal's constructor): an id whether
         // or not a client has tracked them yet, to be aimed at by it.
         for c in self.crystals.iter_mut().filter(|c| c.id == 0) {
             self.next_entity += 1;
-            c.id = self.next_entity;
+            c.id = self.next_entity.get();
         }
         // updateDragon, from the fight's dragon's aiStep (not with NoAI) and
         // tickDeath: it has been seen.
@@ -1182,7 +1275,7 @@ impl Game<'_> {
             // EndCrystal's constructor takes an id from the entity counter.
             self.next_entity += 1;
             self.crystals.push(Crystal {
-                id: self.next_entity,
+                id: self.next_entity.get(),
                 position: at,
                 show_bottom: true,
                 time,
@@ -1385,6 +1478,7 @@ impl Game<'_> {
         direct: Option<&ProjectileKind>,
     ) -> Hurt {
         let by_id = by.map(|who| self.fight_entity(who));
+        let by_uuid = by.and_then(|who| self.fight_who_uuid(who));
         let source = counts.then(|| hurt_source(kind, by_id, direct));
         // `dealDefaultKnockback` for a player's melee: away from the attacker's
         // feet. The scope names that player to the knockback hook.
@@ -1407,6 +1501,11 @@ impl Game<'_> {
             && let Some(who) = by
         {
             d.hurt_by_player = Some((who, d.ticks));
+            d.hurt_by_timestamp = d.ticks;
+            if let Some(uuid) = by_uuid {
+                d.last_hurt_by_player = Some(uuid);
+                d.last_hurt_by_player_memory_time = d.ticks;
+            }
         }
         if !was_down && d.down() {
             self.fight.last_blow = Some((kind, by.is_some()));
@@ -1567,7 +1666,7 @@ impl Game<'_> {
                 (20.0, std::f32::consts::PI / 4.0, i - 20, 5)
             };
             let a = 2.0 * (-std::f32::consts::PI + step * base as f32);
-            let (x, z) = ((r * a.cos()).floor() as i32, (r * a.sin()).floor() as i32);
+            let (x, z) = ((r * a.mcos()).floor() as i32, (r * a.msin()).floor() as i32);
             let y = (self.motion_blocking_no_leaves(x, z) + add).max(73);
             *node = [x, y, z];
         }
@@ -1879,8 +1978,12 @@ impl Game<'_> {
                 if sees {
                     *charge += 1;
                     let d = self.dragon.as_ref().expect("dragon");
-                    let r = d.yaw.to_radians();
-                    let dir = glam::DVec2::new(f64::from(r.sin()), f64::from(-r.cos())).normalize();
+                    let r = d.yaw * trig::DEG_TO_RAD;
+                    let dir = glam::DVec2::new(
+                        f64::from(trig::sin(f64::from(r))),
+                        f64::from(-trig::cos(f64::from(r))),
+                    )
+                    .normalize();
                     let aim = glam::DVec2::new(pp.x - pos.x, pp.z - pos.z).normalize_or_zero();
                     let angle = dir.dot(aim).clamp(-1.0, 1.0).acos().to_degrees() + 0.5;
                     if *charge >= 5 && (0.0..10.0).contains(&angle) {
@@ -2041,6 +2144,7 @@ impl Game<'_> {
                 } else if *ticks == 10 {
                     let d = self.dragon.as_ref().expect("dragon");
                     let head = d.parts[0].0;
+                    let dragon_id = d.id;
                     let look = glam::DVec2::new(head.x - pos.x, head.z - pos.z).normalize_or_zero();
                     let (x, z) = (head.x + look.x * 2.5, head.z + look.y * 2.5);
                     let mut y = head.y + 0.5;
@@ -2053,6 +2157,7 @@ impl Game<'_> {
                     {
                         y -= 1.0;
                     }
+                    let owner_uuid = Some(self.uuid_for(dragon_id));
                     let id = self.take_entity_id();
                     self.breath_clouds.push(Breath {
                         id,
@@ -2060,9 +2165,13 @@ impl Game<'_> {
                         radius: 5.0,
                         age: 0,
                         duration: 200,
-                        from_dragon: true,
+                        dragon_cloud: Some(DragonCloud::Flame),
+                        wait_time: BREATH_WAIT,
+                        radius_per_tick: 0.0,
                         victims: Vec::new(),
                         potion: None,
+                        owner_uuid,
+                        particle: Some(dragon_breath_particle()),
                     });
                 }
             }
@@ -2185,7 +2294,7 @@ impl Game<'_> {
         }
         let d = self.dragon.as_mut().expect("dragon");
         // Flapping, growls and the flap sound.
-        let flap_was = (d.old_flap * std::f32::consts::TAU).cos();
+        let flap_was = (d.old_flap * std::f32::consts::TAU).mcos();
         let v = d.velocity;
         let mut flap_speed = 0.2 / ((v.x.hypot(v.z) as f32) * 10.0 + 1.0);
         flap_speed *= 2f32.powf(v.y as f32);
@@ -2196,7 +2305,7 @@ impl Game<'_> {
         } else {
             flap_speed
         };
-        let flap_now = (d.flap * std::f32::consts::TAU).cos();
+        let flap_now = (d.flap * std::f32::consts::TAU).mcos();
         let at = [d.position.x, d.position.y, d.position.z];
         if flap_was <= -0.3 && flap_now >= -0.3 {
             let pitch = 0.8 + self.world.random.next_float() * 0.3;
@@ -2250,9 +2359,13 @@ impl Game<'_> {
             d.velocity.y += yd * 0.01;
             d.yaw = wrap(d.yaw);
             let aim = glam::DVec3::new(xd, t.y - d.position.y, zd).normalize_or_zero();
-            let r = d.yaw.to_radians();
-            let dir = glam::DVec3::new(f64::from(r.sin()), d.velocity.y, f64::from(-r.cos()))
-                .normalize_or_zero();
+            let r = d.yaw * trig::DEG_TO_RAD;
+            let dir = glam::DVec3::new(
+                f64::from(trig::sin(f64::from(r))),
+                d.velocity.y,
+                f64::from(-trig::cos(f64::from(r))),
+            )
+            .normalize_or_zero();
             let dot = ((dir.dot(aim) as f32 + 0.5) / 1.5).max(0.0);
             if xd.abs() > 1.0e-5 || zd.abs() > 1.0e-5 {
                 let turn = match d.phase {
@@ -2274,9 +2387,9 @@ impl Game<'_> {
             let span = (2.0 / (dist2 + 1.0)) as f32;
             let speed = 0.06 * (dot * span + (1.0 - span));
             // moveRelative(speed, (0, 0, -1)).
-            let r = d.yaw.to_radians();
-            d.velocity.x += f64::from(speed * r.sin());
-            d.velocity.z += f64::from(-speed * r.cos());
+            let r = d.yaw * trig::DEG_TO_RAD;
+            d.velocity.x += f64::from(speed * trig::sin(f64::from(r)));
+            d.velocity.z += f64::from(-speed * trig::cos(f64::from(r)));
             let step = if d.in_wall { 0.8 } else { 1.0 };
             d.position = Vec3::new(
                 d.position.x + d.velocity.x * step,
@@ -2308,11 +2421,10 @@ impl Game<'_> {
         let Some(d) = self.dragon.as_mut() else {
             return;
         };
-        let tilt =
-            ((d.sample(5).0 - d.sample(10).0) * 10.0) as f32 * (std::f32::consts::PI / 180.0);
-        let (ct, st) = (tilt.cos(), tilt.sin());
-        let r1 = d.yaw.to_radians();
-        let (s1, c1) = (r1.sin(), r1.cos());
+        let tilt = ((d.sample(5).0 - d.sample(10).0) * 10.0) as f32 * trig::DEG_TO_RAD;
+        let (ct, st) = (trig::cos(f64::from(tilt)), trig::sin(f64::from(tilt)));
+        let r1 = d.yaw * trig::DEG_TO_RAD;
+        let (s1, c1) = (trig::sin(f64::from(r1)), trig::cos(f64::from(r1)));
         let p = d.position;
         let set = |d: &mut Dragon, i: usize, x: f32, y: f64, z: f32| {
             d.parts[i].0 = Vec3::new(p.x + f64::from(x), p.y + y, p.z + f64::from(z));
@@ -2320,8 +2432,8 @@ impl Game<'_> {
         set(d, 2, s1 * 0.5, 0.0, -c1 * 0.5);
         set(d, 6, c1 * 4.5, 2.0, s1 * 4.5);
         set(d, 7, c1 * -4.5, 2.0, s1 * -4.5);
-        let r2 = d.yaw.to_radians() - d.yaw_accel * 0.01;
-        let (s2, c2) = (r2.sin(), r2.cos());
+        let r2 = d.yaw * trig::DEG_TO_RAD - d.yaw_accel * 0.01;
+        let (s2, c2) = (trig::sin(f64::from(r2)), trig::cos(f64::from(r2)));
         let y_off = if d.phase.sitting() {
             -1.0
         } else {
@@ -2344,8 +2456,8 @@ impl Game<'_> {
         let p1 = d.sample(5);
         for i in 0..3 {
             let p0 = d.sample(12 + i * 2);
-            let rot = d.yaw.to_radians() + wrap(p0.1 - p1.1).to_radians();
-            let (ss, cc) = (rot.sin(), rot.cos());
+            let rot = d.yaw * trig::DEG_TO_RAD + wrap(p0.1 - p1.1) * trig::DEG_TO_RAD;
+            let (ss, cc) = (trig::sin(f64::from(rot)), trig::cos(f64::from(rot)));
             let dd = (i as f32 + 1.0) * 2.0;
             let x = -(s1 * 1.5 + ss * dd) * ct;
             let y = p0.0 - p1.0 - f64::from((dd + 1.5) * st) + 1.5;
@@ -2370,6 +2482,7 @@ impl Game<'_> {
                 can_be_seen_as_enemy: true,
                 is_player: false,
                 creative: false,
+                spectator: false,
                 passenger: false,
             },
         ))
@@ -2517,8 +2630,8 @@ impl Game<'_> {
         let Some(d) = self.dragon.as_mut() else {
             return;
         };
-        d.death_time += 1;
-        let t = d.death_time;
+        d.dragon_death_time += 1;
+        let t = d.dragon_death_time;
         let p = d.position;
         let r = &mut d.random;
         let mut off = || {
@@ -2593,9 +2706,9 @@ impl Game<'_> {
         if let Some(g) = self.fight.gateways.pop() {
             let a = 2.0 * (-std::f64::consts::PI + std::f64::consts::PI / 20.0 * f64::from(g));
             let pos = [
-                (96.0 * a.cos()).floor() as i32,
+                (96.0 * horizon_core::jmath::cos(a)).floor() as i32,
                 75,
-                (96.0 * a.sin()).floor() as i32,
+                (96.0 * horizon_core::jmath::sin(a)).floor() as i32,
             ];
             self.level_event_at(3000, pos, 0);
             let _ = self.place_gateway_at(pos);
@@ -2684,6 +2797,13 @@ impl Game<'_> {
             .chain(mobs.iter().copied())
             .collect();
         balls.retain_mut(|b| {
+            // Carpet's `projectiles` logger wraps dragon fireballs too (an
+            // `AbstractHurtingProjectile`): one point at the tick HEAD.
+            super::server_mods::loggers::projectile_tick(
+                b.id,
+                [b.position.x, b.position.y, b.position.z],
+                [b.velocity.x, b.velocity.y, b.velocity.z],
+            );
             b.previous = b.position;
             b.age += 1;
             let v = b.velocity;
@@ -2711,6 +2831,8 @@ impl Game<'_> {
                 ))
             });
             if hit_block || hit_entity || b.age > 600 {
+                let dragon_id = self.dragon.as_ref().map(|d| d.id);
+                let owner_uuid = dragon_id.map(|dragon_id| self.uuid_for(dragon_id));
                 let id = self.take_entity_id();
                 // The cloud starts at the fireball's feet; DragonFireball.onHit
                 // then moves it to the first living entity within 4 blocks.
@@ -2722,9 +2844,13 @@ impl Game<'_> {
                     radius: 3.0,
                     age: 0,
                     duration: 600,
-                    from_dragon: false,
+                    dragon_cloud: Some(DragonCloud::Fireball),
+                    wait_time: BREATH_WAIT,
+                    radius_per_tick: (7.0_f32 - 3.0_f32) / 600.0_f32,
                     victims: Vec::new(),
                     potion: None,
+                    owner_uuid,
+                    particle: Some(dragon_breath_particle()),
                 });
                 // DragonFireball.onHit: level event 2006 (the burst of dragon
                 // breath and the explosion sound) at its block position.
@@ -2737,6 +2863,7 @@ impl Game<'_> {
                     ],
                     1,
                 );
+                super::server_mods::loggers::projectile_finish(b.id);
                 return false;
             }
             b.position = next;
@@ -2763,7 +2890,10 @@ impl Game<'_> {
         // AreaEffectCloud.serverTick: every living entity, the mobs that
         // instant damage can affect (`canBeAffected`) too; only while a
         // breath cloud is there (lingering potions' clouds tick elsewhere).
-        let no_breath = self.breath_clouds.iter().all(|c| c.potion.is_some());
+        let no_breath = self
+            .breath_clouds
+            .iter()
+            .all(|c| c.potion.is_some() || c.dragon_cloud.is_none());
         let mobs: Vec<(u32, Aabb, Vec3)> = if no_breath {
             Vec::new()
         } else {
@@ -2787,25 +2917,27 @@ impl Game<'_> {
             if c.potion.is_some() {
                 return true;
             }
-            if c.from_dragon && flame_over {
+            // DragonSittingFlamingPhase.end discards the flame cloud.
+            if c.dragon_cloud == Some(DragonCloud::Flame) && flame_over {
                 return false;
             }
-            c.age += 1;
-            if breath_expired(c.age, c.duration) {
-                return false;
-            }
-            if !c.from_dragon && c.age >= BREATH_WAIT {
-                // DragonFireball's cloud: radius per tick (7 - 3) / duration.
-                c.radius += (7.0 - 3.0) / c.duration as f32;
+            // Its age and expiry are advanced by `tick_potion_clouds`, the
+            // one owner of every `AreaEffectCloud`'s lifetime.
+            let Some(kind) = c.dragon_cloud else {
+                // A cloud with no potion and no dragon breath does not harm.
+                return true;
+            };
+            if kind == DragonCloud::Fireball && c.age >= c.wait_time {
+                c.radius += c.radius_per_tick;
             }
             let r = c.radius;
             for _ in 0..((std::f32::consts::PI * r * r) as i32).min(40) {
                 let a = self.world.random.next_float() * std::f32::consts::TAU;
                 let d = self.world.random.next_float().sqrt() * r;
                 let at = [
-                    c.at[0] + f64::from(a.cos() * d),
+                    c.at[0] + f64::from(a.mcos() * d),
                     c.at[1],
-                    c.at[2] + f64::from(a.sin() * d),
+                    c.at[2] + f64::from(a.msin() * d),
                 ];
                 self.particles.add_with(
                     &ParticleOptions::simple(ParticleType::DragonBreath),
@@ -2818,7 +2950,8 @@ impl Game<'_> {
             // AreaEffectCloud: after its wait, each entity every 20 ticks.
             // Instant damage I from the flame cloud, II from a fireball's,
             // both at the cloud's 0.5 scale.
-            let amount = harm_amount(u32::from(!c.from_dragon));
+            let amplifier = u32::from(kind == DragonCloud::Fireball);
+            let amount = harm_amount(amplifier);
             let inside = players
                 .iter()
                 .filter(|p| cloud_hits(c.at, r, p.bounds, p.position))
@@ -2831,7 +2964,7 @@ impl Game<'_> {
             for victim in breath_victims(c.age, &mut c.victims, inside) {
                 match victim {
                     Victim::Player(who) => harmed.push((who, amount)),
-                    Victim::Mob(id) => harmed_mobs.push((id, i32::from(!c.from_dragon), c.at)),
+                    Victim::Mob(id) => harmed_mobs.push((id, amplifier as i32, c.at)),
                 }
             }
             true
@@ -3033,6 +3166,154 @@ fn breath_puffs(
         _ => Vec::new(),
     }
 }
+/// Which dragon cloud an `AreaEffectCloud` is, from its exact saved fields
+/// (`Particle` dragon_breath and `instant_damage` custom effects): the
+/// fireball's (amplifier 1, duration 1) or the sitting flame phase's
+/// (amplifier 0, duration 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DragonCloud {
+    Fireball,
+    Flame,
+}
+
+/// The 1.21.5 `Particle` compound of a dragon cloud's `minecraft:dragon_breath`
+/// simple particle (no colour field).
+pub(super) fn dragon_breath_particle() -> Tag {
+    Tag::compound([("type", Tag::String("minecraft:dragon_breath".into()))])
+}
+/// `PotionContents.CODEC` full form of a dragon fireball's or flame phase's
+/// cloud: only `custom_effects`, the fireball's instant damage I with a
+/// duration of 1, the flame's instant damage at 0 amplifier and 0 duration
+/// (both omitted by the 1.21.5 `MobEffectInstance` codec), and always
+/// `show_icon:1b`.
+pub(super) fn dragon_cloud_potion_contents(fireball: bool) -> Tag {
+    let mut effect = vec![("id", Tag::String("minecraft:instant_damage".into()))];
+    if fireball {
+        effect.push(("amplifier", Tag::Byte(1)));
+        effect.push(("duration", Tag::Int(1)));
+    }
+    effect.push(("show_icon", Tag::Byte(1)));
+    Tag::compound([("custom_effects", Tag::List(vec![Tag::compound(effect)]))])
+}
+fn set_cloud_key(tag: &mut Tag, key: &str, value: Tag) {
+    if let Tag::Compound(map) = tag {
+        map.insert(key.into(), value);
+    }
+}
+/// `AreaEffectCloud.addAdditionalSaveData` for a simulated cloud: the shared
+/// base builder plus every live field (the same output as
+/// `commands::Target::Cloud`, usable in tests without a game).
+pub(super) fn cloud_to_nbt(
+    c: &Breath,
+    uuid: [i32; 4],
+    owner: Option<[i32; 4]>,
+    raw: Option<&Tag>,
+) -> Tag {
+    let motion = raw
+        .map(horizon_client::entity_nbt::motion)
+        .unwrap_or(Vec3::ZERO);
+    let rotation = raw
+        .map(horizon_client::entity_nbt::rotation)
+        .unwrap_or([0.0, 0.0]);
+    let on_ground = raw.is_some_and(|t| horizon_client::entity_nbt::flag(t, "OnGround"));
+    let fall_distance = raw
+        .and_then(|t| horizon_client::save::float(t.get("fall_distance")))
+        .unwrap_or(0.0);
+    let particle = match (&c.dragon_cloud, &c.potion, &c.particle) {
+        (Some(_), _, _) => Some(dragon_breath_particle()),
+        (_, Some(p), None) => Some(p.particle_tag()),
+        (_, _, Some(tag)) => Some(tag.clone()),
+        (None, None, None) => None,
+    };
+    let potion_contents = match c.dragon_cloud {
+        Some(DragonCloud::Fireball) => Some(dragon_cloud_potion_contents(true)),
+        Some(DragonCloud::Flame) => Some(dragon_cloud_potion_contents(false)),
+        None => c.potion.as_ref().and_then(|p| p.potion_contents_tag()),
+    };
+    let [x, y, z] = c.at;
+    let mut tag = horizon_client::entity_nbt::area_effect_cloud_to_nbt(
+        &horizon_client::entity_nbt::CloudSave {
+            position: Vec3::new(x, y, z),
+            motion,
+            rotation,
+            on_ground,
+            fall_distance,
+            uuid,
+            owner,
+            particle: particle.as_ref(),
+            potion_contents: potion_contents.as_ref(),
+        },
+        raw,
+    );
+    set_cloud_key(&mut tag, "Age", Tag::Int(c.age));
+    set_cloud_key(&mut tag, "Duration", Tag::Int(c.duration));
+    set_cloud_key(&mut tag, "Radius", Tag::Float(c.radius.to_bits()));
+    set_cloud_key(&mut tag, "WaitTime", Tag::Int(c.wait_time));
+    set_cloud_key(
+        &mut tag,
+        "RadiusPerTick",
+        Tag::Float(c.radius_per_tick.to_bits()),
+    );
+    match (&c.dragon_cloud, &c.potion) {
+        (Some(_), _) => {
+            set_cloud_key(&mut tag, "ReapplicationDelay", Tag::Int(20));
+            set_cloud_key(&mut tag, "DurationOnUse", Tag::Int(0));
+            set_cloud_key(&mut tag, "RadiusOnUse", Tag::Float(0.0f32.to_bits()));
+            set_cloud_key(
+                &mut tag,
+                "potion_duration_scale",
+                Tag::Float(0.25f32.to_bits()),
+            );
+        }
+        (None, Some(p)) => {
+            set_cloud_key(&mut tag, "WaitTime", Tag::Int(p.settings.wait_time));
+            set_cloud_key(
+                &mut tag,
+                "ReapplicationDelay",
+                Tag::Int(p.settings.reapplication_delay),
+            );
+            set_cloud_key(
+                &mut tag,
+                "DurationOnUse",
+                Tag::Int(p.settings.duration_on_use),
+            );
+            set_cloud_key(
+                &mut tag,
+                "RadiusOnUse",
+                Tag::Float(p.settings.radius_on_use.to_bits()),
+            );
+            set_cloud_key(
+                &mut tag,
+                "RadiusPerTick",
+                Tag::Float(p.radius_per_tick.to_bits()),
+            );
+            if p.settings.duration_scale != 1.0 {
+                set_cloud_key(
+                    &mut tag,
+                    "potion_duration_scale",
+                    Tag::Float(p.settings.duration_scale.to_bits()),
+                );
+            } else if let Tag::Compound(map) = &mut tag {
+                map.remove(&"potion_duration_scale".into());
+            }
+        }
+        (None, None) => {
+            // A loaded or summoned cloud with no potion contents keeps its
+            // loaded timing (the raw compound already passes them through);
+            // fresh defaults match the vanilla fields.
+            if let Tag::Compound(map) = &mut tag {
+                map.entry("ReapplicationDelay".into())
+                    .or_insert(Tag::Int(20));
+                map.entry("DurationOnUse".into()).or_insert(Tag::Int(0));
+                map.entry("RadiusOnUse".into())
+                    .or_insert(Tag::Float(0.0f32.to_bits()));
+            }
+        }
+    }
+    tag
+}
+
+#[derive(Clone)]
 pub(super) struct Breath {
     /// Its entity id once a server's players track it (0 until then).
     pub(super) id: u32,
@@ -3040,17 +3321,27 @@ pub(super) struct Breath {
     pub(super) radius: f32,
     pub(super) age: i32,
     pub(super) duration: i32,
-    pub(super) from_dragon: bool,
+    /// The dragon cloud this is, from its exact fields or creation; neither
+    /// a lingering potion's cloud nor an effect-less loaded cloud has one.
+    pub(super) dragon_cloud: Option<DragonCloud>,
+    /// `AreaEffectCloud.waitTime` (`WaitTime`).
+    pub(super) wait_time: i32,
+    /// `AreaEffectCloud.radiusPerTick` (`RadiusPerTick`).
+    pub(super) radius_per_tick: f32,
     /// Who it hit and until which age (`AreaEffectCloud.victims`).
     pub(super) victims: Vec<(Victim, i32)>,
     /// A lingering potion's cloud (`ThrownLingeringPotion`): what it applies.
     pub(super) potion: Option<super::potions::PotionCloud>,
+    /// `AreaEffectCloud.Owner` as loaded or last saved.
+    pub(super) owner_uuid: Option<[i32; 4]>,
+    /// The saved `Particle` compound (`AreaEffectCloud`'s particle option),
+    /// serialized back while the cloud lives.
+    pub(super) particle: Option<horizon_world::nbt::Tag>,
 }
 impl Breath {
-    /// `AreaEffectCloud.isWaiting`: before its wait time (20 ticks, 10 for a
-    /// lingering potion's).
+    /// `AreaEffectCloud.isWaiting`: before its wait time.
     pub(super) fn waiting(&self) -> bool {
-        self.age < self.potion.as_ref().map_or(20, |p| p.settings.wait_time)
+        self.age < self.wait_time
     }
 }
 impl Game<'_> {
@@ -3087,22 +3378,24 @@ impl Game<'_> {
         let h = |delay: usize| d.sample_lerp(delay, a);
         let yr = h(7).1;
         let rot2 = (h(5).0 - h(10).0) as f32;
+        let mut rotation = horizon_client::camera::joml::Mat4::IDENTITY;
+        rotation.rotate_y(-yr * trig::DEG_TO_RAD);
+        rotation.rotate_x(rot2 * 10.0 * trig::DEG_TO_RAD);
         let mut base = glam::Mat4::from_translation((pos - camera).as_vec3())
-            * glam::Mat4::from_rotation_y((-yr).to_radians())
-            * glam::Mat4::from_rotation_x((rot2 * 10.0).to_radians())
+            * rotation.to_glam()
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 1.0))
             * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0))
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0));
         let rays_base = base * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.0, -2.0));
         // setupAnim.
         let flap = (d.old_flap + (d.flap - d.old_flap) * a) * std::f32::consts::TAU;
-        let mut bounce = (flap - 1.0).sin() + 1.0;
+        let mut bounce = (flap - 1.0).msin() + 1.0;
         bounce = (bounce * bounce + bounce * 2.0) * 0.05;
         base *=
             glam::Mat4::from_translation(glam::Vec3::new(0.0, (bounce - 2.0) * 16.0, -48.0) / 16.0)
                 * glam::Mat4::from_rotation_x((bounce * 2.0).to_radians());
         let mut poses = horizon_client::mobs::anim::Poses::new(model);
-        poses.get("jaw")[3] = (flap.sin() + 1.0) * 0.2;
+        poses.get("jaw")[3] = (flap.msin() + 1.0) * 0.2;
         let sitting = d.phase.sitting();
         let landing = matches!(d.phase, Phase::Landing { .. } | Phase::Takeoff { .. });
         let egg_dist = {
@@ -3131,7 +3424,7 @@ impl Game<'_> {
         for i in 0..5 {
             let point = h(5 - i);
             let pose = poses.get(&format!("neck{i}"));
-            let neck_x = (i as f32 * 0.45 + flap).cos() * 0.15;
+            let neck_x = (i as f32 * 0.45 + flap).mcos() * 0.15;
             pose[4] = wrap(point.1 - start.1) * deg * 1.5;
             pose[3] = neck_x + head_offset(i, start, point) * deg * 1.5 * 5.0;
             pose[5] = -wrap(point.1 - rot) * deg * 1.5;
@@ -3139,9 +3432,9 @@ impl Game<'_> {
             pose[1] = yy;
             pose[2] = zz;
             let (xr, yrr) = (pose[3], pose[4]);
-            xx -= yrr.sin() * xr.cos() * 10.0;
-            yy += xr.sin() * 10.0;
-            zz -= yrr.cos() * xr.cos() * 10.0;
+            xx -= yrr.msin() * xr.mcos() * 10.0;
+            yy += xr.msin() * 10.0;
+            zz -= yrr.mcos() * xr.mcos() * 10.0;
         }
         let current = h(0);
         let head = poses.get("head");
@@ -3152,8 +3445,12 @@ impl Game<'_> {
         head[3] = wrap(head_offset(6, start, current)) * deg * 1.5 * 5.0;
         head[5] = -wrap(current.1 - rot) * deg;
         poses.get("body")[5] = -rot2y * 1.5 * deg;
-        let lw = [0.125 - flap.cos() * 0.2, -0.25, -(flap.sin() + 0.125) * 0.8];
-        let lt = ((flap + 2.0).sin() + 0.5) * 0.75;
+        let lw = [
+            0.125 - flap.mcos() * 0.2,
+            -0.25,
+            -(flap.msin() + 0.125) * 0.8,
+        ];
+        let lt = ((flap + 2.0).msin() + 0.5) * 0.75;
         {
             let p = poses.get("left_wing");
             (p[3], p[4], p[5]) = (lw[0], lw[1], lw[2]);
@@ -3177,7 +3474,7 @@ impl Game<'_> {
         let start = h(11);
         for i in 0..12 {
             let point = h(12 + i);
-            tail_x += (i as f32 * 0.45 + flap).sin() * 0.05;
+            tail_x += (i as f32 * 0.45 + flap).msin() * 0.05;
             let p = poses.get(&format!("tail{i}"));
             p[4] = (wrap(point.1 - start.1) * 1.5 + 180.0) * deg;
             p[3] = tail_x + (point.0 - start.0) as f32 * deg * 1.5 * 5.0;
@@ -3186,9 +3483,9 @@ impl Game<'_> {
             p[1] = yy;
             p[2] = zz;
             let (xr, yrr) = (p[3], p[4]);
-            yy += xr.sin() * 10.0;
-            zz -= yrr.cos() * xr.cos() * 10.0;
-            xx -= yrr.sin() * xr.cos() * 10.0;
+            yy += xr.msin() * 10.0;
+            zz -= yrr.mcos() * xr.mcos() * 10.0;
+            xx -= yrr.msin() * xr.mcos() * 10.0;
         }
         let l = self.world.light(
             d.position.x.floor() as i32,
@@ -3196,8 +3493,8 @@ impl Game<'_> {
             d.position.z.floor() as i32,
         );
         let light = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
-        let death = if d.death_time > 0 {
-            d.death_time as f32 + a
+        let death = if d.dragon_death_time > 0 {
+            d.dragon_death_time as f32 + a
         } else {
             0.0
         };
@@ -3299,7 +3596,7 @@ impl Game<'_> {
         let u = |x: f32| s.u0 + (s.u1 - s.u0) * x;
         for i in 1..=8 {
             let a = i as f32 * std::f32::consts::TAU / 8.0;
-            let (sin, cos) = (a.sin() * 0.75, a.cos() * 0.75);
+            let (sin, cos) = (a.msin() * 0.75, a.mcos() * 0.75);
             let uu = i as f32 / 8.0;
             for (p, uv, c) in [
                 (
@@ -3404,44 +3701,324 @@ fn saved_silent(raw: Option<&Tag>) -> bool {
 /// Saving and loading the dragon and the crystals as chunk entities.
 impl Dragon {
     pub(super) fn to_nbt(&self, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
+        use horizon_client::save::{float, number};
         let mut tag = horizon_client::entity_nbt::vehicle_to_nbt(
             "minecraft:ender_dragon",
             self.position,
             self.velocity,
-            [self.yaw, 0.0],
+            [self.yaw, self.pitch],
             uuid,
             raw,
         );
         if let Tag::Compound(map) = &mut tag {
-            map.insert("Health".into(), Tag::Float(self.health.to_bits()));
+            // Entity base keys: a fresh entity saves Fire:-1s (its
+            // remainingFireTicks is -getFireImmuneTicks()), Air 300, and the
+            // loaded values pass through while it lives.
+            for (key, default) in [
+                ("Fire", Tag::Short(-1)),
+                ("Air", Tag::Short(300)),
+                ("Invulnerable", Tag::Byte(0)),
+                ("PortalCooldown", Tag::Int(0)),
+                ("OnGround", Tag::Byte(0)),
+                ("fall_distance", Tag::Double(0.0f64.to_bits())),
+            ] {
+                let value = raw.and_then(|t| t.get(key)).cloned().unwrap_or(default);
+                map.insert(key.into(), value);
+            }
+            // LivingEntity / Mob / EnderDragon fields.
+            map.insert("Health".into(), Tag::Float(self.health.max(0.0).to_bits()));
+            map.insert(
+                "HurtTime".into(),
+                Tag::Short(self.hurt_time.clamp(0, i32::from(i16::MAX)) as i16),
+            );
+            map.insert(
+                "DeathTime".into(),
+                Tag::Short(self.death_time.clamp(0, i32::from(i16::MAX)) as i16),
+            );
+            map.insert("HurtByTimestamp".into(), Tag::Int(self.hurt_by_timestamp));
+            map.insert(
+                "AbsorptionAmount".into(),
+                Tag::Float(self.absorption.to_bits()),
+            );
+            map.insert("FallFlying".into(), Tag::Byte(i8::from(self.fall_flying)));
+            map.insert(
+                "CanPickUpLoot".into(),
+                Tag::Byte(i8::from(self.can_pick_up_loot)),
+            );
+            map.insert(
+                "PersistenceRequired".into(),
+                Tag::Byte(i8::from(self.persistent)),
+            );
+            map.insert("LeftHanded".into(), Tag::Byte(i8::from(self.left_handed)));
             map.insert("DragonPhase".into(), Tag::Int(self.phase.id()));
-            map.insert("DragonDeathTime".into(), Tag::Int(self.death_time));
+            map.insert("DragonDeathTime".into(), Tag::Int(self.dragon_death_time));
             // Mob.addAdditionalSaveData writes NoAI only when set.
             if self.no_ai {
                 map.insert("NoAI".into(), Tag::Byte(1));
+            } else {
+                map.remove(&"NoAI".into());
             }
-            map.insert(
-                "sitting_damage_received".into(),
-                Tag::Float(self.sitting_damage.to_bits()),
-            );
+            // 26.3-only field; 1.21.5 does not save it.
+            map.remove(&"sitting_damage_received".into());
+            // Older formats (and Team, read only) are not written by 1.21.5.
+            for key in [
+                "HandItems",
+                "ArmorItems",
+                "HandDropChances",
+                "ArmorDropChances",
+                "Team",
+            ] {
+                map.remove(&horizon_world::nbt::JavaString::from(key));
+            }
+            match self.sleeping_pos {
+                Some(p) => {
+                    map.insert("sleeping_pos".into(), Tag::IntArray(p.to_vec()));
+                }
+                None => {
+                    map.remove(&"sleeping_pos".into());
+                }
+            }
+            match self.last_hurt_by_player {
+                Some(u) => {
+                    map.insert("last_hurt_by_player".into(), Tag::IntArray(u.to_vec()));
+                    map.insert(
+                        "last_hurt_by_player_memory_time".into(),
+                        Tag::Int(self.last_hurt_by_player_memory_time),
+                    );
+                }
+                None => {
+                    map.remove(&"last_hurt_by_player".into());
+                    map.remove(&"last_hurt_by_player_memory_time".into());
+                }
+            }
+            match self.last_hurt_by_mob {
+                Some(u) => {
+                    map.insert("last_hurt_by_mob".into(), Tag::IntArray(u.to_vec()));
+                    map.insert(
+                        "ticks_since_last_hurt_by_mob".into(),
+                        Tag::Int(self.ticks_since_last_hurt_by_mob),
+                    );
+                }
+                None => {
+                    map.remove(&"last_hurt_by_mob".into());
+                    map.remove(&"ticks_since_last_hurt_by_mob".into());
+                }
+            }
+            // LivingEntity / Mob always save these: an empty attribute map
+            // and an empty brain for a fresh dragon, the loaded ones while
+            // unmodelled memories pass through.
+            map.entry("attributes".into())
+                .or_insert(Tag::List(Vec::new()));
+            map.entry("Brain".into())
+                .or_insert_with(|| Tag::compound([("memories", Tag::Compound(Compound::new()))]));
+            // Optional fields saved only when set/non-empty.
+            if !matches!(
+                map.get(&"active_effects".into()),
+                Some(Tag::List(l)) if !l.is_empty()
+            ) {
+                map.remove(&"active_effects".into());
+            }
+            if !matches!(
+                map.get(&"equipment".into()),
+                Some(Tag::Compound(e)) if !e.is_empty()
+            ) {
+                map.remove(&"equipment".into());
+            }
+            if let Some(Tag::Compound(c)) = map.get(&"drop_chances".into()) {
+                let kept: Compound = c
+                    .iter()
+                    .filter(|entry| float(Some(entry.1)).is_none_or(|f| (f as f32) != 0.085_f32))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if kept.is_empty() {
+                    map.remove(&"drop_chances".into());
+                } else {
+                    map.insert("drop_chances".into(), Tag::Compound(kept));
+                }
+            } else {
+                map.remove(&"drop_chances".into());
+            }
+            if number(map.get(&"TicksFrozen".into())).is_none_or(|v| v <= 0) {
+                map.remove(&"TicksFrozen".into());
+            }
+            if number(map.get(&"DeathLootTableSeed".into())) == Some(0) {
+                map.remove(&"DeathLootTableSeed".into());
+            }
+            for key in [
+                "Silent",
+                "NoGravity",
+                "Glowing",
+                "HasVisualFire",
+                "CustomNameVisible",
+            ] {
+                let key = horizon_world::nbt::JavaString::from(key);
+                if number(map.get(&key)).unwrap_or(0) == 0 {
+                    map.remove(&key);
+                }
+            }
+            if matches!(map.get(&"Tags".into()), Some(Tag::List(l)) if l.is_empty()) {
+                map.remove(&"Tags".into());
+            }
+            if matches!(map.get(&"data".into()), Some(Tag::Compound(c)) if c.is_empty()) {
+                map.remove(&"data".into());
+            }
+            if matches!(map.get(&"leash".into()), Some(Tag::Compound(c)) if c.is_empty()) {
+                map.remove(&"leash".into());
+            }
+            if matches!(map.get(&"DeathLootTable".into()), Some(Tag::String(s)) if s.to_string_lossy().is_empty())
+            {
+                map.remove(&"DeathLootTable".into());
+            }
         }
         tag
     }
     pub(super) fn from_nbt(tag: &Tag, seed: i64) -> Option<Self> {
-        let (position, velocity, yaw) = horizon_client::entity_nbt::boat_from_nbt(tag)?;
+        use horizon_client::save::{float, number, text, uuid_from_tag};
+        // Entity.load defaults an absent Pos to zero (clamped) and Rotation to
+        // [0, 0]; `Motion` components over 10 are zeroed.
+        let position = horizon_client::entity_nbt::position(tag).unwrap_or(Vec3::ZERO);
+        let [yaw, pitch] = horizon_client::entity_nbt::rotation(tag);
         let mut d = Self::new(position, yaw, seed);
-        d.velocity = velocity;
-        if let Some(Tag::Float(h)) = tag.get("Health") {
-            d.health = f32::from_bits(*h);
+        let m = horizon_client::entity_nbt::motion(tag);
+        d.velocity = Vec3::new(
+            if m.x.abs() > 10.0 { 0.0 } else { m.x },
+            if m.y.abs() > 10.0 { 0.0 } else { m.y },
+            if m.z.abs() > 10.0 { 0.0 } else { m.z },
+        );
+        d.pitch = pitch;
+        // AttributeMap.load: a saved max_health instance replaces the
+        // dragon's 200 (its minimum is 1.0).
+        let max_health = match tag.get("attributes") {
+            Some(Tag::List(attrs)) => attrs
+                .iter()
+                .find(|attr| {
+                    text(attr.get("id"))
+                        .is_some_and(|id| id.trim_start_matches("minecraft:") == "max_health")
+                })
+                .and_then(|attr| float(attr.get("base")))
+                .map_or(MAX_HEALTH, |base| (base as f32).max(1.0)),
+            _ => MAX_HEALTH,
+        };
+        d.health = float(tag.get("Health"))
+            .map_or(max_health, |h| h as f32)
+            .clamp(0.0, max_health);
+        if let Some(v) = number(tag.get("HurtTime")) {
+            d.hurt_time = v as i32;
         }
-        if let Some(Tag::Int(p)) = tag.get("DragonPhase") {
-            d.phase = Phase::from_id(*p);
+        if let Some(v) = number(tag.get("DeathTime")) {
+            d.death_time = v as i32;
         }
-        if let Some(Tag::Int(t)) = tag.get("DragonDeathTime") {
-            d.death_time = *t;
+        if let Some(v) = number(tag.get("HurtByTimestamp")) {
+            d.hurt_by_timestamp = v as i32;
         }
-        d.no_ai = matches!(tag.get("NoAI"), Some(Tag::Byte(b)) if *b != 0);
+        d.absorption = float(tag.get("AbsorptionAmount")).unwrap_or(0.0) as f32;
+        d.fall_flying = horizon_client::entity_nbt::flag(tag, "FallFlying");
+        d.can_pick_up_loot = horizon_client::entity_nbt::flag(tag, "CanPickUpLoot");
+        d.persistent = horizon_client::entity_nbt::flag(tag, "PersistenceRequired");
+        d.left_handed = horizon_client::entity_nbt::flag(tag, "LeftHanded");
+        d.no_ai = horizon_client::entity_nbt::flag(tag, "NoAI");
+        // EnderDragonPhase.getById: ids outside 0..11 are the holding pattern.
+        if let Some(p) = number(tag.get("DragonPhase")) {
+            d.set_phase(Phase::from_id(p as i32));
+        }
+        if let Some(t) = number(tag.get("DragonDeathTime")) {
+            d.dragon_death_time = t as i32;
+        }
+        if let Some(Tag::IntArray(v)) = tag.get("sleeping_pos")
+            && v.len() == 3
+        {
+            d.sleeping_pos = Some([v[0], v[1], v[2]]);
+        }
+        if let Some(u) = uuid_from_tag(tag.get("last_hurt_by_player")) {
+            d.last_hurt_by_player = Some(u);
+            d.last_hurt_by_player_memory_time =
+                number(tag.get("last_hurt_by_player_memory_time")).unwrap_or(0) as i32;
+        }
+        if let Some(u) = uuid_from_tag(tag.get("last_hurt_by_mob")) {
+            d.last_hurt_by_mob = Some(u);
+            let ticks = number(tag.get("ticks_since_last_hurt_by_mob")).unwrap_or(0) as i32;
+            d.ticks_since_last_hurt_by_mob = ticks;
+            // LivingEntity.readAdditionalSaveData sets lastHurtByMobTimestamp
+            // to ticks_since + tickCount, overwriting HurtByTimestamp.
+            d.hurt_by_timestamp = ticks.wrapping_add(d.ticks);
+        }
         Some(d)
+    }
+    /// `EnderDragon` + `LivingEntity`/`Mob` `readAdditionalSaveData` on the
+    /// live dragon (`/data merge entity`, `Entity.load`): the saved fields
+    /// are reloaded, missing keys reset to their defaults, and runtime state
+    /// NBT does not save (`id`, `random`, `parts`, flight history, damage
+    /// cooldown, a same-phase target) stays. `DragonPhase` only switches the
+    /// phase when the numeric key is present; `set_phase` is a no-op for the
+    /// same non-strafe phase and counts entry into `Flaming`.
+    pub(super) fn apply_nbt(&mut self, tag: &Tag) {
+        use horizon_client::save::{float, number, text, uuid_from_tag};
+        let position = horizon_client::entity_nbt::position(tag).unwrap_or(Vec3::ZERO);
+        let [yaw, pitch] = horizon_client::entity_nbt::rotation(tag);
+        let m = horizon_client::entity_nbt::motion(tag);
+        self.position = position;
+        self.previous = position;
+        // Entity.load zeroes a Motion component whose magnitude exceeds 10.
+        self.velocity = Vec3::new(
+            if m.x.abs() > 10.0 { 0.0 } else { m.x },
+            if m.y.abs() > 10.0 { 0.0 } else { m.y },
+            if m.z.abs() > 10.0 { 0.0 } else { m.z },
+        );
+        self.yaw = yaw;
+        self.pitch = pitch;
+        self.previous_yaw = yaw;
+        // AttributeMap.load: a saved max_health instance replaces the
+        // dragon's 200 (its minimum is 1.0).
+        let max_health = match tag.get("attributes") {
+            Some(Tag::List(attrs)) => attrs
+                .iter()
+                .find(|attr| {
+                    text(attr.get("id"))
+                        .is_some_and(|id| id.trim_start_matches("minecraft:") == "max_health")
+                })
+                .and_then(|attr| float(attr.get("base")))
+                .map_or(MAX_HEALTH, |base| (base as f32).max(1.0)),
+            _ => MAX_HEALTH,
+        };
+        self.health = float(tag.get("Health"))
+            .map_or(max_health, |h| h as f32)
+            .clamp(0.0, max_health);
+        self.hurt_time = number(tag.get("HurtTime")).unwrap_or(0) as i32;
+        self.death_time = number(tag.get("DeathTime")).unwrap_or(0) as i32;
+        self.dragon_death_time = number(tag.get("DragonDeathTime")).unwrap_or(0) as i32;
+        self.hurt_by_timestamp = number(tag.get("HurtByTimestamp")).unwrap_or(0) as i32;
+        self.absorption = float(tag.get("AbsorptionAmount")).unwrap_or(0.0) as f32;
+        self.fall_flying = horizon_client::entity_nbt::flag(tag, "FallFlying");
+        self.can_pick_up_loot = horizon_client::entity_nbt::flag(tag, "CanPickUpLoot");
+        self.persistent = horizon_client::entity_nbt::flag(tag, "PersistenceRequired");
+        self.left_handed = horizon_client::entity_nbt::flag(tag, "LeftHanded");
+        self.no_ai = horizon_client::entity_nbt::flag(tag, "NoAI");
+        self.sleeping_pos = match tag.get("sleeping_pos") {
+            Some(Tag::IntArray(v)) if v.len() == 3 => Some([v[0], v[1], v[2]]),
+            _ => None,
+        };
+        self.last_hurt_by_player = None;
+        self.last_hurt_by_player_memory_time = 0;
+        if let Some(u) = uuid_from_tag(tag.get("last_hurt_by_player")) {
+            self.last_hurt_by_player = Some(u);
+            self.last_hurt_by_player_memory_time =
+                number(tag.get("last_hurt_by_player_memory_time")).unwrap_or(0) as i32;
+        }
+        self.last_hurt_by_mob = None;
+        self.ticks_since_last_hurt_by_mob = 0;
+        if let Some(u) = uuid_from_tag(tag.get("last_hurt_by_mob")) {
+            self.last_hurt_by_mob = Some(u);
+            let ticks = number(tag.get("ticks_since_last_hurt_by_mob")).unwrap_or(0) as i32;
+            self.ticks_since_last_hurt_by_mob = ticks;
+            // LivingEntity.readAdditionalSaveData overwrites HurtByTimestamp
+            // with ticks_since + tickCount when last_hurt_by_mob is present.
+            self.hurt_by_timestamp = ticks.wrapping_add(self.ticks);
+        }
+        // Entity.load only changes the phase when the numeric key exists:
+        // absent DragonPhase keeps the live phase (and its transient target).
+        if let Some(p) = number(tag.get("DragonPhase")) {
+            self.set_phase(Phase::from_id(p as i32));
+        }
     }
 }
 impl Crystal {
@@ -3458,6 +4035,8 @@ impl Crystal {
             map.insert("ShowBottom".into(), Tag::Byte(i8::from(self.show_bottom)));
             if let Some(b) = self.beam {
                 map.insert("beam_target".into(), Tag::IntArray(b.to_vec()));
+            } else {
+                map.remove(&"beam_target".into());
             }
             map.insert(
                 "Invulnerable".into(),
@@ -3483,7 +4062,9 @@ impl Crystal {
 }
 impl Game<'_> {
     /// `ServerExplosion.hurtEntities`: crystals in reach are removed without
-    /// another blast; explosions always hurt dragons.
+    /// another blast; explosions always hurt dragons. The explosion logger
+    /// records each crystal (with the push the blast would give it) and each
+    /// dragon part; the whole dragon's push is logged when it is applied.
     pub(super) fn explosion_hits_special(
         &mut self,
         center: [f64; 3],
@@ -3491,12 +4072,8 @@ impl Game<'_> {
         blocks: &[[i32; 3]],
     ) {
         let diameter = f64::from(radius * 2.0);
-        let in_reach = |p: Vec3| {
-            ((p.x - center[0]).powi(2) + (p.y - center[1]).powi(2) + (p.z - center[2]).powi(2))
-                .sqrt()
-                / diameter
-                <= 1.0
-        };
+        let in_reach =
+            |p: Vec3| super::explosion::blast_distance(center, [p.x, p.y, p.z]) / diameter <= 1.0;
         let crystals: Vec<Vec3> = self
             .crystals
             .iter()
@@ -3505,22 +4082,73 @@ impl Game<'_> {
             .collect();
         // The blast's source carries the player who set it off, if any.
         let by = self.fight.blast_by;
+        // `EndCrystal` is 2 by 2, its eye 0.85 of the height.
+        let crystal_eye = f64::from(2.0f32 * 0.85f32);
         for at in crystals {
             // Look up the current index after each removal.
-            if let Some(i) = self.crystals.iter().position(|c| c.position == at) {
-                self.destroy_crystal(i, by, CrystalDamage::Explosion);
-            }
+            let Some(i) = self.crystals.iter().position(|c| c.position == at) else {
+                continue;
+            };
+            let id = self.crystals[i].id;
+            let bounds = self.crystals[i].bounds();
+            let (lo, hi) = (bounds.min_position(), bounds.max_position());
+            let seen = self.seen_percent(center, [lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
+            let mut push =
+                super::explosion::blast_push(center, radius, [at.x, at.y, at.z], crystal_eye, seen);
+            self.native_explosion_knockback(self.dim.id(), center, blocks, Some(id), &mut push);
+            // Carpet's `ExplosionLogHelper` sees the crystal the blast destroys,
+            // with the push the blast computes for it, before it is removed.
+            super::server_mods::loggers::explosion_impact(
+                "minecraft:end_crystal",
+                [at.x, at.y, at.z],
+                push,
+                false,
+            );
+            self.destroy_crystal(i, by, CrystalDamage::Explosion);
         }
         let Some(d) = self.dragon.as_ref() else {
             return;
+        };
+        let dragon_at = {
+            let p = d.position;
+            [p.x, p.y, p.z]
         };
         let hits = d.explosion_hits(center, radius, |b| {
             let (lo, hi) = (b.min_position(), b.max_position());
             self.seen_percent(center, [lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
         });
+        // Each part's push, from the same blast math (`blast_push` over the
+        // part's own box and eye height); the dragon entity's own push is
+        // logged once its knockback is applied below.
+        let part_impacts: Vec<([f64; 3], [f64; 3])> = d
+            .explosion_targets()
+            .into_iter()
+            .filter(|target| !target.whole)
+            .filter_map(|target| {
+                let at = target.pos;
+                let pos = [at.x, at.y, at.z];
+                let dist = super::explosion::blast_distance(center, pos) / diameter;
+                if dist > 1.0 {
+                    return None;
+                }
+                let (lo, hi) = (target.bounds.min_position(), target.bounds.max_position());
+                let seen = self.seen_percent(center, [lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
+                let push =
+                    super::explosion::blast_push(center, radius, pos, target.eye_height, seen);
+                Some((pos, push))
+            })
+            .collect();
         let whole = d.whole_box();
         let (lo, hi) = (whole.min_position(), whole.max_position());
         let exposure = self.seen_percent(center, [lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
+        for (pos, push) in part_impacts {
+            super::server_mods::loggers::explosion_impact(
+                "minecraft:ender_dragon",
+                pos,
+                push,
+                false,
+            );
+        }
         for (part, amount) in hits {
             self.hurt_dragon(part, amount, true, by, DamageKind::Explosion);
         }
@@ -3532,6 +4160,12 @@ impl Game<'_> {
             return;
         };
         self.native_explosion_knockback(self.dim.id(), center, blocks, Some(id), &mut push);
+        super::server_mods::loggers::explosion_impact(
+            "minecraft:ender_dragon",
+            dragon_at,
+            push,
+            false,
+        );
         if let Some(d) = self.dragon.as_mut() {
             d.velocity = Vec3::new(
                 d.velocity.x + push[0],
@@ -3568,10 +4202,11 @@ impl Game<'_> {
             kind: "minecraft:ender_dragon".to_owned(),
             position: [d.position.x, d.position.y, d.position.z],
             yaw: d.yaw,
-            pitch: 0.0,
+            pitch: d.pitch,
             head_yaw: d.yaw,
             on_ground: false,
             velocity: [d.velocity.x, d.velocity.y, d.velocity.z],
+            living: true,
             minecart_steps: None,
             data: 0,
             meta,
@@ -3598,7 +4233,7 @@ impl Game<'_> {
                 "position": [d.position.x, d.position.y, d.position.z],
                 "health": d.health,
                 "phase": d.phase.id(),
-                "death_time": d.death_time,
+                "death_time": d.dragon_death_time,
                 // The player it strafes: "host", or the guest's entity id.
                 "strafing": match &d.phase {
                     Phase::Strafe { player: Some(FightWho::Host), .. } => serde_json::json!("host"),
@@ -3665,7 +4300,7 @@ impl Game<'_> {
         // the crystal is an entity a command can name (`@e[type=end_crystal]`).
         self.next_entity += 1;
         self.crystals.push(Crystal {
-            id: self.next_entity,
+            id: self.next_entity.get(),
             position: Vec3::new(x + 0.5, y, z + 0.5),
             show_bottom: false,
             time,
@@ -4005,8 +4640,7 @@ impl Game<'_> {
         let mut d = Dragon::new(Vec3::new(0.0, 128.0, 0.0), yaw, seed);
         // EnderDragon's constructor takes its id and its parts' from the
         // entity counter.
-        d.id = self.next_entity + 1;
-        self.next_entity += 9;
+        d.id = horizon_client::entity_counter::alloc_first(&mut self.next_entity, 9);
         let id = d.id;
         self.dragon = Some(d);
         self.fight.dragon_uuid = Some(self.uuid_for(id));
@@ -4265,8 +4899,8 @@ impl Game<'_> {
         if !d.alive() {
             // EnderDragon.tickDeath on a client: it rises, and bursts
             // from tick 180 to 200; the server removes it.
-            d.death_time += 1;
-            let (t, p) = (d.death_time, d.position);
+            d.dragon_death_time += 1;
+            let (t, p) = (d.dragon_death_time, d.position);
             // `EnderDragon.aiStep` still growls when the phase is not sitting.
             let sitting = d.phase.sitting();
             if (180..=200).contains(&t) {
@@ -4325,12 +4959,12 @@ impl Game<'_> {
             return;
         }
         // processFlappingMovement and onFlap: its wing beats, and their sound.
-        let flap_was = (d.old_flap * std::f32::consts::TAU).cos();
+        let flap_was = (d.old_flap * std::f32::consts::TAU).mcos();
         let v = d.velocity;
         let mut flap_speed = 0.2 / ((v.x.hypot(v.z) as f32) * 10.0 + 1.0);
         flap_speed *= 2f32.powf(v.y as f32);
         d.flap += if d.phase.sitting() { 0.1 } else { flap_speed };
-        let flap_now = (d.flap * std::f32::consts::TAU).cos();
+        let flap_now = (d.flap * std::f32::consts::TAU).mcos();
         let at = [d.position.x, d.position.y, d.position.z];
         if flap_was <= -0.3 && flap_now >= -0.3 {
             let pitch = 0.8 + self.world.random.next_float() * 0.3;
@@ -4542,6 +5176,489 @@ fn push_seen_with_hurt(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dragon_and_crystal_save_1_21_5_fields_without_stale_raw_keys() {
+        let mut d = Dragon::new(Vec3::new(1.0, 70.0, -2.0), 90.0, 7);
+        d.health = 42.5;
+        d.hurt_time = 7;
+        d.death_time = 3;
+        d.dragon_death_time = 4;
+        d.phase = Phase::Landing { target: None };
+        d.no_ai = true;
+        let tag = d.to_nbt([1, 2, 3, 4], None);
+        assert_eq!(horizon_client::save::number(tag.get("HurtTime")), Some(7));
+        assert_eq!(horizon_client::save::number(tag.get("DeathTime")), Some(3));
+        assert_eq!(
+            horizon_client::save::number(tag.get("HurtByTimestamp")),
+            Some(0)
+        );
+        assert_eq!(
+            horizon_client::save::number(tag.get("DragonPhase")),
+            Some(3)
+        );
+        assert_eq!(
+            horizon_client::save::number(tag.get("DragonDeathTime")),
+            Some(4)
+        );
+        assert_eq!(horizon_client::save::number(tag.get("NoAI")), Some(1));
+        assert!(tag.get("sitting_damage_received").is_none());
+        let back = Dragon::from_nbt(&tag, 7).unwrap();
+        assert_eq!(back.health, 42.5);
+        assert_eq!(back.hurt_time, 7);
+        assert_eq!(back.death_time, 3);
+        assert_eq!(back.dragon_death_time, 4);
+        assert_eq!(back.phase.id(), 3);
+        assert!(back.no_ai);
+
+        let raw = Tag::compound([
+            ("sitting_damage_received", Tag::Float(1.0f32.to_bits())),
+            ("beam_target", Tag::IntArray(vec![1, 2, 3])),
+        ]);
+        let tag = d.to_nbt([1, 2, 3, 4], Some(&raw));
+        assert!(tag.get("sitting_damage_received").is_none());
+        let c = Crystal {
+            id: 0,
+            position: Vec3::ZERO,
+            show_bottom: true,
+            time: 0,
+            beam: None,
+            invulnerable: false,
+        };
+        let ctag = c.to_nbt([1, 2, 3, 4], Some(&raw));
+        assert!(ctag.get("beam_target").is_none());
+        assert_eq!(
+            horizon_client::save::number(ctag.get("ShowBottom")),
+            Some(1)
+        );
+        let back = Crystal::from_nbt(&ctag, 5).unwrap();
+        assert!(back.show_bottom && back.beam.is_none());
+    }
+
+    #[test]
+    fn fresh_dragon_saves_the_1_21_5_living_and_mob_fields() {
+        use horizon_client::save::{float, number};
+        let d = Dragon::new(Vec3::new(1.0, 70.0, -2.0), 90.0, 7);
+        let tag = d.to_nbt([1, 2, 3, 4], None);
+        assert_eq!(number(tag.get("Fire")), Some(-1));
+        assert_eq!(number(tag.get("Air")), Some(300));
+        assert_eq!(number(tag.get("OnGround")), Some(0));
+        assert_eq!(number(tag.get("Invulnerable")), Some(0));
+        assert_eq!(number(tag.get("PortalCooldown")), Some(0));
+        assert_eq!(float(tag.get("fall_distance")), Some(0.0));
+        assert_eq!(float(tag.get("Health")), Some(200.0));
+        assert_eq!(number(tag.get("HurtTime")), Some(0));
+        assert_eq!(number(tag.get("HurtByTimestamp")), Some(0));
+        assert_eq!(number(tag.get("DeathTime")), Some(0));
+        assert_eq!(float(tag.get("AbsorptionAmount")), Some(0.0));
+        assert_eq!(number(tag.get("FallFlying")), Some(0));
+        assert_eq!(number(tag.get("CanPickUpLoot")), Some(0));
+        assert_eq!(number(tag.get("PersistenceRequired")), Some(0));
+        assert_eq!(number(tag.get("LeftHanded")), Some(0));
+        assert_eq!(number(tag.get("DragonPhase")), Some(0));
+        assert_eq!(number(tag.get("DragonDeathTime")), Some(0));
+        assert!(matches!(tag.get("attributes"), Some(Tag::List(l)) if l.is_empty()));
+        assert!(matches!(
+            tag.get("Brain").and_then(|b| b.get("memories")),
+            Some(Tag::Compound(m)) if m.is_empty()
+        ));
+        assert_eq!(horizon_client::entity_nbt::rotation(&tag), [90.0, 0.0]);
+        for key in [
+            "active_effects",
+            "equipment",
+            "drop_chances",
+            "leash",
+            "DeathLootTable",
+            "DeathLootTableSeed",
+            "NoAI",
+            "sitting_damage_received",
+            "CustomName",
+            "CustomNameVisible",
+            "Silent",
+            "NoGravity",
+            "Glowing",
+            "Tags",
+            "data",
+        ] {
+            assert!(tag.get(key).is_none(), "{key} should be absent");
+        }
+    }
+
+    #[test]
+    fn dragon_load_clamps_health_to_the_saved_max_health_attribute() {
+        let max_health = |base: f64| {
+            Tag::compound([
+                ("id", Tag::String("minecraft:max_health".into())),
+                ("base", Tag::Double(base.to_bits())),
+            ])
+        };
+        let tag = Tag::compound([
+            ("Health", Tag::Float(150.0f32.to_bits())),
+            ("attributes", Tag::List(vec![max_health(100.0)])),
+        ]);
+        assert_eq!(Dragon::from_nbt(&tag, 1).unwrap().health, 100.0);
+        // A missing Health defaults to the maximum.
+        let tag = Tag::compound([("attributes", Tag::List(vec![max_health(100.0)]))]);
+        assert_eq!(Dragon::from_nbt(&tag, 1).unwrap().health, 100.0);
+        // The attribute's minimum is 1.0.
+        let tag = Tag::compound([
+            ("Health", Tag::Float(50.0f32.to_bits())),
+            ("attributes", Tag::List(vec![max_health(0.5)])),
+        ]);
+        assert_eq!(Dragon::from_nbt(&tag, 1).unwrap().health, 1.0);
+    }
+
+    #[test]
+    fn dragon_death_timer_and_living_death_time_are_separate_and_phase_loads() {
+        use horizon_client::save::number;
+        let tag = Tag::compound([
+            ("DeathTime", Tag::Short(7)),
+            ("DragonDeathTime", Tag::Int(3)),
+            ("DragonPhase", Tag::Int(42)),
+        ]);
+        let d = Dragon::from_nbt(&tag, 1).unwrap();
+        assert_eq!(d.death_time, 7);
+        assert_eq!(d.dragon_death_time, 3);
+        // EnderDragonPhase.getById: out of range is the holding pattern.
+        assert_eq!(d.phase.id(), 0);
+        let out = d.to_nbt([1, 2, 3, 4], None);
+        assert_eq!(number(out.get("DeathTime")), Some(7));
+        assert_eq!(number(out.get("DragonDeathTime")), Some(3));
+        // Loading a present phase switches to it; entering Flaming counts it.
+        let tag = Tag::compound([("DragonPhase", Tag::Int(5))]);
+        let d = Dragon::from_nbt(&tag, 1).unwrap();
+        assert_eq!(d.phase.id(), 5);
+        assert_eq!(d.flame_count, 1);
+    }
+
+    #[test]
+    fn dragon_modeled_living_fields_load_and_round_trip() {
+        use horizon_client::save::{float, number, uuid_from_tag};
+        let tag = Tag::compound([
+            (
+                "Rotation",
+                Tag::List(vec![
+                    Tag::Float(30.0f32.to_bits()),
+                    Tag::Float((-12.5f32).to_bits()),
+                ]),
+            ),
+            (
+                "Motion",
+                Tag::List(vec![
+                    Tag::Double(0.5f64.to_bits()),
+                    Tag::Double(50.0f64.to_bits()),
+                    Tag::Double((-0.25f64).to_bits()),
+                ]),
+            ),
+            ("Health", Tag::Float(80.0f32.to_bits())),
+            ("AbsorptionAmount", Tag::Float(4.5f32.to_bits())),
+            ("FallFlying", Tag::Byte(1)),
+            ("LeftHanded", Tag::Byte(1)),
+            ("CanPickUpLoot", Tag::Byte(1)),
+            ("PersistenceRequired", Tag::Byte(1)),
+            ("HurtByTimestamp", Tag::Int(99)),
+            ("last_hurt_by_mob", Tag::IntArray(vec![9, 9, 9, 9])),
+            ("ticks_since_last_hurt_by_mob", Tag::Int(12)),
+            ("last_hurt_by_player", Tag::IntArray(vec![1, 2, 3, 4])),
+            ("last_hurt_by_player_memory_time", Tag::Int(42)),
+            ("sleeping_pos", Tag::IntArray(vec![5, 6, 7])),
+        ]);
+        let d = Dragon::from_nbt(&tag, 1).unwrap();
+        assert_eq!(d.pitch, -12.5);
+        assert_eq!(d.yaw, 30.0);
+        assert_eq!(d.velocity.x, 0.5);
+        assert_eq!(d.velocity.y, 0.0);
+        assert_eq!(d.velocity.z, -0.25);
+        assert_eq!(d.health, 80.0);
+        assert_eq!(d.absorption, 4.5);
+        assert!(d.fall_flying && d.left_handed && d.can_pick_up_loot && d.persistent);
+        assert_eq!(d.sleeping_pos, Some([5, 6, 7]));
+        assert_eq!(d.last_hurt_by_player, Some([1, 2, 3, 4]));
+        assert_eq!(d.last_hurt_by_player_memory_time, 42);
+        assert_eq!(d.last_hurt_by_mob, Some([9, 9, 9, 9]));
+        assert_eq!(d.ticks_since_last_hurt_by_mob, 12);
+        // Reading last_hurt_by_mob sets lastHurtByMobTimestamp = ticks_since + tickCount.
+        assert_eq!(d.hurt_by_timestamp, 12);
+
+        let out = d.to_nbt([1, 2, 3, 4], None);
+        assert_eq!(horizon_client::entity_nbt::rotation(&out), [30.0, -12.5]);
+        assert_eq!(float(out.get("AbsorptionAmount")), Some(4.5));
+        assert_eq!(number(out.get("FallFlying")), Some(1));
+        assert_eq!(number(out.get("LeftHanded")), Some(1));
+        assert_eq!(number(out.get("CanPickUpLoot")), Some(1));
+        assert_eq!(number(out.get("PersistenceRequired")), Some(1));
+        assert_eq!(number(out.get("HurtByTimestamp")), Some(12));
+        assert_eq!(number(out.get("last_hurt_by_player_memory_time")), Some(42));
+        assert_eq!(number(out.get("ticks_since_last_hurt_by_mob")), Some(12));
+        assert_eq!(
+            uuid_from_tag(out.get("last_hurt_by_player")),
+            Some([1, 2, 3, 4])
+        );
+        assert_eq!(
+            uuid_from_tag(out.get("last_hurt_by_mob")),
+            Some([9, 9, 9, 9])
+        );
+        assert_eq!(out.get("sleeping_pos"), Some(&Tag::IntArray(vec![5, 6, 7])));
+    }
+
+    /// `/data merge entity` on a live dragon (`Entity.load` semantics):
+    /// modeled fields reload, missing keys reset to defaults, runtime state
+    /// stays, and an absent DragonPhase keeps the current phase (with its
+    /// transient landing target).
+    #[test]
+    fn apply_nbt_reloads_a_live_dragon_and_preserves_runtime_phase_state() {
+        use horizon_client::save::number;
+
+        let mut d = Dragon::new(Vec3::new(1.0, 70.0, -2.0), 90.0, 7);
+        d.id = 12;
+        d.ticks = 50;
+        d.phase = Phase::Scanning { time: 10 };
+        d.flame_count = 2;
+        let tag = Tag::compound([
+            (
+                "Pos",
+                Tag::List(
+                    [4.5_f64, 80.0, -3.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .to_vec(),
+                ),
+            ),
+            (
+                "Motion",
+                Tag::List(
+                    [0.5_f64, 50.0, -0.25]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .to_vec(),
+                ),
+            ),
+            (
+                "Rotation",
+                Tag::List(vec![
+                    Tag::Float(30.0f32.to_bits()),
+                    Tag::Float((-12.5f32).to_bits()),
+                ]),
+            ),
+            ("Health", Tag::Float(80.0f32.to_bits())),
+            ("HurtTime", Tag::Short(7)),
+            ("DeathTime", Tag::Short(3)),
+            ("DragonDeathTime", Tag::Int(4)),
+            ("HurtByTimestamp", Tag::Int(99)),
+            ("AbsorptionAmount", Tag::Float(4.5f32.to_bits())),
+            ("FallFlying", Tag::Byte(1)),
+            ("CanPickUpLoot", Tag::Byte(1)),
+            ("PersistenceRequired", Tag::Byte(1)),
+            ("LeftHanded", Tag::Byte(1)),
+            ("NoAI", Tag::Byte(1)),
+            ("sleeping_pos", Tag::IntArray(vec![5, 6, 7])),
+            ("last_hurt_by_player", Tag::IntArray(vec![1, 2, 3, 4])),
+            ("last_hurt_by_player_memory_time", Tag::Int(42)),
+            ("last_hurt_by_mob", Tag::IntArray(vec![9, 9, 9, 9])),
+            ("ticks_since_last_hurt_by_mob", Tag::Int(12)),
+        ]);
+        d.apply_nbt(&tag);
+        assert_eq!(d.position, Vec3::new(4.5, 80.0, -3.5));
+        assert_eq!(d.previous, d.position);
+        assert_eq!(d.velocity, Vec3::new(0.5, 0.0, -0.25));
+        assert_eq!((d.yaw, d.pitch, d.previous_yaw), (30.0, -12.5, 30.0));
+        assert_eq!(d.health, 80.0);
+        assert_eq!((d.hurt_time, d.death_time, d.dragon_death_time), (7, 3, 4));
+        // last_hurt_by_mob overwrites HurtByTimestamp with ticks_since + ticks.
+        assert_eq!(d.hurt_by_timestamp, 12 + 50);
+        assert_eq!(d.absorption, 4.5);
+        assert!(d.fall_flying && d.can_pick_up_loot && d.persistent && d.left_handed && d.no_ai);
+        assert_eq!(d.sleeping_pos, Some([5, 6, 7]));
+        assert_eq!(d.last_hurt_by_player, Some([1, 2, 3, 4]));
+        assert_eq!(d.last_hurt_by_player_memory_time, 42);
+        assert_eq!(d.last_hurt_by_mob, Some([9, 9, 9, 9]));
+        assert_eq!(d.ticks_since_last_hurt_by_mob, 12);
+        // No DragonPhase key: the live phase and its transient time stay.
+        assert!(matches!(d.phase, Phase::Scanning { time: 10 }));
+        assert_eq!(d.id, 12);
+
+        // Missing keys reset saved fields, and a present phase switches
+        // through set_phase (entering Flaming counts it).
+        let mut reset = Dragon::new(Vec3::new(1.0, 70.0, -2.0), 90.0, 7);
+        reset.health = 50.0;
+        reset.hurt_time = 5;
+        reset.absorption = 2.0;
+        reset.sleeping_pos = Some([1, 2, 3]);
+        reset.last_hurt_by_player = Some([1, 1, 1, 1]);
+        reset.last_hurt_by_mob = Some([2, 2, 2, 2]);
+        reset.apply_nbt(&Tag::compound([("DragonPhase", Tag::Int(5))]));
+        assert_eq!(reset.position, Vec3::ZERO);
+        assert_eq!(reset.health, 200.0);
+        assert_eq!(
+            (reset.hurt_time, reset.death_time, reset.dragon_death_time),
+            (0, 0, 0)
+        );
+        assert_eq!(reset.hurt_by_timestamp, 0);
+        assert_eq!(reset.absorption, 0.0);
+        assert_eq!(reset.sleeping_pos, None);
+        assert_eq!(reset.last_hurt_by_player, None);
+        assert_eq!(reset.last_hurt_by_player_memory_time, 0);
+        assert_eq!(reset.last_hurt_by_mob, None);
+        assert_eq!(reset.ticks_since_last_hurt_by_mob, 0);
+        assert_eq!(reset.phase.id(), 5);
+        assert_eq!(reset.flame_count, 1);
+
+        // The saved max_health attribute still caps Health and can raise it.
+        let tag = Tag::compound([
+            ("Health", Tag::Float(150.0f32.to_bits())),
+            (
+                "attributes",
+                Tag::List(vec![Tag::compound([
+                    ("id", Tag::String("minecraft:max_health".into())),
+                    ("base", Tag::Double(100.0f64.to_bits())),
+                ])]),
+            ),
+        ]);
+        let mut capped = Dragon::new(Vec3::ZERO, 0.0, 1);
+        capped.apply_nbt(&tag);
+        assert_eq!(capped.health, 100.0);
+        // A present DragonPhase of the same non-strafe phase is a no-op.
+        let mut same = dragon(Phase::Scanning { time: 7 });
+        same.flame_count = 3;
+        same.apply_nbt(&Tag::compound([("DragonPhase", Tag::Int(6))]));
+        assert!(matches!(same.phase, Phase::Scanning { time: 7 }));
+        assert_eq!(same.flame_count, 3);
+        // State that NBT does not save stays.
+        assert_eq!(
+            number(same.to_nbt([0; 4], None).get("DragonPhase")),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn dragon_raw_unmodeled_fields_pass_through_and_empty_ones_are_omitted() {
+        use horizon_client::save::number;
+        let effects = Tag::List(vec![Tag::compound([
+            ("id", Tag::String("minecraft:speed".into())),
+            ("duration", Tag::Int(200)),
+            ("show_icon", Tag::Byte(1)),
+        ])]);
+        let equipment = Tag::compound([(
+            "mainhand",
+            Tag::compound([
+                ("id", Tag::String("minecraft:stone".into())),
+                ("count", Tag::Int(1)),
+            ]),
+        )]);
+        let attributes = Tag::List(vec![Tag::compound([
+            ("id", Tag::String("minecraft:max_health".into())),
+            ("base", Tag::Double(100.0f64.to_bits())),
+        ])]);
+        let brain = Tag::compound([(
+            "memories",
+            Tag::compound([("minecraft:home", Tag::compound([("value", Tag::Int(1))]))]),
+        )]);
+        let raw = Tag::compound([
+            ("active_effects", effects.clone()),
+            ("equipment", equipment.clone()),
+            ("attributes", attributes.clone()),
+            ("Brain", brain.clone()),
+            ("Tags", Tag::List(vec![Tag::String("boss".into())])),
+            ("CustomName", Tag::String("Dragon".into())),
+            ("Fire", Tag::Short(5)),
+        ]);
+        let d = Dragon::from_nbt(&raw, 1).unwrap();
+        let out = d.to_nbt([1, 2, 3, 4], Some(&raw));
+        assert_eq!(out.get("active_effects"), Some(&effects));
+        assert_eq!(out.get("equipment"), Some(&equipment));
+        assert_eq!(out.get("attributes"), Some(&attributes));
+        assert_eq!(out.get("Brain"), Some(&brain));
+        assert_eq!(number(out.get("Fire")), Some(5));
+        assert_eq!(out.get("CustomName"), raw.get("CustomName"));
+        assert!(matches!(out.get("Tags"), Some(Tag::List(l)) if l.len() == 1));
+
+        let raw_empty = Tag::compound([
+            ("active_effects", Tag::List(Vec::new())),
+            ("equipment", Tag::Compound(Compound::new())),
+            (
+                "drop_chances",
+                Tag::compound([("mainhand", Tag::Float(0.085f32.to_bits()))]),
+            ),
+            ("TicksFrozen", Tag::Int(0)),
+        ]);
+        let out = Dragon::new(Vec3::ZERO, 0.0, 1).to_nbt([1, 2, 3, 4], Some(&raw_empty));
+        assert!(out.get("active_effects").is_none());
+        assert!(out.get("equipment").is_none());
+        assert!(out.get("drop_chances").is_none());
+        assert!(out.get("TicksFrozen").is_none());
+    }
+
+    #[test]
+    fn dragon_clouds_save_the_1_21_5_fireball_and_flame_fields() {
+        use horizon_client::save::{float, number};
+        let fireball = Breath {
+            id: 7,
+            at: [1.0, 64.0, -2.0],
+            radius: 3.0,
+            age: 0,
+            duration: 600,
+            dragon_cloud: Some(DragonCloud::Fireball),
+            wait_time: 20,
+            radius_per_tick: (7.0_f32 - 3.0_f32) / 600.0_f32,
+            victims: Vec::new(),
+            potion: None,
+            owner_uuid: Some([9, 9, 9, 9]),
+            particle: Some(dragon_breath_particle()),
+        };
+        let tag = cloud_to_nbt(&fireball, [1, 2, 3, 4], Some([9, 9, 9, 9]), None);
+        let particle = Tag::compound([("type", Tag::String("minecraft:dragon_breath".into()))]);
+        assert_eq!(tag.get("Particle"), Some(&particle));
+        let contents = Tag::compound([(
+            "custom_effects",
+            Tag::List(vec![Tag::compound([
+                ("id", Tag::String("minecraft:instant_damage".into())),
+                ("amplifier", Tag::Byte(1)),
+                ("duration", Tag::Int(1)),
+                ("show_icon", Tag::Byte(1)),
+            ])]),
+        )]);
+        assert_eq!(tag.get("potion_contents"), Some(&contents));
+        assert_eq!(float(tag.get("potion_duration_scale")), Some(0.25));
+        assert_eq!(number(tag.get("Duration")), Some(600));
+        assert_eq!(float(tag.get("Radius")), Some(3.0));
+        assert_eq!(number(tag.get("WaitTime")), Some(20));
+        assert_eq!(number(tag.get("ReapplicationDelay")), Some(20));
+        assert_eq!(number(tag.get("DurationOnUse")), Some(0));
+        assert_eq!(float(tag.get("RadiusOnUse")), Some(0.0));
+        assert_eq!(
+            tag.get("RadiusPerTick"),
+            Some(&Tag::Float(((7.0_f32 - 3.0_f32) / 600.0_f32).to_bits()))
+        );
+        assert_eq!(number(tag.get("Age")), Some(0));
+        assert_eq!(number(tag.get("Fire")), Some(-1));
+
+        let flame = Breath {
+            id: 8,
+            at: [0.0, 65.0, 0.0],
+            radius: 5.0,
+            age: 0,
+            duration: 200,
+            dragon_cloud: Some(DragonCloud::Flame),
+            wait_time: 20,
+            radius_per_tick: 0.0,
+            victims: Vec::new(),
+            potion: None,
+            owner_uuid: Some([9, 9, 9, 9]),
+            particle: Some(dragon_breath_particle()),
+        };
+        let tag = cloud_to_nbt(&flame, [1, 2, 3, 4], Some([9, 9, 9, 9]), None);
+        assert_eq!(tag.get("Particle"), Some(&particle));
+        let contents = Tag::compound([(
+            "custom_effects",
+            Tag::List(vec![Tag::compound([
+                ("id", Tag::String("minecraft:instant_damage".into())),
+                ("show_icon", Tag::Byte(1)),
+            ])]),
+        )]);
+        assert_eq!(tag.get("potion_contents"), Some(&contents));
+        assert_eq!(number(tag.get("Duration")), Some(200));
+        assert_eq!(float(tag.get("Radius")), Some(5.0));
+        assert_eq!(float(tag.get("RadiusPerTick")), Some(0.0));
+        assert_eq!(float(tag.get("potion_duration_scale")), Some(0.25));
+    }
+
     fn player_box(feet: [f64; 3]) -> (Aabb, Vec3) {
         (
             Aabb::new(
@@ -4576,6 +5693,15 @@ mod tests {
         assert!(breath_expired(220, 200));
         assert!(!breath_expired(619, 600));
         assert!(breath_expired(620, 600));
+        assert!(!breath_expired(100_000, -1));
+    }
+
+    #[test]
+    fn breath_lifetime_uses_the_clouds_wait_time() {
+        assert!(!breath_expired_with_wait(29, 10, 20));
+        assert!(breath_expired_with_wait(30, 10, 20));
+        assert!(!breath_expired_with_wait(19, 10, 20));
+        assert!(!breath_expired_with_wait(100_000, 10, -1));
     }
 
     #[test]

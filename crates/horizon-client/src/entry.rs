@@ -58,8 +58,9 @@ pub fn main_with(mods: crate::mod_api::Mods) {
         {
             logging::set_player_dir(std::path::absolute(dir).unwrap_or_else(|_| dir.into()));
         }
-        // Vanilla logs in the game folder (the working directory, where the launcher runs the game).
-        (logging::player_dir(), "client", "Render thread")
+        // Vanilla logs in the game home (--home, else HORIZON_HOME, else the platform data
+        // folder); --player-dir keeps this player's own log and crash reports in its folder.
+        (logging::game_home(), "client", "Render thread")
     };
     if !help {
         logging::init(

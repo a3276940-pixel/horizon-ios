@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no world.level.levelgen.densityfunction.op package, UnaryFunction/LogSampler, DensitySampler, SamplerContext, DensityBuffer or DensityVolume, and DensityFunctions.Mapped.Type has no LOG variant.
+ * 1.21.5 replacement plan: Retire from the 1.21.5 jar-parity gate; if the log density op is retained as a deliberate 26.3 backport, cover it with an independent Rust reference/unit test and do not claim 1.21.5 jar parity.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import java.io.BufferedOutputStream;

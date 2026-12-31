@@ -86,7 +86,7 @@ DataComponentMap.Builder.setUnchecked	skip:java		builder
 DataComponentMap.Builder.addAll	skip:java		builder
 DataComponentMap.Builder.buildFromMapTrusted	skip:java		builder
 DataComponentPatch.getFromPatchAndPrototype	skip:java		patch-or-default read; typed StackData fields plus the item table cover it
-DataComponentPatch.forget	missing		a block entity's implicit components are not stripped on placement: block_entity_item.rs::place merges the explicit ones over the implicit
+DataComponentPatch.forget	inline	crates/horizon-client/src/block_entity_item.rs::place	the `read` set is the components applyImplicitComponents consumes; place skips them (and `!` removals) before storing the remaining explicit components as the block entity's `components` compound, as patch.forget does before split().added()
 DataComponentPatch.split	skip:java		added and removed parts kept as separate fields (protocol Stack.removed, StackData)
 DataComponentPatch.equals	skip:java		equality
 DataComponentPatch.toString	skip:debug		debug string
@@ -109,20 +109,20 @@ PatchedDataComponentMap.asPatch	skip:java		generic component map; Horizon sets t
 PatchedDataComponentMap.copy	skip:java		generic component map; Horizon sets typed StackData fields and ItemStack::tidy drops default-equal data
 PatchedDataComponentMap.equals	skip:java		generic component map; Horizon sets typed StackData fields and ItemStack::tidy drops default-equal data
 TypedDataComponent.encodeValue	port	crates/horizon-protocol/src/item/hash.rs::Component::code	the component's own codec form, hashed; one arm per component kind, with the kinds that have no persistent codec (map_post_processing, creative_slot_lock) as the None
-AttributeModifiersPredicate.matches	missing		`advancements.rs::item` reads `items`, `count`, the `potion_contents` and `damage` components and the `enchantments` and `damage` predicates; a `minecraft:attribute_modifiers` predicate is ignored, so the criterion matches too broadly; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-AttributeModifiersPredicate.EntryPredicate.test	missing		same as `matches`: no entry of an `attribute_modifiers` predicate is tested; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-BundlePredicate.matches	missing		ignored by `advancements.rs::item`, so a bundle contents criterion matches any bundle; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-ContainerPredicate.matches	missing		ignored by `advancements.rs::item`, so a container contents criterion matches too broadly; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
+AttributeModifiersPredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	the `minecraft:attribute_modifiers` branch: the component must be present; an optional `modifiers` collection predicate tests its entries in attribute_modifiers_predicate
+AttributeModifiersPredicate.EntryPredicate.test	port	crates/horizon-client/src/advancements.rs::attribute_modifier_matches	attribute holder set, modifier id, amount range, operation and slot group, each optional
+BundlePredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	the `minecraft:bundle_contents` branch: component present and optional `items` collection predicate over BundleContents.items() in bundle_contents_predicate; gap: minor: an explicit empty bundle_contents patch on an item without that default is dropped by StackData
+ContainerPredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	the `minecraft:container` branch: component present and optional `items` collection predicate over non-empty container items in container_predicate; gap: minor: an explicit empty container patch on an item without that default is dropped by StackData
 net/minecraft/core/component/predicates/DamagePredicate#matches	inline	crates/horizon-client/src/advancements.rs::item	gap: minor: only the damage range; the durability range (max damage minus damage) is not checked
 DataComponentPredicate.Single.wrapCodec	skip:java		codec
 DataComponentPredicate.Type.unpackType	skip:java		codec helper
 EnchantmentsPredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	the enchantments predicate inside item()
-FireworkExplosionPredicate.FireworkPredicate.test	missing		ignored by `advancements.rs::item`; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-FireworksPredicate.matches	missing		ignored by `advancements.rs::item`, so a fireworks criterion matches any firework; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-JukeboxPlayablePredicate.matches	missing		ignored by `advancements.rs::item`; the one item predicate shipped data does use besides enchantments and map_id, in adventure/play_jukebox_in_meadows, where it is the only test of that match_tool
+FireworkExplosionPredicate.FireworkPredicate.test	port	crates/horizon-client/src/advancements.rs::firework_predicate_matches	optional shape, has_twinkle and has_trail tests against the explosion
+FireworksPredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	the `minecraft:fireworks` branch: component present, optional `explosions` collection predicate and flight_duration bounds in fireworks_predicate; gap: minor: an explicit (1, []) fireworks patch on an item without that default is dropped by StackData
+JukeboxPlayablePredicate.matches	port	crates/horizon-client/src/advancements.rs::jukebox_playable_predicate	component present (direct or inline song) and optional song holder set contains the direct song key; item_view reads the stack override, its `!` removal or the item's default jukebox_playable
 PotionsPredicate.matches	port	crates/horizon-client/src/advancements.rs::potions	
-WritableBookPredicate.matches	missing		ignored by `advancements.rs::item`; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-WrittenBookPredicate.matches	missing		ignored by `advancements.rs::item`; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
+WritableBookPredicate.matches	port	crates/horizon-client/src/advancements.rs::writable_book_predicate	component present and optional `pages` collection predicate matching raw page strings; item_view reads the pages or the writable_book default; gap: minor: an explicit empty writable_book_content patch on an item without that default is dropped by StackData
+WrittenBookPredicate.matches	port	crates/horizon-client/src/advancements.rs::written_book_predicate	author, raw title, generation bounds, resolved flag and the optional `pages` collection predicate of raw page components
 BoatDispenseItemBehavior.execute	port	crates/horizon-client/src/game/dispenser.rs::Game::dispense_boat	
 DefaultDispenseItemBehavior.dispense	port	crates/horizon-client/src/game/dispenser.rs::Game::dispense_default	the click and dispense events of dispense_default
 DefaultDispenseItemBehavior.addToInventoryOrDispense	port	crates/horizon-client/src/game/dispenser.rs::Game::consume_with_remainder	

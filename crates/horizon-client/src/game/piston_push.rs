@@ -106,6 +106,14 @@ impl Game<'_> {
                 self.shulker_push_player(movement);
                 return;
             }
+            // `Entity.move(MoverType.SHULKER_BOX, …)` -> `Shulker.move`: the
+            // shell teleports instead of taking the lid's push.
+            if let Target::Entity(EntityHandle::Mob(i)) = target
+                && self.mobs[i].species() == horizon_client::mobs::Species::Shulker
+            {
+                horizon_client::mobs::shulker::on_shulker_box_move(&mut self.mobs[i]);
+                return;
+            }
             let Ok(moved) = pushed_movement(
                 SceneCollisions {
                     world: &self.world,
@@ -126,6 +134,10 @@ impl Game<'_> {
                 self.apply_push(target, moved);
             }
         });
+        // `ShulkerBoxBlockEntity.moveCollidedEntities` calls
+        // `Entity.move(MoverType.SHULKER_BOX, …)` on every entity in the
+        // lid's box, so attached decorations in it break too.
+        self.break_attached_where(|bounds, fixed| !fixed && area.intersects(bounds));
     }
 
     /// `ShulkerBoxBlockEntity.moveCollidedEntities` for the player this game
@@ -307,6 +319,68 @@ impl Game<'_> {
                     );
                 }
             }
+        }
+        // `BlockAttachedEntity.move(MoverType.PISTON, …)` breaks the attached
+        // decorations the moved block runs into. After the body pushes, so
+        // their dropped items are not moved by this same piston tick.
+        self.break_attached_by_piston(pos, piston, &boxes, new_progress);
+    }
+
+    /// `BlockAttachedEntity.move`: a moving piston that reaches a painting,
+    /// cushion or item frame breaks and drops it (`kill` + `dropItem`). A
+    /// fixed item frame ignores the move (`ItemFrame.move`).
+    fn break_attached_by_piston(
+        &mut self,
+        pos: BlockPos,
+        piston: MovingPiston,
+        boxes: &[Aabb],
+        new_progress: f32,
+    ) {
+        let movement = piston.movement_direction();
+        self.break_attached_where(|bounds, fixed| {
+            attached_broken_by_move(boxes, pos, piston, new_progress, movement, bounds, fixed)
+        });
+    }
+
+    /// Breaks the attached paintings, cushions and item frames the predicate
+    /// reaches, dropping each one. Paintings and frames may cancel the break
+    /// (`native_hanging_break`), and a cancelled one stays at its index.
+    /// `BlockAttachedEntity.move` only breaks on a server level, so client
+    /// piston and shulker prediction leaves them alone.
+    fn break_attached_where(&mut self, mut hit: impl FnMut(Aabb, bool) -> bool) {
+        if self.remote.is_some() || self.options.execution_role.is_client() {
+            return;
+        }
+        let box_of = |lo: [f64; 3], hi: [f64; 3]| {
+            Aabb::new(
+                Vec3::new(lo[0], lo[1], lo[2]),
+                Vec3::new(hi[0], hi[1], hi[2]),
+            )
+        };
+        let mut i = 0;
+        while i < self.paintings.len() {
+            let (lo, hi) = self.paintings[i].bounds();
+            if hit(box_of(lo, hi), false) && self.break_painting(i, false) {
+                continue;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < self.cushions.len() {
+            let (lo, hi) = self.cushions[i].bounds();
+            if hit(box_of(lo, hi), false) {
+                self.break_cushion(i, false);
+                continue;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < self.item_frames.len() {
+            let (lo, hi) = self.item_frames[i].bounds();
+            if hit(box_of(lo, hi), self.item_frames[i].fixed) && self.break_frame_by_shove(i) {
+                continue;
+            }
+            i += 1;
         }
     }
 
@@ -597,6 +671,29 @@ fn shulker_lid(facing: u8, lid: [f64; 6]) -> (Vec3, Aabb) {
     )
 }
 
+/// `BlockAttachedEntity.move` from `PistonMovingBlockEntity.moveCollidedEntities`:
+/// whether the decoration's box is in the moved block's swept path (a nonzero
+/// push) and it is not a fixed item frame (`ItemFrame.move` ignores those).
+fn attached_broken_by_move(
+    boxes: &[Aabb],
+    pos: BlockPos,
+    piston: MovingPiston,
+    new_progress: f32,
+    movement: Direction,
+    bounds: Aabb,
+    fixed: bool,
+) -> bool {
+    !fixed
+        && piston_push::collided_amount(
+            boxes,
+            pos,
+            piston.shape_state(),
+            new_progress,
+            movement,
+            bounds,
+        ) > 0.0
+}
+
 /// `Entity.move(MoverType.PISTON, movement)` for a pushed body: the movement
 /// it makes. The world's blocks stop it, and so does the world border:
 /// `Entity.collectCollidersIgnoringWorldBorder` adds the border's walls when
@@ -629,6 +726,56 @@ mod tests {
     /// A border 10 wide around the origin: its wall's inner face is at x = 5.
     fn border() -> BorderGeometry {
         BorderGeometry::new([0.0, 0.0], 10.0, 29_999_984).expect("a border")
+    }
+
+    /// `BlockAttachedEntity.move`: a piston extending east one tick from
+    /// progress 0 to 0.5 runs its moved block's box [-1, 0] across [0, 0.5],
+    /// breaking a decoration in that sweep but not one further east, and a
+    /// fixed frame ignores the move.
+    #[test]
+    fn a_piston_breaks_attached_decorations_in_its_swept_path() {
+        let pos = BlockPos::new(0, 0, 0);
+        let boxes = [Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0))];
+        let piston = MovingPiston {
+            moved_state: horizon_world::registry::BlockStateId(0),
+            direction: Direction::East,
+            extending: true,
+            source: false,
+            progress: 0.0,
+            progress_o: 0.0,
+            last_ticked: 0,
+            death_ticks: 0,
+            id: 0,
+        };
+        let inside = Aabb::new(Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.3, 1.0, 0.5));
+        let outside = Aabb::new(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.2, 1.0, 0.5));
+        assert!(attached_broken_by_move(
+            &boxes,
+            pos,
+            piston,
+            0.5,
+            Direction::East,
+            inside,
+            false
+        ));
+        assert!(!attached_broken_by_move(
+            &boxes,
+            pos,
+            piston,
+            0.5,
+            Direction::East,
+            outside,
+            false
+        ));
+        assert!(!attached_broken_by_move(
+            &boxes,
+            pos,
+            piston,
+            0.5,
+            Direction::East,
+            inside,
+            true
+        ));
     }
 
     /// `Entity.collectCollidersIgnoringWorldBorder`: the border's walls stop a

@@ -1,6 +1,6 @@
 MessageArgument.getMessage	port	crates/horizon-client/src/game/commands.rs::Game::expand_selectors	gap: minor: plain text only, no chat signing
 MessageArgument.resolveChatMessage	port	crates/horizon-client/src/game/commands.rs::Game::cmd_say	gap: minor: no chat signing or decorator; the text filter is chat_filter_command
-MessageArgument.resolveSignedMessage	missing		minor: no signed chat (signature, ChatDecorator); /say sends plain text, its arguments filtered by chat_filter_command
+MessageArgument.resolveSignedMessage	inline	crates/horizon-client/src/game/lan_chat.rs::Game::guest_signed_command	signed args via Hub::signed_arguments + chat_filter_command; gap: no ChatDecorator layer
 MessageArgument.resolveDisguisedMessage	inline	crates/horizon-client/src/lan/hub.rs::Hub::say	the /say of a source with no player: a disguised chat of type say_command named after the source
 MessageArgument.filterPlainText	port	crates/horizon-client/src/game/chat_filter.rs::Game::chat_filter_command	the message arguments of a guest's command (/say, /me, /msg, /teammsg) through the server's text filter
 MessageArgument.Message.toComponent	port	crates/horizon-client/src/game/commands.rs::Game::expand_selectors	@-selector expansion into names
@@ -79,7 +79,7 @@ BlockStateParser.suggestOpenPropertiesOrNbt	inline	crates/horizon-command/src/bl
 BlockStateParser.suggestBlockIdOrTag	inline	crates/horizon-command/src/block.rs::BlockParser::fill_suggestions	BlockIdOrTag suggestion
 BlockStateParser.setValue	inline	crates/horizon-command/src/block.rs::BlockParser::read_properties	value check and store into properties
 BlockStateParser.serialize	port	crates/horizon-client/src/game/blockctl.rs::Game::state_text	name[prop=value,...]
-BlockPosArgument.getSpawnablePos	missing		minor: no spawnable-bounds check for /spawnpoint and /setworldspawn positions
+BlockPosArgument.getSpawnablePos	port	crates/horizon-client/src/game/commands.rs::in_spawnable_bounds	/spawnpoint and /setworldspawn check the block pos argument against Level.isInSpawnableBounds and fail with argument.pos.outofbounds before any side effect
 BlockPosArgument.parse	port	crates/horizon-command/src/args.rs::ArgType::parse	ArgType::BlockPos arm
 BlockPosArgument.listSuggestions	port	crates/horizon-command/src/args.rs::suggest_coordinates	3D block coordinates
 ColumnPosArgument.getColumnPos	port	crates/horizon-client/src/game/commands.rs::Game::block_pos_arg	gap: minor: returns the full block position; callers drop y

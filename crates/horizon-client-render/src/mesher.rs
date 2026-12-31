@@ -571,7 +571,7 @@ struct Info {
     /// A full opaque cube: `RenderShape::Model`, `can_occlude`, `solid_render`
     /// and a full collision shape. The only block leaf culling treats as solid.
     opaque_cube: bool,
-    blocks_flow: bool,
+    blocks_motion: bool,
     ice: bool,
     sturdy: u8,
     /// Occlusion face per direction: 0 empty, 1 the full-block singleton, 2 partial.
@@ -762,7 +762,7 @@ impl MeshTables {
                     s.solid_render,
                     s.full_collision,
                 ),
-                blocks_flow: assets.blocks_fluid_flow.contains(&*s.name),
+                blocks_motion: s.blocks_motion(),
                 ice: s.has_class("IceBlock"),
                 sturdy: s.sturdy_full,
                 face,

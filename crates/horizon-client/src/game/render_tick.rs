@@ -75,17 +75,6 @@ fn rains_at(world: &World, biomes: &Biomes, x: i32, y: i32, z: i32) -> bool {
 }
 
 impl Game<'_> {
-    pub(super) fn forward(&self) -> [f64; 3] {
-        let (yaw, pitch) = (
-            f64::from(self.yaw).to_radians(),
-            f64::from(self.pitch).to_radians(),
-        );
-        [
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        ]
-    }
     /// `Camera.getNearPlane` at the FOV option, as `getFluidInCamera` asks for it.
     pub(super) fn near_plane(&self) -> NearPlane {
         let [width, height] = self
@@ -104,10 +93,19 @@ impl Game<'_> {
         camera: glam::DVec3,
         sky: &horizon_client::environment::Sky,
         biome: u16,
-        water_fog_color: [f32; 3],
+        _water_fog_color: [f32; 3],
     ) -> FogData {
-        let forward = self.forward();
+        // Camera.getLookVector: the camera's own rotation (including a spectated entity and
+        // third-person front), which Float rotates with JOML's float trigonometry.
+        let forward = self.view.forwards;
         let at = [camera.x, camera.y, camera.z];
+        // FogRenderer.computeFogColor: the water fog colour is the biome at the camera
+        // (`ClientLevel.getBiome(BlockPos.containing(camera.getPosition()))`), not the
+        // Gaussian-blended biome colours used for the sky and air fog.
+        let water_fog_color = {
+            let biomes = world_biomes!(self);
+            horizon_client::biome::rgb(biomes.get(biome).water_fog)
+        };
         let fog_type = fog_type(&self.world, self.res.facts(), at, &self.near_plane());
         let (rain, thunder) = self.view_weather(self.clock.fraction() as f32);
         let title_fog = horizon_client::fog::FogTables::default();
@@ -127,7 +125,7 @@ impl Game<'_> {
             camera_y: camera.y,
             min_y: self.level_min_y(),
             flat: self.level_flat(),
-            forward: forward.map(|c| c as f32),
+            forward,
             rain,
             thunder,
             skybox: self.dim == Dim::Overworld,
@@ -215,7 +213,9 @@ impl Game<'_> {
                 if e.duration < 0 || e.duration > 200 {
                     1.0
                 } else {
-                    0.7 + ((e.duration as f32 - partial) * std::f32::consts::PI * 0.2).sin() * 0.3
+                    0.7 + horizon_core::geometry::trig::float::sin(
+                        (e.duration as f32 - partial) * std::f32::consts::PI * 0.2,
+                    ) * 0.3
                 }
             }
             _ => 0.0,

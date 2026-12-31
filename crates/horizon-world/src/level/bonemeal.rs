@@ -315,16 +315,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let p = b.props;
         let up = above(pos);
         match kind {
-            Kind::Sapling => {
-                let Some(g) = b.data(state).feature.as_deref().and_then(grower) else {
-                    return false;
-                };
-                if b.live_features().is_none() || !self.tree_can_grow(g, pos, state) {
-                    return false;
-                }
-                let height = self.tree_minimum_height(g);
-                self.is_inside_build_height(pos.y + height)
-            }
+            Kind::Sapling => true,
             Kind::Propagule => !b.table.bool(state, p.hanging) || b.table.int(state, p.age) != 4,
             Kind::Mushroom => {
                 let Some(feature) = b.data(state).feature.as_deref() else {
@@ -495,8 +486,21 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Kind::Grass => self.grass_bonemeal(pos, state),
             Kind::Nylium => {
-                if self.is_inside_build_height(up.y) {
-                    self.place_configured_feature("minecraft:nylium_bonemeal", up);
+                let name = b.table.name(state);
+                if &*name == "minecraft:crimson_nylium" {
+                    self.place_configured_feature(
+                        "minecraft:crimson_forest_vegetation_bonemeal",
+                        up,
+                    );
+                } else if &*name == "minecraft:warped_nylium" {
+                    self.place_configured_feature(
+                        "minecraft:warped_forest_vegetation_bonemeal",
+                        up,
+                    );
+                    self.place_configured_feature("minecraft:nether_sprouts_bonemeal", up);
+                    if self.next_int(8) == 0 {
+                        self.place_configured_feature("minecraft:twisting_vines_bonemeal", up);
+                    }
                 }
             }
             Kind::Netherrack => {
@@ -1212,13 +1216,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let test_state = self.state(test);
         if b.table.name(test_state) == "minecraft:short_grass"
-            && self.random().next_float() < 0.1
+            && self.next_int(10) == 0
             && self.bonemeal_valid(Kind::TallGrass, test, test_state)
         {
             self.perform_bonemeal(Kind::TallGrass, test, test_state);
         }
-        if b.is_air(test_state) && self.is_inside_build_height(test.y) {
-            if self.random().next_float() < 0.125 {
+        if b.is_air(test_state) {
+            if self.next_int(8) == 0 {
                 let Some(features) = b.live_features() else {
                     return;
                 };
@@ -1229,12 +1233,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 else {
                     return;
                 };
-                let list = features.bone_meal_features(biome);
+                let list = features.flower_features(biome);
                 if list.is_empty() {
                     return;
                 }
                 let feature = list[self.next_int(list.len() as i32) as usize].clone();
-                self.place_configured_feature(&feature, test);
+                self.place_flower_feature(&feature, test);
             } else {
                 self.place_placed_feature("minecraft:grass_bonemeal", test);
             }

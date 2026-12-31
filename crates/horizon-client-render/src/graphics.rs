@@ -1129,7 +1129,8 @@ pub fn apply_preset(preset: Preset, s: &mut crate::settings::Settings) {
     s.entity_distance = entity;
     s.cutout_leaves = leaves;
     s.weather_radius = weather_r;
-    s.graphics_preset = "custom".into();
+    // 1.21.5 has no Custom presets: the options file keeps Fast/Fancy/Fabulous.
+    s.graphics_preset = crate::settings::GRAPHICS_MODES[usize::from(s.graphics_mode())].into();
     let g = &mut s.horizon;
     g.preset = preset;
     g.cave_culling = true;

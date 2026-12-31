@@ -674,7 +674,7 @@ mod imp {
         let title = label(mtm, "Horizon", 40.0, true, false);
         let subtitle = label(
             mtm,
-            "Minecraft: Java Edition 26.3 in Rust · offline · not affiliated with Mojang",
+            "Minecraft: Java Edition 1.21.5 in Rust · offline · not affiliated with Mojang",
             15.0,
             false,
             true,
@@ -701,7 +701,7 @@ mod imp {
 
         let version = label(
             mtm,
-            "Minecraft 26.3 (Horizon's only version: the game is a rewrite of it)",
+            "Minecraft 1.21.5 (Horizon's only version: the game is a rewrite of it)",
             15.0,
             false,
             false,

@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 lacks net.minecraft.client.input (CharacterEvent/KeyEvent/MouseButtonEvent), GuiGraphicsExtractor, Hud, ActiveTextCollector, TextAlignment, ChatAbilities, net.minecraft.server.permissions and renderpearl; 1.21.5 ChatScreen uses keyPressed(int,int,int), mouseClicked(double,double,int), mouseScrolled(...) and render(GuiGraphics,int,int,float). It also depends on helper stubs defined in the retired VanillaPackScreenOracle (both-source failure).
+ * 1.21.5 replacement plan: Rebuild a 1.21.5 input-only oracle using ChatScreen's public direct methods over the client command tree and a separate small render oracle that records GuiGraphics draw calls; replace the shared StubGui/Capture/NoTextInput stubs so it no longer compiles VanillaPackScreenOracle.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

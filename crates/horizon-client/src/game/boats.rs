@@ -19,8 +19,9 @@ use horizon_client::{
     },
     motion::{BubbleColumn, RiddenBoat, bubble_column_at},
 };
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{
-    geometry::{Aabb, ShapeOp, Vec3, VoxelShape, trig},
+    geometry::{Aabb, ShapeOp, Vec3, VoxelShape},
     position::BlockPos,
     random::RandomSource,
 };
@@ -92,6 +93,10 @@ pub(super) struct Boat {
     /// `ChestBoat`: a chest with 27 slots in the back seat.
     pub chest: bool,
     pub items: Vec<Option<ItemStack>>,
+    /// `AbstractChestBoat`'s loot table rolled into `items` on load, saved
+    /// again while they are still that roll
+    /// (`ContainerEntity.unpackChestVehicleLootTable`).
+    pub loot: Option<horizon_client::save::RolledLoot>,
     /// `AbstractBoat.leashData`: who holds its lead (`boat_leads.rs`).
     pub leash: Option<Holder>,
     /// The player a `Holder::Player` lead is tied to (their UUID).
@@ -210,6 +215,7 @@ impl Boat {
             stuck: Vec3::ZERO,
             chest: false,
             items: Vec::new(),
+            loot: None,
             leash: None,
             leash_player: None,
             leash_pending: None,
@@ -821,6 +827,69 @@ impl Game<'_> {
         }
         b
     }
+    /// Whether a projectile or trident that joined before boat `i` and has not
+    /// ticked yet could hit it (or a wind charge reach it) this tick.
+    fn boat_waits_for_projectile(&self, i: usize) -> bool {
+        let boat = &self.boats[i];
+        self.waits_for_earlier_projectile(boat.join, boat.bounds())
+    }
+    /// Ticks one boat by id: the body of `tick_boats` for a boat (or a boat
+    /// driven by a guest, or out of the entity-ticking chunks). Returns where
+    /// the caller's walk continues.
+    fn tick_boat_by_id(
+        &mut self,
+        id: u32,
+        start_i: usize,
+        driven: &[u32],
+        ticking: &impl Fn(i32, i32) -> bool,
+        round: &mut super::native_ticks::TickRound,
+    ) -> usize {
+        let Some(i) = Some(start_i)
+            .filter(|&i| self.boats.get(i).is_some_and(|b| b.id == id))
+            .or_else(|| self.boats.iter().position(|b| b.id == id))
+        else {
+            return start_i;
+        };
+        let p = self.boats[i].position;
+        if Some(id) == self.riding
+            || driven.contains(&id)
+            || !ticking(p.x.floor() as i32, p.z.floor() as i32)
+        {
+            // Its rider's client moves it, but the lead still ticks.
+            if ticking(p.x.floor() as i32, p.z.floor() as i32) && self.remote.is_none() {
+                let mut b = self.boats[i].clone();
+                self.tick_boat_leash(&mut b);
+                self.boats[i] = b;
+            }
+            self.boat_server_passes(id, driven, ticking, round);
+        } else {
+            let kind = if round.listening() {
+                self.boats[i].entity_type()
+            } else {
+                String::new()
+            };
+            if !self.native_tick_pre_one(round, id, &kind) {
+                self.boat_server_passes(id, driven, ticking, round);
+            } else if let Some(i) = Some(i)
+                .filter(|&i| self.boats.get(i).is_some_and(|b| b.id == id))
+                .or_else(|| self.boats.iter().position(|b| b.id == id))
+            {
+                // The hook may have removed boats.
+                let b = self.boats[i].clone();
+                self.boats[i] = self.tick_boat(b, false);
+                self.boat_server_passes(id, driven, ticking, round);
+                self.native_tick_post_one(round, id, &kind);
+            }
+        }
+        match self.boats.get(i) {
+            Some(b) if b.id == id => i + 1,
+            _ => self
+                .boats
+                .iter()
+                .position(|b| b.id == id)
+                .map_or(i, |k| k + 1),
+        }
+    }
     /// Every boat but the ridden one (which ticks with its rider).
     pub(super) fn tick_boats(&mut self) {
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
@@ -834,52 +903,35 @@ impl Game<'_> {
         // A pass (lava breaks a boat) or a mod's hook may remove boats: the next one is found
         // after this one by its id, so none is skipped or ticked twice.
         let mut i = 0;
+        let mut deferred = Vec::new();
         while i < self.boats.len() {
             let id = self.boats[i].id;
-            'boat: {
-                let p = self.boats[i].position;
-                if Some(id) == self.riding
-                    || driven.contains(&id)
-                    || !ticking(p.x.floor() as i32, p.z.floor() as i32)
-                {
-                    // Its rider's client moves it, but the lead still ticks.
-                    if ticking(p.x.floor() as i32, p.z.floor() as i32) && self.remote.is_none() {
-                        let mut b = self.boats[i].clone();
-                        self.tick_boat_leash(&mut b);
-                        self.boats[i] = b;
-                    }
-                    self.boat_server_passes(id, &driven, &ticking, &round);
-                    break 'boat;
-                }
-                let kind = if round.listening() {
-                    self.boats[i].entity_type()
-                } else {
-                    String::new()
-                };
-                if !self.native_tick_pre_one(&mut round, id, &kind) {
-                    self.boat_server_passes(id, &driven, &ticking, &round);
-                    break 'boat;
-                }
-                // The hook may have removed boats.
-                let Some(i) = Some(i)
-                    .filter(|&i| self.boats.get(i).is_some_and(|b| b.id == id))
-                    .or_else(|| self.boats.iter().position(|b| b.id == id))
-                else {
-                    break 'boat;
-                };
-                let b = self.boats[i].clone();
-                self.boats[i] = self.tick_boat(b, false);
-                self.boat_server_passes(id, &driven, &ticking, &round);
-                self.native_tick_post_one(&round, id, &kind);
+            let p = self.boats[i].position;
+            let ticks = Some(id) != self.riding
+                && !driven.contains(&id)
+                && ticking(p.x.floor() as i32, p.z.floor() as i32);
+            if ticks && self.boat_waits_for_projectile(i) {
+                deferred.push(id);
+                i += 1;
+                continue;
             }
-            i = match self.boats.get(i) {
-                Some(b) if b.id == id => i + 1,
-                _ => self
-                    .boats
-                    .iter()
-                    .position(|b| b.id == id)
-                    .map_or(i, |k| k + 1),
-            };
+            i = self.tick_boat_by_id(id, i, &driven, &ticking, &mut round);
+        }
+        self.ordered.deferred_boats = deferred;
+    }
+    /// Boats that waited for an earlier projectile or trident (`tick_boats`):
+    /// ticked once the level's projectiles and ordered entities have ticked.
+    pub(super) fn tick_deferred_boats(&mut self) {
+        let ids = std::mem::take(&mut self.ordered.deferred_boats);
+        if ids.is_empty() {
+            return;
+        }
+        let ticking = self.entity_ticking_area();
+        let mut round = self.native_tick_round();
+        let driven = self.guest_vehicles();
+        let mut i = 0;
+        for id in ids {
+            i = self.tick_boat_by_id(id, i, &driven, &ticking, &mut round);
         }
     }
     /// The rest of `AbstractBoat.tick` on the server, for every boat, the
@@ -1234,10 +1286,10 @@ impl Game<'_> {
     }
     /// `BoatItem.use`: aim at a block or the water surface.
     pub(super) fn place_boat(&mut self, stack: &ItemStack) -> bool {
-        let Some(boat) = self.boat_to_place(stack) else {
+        let Some(mut boat) = self.boat_to_place(stack) else {
             return false;
         };
-        self.next_entity += 1;
+        boat.id = self.next_entity.alloc_one();
         let key = (
             boat.position.x.floor() as i32 >> 4,
             boat.position.z.floor() as i32 >> 4,
@@ -1269,7 +1321,7 @@ impl Game<'_> {
         }
         let hit = self.boat_item_hit()?;
         let mut boat = Boat::new(
-            self.next_entity + 1,
+            self.next_entity.get() + 1,
             Arc::from(wood),
             Vec3::new(hit[0], hit[1], hit[2]),
             self.yaw,
@@ -1368,12 +1420,24 @@ impl Game<'_> {
         self.start_riding(id);
         true
     }
+    /// `ContainerEntity.unpackChestVehicleLootTable(player)` for a chest boat
+    /// a player opens: a roll it still holds fires
+    /// `player_generates_container_loot` once, and the boat keeps its items.
+    fn unpack_boat_loot(&mut self, i: usize) {
+        let Some(loot) = self.boats[i].loot.take() else {
+            return;
+        };
+        if loot.items == horizon_client::save::encode_items(&self.boats[i].items) {
+            self.trigger_loot_table(&loot.table);
+        }
+    }
     /// `ContainerEntity.interactWithContainerVehicle` (`AbstractChestBoat`):
     /// the chest's 27 slots go under a placeholder key that the menu edits; a
     /// server hands them to the player as a `ChestMenu` (`as_guest` ->
     /// `lan_open_container`). `AbstractChestBoat.interact` fires
     /// `CONTAINER_OPEN` and angers the piglins that see it.
     pub(super) fn open_chest_boat_container(&mut self, i: usize) {
+        self.unpack_boat_loot(i);
         let b = &self.boats[i];
         let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, b.id as i32);
         let at = [b.position.x, b.position.y, b.position.z];
@@ -1460,7 +1524,8 @@ impl Game<'_> {
             self.boat_removed(&b);
             // `AbstractChestBoat.remove` spills the chest through
             // `Containers.dropContents` for every destroying removal reason;
-            // that has no `entity_drops` gate of its own.
+            // that has no `entity_drops` gate of its own. A loaded loot roll is
+            // already unpacked into `items` on load, so it spills these too.
             for stack in b.items.iter().flatten() {
                 self.spawn_item(stack.clone(), at, super::dispenser::new_item_motion(), 10);
             }
@@ -1534,7 +1599,7 @@ impl Game<'_> {
                     * glam::Mat4::from_rotation_y((180.0 - yaw).to_radians());
             if hurt > 0.0 {
                 base *= glam::Mat4::from_rotation_x(
-                    (hurt.sin() * hurt * damage / 10.0 * b.hurt_dir as f32).to_radians(),
+                    (hurt.msin() * hurt * damage / 10.0 * b.hurt_dir as f32).to_radians(),
                 );
             }
             // AbstractBoatRenderer.extractRenderState: bubbleAngle.
@@ -1558,8 +1623,8 @@ impl Game<'_> {
                 let t = b.rowing_time(side, a);
                 let lerp = |f: f32, lo: f32, hi: f32| lo + f.clamp(0.0, 1.0) * (hi - lo);
                 let pose = poses.get(name);
-                pose[3] = lerp(((-t).sin() + 1.0) / 2.0, -PI / 3.0, -PI / 12.0);
-                pose[4] = lerp(((-t + 1.0).sin() + 1.0) / 2.0, -PI / 4.0, PI / 4.0);
+                pose[3] = lerp(((-t).msin() + 1.0) / 2.0, -PI / 3.0, -PI / 12.0);
+                pose[4] = lerp(((-t + 1.0).msin() + 1.0) / 2.0, -PI / 4.0, PI / 4.0);
                 if side == 1 {
                     pose[4] = PI - pose[4];
                 }

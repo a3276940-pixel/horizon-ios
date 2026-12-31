@@ -146,6 +146,16 @@ fn wrap_degrees(angle: f32) -> f32 {
     }
 }
 
+/// `Level.isInSpawnableBounds`: the bounds `/spawnpoint` and
+/// `/setworldspawn` accept, with the height and horizontal limits exclusive
+/// at their upper ends.
+fn in_spawnable_bounds(pos: [i32; 3]) -> bool {
+    let [x, y, z] = pos;
+    (-20_000_000..20_000_000).contains(&y)
+        && (-30_000_000..30_000_000).contains(&x)
+        && (-30_000_000..30_000_000).contains(&z)
+}
+
 /// The network id of a target that is no player: its entity id.
 fn non_player_entity_id(t: Target) -> Option<i32> {
     let (Target::Mob(id)
@@ -276,9 +286,18 @@ impl Game<'_> {
         );
         self.command_failure(context.with_color(text::GRAY).with_style(&suggest));
     }
+    /// A system message sent while tracing a function line (`/debug
+    /// function`): buffered for the trace's `[M]` lines instead of the chat
+    /// (`Tracer.sendSystemMessage`).
+    pub(super) fn trace_message(&mut self, message: Text) {
+        if let Some(trace) = self.exec.trace.as_mut() {
+            trace.push(message);
+        }
+    }
     /// CommandSourceStack.sendFailure: red text.
     pub(super) fn command_failure(&mut self, message: Text) {
         if self.command_source.is_some_and(|s| s.silent) {
+            self.trace_message(message);
             return;
         }
         let message = Text::empty().append(message).with_color(text::RED);
@@ -296,6 +315,7 @@ impl Game<'_> {
     /// success feedback), the operators are not.
     pub(super) fn feedback_unbroadcast(&mut self, message: Text) {
         if self.command_source.is_some_and(|s| s.silent) {
+            self.trace_message(message);
             return;
         }
         if let Some(block) = self.command_source.and_then(|s| s.block) {
@@ -318,6 +338,7 @@ impl Game<'_> {
     /// sendSuccess honouring `send_command_feedback`.
     pub(super) fn feedback(&mut self, message: Text) {
         if self.command_source.is_some_and(|s| s.silent) {
+            self.trace_message(message);
             return;
         }
         if let Some(block) = self.command_source.and_then(|s| s.block) {
@@ -898,7 +919,7 @@ impl Game<'_> {
     /// the entity lists (a kind added there joins `@e` once it names its
     /// `Target`), then the kinds that are not on the walk. An
     /// unsorted selector lists them in that order.
-    fn level_candidates(&self) -> Vec<Target> {
+    pub(in crate::game) fn level_candidates(&self) -> Vec<Target> {
         use super::entity::{Entity as _, entity_lists_of, for_each_entity};
         let mut candidates = Vec::new();
         for_each_entity!(entity_lists_of!(self), entity => {
@@ -1054,6 +1075,24 @@ impl Game<'_> {
     // ---- dispatch -------------------------------------------------------
 
     fn execute_command(&mut self, id: &str, ctx: &Context) -> R<i32> {
+        // Carpet TIS `opPlayerNoCheat`: a player's (not the console's) teleports, gamemode
+        // changes, items, blocks and summons are refused like unknown commands.
+        if self.lan_acting.is_some()
+            && horizon_server_mods::active::get().op_player_no_cheat
+            && matches!(
+                id,
+                "gamemode"
+                    | "give"
+                    | "teleport.location"
+                    | "teleport.destination"
+                    | "teleport.targets.location"
+                    | "teleport.targets.destination"
+                    | "summon"
+                    | "setblock"
+            )
+        {
+            return Err(err("command.unknown.command", &[]));
+        }
         match id {
             "help" => self.cmd_help(ctx),
             "gamemode" => self.cmd_gamemode(ctx),
@@ -1423,13 +1462,14 @@ impl Game<'_> {
         // than overflow on a size near i32::MAX.
         let limit = max_stack.saturating_mul(100);
         if count > limit {
-            return Err(CommandError::new(Text::translate(
+            self.command_failure(Text::translate(
                 "commands.give.failed.toomanyitems",
                 &[
                     Text::literal(limit.to_string()),
                     self.item_display_name(&id),
                 ],
-            )));
+            ));
+            return Ok(0);
         }
         // An air stack is empty: nothing is given (but the message still is).
         let empty = id == "minecraft:air";
@@ -1505,8 +1545,10 @@ impl Game<'_> {
                 ],
             )
         } else {
+            // 1.21.5 GiveCommand's non-single branch also uses `.single`:
+            // its third argument is the target count, not a target name.
             Text::translate(
-                "commands.give.success.multiple",
+                "commands.give.success.single",
                 &texts(&[
                     Text::literal(count.to_string()),
                     name,
@@ -2179,7 +2221,13 @@ impl Game<'_> {
                 }
             }
             Target::Projectile(id) => {
-                self.creatures.projectiles.retain(|p| p.id != id);
+                self.creatures.projectiles.retain(|p| {
+                    let keep = p.id != id;
+                    if !keep {
+                        super::server_mods::loggers::projectile_finish(p.id);
+                    }
+                    keep
+                });
             }
             Target::Stand(id) => self.armor_stands.retain(|a| a.id != id),
             Target::Frame(id) => {
@@ -2207,9 +2255,25 @@ impl Game<'_> {
             Target::Crystal(id) => self.kill_crystal(id),
             Target::Dragon(id) => self.kill_dragon(id),
             Target::Tnt(id) => self.tnts.retain(|t| t.id != id),
-            Target::Falling(id) => self.falling.retain(|f| f.id != id),
+            Target::Falling(id) => {
+                self.falling.retain(|f| {
+                    let keep = f.id != id;
+                    if !keep {
+                        super::server_mods::loggers::falling_finish(f.id);
+                    }
+                    keep
+                });
+            }
             Target::Rocket(id) => self.rockets.retain(|r| r.id != id),
-            Target::Trident(id) => self.tridents.retain(|t| t.id != id),
+            Target::Trident(id) => {
+                self.tridents.retain(|t| {
+                    let keep = t.id != id;
+                    if !keep {
+                        super::server_mods::loggers::projectile_finish(t.id);
+                    }
+                    keep
+                });
+            }
             Target::Spawner(id) => self.ominous_spawners.retain(|s| s.id != id),
             Target::Cloud(id) => self.breath_clouds.retain(|c| c.id != id),
         }
@@ -2266,9 +2330,8 @@ impl Game<'_> {
         {
             return Err(err("commands.summon.invalidPosition", &[]));
         }
-        if self.ui.difficulty == 0 && !horizon_client::mobs::finalize::allowed_in_peaceful(&kind) {
-            return Err(err("commands.summon.failed.peaceful", &[]));
-        }
+        // 1.21.5 SummonCommand has no Peaceful refusal: the entity is
+        // summoned and `Mob.checkDespawn` discards hostile mobs afterwards.
         let short = kind.trim_start_matches("minecraft:").to_owned();
         if let Some(Arg::Str(nbt)) = ctx.get("nbt").cloned() {
             // With an NBT argument the entity is built from it, unfinalized.
@@ -2287,8 +2350,15 @@ impl Game<'_> {
         }
         let name;
         if self.res.mob_types().contains_key(&kind) {
-            self.spawn_mob_spawned(&short, pos)
+            let id = self
+                .spawn_mob_spawned(&short, pos)
                 .ok_or_else(|| err("commands.summon.failed.uuid", &[]))?;
+            super::server_mods::lifetime::on_spawned_mob(
+                self,
+                id,
+                horizon_server_mods::tis_lifetime::SpawnReason::Command,
+                None,
+            );
             name = Text::translate(&entity_name_key(&kind), &[]);
         } else {
             match short.as_str() {
@@ -2305,7 +2375,7 @@ impl Game<'_> {
                         rotation: [0.0, 0.0],
                         join: Default::default(),
                         no_gravity: false,
-                        id: self.next_entity,
+                        id: self.next_entity.get(),
                         position: Vec3::new(at[0], at[1], at[2]),
                         previous: Vec3::new(at[0], at[1], at[2]),
                         velocity: Vec3::new(0.0, 0.0, 0.0),
@@ -2317,8 +2387,17 @@ impl Game<'_> {
                         health: 5,
                     });
                     // tryAddFreshEntityWithPassengers refused: ERROR_DUPLICATE_UUID.
-                    if !self.native_joins_flush(false, self.next_entity) {
+                    if !self.native_joins_flush(false, self.next_entity.get()) {
                         return Err(err("commands.summon.failed.uuid", &[]));
+                    }
+                    if let Some(id) = self.orbs.last().map(|o| o.id) {
+                        super::server_mods::lifetime::on_spawn(
+                            id,
+                            "minecraft:experience_orb",
+                            self.dim.id(),
+                            horizon_server_mods::tis_lifetime::SpawnReason::Command,
+                            Some(at),
+                        );
                     }
                     name = Text::translate("entity.minecraft.experience_orb", &[]);
                 }
@@ -2331,7 +2410,14 @@ impl Game<'_> {
                     if !self.lightning_strike_allowed(self.lan_acting_uuid, block, "command") {
                         return Err(err("commands.summon.failed", &[]));
                     }
-                    self.spawn_bolt(pos, false);
+                    let id = self.spawn_bolt_id(pos, false);
+                    super::server_mods::lifetime::on_spawn(
+                        id,
+                        "minecraft:lightning_bolt",
+                        self.dim.id(),
+                        horizon_server_mods::tis_lifetime::SpawnReason::Command,
+                        Some(pos),
+                    );
                     name = Text::translate("entity.minecraft.lightning_bolt", &[]);
                 }
                 "end_crystal" => {
@@ -2339,7 +2425,7 @@ impl Game<'_> {
                     // counter, and the crystal is shown with its base.
                     self.next_entity += 1;
                     self.crystals.push(super::dragon::Crystal {
-                        id: self.next_entity,
+                        id: self.next_entity.get(),
                         position: Vec3::new(pos[0], pos[1], pos[2]),
                         show_bottom: true,
                         time: self.world.random.next_int_bound(100_000).unwrap_or(0),
@@ -2347,8 +2433,17 @@ impl Game<'_> {
                         invulnerable: false,
                     });
                     // tryAddFreshEntityWithPassengers refused: ERROR_DUPLICATE_UUID.
-                    if !self.native_joins_flush(false, self.next_entity) {
+                    if !self.native_joins_flush(false, self.next_entity.get()) {
                         return Err(err("commands.summon.failed.uuid", &[]));
+                    }
+                    if let Some(id) = self.crystals.last().map(|c| c.id) {
+                        super::server_mods::lifetime::on_spawn(
+                            id,
+                            "minecraft:end_crystal",
+                            self.dim.id(),
+                            horizon_server_mods::tis_lifetime::SpawnReason::Command,
+                            Some(pos),
+                        );
                     }
                     name = Text::translate("entity.minecraft.end_crystal", &[]);
                 }
@@ -2357,7 +2452,7 @@ impl Game<'_> {
                         .unwrap_or(super::minecarts::CartKind::Rideable);
                     self.next_entity += 1;
                     let mut cart = super::minecarts::Minecart::new(
-                        self.next_entity,
+                        self.next_entity.get(),
                         cart_kind,
                         Vec3::new(pos[0], pos[1], pos[2]),
                     );
@@ -2374,6 +2469,13 @@ impl Game<'_> {
                     if !self.native_joins_flush(false, id) {
                         return Err(err("commands.summon.failed.uuid", &[]));
                     }
+                    super::server_mods::lifetime::on_spawn(
+                        id,
+                        cart_kind.id(),
+                        self.dim.id(),
+                        horizon_server_mods::tis_lifetime::SpawnReason::Command,
+                        Some(pos),
+                    );
                     name = Text::translate(&format!("entity.minecraft.{k}"), &[]);
                 }
                 // SummonCommand.createEntity: any other type from an empty compound.
@@ -2399,7 +2501,7 @@ impl Game<'_> {
     /// included: a summon compares it before and after.
     fn spawned_mark(&self) -> (u32, usize) {
         (
-            self.next_entity,
+            self.next_entity.get(),
             self.tnts.len()
                 + self.falling.len()
                 + self.creatures.projectiles.len()
@@ -2481,6 +2583,7 @@ impl Game<'_> {
         if old != new {
             self.jukebox_removed(pos);
             self.world.block_entities.remove(&key);
+            self.hoppers.remove(&key);
         }
         if strict {
             self.with_level(|b, level, ticks| {
@@ -2600,9 +2703,13 @@ impl Game<'_> {
                 }
             }
         }
-        let Some((_, mut new)) = horizon_client::save::decode_block_entity(&tag) else {
+        let Some((_, mut new)) = self.decode_block_entity_at(pos, &tag) else {
             return false;
         };
+        let hopper_cooldown = (name == "minecraft:hopper")
+            .then(|| horizon_client::block_entity_nbt::int_or(&tag, "TransferCooldown", 0));
+        let cooldown_changed =
+            hopper_cooldown.is_some_and(|cooldown| cooldown != self.hopper_cooldown(key));
         let rolled = self.take_loot_table(key, &tag, &mut new);
         let after = horizon_client::save::encode_block_entity(key, &new, &name);
         // The lock is outside the model: a tag that only changes it still
@@ -2610,10 +2717,13 @@ impl Game<'_> {
         let lock_changed = self.world.block_lock(key) != tag.get("lock");
         // So is the custom name.
         let name_changed = self.load_block_name(key, &new, &tag);
-        if after == before && !rolled && !lock_changed && !name_changed {
+        if after == before && !rolled && !lock_changed && !name_changed && !cooldown_changed {
             return false;
         }
         self.world.block_entities.insert(key, new);
+        if let Some(cooldown) = hopper_cooldown {
+            self.set_hopper_cooldown(key, cooldown);
+        }
         self.world.set_block_lock(key, &tag);
         self.update_spawner_display(key);
         self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
@@ -2999,9 +3109,10 @@ impl Game<'_> {
             return Ok(1);
         }
         // getAdvancements: parents first (nearest up), the target, then
-        // the subtree depth first.
+        // the subtree depth first. Everything iterates in vanilla's Java
+        // HashMap order, which decides the f32 accumulation of reward XP.
         let list: Vec<usize> = match index {
-            None => (0..tree.list.len()).collect(),
+            None => tree.java_order(),
             Some(i) => {
                 let mut out = Vec::new();
                 if ctx.has("until") || ctx.has("through") {
@@ -3200,7 +3311,7 @@ impl Game<'_> {
         if self.ui.difficulty == i {
             return Err(CommandError::new(Text::translate(
                 "commands.difficulty.failure",
-                &[name(i)],
+                &[Text::literal(DIFFICULTIES[i as usize].to_owned())],
             )));
         }
         self.set_difficulty_forced(i);
@@ -3256,7 +3367,11 @@ impl Game<'_> {
             vec![Target::Player]
         };
         let pos = if ctx.get("pos").is_some() {
-            self.block_pos_arg(ctx, "pos")?
+            let pos = self.block_pos_arg(ctx, "pos")?;
+            if !in_spawnable_bounds(pos) {
+                return Err(err("argument.pos.outofbounds", &[]));
+            }
+            pos
         } else {
             let p = self.source_position();
             [
@@ -3323,7 +3438,11 @@ impl Game<'_> {
     }
     fn cmd_setworldspawn(&mut self, ctx: &Context) -> R<i32> {
         let pos = if ctx.get("pos").is_some() {
-            self.block_pos_arg(ctx, "pos")?
+            let pos = self.block_pos_arg(ctx, "pos")?;
+            if !in_spawnable_bounds(pos) {
+                return Err(err("argument.pos.outofbounds", &[]));
+            }
+            pos
         } else {
             let p = self.source_position();
             [
@@ -3869,6 +3988,9 @@ impl Game<'_> {
                 .italic()
             }
         };
+        if self.exec.trace.is_some() {
+            self.trace_message(line.clone());
+        }
         if let Some(capture) = self.chat_capture.as_mut() {
             capture.push(line.clone());
         }
@@ -4195,6 +4317,26 @@ mod percent_f_tests {
         assert_eq!(percent_f(0.1234565, 6), "0.123457");
         assert_eq!(percent_f(-1.005, 2), "-1.01");
         assert_eq!(percent_f(3.0, 2), "3.00");
+    }
+}
+
+#[cfg(test)]
+mod spawnable_bounds_tests {
+    use super::in_spawnable_bounds;
+
+    #[test]
+    fn spawnable_bounds_match_the_level_limits() {
+        // Level.isInSpawnableBounds: x and z in [-30_000_000, 30_000_000),
+        // y in [-20_000_000, 20_000_000).
+        assert!(in_spawnable_bounds([0, 0, 0]));
+        assert!(in_spawnable_bounds([-30_000_000, -20_000_000, -30_000_000]));
+        assert!(in_spawnable_bounds([29_999_999, 19_999_999, 29_999_999]));
+        assert!(!in_spawnable_bounds([30_000_000, 0, 0]));
+        assert!(!in_spawnable_bounds([-30_000_001, 0, 0]));
+        assert!(!in_spawnable_bounds([0, 0, 30_000_000]));
+        assert!(!in_spawnable_bounds([0, 0, -30_000_001]));
+        assert!(!in_spawnable_bounds([0, 20_000_000, 0]));
+        assert!(!in_spawnable_bounds([0, -20_000_001, 0]));
     }
 }
 

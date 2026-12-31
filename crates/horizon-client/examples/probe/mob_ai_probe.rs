@@ -249,6 +249,10 @@ fn goal_name(m: &Mob, name: &str) -> String {
         "TryFindWater" => "TryFindWaterGoal",
         "RangedAttack" => "RangedAttackGoal",
         "MoveTowardsTarget" => "MoveTowardsTargetGoal",
+        "CubeFloat" => "SlimeFloatGoal",
+        "CubeKeepJumping" => "SlimeKeepOnJumpingGoal",
+        "CubeRandomDirection" => "SlimeRandomDirectionGoal",
+        "CubeAttack" => "SlimeAttackGoal",
         "DrownedGoToWater" => "DrownedGoToWaterGoal",
         "TakeBlock" => "EndermanTakeBlockGoal",
         "LeaveBlock" => "EndermanLeaveBlockGoal",
@@ -436,6 +440,11 @@ fn villager_events(
                 child.extra.bed = Some(bed);
                 let seed = spawn_seed(index);
                 child.random = LegacyRandom::new(seed);
+                // Villager.getBreedOffspring calls finalizeSpawn (BREEDING):
+                // Mob.finalizeSpawn's follow range bonus and left-handedness
+                // draw from the level random (Villager.finalizeSpawn itself
+                // only clears the profession).
+                horizon_client::mobs::finalize::mob_spawn(&mut child, level_random);
                 horizon_client::mobs::villager_brain::init(&mut child, w.game_time, day_time, seed);
                 born.push(child);
             }
@@ -1166,6 +1175,8 @@ pub fn main() -> horizon_client::Result<()> {
             }
         });
         let mut scratch = LegacyRandom::new(0);
+        // The player's deterministic voice-pitch random (the oracle seeds it to 0).
+        let mut player_random = LegacyRandom::new(0);
         // The level random for eating sounds: only goats and sniffers draw
         // from it, and the scenarios feed neither.
         let mut level_random = LegacyRandom::new(0);
@@ -1289,7 +1300,7 @@ pub fn main() -> horizon_client::Result<()> {
                 let at = player
                     .as_ref()
                     .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
-                mobs[i].damage(1.0, Damage::player(at));
+                mobs[i].hurt(1.0, Some(at), &mut level_random);
                 // Creaking.hurtServer: the heart's reaction, then the sway.
                 if let Some((home, by_player)) = creaking::take_hurt(&mut mobs[i], &w) {
                     if by_player && let Some((_, h)) = hearts.iter_mut().find(|(at, _)| *at == home)
@@ -1405,6 +1416,12 @@ pub fn main() -> horizon_client::Result<()> {
                             target,
                             amount,
                             source,
+                        }
+                        | MobEvent::AttackMobWithEffect {
+                            target,
+                            amount,
+                            source,
+                            ..
                         } => (Some((target, amount, source)), false),
                         // IronGolem.doHurtTarget: thrown up only if the hit landed.
                         MobEvent::IronGolemHit {
@@ -1428,6 +1445,18 @@ pub fn main() -> horizon_client::Result<()> {
                         k += n;
                     }
                     k += 1;
+                }
+                // MobEvent::Ignite on another mob lands during the attacker's
+                // tick (`target.igniteForSeconds`).
+                for e in &events[from.min(events.len())..] {
+                    if let MobEvent::Ignite {
+                        target: Who::Mob(id),
+                        seconds,
+                    } = e
+                        && let Some(t) = mobs.iter_mut().find(|m| m.id == *id)
+                    {
+                        t.ignite_for_ticks(seconds * 20);
+                    }
                 }
                 // What a copper golem did to chests, before the next mob ticks.
                 for e in &events[from.min(events.len())..] {
@@ -1495,11 +1524,14 @@ pub fn main() -> horizon_client::Result<()> {
                     }
                 }
                 // ServerLevel ticks entities one after another: the ones
-                // after this mob see it as it is now.
-                if let Some(k) = snapshot.iter().position(|e| e.id == mobs[i].id) {
-                    snapshot[k] = seen(&mobs[i]);
-                    snapshot[k].alive &= !mobs[i].removed;
-                    grid.update(k, snapshot[k].bounds);
+                // after this mob see it as it is now, including the other
+                // mobs its events just changed (school sizes, damage, ...).
+                for (k, s) in snapshot.iter_mut().enumerate() {
+                    if let Some(m) = mobs.iter().find(|m| m.id == s.id) {
+                        *s = seen(m);
+                        s.alive &= !m.removed;
+                        grid.update(k, s.bounds);
+                    }
                 }
             }
             for m in &mut mobs {
@@ -1656,15 +1688,18 @@ pub fn main() -> horizon_client::Result<()> {
                     let _ = writeln!(out, "{t} sound {name} {} {}", f(*volume), f(*pitch));
                 } else if player_hurt(player.as_ref(), e) {
                     // The oracle's survival player, healed and made hurtable every tick,
-                    // takes the damage (LivingEntity.playHurtSound).
+                    // takes the damage (LivingEntity.playHurtSound) and draws its voice pitch.
                     let sound = if player_damage(e) >= 20.0 {
                         "death"
                     } else {
                         "hurt"
                     };
+                    let pitch =
+                        (player_random.next_float() - player_random.next_float()) * 0.2 + 1.0;
                     let _ = writeln!(
                         out,
-                        "{t} sound minecraft:entity.player.{sound} 3f800000 3f800000"
+                        "{t} sound minecraft:entity.player.{sound} 3f800000 {}",
+                        f(pitch)
                     );
                 }
             }

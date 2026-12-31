@@ -13,7 +13,6 @@ use horizon_core::{
     random::RandomSource,
     ticks::TickTypeId,
 };
-use std::rc::Rc;
 use std::sync::Arc;
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
@@ -822,7 +821,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             for zz in -1..=1 {
                 let mut block_speed = 0.0f32;
                 let state = self.state(under.offset(xx, 0, zz));
-                if b.in_set(state, &b.tags.grows_crops) {
+                if b.is_block(state, b.named.farmland) {
                     block_speed = 1.0;
                     if b.table.int(state, b.props.moisture) > 0 {
                         block_speed = 3.0;
@@ -886,10 +885,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let data = b.data(state);
         let below_state = self.below_state(relative);
         if b.is_air(self.state(relative))
-            && data
-                .support_tag2
-                .as_ref()
-                .is_some_and(|tag| b.in_set(below_state, tag))
+            && (b.is_block(below_state, b.named.farmland)
+                || b.in_set(below_state, &b.tags.dirt))
         {
             if let (Some(fruit), Some(stem)) = (data.link, data.link2) {
                 self.set_block_and_update(relative, b.default_of(fruit));
@@ -1869,7 +1866,7 @@ impl Behaviours {
         level: &mut L,
         ticks: &mut Ticks,
         chunk: ChunkPos,
-        mut next_ticking: impl FnMut(&mut L, i32) -> Option<(i32, Option<Rc<RandomTickMask>>)>,
+        mut next_ticking: impl FnMut(&mut L, i32) -> Option<(i32, Option<Arc<RandomTickMask>>)>,
     ) {
         let speed = level.game_rules().random_tick_speed;
         if speed <= 0 {

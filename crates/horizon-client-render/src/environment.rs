@@ -121,6 +121,12 @@ pub struct Environment {
     base: HashMap<String, [f32; 4]>,
     /// 1.21.5 has no timelines: its sky is computed (see [`Legacy`]).
     legacy: Option<Legacy>,
+    /// `DimensionType.ambient_light`.
+    ambient_light: f32,
+    /// `DimensionSpecialEffects.forceBrightLightmap()`.
+    force_bright_lightmap: bool,
+    /// `DimensionSpecialEffects.isFoggyAt(...)`.
+    foggy: bool,
 }
 
 /// 1.21.5's DimensionSpecialEffects of a dimension type (`effects`).
@@ -184,6 +190,26 @@ pub struct Sky {
     pub sky_color: [f32; 3],
     pub fog_color: [f32; 3],
     pub sky_light_factor: f32,
+    /// 1.21.5 `ClientLevel.getSkyDarken(1.0F)` (the legacy sky path); zero when not
+    /// computed, in which case the lightmap falls back to `sky_light_factor`.
+    #[serde(default)]
+    pub sky_darken: f32,
+    /// 1.21.5 `ClientLevel.getSkyFlashTime() > 0`.
+    #[serde(default)]
+    pub sky_flash: bool,
+    /// `DimensionType.ambient_light`.
+    #[serde(default)]
+    pub ambient_light: f32,
+    /// `DimensionSpecialEffects.forceBrightLightmap()` (the End).
+    #[serde(default)]
+    pub force_bright_lightmap: bool,
+    /// `DimensionSpecialEffects.isFoggyAt(...)` (the Nether).
+    #[serde(default)]
+    pub foggy: bool,
+    /// 1.21.5's biome fog colour before `FogRenderer.computeFogColor` applies rain and
+    /// thunder; `fog_color` carries the weather-darkened result.
+    #[serde(default)]
+    pub fog_color_clear: [f32; 3],
     pub sky_light_color: [f32; 3],
     pub block_light_tint: [f32; 3],
     pub ambient_light_color: [f32; 3],
@@ -209,6 +235,22 @@ pub struct Sky {
     /// `visual/cloud_height`.
     pub cloud_height: f32,
 }
+impl Sky {
+    /// `ClientLevel.getSkyDarken(1.0F)` for 1.21.5's lightmap. Falls back to the timeline
+    /// attribute (or a fixture's `sky_light_factor`) when `sky_darken` was not sampled.
+    pub fn lightmap_sky_darken(&self) -> f32 {
+        if self.sky_darken > 0.0 {
+            self.sky_darken
+        } else {
+            self.sky_light_factor
+        }
+    }
+    /// `ClientLevel.getSkyFlashTime() > 0` for 1.21.5's lightmap. Horizon's lightning
+    /// flash raises `sky_light_factor` to 1 without changing the sky darken.
+    pub fn lightmap_sky_flash(&self) -> bool {
+        self.sky_flash || (self.sky_darken > 0.0 && self.sky_light_factor > self.sky_darken)
+    }
+}
 impl Environment {
     pub fn load(root: &Path) -> Result<Self> {
         Self::load_dimension(root, "overworld", true)
@@ -219,12 +261,13 @@ impl Environment {
             root.join(format!("data/minecraft/dimension_type/{dimension}.json")),
         )?)?;
         let day = root.join("data/minecraft/timeline/day.json");
+        let effects = match dimension["effects"].as_str() {
+            Some("minecraft:the_nether") => Effects::Nether,
+            Some("minecraft:the_end") => Effects::End,
+            _ => Effects::Overworld,
+        };
         let legacy = (!day.exists() && dimension.get("attributes").is_none()).then(|| Legacy {
-            effects: match dimension["effects"].as_str() {
-                Some("minecraft:the_nether") => Effects::Nether,
-                Some("minecraft:the_end") => Effects::End,
-                _ => Effects::Overworld,
-            },
+            effects,
             fixed_time: dimension["fixed_time"].as_i64(),
         });
         let timeline: Value = if day_cycle && legacy.is_none() {
@@ -289,6 +332,9 @@ impl Environment {
             tracks,
             base,
             legacy,
+            ambient_light: dimension["ambient_light"].as_f64().unwrap_or(0.0) as f32,
+            force_bright_lightmap: effects == Effects::End,
+            foggy: effects == Effects::Nether,
         })
     }
     /// 1.21.5's clear-weather sky (rain and thunder: [`apply_weather`]).
@@ -331,6 +377,12 @@ impl Environment {
             sky_color: sky,
             fog_color: fog,
             sky_light_factor: darken * 0.8 + 0.2,
+            sky_darken: darken * 0.8 + 0.2,
+            sky_flash: false,
+            ambient_light: self.ambient_light,
+            force_bright_lightmap: self.force_bright_lightmap,
+            foggy: self.foggy,
+            fog_color_clear: fog,
             sky_light_color: [1.0; 3],
             block_light_tint: [1.0, 0.847, 0.549],
             ambient_light_color: [0.0; 3],
@@ -414,6 +466,15 @@ impl Environment {
                 biome_fog.map_or_else(|| self.base("minecraft:visual/fog_color"), rgb),
             )),
             sky_light_factor: scalar("minecraft:visual/sky_light_factor"),
+            sky_darken: 0.0,
+            sky_flash: false,
+            ambient_light: self.ambient_light,
+            force_bright_lightmap: self.force_bright_lightmap,
+            foggy: self.foggy,
+            fog_color_clear: three(v(
+                "minecraft:visual/fog_color",
+                biome_fog.map_or_else(|| self.base("minecraft:visual/fog_color"), rgb),
+            )),
             sky_light_color: three(v(
                 "minecraft:visual/sky_light_color",
                 self.base("minecraft:visual/sky_light_color"),
@@ -575,6 +636,7 @@ fn apply_weather_legacy(sky: &mut Sky, day: f32, darken: f32, rain: f32, thunder
     sky.cloud_color = [cloud[0], cloud[1], cloud[2], 1.0];
     let darken = darken * (1.0 - rain * 5.0 / 16.0) * (1.0 - thunder * 5.0 / 16.0);
     sky.sky_light_factor = darken * 0.8 + 0.2;
+    sky.sky_darken = sky.sky_light_factor;
     sky.star_brightness *= 1.0 - rain;
 }
 
@@ -616,5 +678,51 @@ mod tests {
         assert!(dark(6000, 1.0, 1.0), "thunderstorm at noon");
         assert!(dark(18000, 0.0, 0.0), "clear midnight");
         assert!(!dark(1000, 0.0, 0.0), "clear morning");
+    }
+    #[test]
+    fn dimension_flags_and_lightmap_sky_darken_match_1_21_5() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client/1.21.5");
+        if !root
+            .join("data/minecraft/dimension_type/the_end.json")
+            .exists()
+        {
+            return;
+        }
+        let overworld = Environment::load_dimension(&root, "overworld", true).unwrap();
+        let nether = Environment::load_dimension(&root, "the_nether", false).unwrap();
+        let end = Environment::load_dimension(&root, "the_end", false).unwrap();
+
+        let mut sky = overworld.sample(18000, Some([0.5; 3]), Some([0.4; 3]));
+        assert_eq!(sky.ambient_light, 0.0);
+        assert!(!sky.force_bright_lightmap);
+        assert!(!sky.foggy);
+        assert!(!sky.lightmap_sky_flash());
+        assert_eq!(sky.sky_darken, sky.sky_light_factor);
+        assert_eq!(sky.lightmap_sky_darken(), sky.sky_darken);
+        // Lightning raises sky_light_factor to 1 in Horizon's sky; the lightmap sees the
+        // flash flag while keeping the actual sky darken for SkyLightColor.
+        let darken = sky.sky_darken;
+        sky.sky_light_factor = 1.0;
+        assert!(sky.lightmap_sky_flash());
+        assert_eq!(sky.lightmap_sky_darken(), darken);
+
+        // The fallback samples the clear fog colour separately from the weather-darkened one.
+        let mut weathered = overworld.sample(6000, Some([0.5; 3]), Some([0.4; 3]));
+        let clear = weathered.fog_color_clear;
+        apply_weather(&mut weathered, 1.0, 0.0);
+        assert_eq!(weathered.fog_color_clear, clear);
+        assert_eq!(weathered.fog_color[0], clear[0] * 0.5);
+        assert_eq!(weathered.fog_color[2], clear[2] * 0.6);
+        assert_eq!(weathered.sky_darken, weathered.sky_light_factor);
+
+        let nether_sky = nether.sample(18000, None, None);
+        assert_eq!(nether_sky.ambient_light, 0.1);
+        assert!(nether_sky.foggy);
+        assert!(!nether_sky.force_bright_lightmap);
+        let end_sky = end.sample(6000, None, None);
+        assert_eq!(end_sky.ambient_light, 0.0);
+        assert!(end_sky.force_bright_lightmap);
+        assert!(!end_sky.foggy);
     }
 }

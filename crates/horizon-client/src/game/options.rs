@@ -478,7 +478,8 @@ impl Game<'_> {
             let in_video_screen = self.screen == Screen::Options
                 && self.ui.options.page() == horizon_client::options_ui::Page::Video;
             let wanted = self.settings.fullscreen;
-            let exclusive = self.settings.file.bool("exclusiveFullscreen");
+            // 1.21.5 has no exclusiveFullscreen option: the window goes borderless.
+            let exclusive = false;
             let preferred = self
                 .settings
                 .file
@@ -512,10 +513,7 @@ impl Game<'_> {
             r.animated_textures = s.horizon.animated_textures;
             r.screenshot_quality = s.horizon.screenshot_quality;
             r.set_mipmap_levels(s.mipmap_levels.max(0) as u32);
-            r.set_texture_filtering(
-                s.file.int("textureFiltering"),
-                s.file.int("maxAnisotropyBit"),
-            );
+            r.set_texture_filtering(i32::from(s.texture_filtering), s.anisotropy_bit);
             r.set_world_post(
                 s.horizon.resolution_scale as f32 / 100.0,
                 s.horizon.fxaa,

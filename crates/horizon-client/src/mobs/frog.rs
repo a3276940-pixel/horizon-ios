@@ -162,9 +162,10 @@ pub fn tick(m: &mut Mob) {
     let still = m.fluids.in_water && m.limb_speed <= 1.0e-5;
     m.anim.states[SWIM_IDLE].animate_when(still, age);
 }
-/// `Frog.travelInWater`: `moveRelative(getSpeed(), input)`, the move, then
-/// the motion scaled by 0.9. `getSpeed` is the speed the move control stored.
-/// Out of water the usual travel runs.
+/// `Frog.travel`: in water, `moveRelative(getSpeed(), input)`, the move,
+/// then the motion scaled by 0.9. `getSpeed` is the speed the move control
+/// stored, and out of water the usual travel runs. (26.3 splits the water
+/// branch out into its own travel override.)
 pub fn travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>) -> bool {
     if !m.fluids.in_water {
         return false;

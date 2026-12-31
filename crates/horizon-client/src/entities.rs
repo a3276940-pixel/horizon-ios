@@ -1756,9 +1756,6 @@ impl horizon_world::climbing::ClimbingWorld for StandClimbing<'_> {
     fn is_spectator(&mut self) -> Result<bool, Self::Error> {
         Ok(false)
     }
-    fn is_fall_flying(&mut self) -> Result<bool, Self::Error> {
-        Ok(false)
-    }
     fn block_position(&mut self) -> Result<BlockPos, Self::Error> {
         Ok(self.position)
     }
@@ -2699,8 +2696,16 @@ mod merge_tests {
         assert_eq!(items[1].stack.count, 8);
         // A box with contents stays a stack of one.
         let mut items = pair();
-        items[0].stack.data_mut().container.push((0, ItemStack::new("minecraft:dirt", 1)));
-        items[1].stack.data_mut().container.push((0, ItemStack::new("minecraft:dirt", 1)));
+        items[0]
+            .stack
+            .data_mut()
+            .container
+            .push((0, ItemStack::new("minecraft:dirt", 1)));
+        items[1]
+            .stack
+            .data_mut()
+            .container
+            .push((0, ItemStack::new("minecraft:dirt", 1)));
         assert_eq!(run(&mut items), [false, false]);
         // Legacy merging: the ticking box takes the other whatever the sizes.
         rules.shulker = shulker_fix::Settings {
@@ -3582,7 +3587,6 @@ mod armor_stand_motion_tests {
             collision.registry(),
             &empty,
             &empty,
-            &empty,
         )
         .unwrap();
         stand.tick(&mut scene, facts, &climbing, false, None);
@@ -3712,7 +3716,6 @@ mod armor_stand_motion_tests {
             let empty = Default::default();
             let climbing = horizon_world::climbing::ClimbingRegistry::new(
                 collision.registry(),
-                &empty,
                 &empty,
                 &empty,
             )

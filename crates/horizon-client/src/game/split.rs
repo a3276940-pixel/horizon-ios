@@ -377,8 +377,8 @@ impl<'a> Split<'a> {
             self.host.settings.horizon.wide_frame(),
             shader_pack,
             (
-                self.host.settings.file.int("textureFiltering"),
-                self.host.settings.file.int("maxAnisotropyBit"),
+                i32::from(self.host.settings.texture_filtering),
+                self.host.settings.anisotropy_bit,
             ),
         );
         let renderer = match built {
@@ -459,8 +459,8 @@ impl<'a> Split<'a> {
             self.host.settings.horizon.wide_frame(),
             shader_pack,
             (
-                self.host.settings.file.int("textureFiltering"),
-                self.host.settings.file.int("maxAnisotropyBit"),
+                i32::from(self.host.settings.texture_filtering),
+                self.host.settings.anisotropy_bit,
             ),
         );
         let renderer = match built {

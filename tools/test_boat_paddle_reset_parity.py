@@ -48,6 +48,12 @@ SCRIPT.append(('two-riders-setup', [
     'cmd Alice ride @s mount @e[type=minecraft:oak_boat,limit=1]',
     'cmd Bob ride @s mount @e[type=minecraft:oak_boat,limit=1]',
 ]))
+# A real client sends its position every 20 ticks while standing still
+# (`LocalPlayer.sendPosition`), which runs `ChunkMap.move` and pairs Bob with
+# the boat and its passengers; LocatorBarClient sends no movement packet on
+# its own, so Bob stays unpaired until his first `still` (or until Alice
+# dismounts). Sync him before the paddles change, as a real client would be.
+SCRIPT.append(('two-riders-sync', ['still Bob']))
 SCRIPT.append(('two-riders-both', ['paddle Alice true true']))
 SCRIPT.append(('two-riders-second-left', ['paddle Bob true false']))
 SCRIPT.append(('two-riders-second-stop', ['paddle Bob false false']))

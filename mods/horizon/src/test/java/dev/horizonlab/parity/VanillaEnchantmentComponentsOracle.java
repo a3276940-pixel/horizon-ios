@@ -8,11 +8,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.TagParser;
-import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
-import net.minecraft.world.level.storage.TagValueInput;
 
 /** Original oracle for persistent enchantment decoding and translated level names. */
 public final class VanillaEnchantmentComponentsOracle {
@@ -21,7 +19,7 @@ public final class VanillaEnchantmentComponentsOracle {
         for (var entry : enchantments.entrySet()) {
             var holder = entry.getKey();
             int level = entry.getIntValue();
-            rows.add(holder.unwrapKey().orElseThrow().identifier() + "=" + level + "="
+            rows.add(holder.unwrapKey().orElseThrow().location() + "=" + level + "="
                 + Enchantment.getFullname(holder, level).getString());
         }
         Collections.sort(rows);
@@ -37,8 +35,7 @@ public final class VanillaEnchantmentComponentsOracle {
                     "{id:'minecraft:diamond_sword',count:1,components:" + fields[1] + "}");
                 // Item loading keeps a codec's partial value: invalid entries disappear,
                 // while the valid enchantments and the other components survive.
-                var stack = TagValueInput.create(ProblemReporter.DISCARDING, ParityData.lookup, tag)
-                    .read(ItemStack.MAP_CODEC).orElseThrow();
+                var stack = ItemStack.parse(ParityData.lookup, tag).orElseThrow();
                 out.println(fields[0] + "\t" + stack.getDamageValue() + "\t"
                     + describe(stack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY)) + "\t"
                     + describe(stack.getOrDefault(DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY)));

@@ -209,11 +209,27 @@ pub enum Reason {
 /// leader wears the ominous banner, and every raider but a naturally spawned
 /// witch can join a raid.
 pub fn finalize(m: &mut Mob, reason: Reason) {
+    let leader = leader_roll(m.species(), reason, &mut m.random);
+    apply_finalize(m, reason, leader);
+}
+/// [`finalize`] with the level random passed explicitly: `PatrollingMonster`
+/// rolls its leader from `level.getRandom()`.
+pub fn finalize_with(m: &mut Mob, reason: Reason, random: &mut impl RandomSource) {
+    let leader = leader_roll(m.species(), reason, random);
+    apply_finalize(m, reason, leader);
+}
+fn leader_roll(species: Species, reason: Reason, random: &mut impl RandomSource) -> bool {
+    if !is_raider(species) {
+        return false;
+    }
+    let roll = matches!(reason, Reason::Natural | Reason::Other);
+    roll && random.next_float() < 0.06 && can_be_leader(species)
+}
+fn apply_finalize(m: &mut Mob, reason: Reason, leader: bool) {
     if !is_raider(m.species()) {
         return;
     }
-    let roll = matches!(reason, Reason::Natural | Reason::Other);
-    if roll && m.random.next_float() < 0.06 && can_be_leader(m.species()) {
+    if leader {
         state_mut(m).patrol_leader = true;
     }
     if state_mut(m).patrol_leader {

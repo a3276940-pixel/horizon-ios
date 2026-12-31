@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// Enchantment id and level, in insertion order.
 pub type Levels = Vec<(Arc<str>, u32)>;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct StackData {
     /// `minecraft:enchantments`.
     pub enchantments: Levels,
@@ -67,6 +67,43 @@ pub struct StackData {
     pub other: Vec<(String, Tag)>,
     /// What the server sent for this stack, for sending it back unchanged.
     pub wire: Wire,
+}
+/// `ItemEnchantments.equals`: the levels are an `Object2IntOpenHashMap`, so the
+/// component is equal whatever order its enchantments were added in.
+fn levels_eq(a: &Levels, b: &Levels) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(id, level)| b.iter().any(|(other, l)| other == id && l == level))
+}
+impl PartialEq for StackData {
+    fn eq(&self, other: &Self) -> bool {
+        levels_eq(&self.enchantments, &other.enchantments)
+            && levels_eq(&self.stored_enchantments, &other.stored_enchantments)
+            && self.repair_cost == other.repair_cost
+            && self.custom_name == other.custom_name
+            && self.potion == other.potion
+            && self.potion_extra == other.potion_extra
+            && self.trim == other.trim
+            && self.container == other.container
+            && self.charged == other.charged
+            && self.fireworks == other.fireworks
+            && self.map_id == other.map_id
+            && self.writable_pages == other.writable_pages
+            && self.written == other.written
+            && self.banner_patterns == other.banner_patterns
+            && self.base_color == other.base_color
+            && self.ominous_banner == other.ominous_banner
+            && self.ominous_amplifier == other.ominous_amplifier
+            && self.dyed_color == other.dyed_color
+            && self.firework_explosion == other.firework_explosion
+            && self.pot_decorations == other.pot_decorations
+            && self.bundle_contents == other.bundle_contents
+            && self.bundle_selected == other.bundle_selected
+            && self.stew_effects == other.stew_effects
+            && self.map_post_processing == other.map_post_processing
+            && self.other == other.other
+            && self.wire == other.wire
+    }
 }
 /// The component patch a server sent for a stack, as the creative slot packet
 /// writes it, and the stack Horizon decoded from it, to tell whether anything
@@ -158,6 +195,61 @@ impl StackData {
                     _ => None,
                 };
             }
+            "minecraft:written_book_content" => {
+                self.written = (!value.is_null()).then(|| WrittenBook::from_component_json(value));
+            }
+            "minecraft:banner_patterns" => {
+                self.banner_patterns = crate::banner_layer::layers_from_nbt(tag.as_ref());
+            }
+            "minecraft:firework_explosion" => {
+                self.firework_explosion = tag.as_ref().map(explosion_from);
+            }
+            "minecraft:fireworks" => {
+                self.fireworks = tag
+                    .as_ref()
+                    .map(|t| {
+                        let flight = t
+                            .get("flight_duration")
+                            .and_then(int)
+                            .unwrap_or(0)
+                            .clamp(0, 255) as u8;
+                        let explosions = match t.get("explosions") {
+                            Some(Tag::List(list)) => list.iter().map(explosion_from).collect(),
+                            _ => Vec::new(),
+                        };
+                        (flight, explosions)
+                    })
+                    .filter(|(flight, explosions)| !(*flight == 1 && explosions.is_empty()));
+            }
+            "minecraft:container" => {
+                self.container = match tag.as_ref() {
+                    Some(Tag::List(list)) => list
+                        .iter()
+                        .filter_map(|entry| {
+                            Some((
+                                entry.get("slot").and_then(int)?.clamp(0, 255) as u8,
+                                template_from(entry.get("item")?)?,
+                            ))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+            }
+            "minecraft:bundle_contents" => {
+                self.bundle_contents = match tag.as_ref() {
+                    Some(Tag::List(list)) => list.iter().filter_map(template_from).collect(),
+                    _ => Vec::new(),
+                };
+            }
+            "minecraft:charged_projectiles" => {
+                self.charged = match tag.as_ref() {
+                    Some(Tag::List(list)) => list
+                        .iter()
+                        .filter_map(crate::item_nbt::item_from_nbt)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+            }
             _ => self.set_other(id, tag),
         }
     }
@@ -230,6 +322,209 @@ pub struct WrittenBook {
     /// Each page's component when it is not a plain string, so that its
     /// click events survive; empty or one per page.
     pub page_tags: Vec<Tag>,
+    /// `WrittenBookContent.resolved`: the pages' selectors have been replaced.
+    pub resolved: bool,
+}
+/// A `Filterable<T>` JSON value's raw value: `{raw: .., filtered: ..}` or the
+/// value itself.
+fn filterable_json_raw(v: &serde_json::Value) -> &serde_json::Value {
+    match v {
+        serde_json::Value::Object(o)
+            if o.contains_key("raw") && o.keys().all(|k| k == "raw" || k == "filtered") =>
+        {
+            &o["raw"]
+        }
+        _ => v,
+    }
+}
+/// A page component as its `Filterable<Component>` JSON writes it.
+fn written_page_from_json(v: &serde_json::Value) -> (String, Tag) {
+    let tag = plain_component(&horizon_client_core::scoreboard::json_to_tag(
+        filterable_json_raw(v),
+    ));
+    let text = read_text(&tag).unwrap_or_default();
+    (text, tag)
+}
+impl WrittenBook {
+    pub const PAGE_LENGTH: usize = 32767;
+    /// A resolved component JSON value as the NBT its codec writes, simple
+    /// literal text collapsed to a string (for `resolvePage` results).
+    pub fn component_tag(json: &serde_json::Value) -> Tag {
+        fn convert(v: &serde_json::Value) -> Tag {
+            match v {
+                serde_json::Value::Array(a) => Tag::List(a.iter().map(convert).collect()),
+                serde_json::Value::Object(o) => Tag::compound(
+                    o.iter()
+                        .map(|(k, v)| (k.as_str(), convert(v)))
+                        .collect::<Vec<_>>(),
+                ),
+                other => horizon_client_core::scoreboard::json_to_tag(other),
+            }
+        }
+        plain_component(&convert(json))
+    }
+    /// `WrittenBookContent.EMPTY`: no title, author or pages, resolved.
+    pub fn empty() -> Self {
+        Self {
+            resolved: true,
+            ..Self::default()
+        }
+    }
+    /// `WrittenBookContent.markResolved`: the same content, flagged resolved.
+    pub fn mark_resolved(&self) -> Self {
+        Self {
+            resolved: true,
+            ..self.clone()
+        }
+    }
+    /// `WrittenBookContent.withReplacedPages`: new pages, resolved reset.
+    pub fn with_replaced_pages(&self, pages: Vec<(String, Tag)>) -> Self {
+        let (pages, page_tags) = pages.into_iter().unzip();
+        Self {
+            pages,
+            page_tags,
+            resolved: false,
+            ..self.clone()
+        }
+    }
+    /// `WrittenBookContent.isPageTooLarge`: the component's JSON encoding is
+    /// longer than 32767 UTF-16 units (`GsonHelper.encodesLongerThan`).
+    pub fn is_page_too_large(tag: &Tag) -> bool {
+        let json = horizon_client_core::scoreboard::tag_to_json(tag);
+        serde_json::to_string(&json).is_ok_and(|s| s.encode_utf16().count() > Self::PAGE_LENGTH)
+    }
+    /// `WrittenBookContent.resolvePage`: update one page with `resolve`; a
+    /// failed update keeps the original component, and a page over the limit
+    /// rejects the whole book (None).
+    pub fn resolve_page(
+        &self,
+        page: usize,
+        resolve: &mut dyn FnMut(&Tag) -> Result<Tag, ()>,
+    ) -> Option<(String, Tag)> {
+        let raw = if self.page_tags.len() == self.pages.len() {
+            self.page_tags[page].clone()
+        } else {
+            Tag::String(self.pages[page].as_str().into())
+        };
+        let tag = match resolve(&raw) {
+            Ok(tag) if !Self::is_page_too_large(&tag) => tag,
+            Ok(_) => return None,
+            Err(()) => return Some((read_text(&raw).unwrap_or_default(), raw)),
+        };
+        Some((read_text(&tag).unwrap_or_default(), tag))
+    }
+    /// `WrittenBookContent.resolve`: every page resolved; None when already
+    /// resolved or a page is too large.
+    pub fn resolve(&self, resolve: &mut dyn FnMut(&Tag) -> Result<Tag, ()>) -> Option<Self> {
+        if self.resolved {
+            return None;
+        }
+        let mut pages = Vec::with_capacity(self.pages.len());
+        for i in 0..self.pages.len() {
+            pages.push(self.resolve_page(i, resolve)?);
+        }
+        Some(Self {
+            resolved: true,
+            ..self.with_replaced_pages(pages)
+        })
+    }
+    /// `WrittenBookContent.resolveForItem`: resolve the written book stack in
+    /// place; true when the pages resolved, false when it stays unresolved
+    /// (marked resolved) or has no content.
+    pub fn resolve_for_item(
+        stack: &mut ItemStack,
+        resolve: &mut dyn FnMut(&Tag) -> Result<Tag, ()>,
+    ) -> bool {
+        let Some(book) = stack.data().and_then(|d| d.written.clone()) else {
+            return false;
+        };
+        if book.resolved {
+            return false;
+        }
+        match book.resolve(resolve) {
+            Some(resolved) => {
+                stack.data_mut().written = Some(resolved);
+                true
+            }
+            None => {
+                stack.data_mut().written = Some(book.mark_resolved());
+                false
+            }
+        }
+    }
+    /// A `written_book_content` component from its JSON form (a loot
+    /// function's component patch or `SetComponentsFunction`).
+    pub fn from_component_json(v: &serde_json::Value) -> Self {
+        let obj = v.as_object();
+        let text = |key: &str| -> Option<String> {
+            let value = obj?.get(key)?;
+            let raw = filterable_json_raw(value);
+            match raw {
+                serde_json::Value::String(s) => Some(s.clone()),
+                _ => read_text(&horizon_client_core::scoreboard::json_to_tag(raw)),
+            }
+        };
+        let pages = obj
+            .and_then(|o| o.get("pages"))
+            .and_then(serde_json::Value::as_array)
+            .map(|list| list.iter().map(written_page_from_json).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let (pages, page_tags) = pages.into_iter().unzip();
+        Self {
+            title: text("title").unwrap_or_default(),
+            author: obj
+                .and_then(|o| o.get("author"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            generation: obj
+                .and_then(|o| o.get("generation"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, 3) as u8,
+            pages,
+            page_tags,
+            resolved: obj
+                .and_then(|o| o.get("resolved"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+    /// `SetWrittenBookPagesFunction.pages`: a list of `Filterable<Component>`
+    /// JSON values as page text/components.
+    pub fn pages_from_json(v: Option<&serde_json::Value>) -> Vec<(String, Tag)> {
+        v.and_then(serde_json::Value::as_array)
+            .map(|list| list.iter().map(written_page_from_json).collect())
+            .unwrap_or_default()
+    }
+    /// `SetBookCoverFunction.apply`: the named title, author or generation
+    /// replaced, the pages and resolved flag kept.
+    pub fn with_cover_json(&self, f: &serde_json::Value) -> Self {
+        let title = f
+            .get("title")
+            .map(|v| match filterable_json_raw(v) {
+                serde_json::Value::String(s) => s.clone(),
+                other => read_text(&horizon_client_core::scoreboard::json_to_tag(other))
+                    .unwrap_or_default(),
+            })
+            .unwrap_or_else(|| self.title.clone());
+        let author = f
+            .get("author")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.author.clone());
+        let generation = f
+            .get("generation")
+            .and_then(serde_json::Value::as_i64)
+            .map(|g| g.clamp(0, 3) as u8)
+            .unwrap_or(self.generation);
+        Self {
+            title,
+            author,
+            generation,
+            ..self.clone()
+        }
+    }
 }
 impl StackData {
     pub fn is_empty(&self) -> bool {
@@ -596,12 +891,12 @@ fn explosion_from(e: &Tag) -> crate::firework::FireworkExplosion {
         twinkle: e.get("has_twinkle").and_then(int).unwrap_or(0) != 0,
     }
 }
-/// An `ItemStackTemplate`: `{id, count?, components?}`.
+/// An `ItemStackTemplate`: `{id, count, components?}`.
 fn template_tag(stack: &ItemStack) -> Tag {
-    let mut entries = vec![("id", Tag::String((&*stack.item).into()))];
-    if stack.count != 1 {
-        entries.push(("count", Tag::Int(stack.count as i32)));
-    }
+    let mut entries = vec![
+        ("id", Tag::String((&*stack.item).into())),
+        ("count", Tag::Int(stack.count as i32)),
+    ];
     if let Some(components) = encode_components(stack) {
         entries.push(("components", components));
     }
@@ -803,6 +1098,9 @@ pub fn components_tag(damage: u32, data: Option<&StackData>) -> Option<Tag> {
                     if w.generation != 0 {
                         fields.push(("generation", Tag::Int(i32::from(w.generation))));
                     }
+                    if w.resolved {
+                        fields.push(("resolved", Tag::Byte(1)));
+                    }
                     fields
                 }),
             ));
@@ -992,6 +1290,8 @@ pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData
                         .collect(),
                     _ => Vec::new(),
                 },
+                resolved: matches!(b.get("resolved"), Some(Tag::Byte(v)) if *v != 0)
+                    || matches!(b.get("resolved"), Some(Tag::Int(v)) if *v != 0),
             }),
         fireworks: c
             .get("minecraft:fireworks")
@@ -1123,11 +1423,7 @@ pub fn command_components(text: &str) -> Result<Tag, String> {
         rest = &rest[end..];
         if let Some(value) = rest.strip_prefix('=') {
             let (tag, used) = horizon_world::nbt::parse_snbt(value)?;
-            let id = if key.contains(':') {
-                key.to_owned()
-            } else {
-                format!("minecraft:{key}")
-            };
+            let id = horizon_world::datafix::dynamic::namespaced(key);
             entries.insert(JavaString::from(id.as_str()), tag);
             rest = &value[used..];
         }
@@ -1139,6 +1435,23 @@ pub fn command_components(text: &str) -> Result<Tag, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ItemEnchantments.equals` compares the enchantments as a map: the
+    /// insertion order does not make two stacks different components.
+    #[test]
+    fn enchantment_components_ignore_insertion_order() {
+        let mut a = ItemStack::new("minecraft:diamond_axe", 1);
+        a.enchant("minecraft:efficiency", 2);
+        a.enchant("minecraft:unbreaking", 2);
+        let mut b = ItemStack::new("minecraft:diamond_axe", 1);
+        b.enchant("minecraft:unbreaking", 2);
+        b.enchant("minecraft:efficiency", 2);
+        assert!(a.same_item_same_components(&b));
+        let mut different = ItemStack::new("minecraft:diamond_axe", 1);
+        different.enchant("minecraft:unbreaking", 2);
+        different.enchant("minecraft:efficiency", 3);
+        assert!(!a.same_item_same_components(&different));
+    }
 
     #[test]
     fn components_round_trip() {
@@ -1443,6 +1756,17 @@ mod tests {
     }
 
     #[test]
+    fn component_keys_with_a_leading_colon_use_the_default_namespace() {
+        let tag = command_components("[:max_stack_size=1]").unwrap();
+        assert_eq!(tag.get("minecraft:max_stack_size"), Some(&Tag::Int(1)));
+        let (_, data) = decode_components(Some(&tag));
+        assert_eq!(
+            data.unwrap().other("minecraft:max_stack_size"),
+            Some(&Tag::Int(1))
+        );
+    }
+
+    #[test]
     fn debug_stick_state_round_trips() {
         let mut stack = ItemStack::new("minecraft:debug_stick", 1);
         stack
@@ -1475,7 +1799,7 @@ mod charged_projectile_template_tests {
     use super::*;
 
     #[test]
-    fn charged_templates_omit_default_count_and_keep_components() {
+    fn charged_templates_write_count_and_keep_components() {
         for count in [1, 2] {
             let mut projectile = ItemStack::new("minecraft:arrow", count);
             let marker = Tag::compound([("audit", Tag::Int(7))]);
@@ -1494,10 +1818,7 @@ mod charged_projectile_template_tests {
                 panic!("projectile list")
             };
             assert_eq!(list.len(), 1);
-            assert_eq!(
-                list[0].get("count"),
-                (count != 1).then_some(Tag::Int(count as i32)).as_ref()
-            );
+            assert_eq!(list[0].get("count"), Some(&Tag::Int(count as i32)));
             assert_eq!(
                 list[0]
                     .get("components")
@@ -1557,5 +1878,224 @@ mod own_max_stack_size_tests {
             ItemStack::new("minecraft:stone", 1).own_max_stack_size(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod written_book_content_tests {
+    use super::*;
+
+    fn book_with_selector(resolved: bool) -> ItemStack {
+        let mut stack = ItemStack::new("minecraft:written_book", 1);
+        stack.data_mut().written = Some(WrittenBook {
+            title: "Notes".into(),
+            author: "Alex".into(),
+            generation: 1,
+            pages: vec!["@p".into(), "second".into()],
+            page_tags: vec![
+                Tag::compound([("selector", Tag::String("@p".into()))]),
+                Tag::String("second".into()),
+            ],
+            resolved,
+        });
+        stack
+    }
+
+    /// `WrittenBookContent.resolveForItem`, `resolve`, `resolvePage` and
+    /// `markResolved`: selectors are replaced once, and a failed page keeps
+    /// its original text.
+    #[test]
+    fn a_written_book_resolves_its_pages_once_and_marks_itself_resolved() {
+        let mut stack = book_with_selector(false);
+        let mut calls = 0;
+        let resolved = WrittenBook::resolve_for_item(&mut stack, &mut |tag| {
+            calls += 1;
+            if tag.get("selector").is_some() {
+                Ok(Tag::String("Alice".into()))
+            } else {
+                Err(())
+            }
+        });
+        assert!(resolved);
+        assert_eq!(calls, 2);
+        let book = stack.data().and_then(|d| d.written.clone()).unwrap();
+        assert!(book.resolved);
+        assert_eq!(book.pages, ["Alice", "second"]);
+        assert_eq!(book.page_tags[0], Tag::String("Alice".into()));
+        assert_eq!(book.page_tags[1], Tag::String("second".into()));
+
+        // Already resolved: nothing is resolved again.
+        let mut calls = 0;
+        assert!(!WrittenBook::resolve_for_item(&mut stack, &mut |_| {
+            calls += 1;
+            Ok(Tag::String("x".into()))
+        }));
+        assert_eq!(calls, 0);
+
+        // The resolved flag survives the components NBT round trip.
+        let encoded = encode_components(&stack).unwrap();
+        assert_eq!(
+            encoded
+                .get("minecraft:written_book_content")
+                .and_then(|b| b.get("resolved")),
+            Some(&Tag::Byte(1))
+        );
+        let (_, data) = decode_components(Some(&encoded));
+        assert!(data.and_then(|d| d.written).unwrap().resolved);
+    }
+
+    /// A page whose resolved component is over 32767 JSON characters rejects
+    /// the whole book, so `resolveForItem` marks it resolved with the raw
+    /// pages kept.
+    #[test]
+    fn an_oversized_resolved_page_marks_the_book_resolved_unchanged() {
+        let mut stack = book_with_selector(false);
+        let big = Tag::String(horizon_world::nbt::JavaString::from("a".repeat(40_000).as_str()));
+        assert!(WrittenBook::is_page_too_large(&big));
+        let resolved = WrittenBook::resolve_for_item(&mut stack, &mut |_| Ok(big.clone()));
+        assert!(!resolved);
+        let book = stack.data().and_then(|d| d.written.clone()).unwrap();
+        assert!(book.resolved);
+        assert_eq!(book.pages, ["@p", "second"]);
+        // Exactly 32767 UTF-16 units of JSON is accepted, one more is not.
+        let edge = Tag::String(horizon_world::nbt::JavaString::from("a".repeat(32_765).as_str()));
+        assert!(!WrittenBook::is_page_too_large(&edge));
+        let over = Tag::String(horizon_world::nbt::JavaString::from("a".repeat(32_766).as_str()));
+        assert!(WrittenBook::is_page_too_large(&over));
+    }
+
+    /// `WrittenBookContent.withReplacedPages` and `markResolved`; the loot
+    /// functions' component JSON parses pages and cover fields.
+    #[test]
+    fn replaced_pages_and_cover_keep_the_other_fields() {
+        let mut book = WrittenBook {
+            title: "Old".into(),
+            author: "Alex".into(),
+            generation: 2,
+            pages: vec!["one".into()],
+            page_tags: vec![Tag::String("one".into())],
+            resolved: true,
+        };
+        let replaced = book.with_replaced_pages(vec![(
+            "new page".into(),
+            Tag::String("new page".into()),
+        )]);
+        assert!(!replaced.resolved);
+        assert_eq!(replaced.pages, ["new page"]);
+        assert_eq!(replaced.title, "Old");
+        assert_eq!(replaced.author, "Alex");
+        assert_eq!(replaced.generation, 2);
+        assert!(replaced.mark_resolved().resolved);
+        assert!(book.mark_resolved().resolved);
+        // Keep both these values used.
+        assert!(book.resolved);
+        book.resolved = false;
+        assert!(!book.resolved);
+
+        let json = serde_json::json!({
+            "title": {"raw": "My Book"},
+            "author": "Steve",
+            "generation": 1,
+            "pages": [{"raw": "first"}, {"raw": {"text": "second", "click_event": {"action": "change_page", "page": 2}}}],
+            "resolved": false
+        });
+        let parsed = WrittenBook::from_component_json(&json);
+        assert_eq!(parsed.title, "My Book");
+        assert_eq!(parsed.author, "Steve");
+        assert_eq!(parsed.generation, 1);
+        assert_eq!(parsed.pages, ["first", "second"]);
+        assert!(!parsed.resolved);
+        assert!(parsed.page_tags[1].get("click_event").is_some());
+        let covered = parsed.with_cover_json(&serde_json::json!({
+            "title": {"raw": "New"}, "author": "B", "generation": 3
+        }));
+        assert_eq!(covered.title, "New");
+        assert_eq!(covered.author, "B");
+        assert_eq!(covered.generation, 3);
+        assert_eq!(covered.pages, parsed.pages);
+        assert_eq!(covered.resolved, parsed.resolved);
+
+        let mut stack = ItemStack::new("minecraft:written_book", 1);
+        stack
+            .data_mut()
+            .set_loot_component("minecraft:written_book_content", &json);
+        let written = stack.data().and_then(|d| d.written.as_ref()).unwrap();
+        assert_eq!(written.title, "My Book");
+        assert_eq!(written.pages, ["first", "second"]);
+    }
+}
+
+#[cfg(test)]
+mod loot_component_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn loot_component_json_updates_modelled_components() {
+        let mut data = StackData::default();
+        data.set_loot_component(
+            "minecraft:banner_patterns",
+            &json!([{"pattern": "minecraft:bricks", "color": "red"}]),
+        );
+        assert_eq!(data.banner_patterns.len(), 1);
+        assert_eq!(&*data.banner_patterns[0].pattern, "minecraft:bricks");
+        assert_eq!(&*data.banner_patterns[0].color, "red");
+
+        data.set_loot_component(
+            "minecraft:firework_explosion",
+            &json!({
+                "shape": "star",
+                "colors": [16711680],
+                "fade_colors": [255],
+                "has_trail": true,
+                "has_twinkle": true
+            }),
+        );
+        let explosion = data.firework_explosion.clone().unwrap();
+        assert_eq!(explosion.shape, crate::firework::FireworkShape::Star);
+        assert_eq!(explosion.colors, [16711680]);
+        assert_eq!(explosion.fade, [255]);
+        assert!(explosion.trail && explosion.twinkle);
+
+        data.set_loot_component(
+            "minecraft:fireworks",
+            &json!({
+                "flight_duration": 2,
+                "explosions": [{"shape": "burst", "colors": [255], "has_twinkle": true}]
+            }),
+        );
+        let (flight, explosions) = data.fireworks.clone().unwrap();
+        assert_eq!(flight, 2);
+        assert_eq!(explosions.len(), 1);
+        assert_eq!(explosions[0].shape, crate::firework::FireworkShape::Burst);
+        assert_eq!(explosions[0].colors, [255]);
+        assert!(explosions[0].twinkle);
+
+        data.set_loot_component(
+            "minecraft:container",
+            &json!([{"slot": 0, "item": {"id": "minecraft:diamond", "count": 2}}]),
+        );
+        assert_eq!(data.container.len(), 1);
+        assert_eq!(&*data.container[0].1.item, "minecraft:diamond");
+        assert_eq!(data.container[0].1.count, 2);
+
+        data.set_loot_component(
+            "minecraft:bundle_contents",
+            &json!([{"id": "minecraft:stick", "count": 3}]),
+        );
+        assert_eq!(data.bundle_contents.len(), 1);
+        assert_eq!(&*data.bundle_contents[0].item, "minecraft:stick");
+        assert_eq!(data.bundle_contents[0].count, 3);
+
+        data.set_loot_component(
+            "minecraft:charged_projectiles",
+            &json!([{"id": "minecraft:arrow", "count": 2}]),
+        );
+        assert_eq!(data.charged.len(), 1);
+        assert_eq!(&*data.charged[0].item, "minecraft:arrow");
+        assert_eq!(data.charged[0].count, 2);
+
+        data.set_loot_component("minecraft:banner_patterns", &serde_json::Value::Null);
+        assert!(data.banner_patterns.is_empty());
     }
 }

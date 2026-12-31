@@ -35,6 +35,94 @@ the other dimensions' levels as `Parked` values and swaps one into place (`enter
 The packets of a guest are read in its own level's pass (`Hub::tick_level`), so its actions and
 commands run with its level in place.
 
+## Each dimension's own thread
+
+When a server tick runs more than one level (a player or a forced chunk keeps
+the Nether or the End active), each active dimension's simulation runs on its
+own thread instead of the server thread swapping every level in and ticking
+them one at a time:
+
+- The server thread keeps the shared state (clock, weather, game rules,
+  scoreboard, maps, the network hub, `Game::levels`) and the first active
+  level in place, usually the Overworld.
+- Two worker threads (`game/level_threads.rs`, named `Server level worker 0`
+  and `1`) are started with the server's tick loop, inside the shared
+  resources' scope. Each builds its own server `Game` lazily on its first job
+  (a single-level world, command harness or serial run pays neither memory
+  nor startup time for them).
+- A server tick with two or three active levels runs in phases:
+  1. The server-wide start (`Game::tick_server_begin`: clock, weather,
+     functions, autosave, mods' tick hook), once, with the first level in
+     place.
+  2. Each active level's guest packets are drained in dimension order
+     (`tick_lan_packets`: `Hub::poll` once, then each level's inbox with that
+     level in place), before any level simulates.
+  3. The first level's `tick_world_pre` runs on the server thread; each other
+     level's `Parked` state is moved to a worker, which swaps it into its own
+     `Game` and runs `tick_world_pre` on its thread. Each level's guest state
+     (its `Guest`s, `GuestPlay`s and mob bindings) moves into a simulation
+     replica of the hub for that level (`LanHost::take_worker`,
+     `Hub::worker_replica`); guest packets still go out through the moved
+     guests' own senders, and server-wide broadcasts are queued
+     (`Hub::worker_global`) and sent when the workers are back.
+  4. The server thread waits for the workers, merges their hub replicas,
+     guest order, mob bindings, queued hub events and portal arrivals back,
+     restores the level states, and syncs the shared entity id counter.
+  5. In dimension order (Overworld, Nether, End), each level is put back in
+     place and its serial half runs: `tick_lan` (guest turns, guest
+     interactions, tracking, chunk sending, travel, sync, `end_tick` on the
+     last level) and `tick_world_post` (block entities, sculk, visuals, game
+     tests, boss bars). Cross-level work (`execute in`, teleports, joins and
+     leaves, saves) stays on the server thread.
+
+State that is per level in vanilla but used to sit shared in `Game` moved into
+`Parked` so a worker can own it: the whole `OrderedTicks`, `Creatures`,
+`Fight`, `EndState`, the random sequences, the per-level hurt/kill/love/death
+maps, the spawn-count debug line, and the portal movement caches (positions
+before a move, carried vehicle motion/position, carrying vehicles, palette
+masks). The sculk watched-block table is copied to the worker's world; the
+entity id counter is one shared atomic (`entity_counter::EntityCounter`) so
+ids stay unique and dense across the levels.
+
+`HORIZON_SERIAL_TICK=levels` (or `all`/`1`/`*`; a comma-separated phase list
+as in [server-next.md](server-next.md) §4.3) forces the old serial tick;
+native mods and `/pregen` also stay serial (the mods' hooks use the server
+state; pregen pumps the in-place level).
+
+What stays serial and its limits:
+
+- The per-level order packets → simulation → hub pass → post is preserved,
+  and a single active level is exactly the old serial path. A guest action or
+  command run in the serial hub pass (a gamerule, `/setworldspawn`, a
+  teleport) takes effect for another dimension's simulation on the next tick,
+  where vanilla's level order could see it in the same tick; entities and
+  portal arrivals created by a worker are merged back in level order.
+- While a level simulates on a worker, the server thread's own level sees
+  only its own guests in the real hub; cross-dimension guest lookups from a
+  worker (for example, a projectile whose owner changed dimension mid-flight)
+  do not see a guest moved to another level's replica for that phase.
+- A worker's game reads the shared server data as a snapshot for the tick
+  (rules, `Level` metadata, clock, border, health resources, pack tables) and
+  its changes to shared server state (the scoreboard's entity-removal pass,
+  maps, the world border's own tick, custom spawn counts, worker spans) do
+  not flow back; player and guest stats, advancements and score records live
+  in the moved guest state and do. Far-terrain updates (`hub.far`) from a
+  worker's block changes are not forwarded either.
+- Entity ids stay unique and dense (the shared atomic counter), and ids
+  allocated inside one level are in that level's spawn order; which dimension
+  wins a tie when two levels spawn in the same tick is up to the OS. The
+  same holds for `JoinSeq` numbers across levels.
+- Worker spans stay on the worker threads (drained each tick), so `HORIZON_SPIKES`
+  and a dedicated report's thread CPU time cover the server thread only; the
+  tick's wall time covers both.
+- Guest ticks, network I/O and saving remain on the server thread.
+- Native mods and `/pregen` keep the serial path; the hub replicas are not
+  built for them.
+
+`lan_e2e.py --check levels --check portals` run with the parallel path (two
+and three active dimensions, guests in the Nether and the End) and the
+single-level checks take the unchanged serial path.
+
 ## One code path for both
 
 The dedicated server and the server thread are the same code. Each `Game` has an explicit

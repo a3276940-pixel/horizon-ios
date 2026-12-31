@@ -651,4 +651,23 @@ mod tests {
             Sound::empty()
         );
     }
+
+    #[test]
+    fn nested_event_references_multiply_volume_and_pitch() {
+        let mut r = SoundRegistry::default();
+        r.add_file(
+            "minecraft",
+            br#"{
+                "leaf": {"sounds": [{"name": "x", "volume": 0.5, "pitch": 0.5}]},
+                "middle": {"sounds": [{"name": "leaf", "type": "event", "volume": 0.5, "pitch": 0.5}]},
+                "top": {"sounds": [{"name": "middle", "type": "event", "volume": 0.5, "pitch": 0.5}]}
+            }"#,
+            &|_, _| true,
+        );
+        let mut random = LegacyRandom::new(1);
+        let s = r.sound("minecraft:top", &mut random).unwrap();
+        assert_eq!(s.location, "minecraft:x");
+        assert!((s.volume.sample(&mut random) - 0.125).abs() < 1e-6);
+        assert!((s.pitch.sample(&mut random) - 0.125).abs() < 1e-6);
+    }
 }

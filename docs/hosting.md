@@ -176,6 +176,7 @@ path = ""                    # the game program; empty: the one beside horizon-s
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true
 low_memory = false           # true: less memory, slightly slower ticks (see below)
+files_in_ram = false         # true: keep the world's save files in RAM (see below)
 
 [backups]
 every = "6h"                 # 30m, 6h, 1d...; "0" turns automatic backups off
@@ -639,6 +640,20 @@ the game with huge pages off. Measured on a 4-core EPYC VPS with 20 bots playing
 Turn it on when memory is what you're short of, for example on a small VPS. It applies at the next start.
 A game started without `horizon-server` (`horizon-client --dedicated`, a container of your own) gets the same
 effect from the environment variable `MIMALLOC_ALLOW_THP=0`. On macOS and Windows it changes nothing.
+
+### Less disk I/O: `files_in_ram`
+
+Off by default. Under `[engine]`, `files_in_ram = true` keeps the current world's save files in memory:
+`level.dat`, `playerdata/*.dat`, `data/*.dat` and `stats`/`advancements` JSON are read once and cached, and
+each region file (`region/`, `entities/`, `poi/`, and the dedicated server's kept chunks) is read whole into
+memory when opened. Every read after that comes from RAM. Saves are still written through to disk at once,
+and cached copies are updated, so the world stays durable and another process sees the same files.
+
+Only the world being played is loaded (region files lazily, as they are opened), not other worlds in the
+folder; assets and prepared resources remain on disk. Memory use grows with the world's save data kept in RAM,
+so leave it off on small hosts. It applies at the next start. A game started without `horizon-server`
+(`horizon-client --dedicated`, a container of your own) gets the same option with `--files-in-ram` or
+`HORIZON_FILES_IN_RAM=1`.
 
 ## When something goes wrong
 

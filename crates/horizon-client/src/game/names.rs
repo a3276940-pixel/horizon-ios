@@ -14,6 +14,8 @@ use horizon_client::{
 
 /// The world size of one text pixel in a name tag: `Matrix4f.scale(0.025F, -0.025F, 0.025F)`.
 pub(super) const NAME_TAG_UNIT: f32 = 0.025;
+/// `Options.getBackgroundOpacity(0.25)` black, as ARGB.color.
+const NAME_TAG_BACKGROUND: u32 = 0x3F00_0000;
 
 impl Game<'_> {
     /// A named name tag names the mob under the crosshair.
@@ -32,6 +34,7 @@ impl Game<'_> {
         let entity_id = m.id;
         let entity_name = name.clone();
         m.custom_name = Some(name);
+        crate::mobs::illager::note_custom_name(m);
         m.persistent = true;
         // itemStack.shrink(1), in creative too.
         self.consume_held();
@@ -468,7 +471,7 @@ impl Game<'_> {
                     o,
                     &tag.lines,
                     FADED,
-                    true,
+                    Some(NAME_TAG_BACKGROUND),
                     0,
                     light,
                     NAME_TAG_UNIT,
@@ -485,7 +488,7 @@ impl Game<'_> {
                 o,
                 &tag.lines,
                 0xFF,
-                false,
+                Some(NAME_TAG_BACKGROUND),
                 0,
                 light,
                 NAME_TAG_UNIT,
@@ -497,7 +500,7 @@ impl Game<'_> {
                 o,
                 &tag.lines,
                 FADED,
-                true,
+                Some(NAME_TAG_BACKGROUND),
                 2,
                 0,
                 NAME_TAG_UNIT,
@@ -523,6 +526,32 @@ impl Game<'_> {
         unit: f32,
         out: &mut Vec<Vertex>,
     ) -> Vec<horizon_client::font::Patch> {
+        self.name_tag_quads_bg(
+            o,
+            lines,
+            text_alpha,
+            background.then_some(NAME_TAG_BACKGROUND),
+            text_layer,
+            light,
+            unit,
+            out,
+        )
+    }
+
+    /// [`Self::name_tag_quads`] with an explicit background colour (`None` draws no
+    /// background), for world text that carries its own background.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn name_tag_quads_bg(
+        &self,
+        o: glam::DVec3,
+        lines: &[(Text, f64)],
+        text_alpha: u32,
+        background: Option<u32>,
+        text_layer: u32,
+        light: u32,
+        unit: f32,
+        out: &mut Vec<Vertex>,
+    ) -> Vec<horizon_client::font::Patch> {
         self.styled_name_tag_quads(
             o, lines, text_alpha, background, text_layer, light, unit, out, None,
         )
@@ -536,15 +565,13 @@ impl Game<'_> {
         o: glam::DVec3,
         lines: &[(Text, f64)],
         text_alpha: u32,
-        background: bool,
+        background: Option<u32>,
         text_layer: u32,
         light: u32,
         unit: f32,
         out: &mut Vec<Vertex>,
         style: Option<TagStyle>,
     ) -> Vec<horizon_client::font::Patch> {
-        // Options.getBackgroundOpacity(0.25) black, as ARGB.color.
-        const BACKGROUND: u32 = 0x3F00_0000;
         // The camera's facing (Camera.rotation()), turned round in third-person
         // front view, so the text reads the right way from where it is seen.
         let (view_yaw, view_pitch) = match self.posed_rotation {
@@ -579,7 +606,7 @@ impl Game<'_> {
                 text,
                 y0,
                 text_alpha << 24 | 0xFF_FFFF,
-                if background { BACKGROUND } else { 0 },
+                background.unwrap_or(0),
             );
             if let Some(style) = style.filter(|_| n == last) {
                 let x = -self.gui.atlas.font.width_text(text) / 2.0;

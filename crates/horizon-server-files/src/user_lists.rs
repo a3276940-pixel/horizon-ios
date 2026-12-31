@@ -155,10 +155,7 @@ impl Entry for OpEntry {
     }
     fn from_json(o: &Json) -> Option<Self> {
         let user = NameAndId::from_json(o)?;
-        let level = o
-            .get("level")
-            .and_then(json_int)
-            .unwrap_or(0);
+        let level = o.get("level").and_then(json_int).unwrap_or(0);
         let bypasses_player_limit = o.get("bypassesPlayerLimit").is_some_and(json_bool);
         Some(Self {
             user,
@@ -199,7 +196,7 @@ impl Entry for WhiteEntry {
 }
 
 /// BanListEntry's default reason (`reason == null`, or a file without one).
-const BAN_REASON: &str = "Banned by an operator.";
+pub const BAN_REASON: &str = "Banned by an operator.";
 
 /// BanListEntry for players (NameAndId) or addresses (String).
 #[derive(Clone, Debug)]

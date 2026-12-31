@@ -16,6 +16,7 @@ import net.minecraft.world.level.block.entity.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.levelgen.*;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
 
@@ -57,6 +58,7 @@ public final class VanillaTreeFeatureOracle {
    return Block.getId(Blocks.AIR.defaultBlockState());
   }
  }
+ static net.minecraft.world.level.dimension.DimensionType OVERWORLD_DIMENSION;
  private static final class World implements InvocationHandler {
   final JsonObject f;final PrintWriter out;final Terrain terrain;final Map<ChunkPos,ProtoChunk> chunks=new HashMap<>();final Map<BlockPos,BeehiveBlockEntity> hives=new HashMap<>();final Map<BlockPos,ChestBlockEntity> chests=new HashMap<>();final Map<BlockPos,SpawnerBlockEntity> spawners=new HashMap<>();
   final RandomSource shapeRandom=RandomSource.create(0);
@@ -64,7 +66,7 @@ public final class VanillaTreeFeatureOracle {
   ProtoChunk chunk(int cx,int cz){
    return chunks.computeIfAbsent(new ChunkPos(cx,cz),cp->{
     var chunk=new ProtoChunk(cp,UpgradeData.EMPTY,LevelHeightAccessor.create(MIN_Y,HEIGHT),Chunks.FACTORY,null){
-     @Override public void markPosForPostProcessing(BlockPos position){out.println("post "+xyz(position));super.markPosForPostProcessing(position);}
+     @Override public void markPosForPostprocessing(BlockPos position){out.println("post "+xyz(position));super.markPosForPostprocessing(position);}
     };
     for(int s=0;s<HEIGHT/16;s++){var section=chunk.getSection(s);for(int ly=0;ly<16;ly++)for(int lz=0;lz<16;lz++)for(int lx=0;lx<16;lx++){
      var state=Block.stateById(terrain.at(cx*16+lx,MIN_Y+s*16+ly,cz*16+lz));if(!state.isAir()||!state.is(Blocks.AIR))section.setBlockState(lx,ly,lz,state,false);}}
@@ -92,7 +94,6 @@ public final class VanillaTreeFeatureOracle {
     case "scheduleTick":return null;  // Edge shape updates also schedule ticks; not compared.
     case "setCurrentlyGenerating":case "playSound":case "levelEvent":case "gameEvent":case "blockEvent":return null;
     case "getEntities":return java.util.List.of();
-    case "environmentAttributes":return net.minecraft.world.attribute.EnvironmentAttributeReader.EMPTY;  // attribute defaults
     case "getBlockEntity":{
      if(args.length!=1)break;var p=((BlockPos)args[0]).immutable();var state=get(p);
      if(state.is(Blocks.CHEST))return chests.computeIfAbsent(p,key->new ChestBlockEntity(key,state){@Override public void setLootTable(net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable> table,long seed){out.println("loot "+xyz(key)+" "+table.location()+" "+seed);super.setLootTable(table,seed);}});
@@ -100,12 +101,17 @@ public final class VanillaTreeFeatureOracle {
      if(!state.is(Blocks.BEE_NEST))return null;
      return hives.computeIfAbsent(p,key->new BeehiveBlockEntity(key,state){@Override public void storeBee(BeehiveBlockEntity.Occupant occupant){out.println("bee "+xyz(key)+" "+occupant.ticksInHive());}});
     }
+    case "setBlockAndUpdate":return InvocationHandler.invokeDefault(proxy,method,args);
     case "setBlock":{
      var p=((BlockPos)args[0]).immutable();var state=(BlockState)args[1];out.println("set "+xyz(p)+" "+Block.getId(state)+" "+args[2]);
      if(p.getY()<MIN_Y||p.getY()>=MIN_Y+HEIGHT)return false;
      chunk(p.getX()>>4,p.getZ()>>4).getSection((p.getY()-MIN_Y)>>4).setBlockState(p.getX()&15,p.getY()&15,p.getZ()&15,state,false);return true;
     }
     case "getHeight":if(args==null||args.length==0)return HEIGHT;return f.get("height").getAsInt();
+    case "getMaxY":return MIN_Y+HEIGHT-1;
+    case "dimensionType":return OVERWORLD_DIMENSION;
+    case "isInsideBuildHeight":{int y=args[0] instanceof BlockPos p?p.getY():(Integer)args[0];return y>=MIN_Y&&y<MIN_Y+HEIGHT;}
+    case "isOutsideBuildHeight":{int y=args[0] instanceof BlockPos p?p.getY():(Integer)args[0];return y<MIN_Y||y>=MIN_Y+HEIGHT;}
     case "getChunk":
      if(args.length==1&&args[0] instanceof BlockPos p)return chunk(p.getX()>>4,p.getZ()>>4);
      if(args.length>=2&&args[0] instanceof Integer x&&args[1] instanceof Integer z)return chunk(x,z);
@@ -129,27 +135,28 @@ public final class VanillaTreeFeatureOracle {
   }
   public Optional<HolderSet.Named<T>> get(net.minecraft.tags.TagKey<T> tag){return Optional.empty();}
  }
- static final Lazy<Feature> lazyFeatures=new Lazy<>();
+ static final Lazy<ConfiguredFeature<?, ?>> lazyFeatures=new Lazy<>();
  static final Lazy<net.minecraft.world.level.levelgen.placement.PlacedFeature> lazyPlaced=new Lazy<>();
  @SuppressWarnings("unchecked")
  public static void main(String[] args)throws Exception {
-  net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();Path dir=Path.of(args[1]);
+  net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
+  OVERWORLD_DIMENSION=new net.minecraft.world.level.dimension.DimensionType(
+   java.util.OptionalLong.empty(),true,false,false,true,1.0,false,false,MIN_Y,HEIGHT,HEIGHT,
+   net.minecraft.tags.BlockTags.INFINIBURN_OVERWORLD,net.minecraft.resources.ResourceLocation.parse("minecraft:overworld"),0.0f,
+   new net.minecraft.world.level.dimension.DimensionType.MonsterSettings(false,false,net.minecraft.util.valueproviders.UniformInt.of(0,7),0));
+  Path dir=Path.of(args[1]);
   VanillaHeightmapOracle.bindTags(JsonParser.parseString(Files.readString(dir.resolve("tags.json"))).getAsJsonObject());
   var bind=VanillaBlockSurvivalOracle.class.getDeclaredMethod("bindFluidTags",JsonObject.class);bind.setAccessible(true);bind.invoke(null,JsonParser.parseString(Files.readString(dir.resolve("fluid-tags.json"))).getAsJsonObject());
-  var providers=new MappedRegistry<BlockStateProvider>(Registries.BLOCK_STATE_PROVIDER,com.mojang.serialization.Lifecycle.stable());
-  var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
-   if(key.equals(Registries.BLOCK_STATE_PROVIDER))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(providers);
-   if(key.equals(Registries.FEATURE))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(lazyFeatures);
-   if(key.equals(Registries.PLACED_FEATURE))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(lazyPlaced);
-   if(key.equals(Registries.FLUID))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(BuiltInRegistries.FLUID);
-   return key.equals(Registries.BLOCK)?(Optional<HolderGetter<T>>)(Optional<?>)Optional.of(BuiltInRegistries.BLOCK):Optional.empty();
+  var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){@SuppressWarnings("unchecked") public <T> Optional<RegistryOps.RegistryInfo<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
+   if(key.equals(Registries.CONFIGURED_FEATURE))return Optional.of((RegistryOps.RegistryInfo<T>)(Object)new RegistryOps.RegistryInfo<>(lazyFeatures,lazyFeatures,com.mojang.serialization.Lifecycle.stable()));
+   if(key.equals(Registries.PLACED_FEATURE))return Optional.of((RegistryOps.RegistryInfo<T>)(Object)new RegistryOps.RegistryInfo<>(lazyPlaced,lazyPlaced,com.mojang.serialization.Lifecycle.stable()));
+   Registry<?> registry=key.equals(Registries.FLUID)?BuiltInRegistries.FLUID:key.equals(Registries.BLOCK)?BuiltInRegistries.BLOCK:null;
+   return registry==null?Optional.empty():Optional.of(RegistryOps.RegistryInfo.fromRegistryLookup((HolderLookup.RegistryLookup<T>)(Object)registry));
   }});
+  // 1.21.5 has no block state provider registry: providers are inline in configured features.
   var bundle=JsonParser.parseString(Files.readString(dir.resolve("vanilla-features.json"))).getAsJsonObject();
-  for(var entry:bundle.getAsJsonObject("providers").entrySet())
-   providers.register(ResourceKey.create(Registries.BLOCK_STATE_PROVIDER,ResourceLocation.parse(entry.getKey())),BlockStateProvider.DIRECT_CODEC.parse(ops,JsonParser.parseString(entry.getValue().getAsString())).getOrThrow(),RegistrationInfo.BUILT_IN);
-  providers.freeze();
   var features=bundle.getAsJsonObject("features");var placedJson=bundle.getAsJsonObject("placed");
-  lazyFeatures.json=features;lazyPlaced.json=placedJson;lazyFeatures.codec=Feature.DIRECT_CODEC;lazyPlaced.codec=net.minecraft.world.level.levelgen.placement.PlacedFeature.DIRECT_CODEC;lazyFeatures.ops=ops;lazyPlaced.ops=ops;
+  lazyFeatures.json=features;lazyPlaced.json=placedJson;lazyFeatures.codec=ConfiguredFeature.DIRECT_CODEC;lazyPlaced.codec=net.minecraft.world.level.levelgen.placement.PlacedFeature.DIRECT_CODEC;lazyFeatures.ops=ops;lazyPlaced.ops=ops;
   var contextMethod=VanillaPlacementOracle.class.getDeclaredMethod("context",JsonObject.class);contextMethod.setAccessible(true);
   var bounds=new JsonObject();bounds.add("context",JsonParser.parseString("[-64,384,63]"));
   var generator=((net.minecraft.world.level.levelgen.placement.PlacementContext)contextMethod.invoke(null,bounds)).generator();
@@ -158,17 +165,17 @@ public final class VanillaTreeFeatureOracle {
     var f=JsonParser.parseString(line).getAsJsonObject();long seed=f.get("seed").getAsLong();
     RandomSource random=f.get("legacy").getAsBoolean()?new LegacyRandomSource(seed):new XoroshiroRandomSource(seed);
     out.println("fixture "+f.get("feature").getAsString());
-    Optional<Feature> decoded;
-    try{decoded=Feature.DIRECT_CODEC.parse(ops,JsonParser.parseString(features.get(f.get("feature").getAsString()).getAsString())).result();}catch(Throwable error){decoded=Optional.empty();}
+    Optional<ConfiguredFeature<?, ?>> decoded;
+    try{decoded=ConfiguredFeature.DIRECT_CODEC.parse(ops,JsonParser.parseString(features.get(f.get("feature").getAsString()).getAsString())).result();}catch(Throwable error){decoded=Optional.empty();}
     if(decoded.isEmpty()){out.println("decode error");continue;}
     var handler=new World(f,out);var world=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class<?>[]{WorldGenLevel.class},handler);
     try{out.println("place "+decoded.get().place(world,generator,random,pos(f.getAsJsonArray("origin"))));}catch(Throwable error){out.println("place error");System.err.println(f.get("feature").getAsString()+": "+error);}
     out.println("next "+random.nextLong());
-    var keys=new ArrayList<>(handler.chunks.keySet());keys.sort(Comparator.<ChunkPos>comparingInt(ChunkPos::x).thenComparingInt(ChunkPos::z));
+    var keys=new ArrayList<>(handler.chunks.keySet());keys.sort(Comparator.<ChunkPos>comparingInt(cp->cp.x).thenComparingInt(cp->cp.z));
     var changes=new TreeMap<BlockPos,Integer>(Comparator.<BlockPos>comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getZ));
     for(var key:keys){var chunk=handler.chunks.get(key);
      for(int y=MIN_Y;y<MIN_Y+HEIGHT;y++)for(int lz=0;lz<16;lz++)for(int lx=0;lx<16;lx++){
-      int x=key.x()*16+lx,z=key.z()*16+lz;int id=Block.getId(chunk.getSection((y-MIN_Y)>>4).getBlockState(lx,y&15,lz));
+      int x=key.x*16+lx,z=key.z*16+lz;int id=Block.getId(chunk.getSection((y-MIN_Y)>>4).getBlockState(lx,y&15,lz));
       if(id!=handler.terrain.at(x,y,z))changes.put(new BlockPos(x,y,z),id);
      }}
     for(var e:changes.entrySet())out.println("final "+xyz(e.getKey())+" "+e.getValue());

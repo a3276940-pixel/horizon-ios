@@ -14,8 +14,8 @@ use horizon_core::{
 use std::collections::HashMap;
 
 // `variant3` is the pose, `variant` the pose the animations last saw,
-// `vector[2]` `soundTick`. AnimState states: idle, shoot, slide, slide back,
-// inhale, long jump.
+// `vector[2]` `soundTick`, `counter` `jumpTrailStartedTick`. AnimState
+// states: idle, shoot, slide, slide back, inhale, long jump.
 pub const STANDING: u8 = 0;
 pub const SHOOTING: u8 = 1;
 pub const INHALING: u8 = 2;
@@ -220,8 +220,15 @@ pub fn discards_friction(m: &Mob) -> bool {
 /// for, then the whirl sound clock (`playWhirlSound` is a local sound, heard on
 /// the client only).
 pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    let current = pose(m);
+    if matches!(current, SHOOTING | INHALING | STANDING) {
+        reset_jump_trail(m);
+    }
     if let Some(count) = ground_particle_count(m) {
         emit_ground_particles(m, w, count, events);
+    }
+    if current == LONG_JUMPING {
+        emit_jump_trail_particles(m, w, events);
     }
     if m.extra.vector[2] == 0.0 {
         m.extra.vector[2] = f64::from(m.random.next_int_between_inclusive(1, 80).unwrap_or(1));
@@ -276,6 +283,35 @@ pub fn emit_ground_particles(m: &Mob, w: &MobWorld, count: u32, events: &mut Vec
         at: [p.x, p.y, p.z],
         count: count as i32,
         // `addParticle(..., 0.0, 0.0, 0.0)`: no speed to the crumbs.
+        speed: 0.0,
+    });
+}
+/// `Breeze.resetJumpTrail`.
+pub fn reset_jump_trail(m: &mut Mob) {
+    m.extra.counter = 0;
+}
+/// `Breeze.emitJumpTrailParticles`: the first five ticks of a long jump
+/// crumble three crumbs of the block the breeze is in (else on), at its
+/// position plus its velocity, a tenth of a block up, at rest.
+pub fn emit_jump_trail_particles(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    m.extra.counter += 1;
+    if m.extra.counter > 5 {
+        return;
+    }
+    let p = m.position;
+    let cell = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
+    let in_block = w.world.block(cell[0], cell[1], cell[2]);
+    let state = if w.facts.is_air(in_block) {
+        let on = m.block_on_legacy(w);
+        w.world.block(on[0], on[1], on[2])
+    } else {
+        in_block
+    };
+    let v = m.velocity;
+    events.push(MobEvent::LandingDust {
+        state,
+        at: [p.x + v.x, p.y + v.y + f64::from(0.1_f32), p.z + v.z],
+        count: 3,
         speed: 0.0,
     });
 }
@@ -662,5 +698,80 @@ mod invulnerability_tests {
             !b.damage(1.0, breeze_kill),
             "breeze takes no damage from breeze GenericKill"
         );
+    }
+}
+
+#[cfg(test)]
+mod jump_trail_tests {
+    use super::*;
+    use crate::mobs::sensor_scan_tests::kind;
+    use crate::mobs::world::with_built_test_world;
+    use std::sync::Arc;
+
+    fn breeze(at: Vec3) -> Mob {
+        let mut kind = kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = "minecraft:breeze".into();
+        k.species = Species::Breeze;
+        Mob::new(1, kind, at, 0.0)
+    }
+
+    /// `Breeze.emitJumpTrailParticles`: three rest crumbs for the first five
+    /// ticks of a long jump, at the position plus the velocity and 0.1F up,
+    /// none after, and the trail resets from a standing tick.
+    #[test]
+    fn a_long_jump_leaves_five_ticks_of_crumbs_then_stops() {
+        let ran = with_built_test_world(
+            &[],
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in 0..16 {
+                    for z in 0..16 {
+                        world.set(x, 63, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, _| {
+                let stone = w.registry.default_state("minecraft:stone").unwrap();
+                let mut m = breeze(Vec3::new(4.5, 64.0, 2.5));
+                m.velocity = Vec3::new(0.5, 0.25, -0.25);
+                set_pose(&mut m, LONG_JUMPING);
+                let at = [4.5 + 0.5, 64.0 + 0.25 + f64::from(0.1_f32), 2.5 - 0.25];
+                let take = |m: &mut Mob| {
+                    let mut events = Vec::new();
+                    emit_jump_trail_particles(m, w, &mut events);
+                    events
+                };
+                for tick in 1..=5 {
+                    let events = take(&mut m);
+                    assert!(
+                        matches!(
+                            events.as_slice(),
+                            [MobEvent::LandingDust { state, at: p, count: 3, speed: 0.0 }]
+                                if *state == stone && *p == at
+                        ),
+                        "tick {tick}: {events:?}"
+                    );
+                }
+                assert!(take(&mut m).is_empty(), "no trail after five ticks");
+                // Standing resets the trail (`resetJumpTrail`), so a new jump starts over.
+                set_pose(&mut m, STANDING);
+                let mut events = Vec::new();
+                tick(&mut m, w, &mut events);
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, MobEvent::LandingDust { count, .. } if *count >= 1)),
+                    "standing crumbs: {events:?}"
+                );
+                set_pose(&mut m, LONG_JUMPING);
+                assert_eq!(take(&mut m).len(), 1, "the trail restarted");
+            },
+        );
+        let _ = ran;
     }
 }

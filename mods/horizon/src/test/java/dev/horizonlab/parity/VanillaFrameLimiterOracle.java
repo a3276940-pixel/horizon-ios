@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no net.minecraft.client.FramerateLimiter.limitDisplayFPS, and this JDK 21 cannot compile java.lang.classfile to rewrite its clock (1.21.5 has FramerateLimitTracker policy plus RenderSystem.limitDisplayFPS using GLFW timers).
+ * 1.21.5 replacement plan: Retire; cover the Horizon smooth limiter algorithm with Rust unit tests, and if needed add a separate policy oracle for the real 1.21.5 FramerateLimitTracker using option/mock state (no bytecode clock rewrite).
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

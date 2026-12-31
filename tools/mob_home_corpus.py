@@ -6,8 +6,8 @@ except ImportError:
 
 
 def mob_home(holder_removal_diagnostic=False, late_detach_control=False):
-    out = setup('/tick freeze', '/gamerule minecraft:spawn_mobs false',
-                '/gamerule minecraft:advance_time false', '/gamemode spectator',
+    out = setup('/tick freeze', '/gamerule doMobSpawning false',
+                '/gamerule doDaylightCycle false', '/gamemode spectator',
                 '/tp @s 12.5 210 12.5 0 0')
     out += [cmd('/forceload add 0 0 15 15', expect_result=1), {'op': 'settle'},
             cmd('/execute if loaded 0 201 0', expect_result=1),

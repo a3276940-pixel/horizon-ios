@@ -136,8 +136,8 @@ impl Game<'_> {
         horizon_client::gfx::capture::Settings {
             graphics_api: format!("{:?}", s.horizon.api),
             translucent_batching: s.horizon.translucent_batching,
-            texture_filtering: s.file.int("textureFiltering"),
-            anisotropy_bit: s.file.int("maxAnisotropyBit"),
+            texture_filtering: i32::from(s.texture_filtering),
+            anisotropy_bit: s.anisotropy_bit,
             mipmap_levels: s.mipmap_levels.max(0) as u32,
             resolution_scale: s.horizon.resolution_scale as f32 / 100.0,
             fxaa: s.horizon.fxaa,
@@ -1228,7 +1228,6 @@ impl Game<'_> {
             Screen::WorldOptions => "world-options",
             Screen::Social => "social",
             Screen::ServerLinks => "server-links",
-            Screen::Mods => "mods",
             Screen::ConfirmLink => "confirm-link",
             Screen::ConfirmLockDifficulty => "confirm-lock-difficulty",
             Screen::CommandBlock => "command-block",

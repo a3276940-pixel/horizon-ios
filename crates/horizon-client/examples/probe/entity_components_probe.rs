@@ -10,7 +10,7 @@ use horizon_client::{
         finalize::{species_variant_component, variant_index},
     },
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -84,7 +84,19 @@ pub fn main() -> Result<()> {
             ..Default::default()
         };
         for p in c["predicates"].as_array().unwrap() {
-            writeln!(out, "{}", entity(p, &view, &Empty, [2.5, 64.0, 0.5]))?;
+            // The cases carry 1.21.5 EntityPredicate JSON; normalize each one as
+            // the advancement loader does for an entity_properties condition.
+            let mut condition = json!({
+                "condition": "minecraft:entity_properties",
+                "entity": "this",
+                "predicate": p.clone(),
+            });
+            horizon_world::loot::normalize_1215(&mut condition);
+            writeln!(
+                out,
+                "{}",
+                entity(&condition["predicate"], &view, &Empty, [2.5, 64.0, 0.5])
+            )?;
         }
     }
     out.flush()?;

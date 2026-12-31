@@ -142,7 +142,6 @@ impl Opt {
             Opt::ChatDelay => "chatDelay",
             Opt::HideMatchedNames => "hideMatchedNames",
             Opt::OnlySecureChat => "onlyShowSecureChat",
-            Opt::SaveChatDrafts => "saveChatDrafts",
             Opt::DistortionEffects => "screenEffectScale",
             Opt::FovEffects => "fovEffectScale",
             Opt::DarknessPulsing => "darknessEffectScale",
@@ -158,18 +157,12 @@ impl Opt {
             Opt::RawMouseInput => "rawMouseInput",
             Opt::RotateWithMinecarts => "rotateWithMinecart",
             Opt::HighContrastBlockOutlines => "highContrastBlockOutline",
-            Opt::MusicFrequency => "musicFrequency",
             Opt::SoundDevice => "soundDevice",
             Opt::OperatorItemsTab => "operatorItemsTab",
-            Opt::QuitShortcuts => "quitShortcuts",
-            Opt::CtrlClickEmulatesRightClick => "ctrlClickEmulatesRightClick",
             Opt::ModelPart(i) => MODEL_PART_KEYS[i],
             Opt::AllowServerListing => "allowServerListing",
             Opt::RealmsNotifications => "realmsNotifications",
-            Opt::InGameNotification => "inGameNotification",
-            Opt::SharePresence => "sharePresence",
             Opt::DirectionalAudio => "directionalAudio",
-            Opt::MusicToast => "musicToast",
             _ => return None,
         })
     }
@@ -336,9 +329,9 @@ impl Opt {
             Opt::CloudRange => unit(s.cloud_range as f32, 2.0, 128.0),
             Opt::EntityDistance => unit(s.entity_distance, 0.5, 5.0),
             Opt::BiomeBlend => unit(s.biome_blend as f32, 0.0, 7.0),
-            Opt::Preset => unit(preset_index(&s.graphics_preset) as f32, 0.0, 3.0),
+            Opt::Preset => unit(preset_index(&s.graphics_preset) as f32, 0.0, 2.0),
             Opt::Mipmaps => unit(s.mipmap_levels as f32, 0.0, 4.0),
-            Opt::MaxAnisotropy => unit(s.file.int("maxAnisotropyBit") as f32, 1.0, 3.0),
+            Opt::MaxAnisotropy => unit(s.anisotropy_bit as f32, 1.0, 3.0),
             Opt::ExclusiveMode => {
                 let last = s.video_modes.len() as f32 - 1.0;
                 if last < 0.0 {
@@ -389,19 +382,13 @@ impl Opt {
                 "options.prioritizeChunkUpdates.byPlayer",
                 "options.prioritizeChunkUpdates.nearby",
             ][usize::from(s.prioritize_chunk_updates.min(2))],
-            // Options.exclusiveFullscreen: a tooltip per value.
-            Opt::ExclusiveFullscreen => {
-                if s.file.bool("exclusiveFullscreen") {
-                    "options.exclusiveFullscreen.on"
-                } else {
-                    "options.exclusiveFullscreen.off"
-                }
-            }
+            // Options.exclusiveFullscreen: 1.21.5 always has it off.
+            Opt::ExclusiveFullscreen => "options.exclusiveFullscreen.off",
             Opt::TextureFiltering => [
                 "options.textureFiltering.none",
                 "options.textureFiltering.rgss",
                 "options.textureFiltering.anisotropic",
-            ][s.file.int("textureFiltering").clamp(0, 2) as usize],
+            ][s.texture_filtering.clamp(0, 2) as usize],
             // InputQuirks.REPLACE_CTRL_KEY_WITH_CMD_KEY: Cmd+B on macOS.
             Opt::NarratorHotkey if cfg!(target_os = "macos") => {
                 "options.accessibility.narrator_hotkey.mac"
@@ -427,7 +414,7 @@ impl Opt {
             Opt::CloudRange => Some(126),
             Opt::EntityDistance => Some(18),
             Opt::BiomeBlend => Some(7),
-            Opt::Preset => Some(3),
+            Opt::Preset => Some(2),
             Opt::Mipmaps => Some(4),
             Opt::WeatherRadius => Some(7),
             Opt::ChunkFade => Some(40),
@@ -558,7 +545,7 @@ impl Opt {
                 )),
             ),
             Opt::Preset => generic(c, tr(&format!("options.graphics.{}", s.graphics_preset))),
-            Opt::MaxAnisotropy => match s.file.int("maxAnisotropyBit") {
+            Opt::MaxAnisotropy => match s.anisotropy_bit {
                 0 => generic(c, tr("options.off")),
                 bit => generic(c, Text::tr("options.multiplier", &[&(1 << bit)])),
             },
@@ -680,27 +667,19 @@ impl Opt {
             Opt::HideSplashTexts => on_off(s.file.bool("hideSplashTexts")),
             Opt::HideMatchedNames
             | Opt::OnlySecureChat
-            | Opt::SaveChatDrafts
             | Opt::ModelPart(_)
             | Opt::AllowServerListing
             | Opt::RealmsNotifications
-            | Opt::InGameNotification
             | Opt::DirectionalAudio => on_off(s.file.bool(self.file_key().unwrap())),
+            // 1.21.5 has no chat drafts or online presence options.
+            Opt::SaveChatDrafts | Opt::InGameNotification => on_off(false),
             Opt::MainHand => tr(if s.main_hand_left {
                 "options.mainHand.left"
             } else {
                 "options.mainHand.right"
             }),
-            Opt::SharePresence => tr([
-                "options.sharePresence.none",
-                "options.sharePresence.limited",
-                "options.sharePresence.all",
-            ][s.file.int("sharePresence").clamp(0, 2) as usize]),
-            Opt::MusicToast => tr([
-                "options.musicToast.never",
-                "options.musicToast.pauseMenu",
-                "options.musicToast.pauseMenuAndToast",
-            ][s.file.int("musicToast").clamp(0, 2) as usize]),
+            Opt::SharePresence => tr("options.sharePresence.none"),
+            Opt::MusicToast => tr("options.musicToast.never"),
             Opt::NarratorHotkey => on_off(s.file.bool("narratorHotkey")),
             Opt::Touchscreen => on_off(s.file.bool("touchscreen")),
             Opt::RawMouseInput => on_off(s.file.bool("rawMouseInput")),
@@ -713,12 +692,12 @@ impl Opt {
             Opt::ViewBobbing => on_off(s.view_bobbing),
             Opt::Vsync => on_off(s.vsync),
             Opt::Fullscreen => on_off(s.fullscreen),
-            Opt::ExclusiveFullscreen => on_off(s.file.bool("exclusiveFullscreen")),
+            Opt::ExclusiveFullscreen => on_off(false),
             Opt::TextureFiltering => tr([
                 "options.textureFiltering.none",
                 "options.textureFiltering.rgss",
                 "options.textureFiltering.anisotropic",
-            ][s.file.int("textureFiltering").clamp(0, 2) as usize]),
+            ][s.texture_filtering.clamp(0, 2) as usize]),
             Opt::GraphicsBackend => tr(match s.horizon.api {
                 crate::graphics::GraphicsApi::OpenGl => "options.graphicsApi.opengl",
                 crate::graphics::GraphicsApi::Vulkan => "options.graphicsApi.vulkan",
@@ -809,11 +788,7 @@ impl Opt {
                     Text::literal(&s.sound_device)
                 }
             }
-            Opt::MusicFrequency => tr([
-                "options.music_frequency.default",
-                "options.music_frequency.frequent",
-                "options.music_frequency.constant",
-            ][s.file.int("musicFrequency").clamp(0, 2) as usize]),
+            Opt::MusicFrequency => tr("options.music_frequency.default"),
             Opt::ForceUnicode => on_off(s.force_unicode),
             Opt::JapaneseGlyphs => on_off(s.japanese_glyphs),
             Opt::PadEnabled => on_off(s.controller.enabled),
@@ -880,12 +855,9 @@ impl Opt {
             Opt::CloudRange => s.cloud_range = step(2.0, 128.0) as i32,
             Opt::EntityDistance => s.entity_distance = step(2.0, 20.0) / 4.0,
             Opt::BiomeBlend => s.biome_blend = step(0.0, 7.0) as i32,
-            Opt::Preset => s.graphics_preset = PRESETS[step(0.0, 3.0) as usize].into(),
+            Opt::Preset => s.set_graphics_mode(step(0.0, 2.0) as u8),
             Opt::Mipmaps => s.mipmap_levels = step(0.0, 4.0) as i32,
-            Opt::MaxAnisotropy => s.file.set(
-                "maxAnisotropyBit",
-                crate::options_file::V::Int(step(1.0, 3.0) as i32),
-            ),
+            Opt::MaxAnisotropy => s.anisotropy_bit = step(1.0, 3.0) as i32,
             Opt::ExclusiveMode => {
                 // Window.setPreferredFullscreenVideoMode: -1 is the desktop's own mode.
                 let Some(last) = s.video_modes.len().checked_sub(1) else {
@@ -917,32 +889,7 @@ impl Opt {
             Opt::SprintWindow => s.sprint_window = step(0.0, 10.0) as i32,
             _ => {}
         }
-        if self.affects_preset() {
-            s.graphics_preset = "custom".into();
-        }
-    }
-    fn affects_preset(self) -> bool {
-        matches!(
-            self,
-            Opt::RenderDistance
-                | Opt::SimulationDistance
-                | Opt::SmoothLighting
-                | Opt::Clouds
-                | Opt::CloudRange
-                | Opt::Particles
-                | Opt::EntityDistance
-                | Opt::EntityShadows
-                | Opt::BiomeBlend
-                | Opt::Mipmaps
-                | Opt::WeatherRadius
-                | Opt::CutoutLeaves
-                | Opt::ImprovedTransparency
-                | Opt::GraphicsMode
-                | Opt::MenuBlur
-                | Opt::ChunkBuilder
-                | Opt::TextureFiltering
-                | Opt::MaxAnisotropy
-        )
+        sync_graphics_preset(s);
     }
     /// Advance a cycle button (CycleButton.cycleValue).
     pub fn cycle(self, s: &mut Settings, back: bool, framebuffer: [i32; 2]) {
@@ -975,11 +922,9 @@ impl Opt {
             | Opt::MonochromeLogo
             | Opt::HideMatchedNames
             | Opt::OnlySecureChat
-            | Opt::SaveChatDrafts
             | Opt::ModelPart(_)
             | Opt::AllowServerListing
             | Opt::RealmsNotifications
-            | Opt::InGameNotification
             | Opt::DirectionalAudio
             | Opt::RotateWithMinecarts
             | Opt::Touchscreen
@@ -989,6 +934,14 @@ impl Opt {
                 s.file
                     .set(key, crate::options_file::V::Bool(!s.file.bool(key)));
             }
+            // 1.21.5 has no saveChatDrafts, inGameNotification, exclusiveFullscreen,
+            // musicFrequency, sharePresence or musicToast keys.
+            Opt::SaveChatDrafts
+            | Opt::InGameNotification
+            | Opt::ExclusiveFullscreen
+            | Opt::MusicFrequency
+            | Opt::SharePresence
+            | Opt::MusicToast => {}
             // OptionInstance.Enum over NarratorStatus.values().
             Opt::Narrator => {
                 let n = next(s.narrator().id() as u8, 4);
@@ -1001,17 +954,9 @@ impl Opt {
             Opt::ViewBobbing => s.view_bobbing = !s.view_bobbing,
             Opt::Vsync => s.vsync = !s.vsync,
             Opt::Fullscreen => s.fullscreen = !s.fullscreen,
-            Opt::ExclusiveFullscreen => {
-                let on = s.file.bool("exclusiveFullscreen");
-                s.file
-                    .set("exclusiveFullscreen", crate::options_file::V::Bool(!on));
-            }
             Opt::TextureFiltering => {
-                let n = next(s.file.int("textureFiltering").clamp(0, 2) as u8, 3);
-                s.file.set(
-                    "textureFiltering",
-                    crate::options_file::V::Int(i32::from(n)),
-                );
+                let n = next(s.texture_filtering.min(2), 3);
+                s.texture_filtering = n;
             }
             Opt::GraphicsBackend => {
                 // PreferredGraphicsApi: Default, OpenGL, Vulkan; a platform lacking one skips it.
@@ -1031,14 +976,6 @@ impl Opt {
                     (at + 1) % count
                 }];
                 s.horizon.api = api;
-                s.file.set_name(
-                    "preferredGraphicsBackend",
-                    match api {
-                        OpenGl => "opengl",
-                        Vulkan => "vulkan",
-                        _ => "default",
-                    },
-                );
             }
             Opt::SmoothLighting => s.smooth_lighting = !s.smooth_lighting,
             Opt::Clouds => {
@@ -1101,22 +1038,7 @@ impl Opt {
                 };
                 s.sound_device = all[next_idx].clone();
             }
-            Opt::MusicFrequency => {
-                let n = next(s.file.int("musicFrequency").clamp(0, 2) as u8, 3);
-                s.file
-                    .set("musicFrequency", crate::options_file::V::Int(i32::from(n)));
-            }
             Opt::MainHand => s.main_hand_left = !s.main_hand_left,
-            Opt::SharePresence => {
-                let n = next(s.file.int("sharePresence").clamp(0, 2) as u8, 3);
-                s.file
-                    .set("sharePresence", crate::options_file::V::Int(i32::from(n)));
-            }
-            Opt::MusicToast => {
-                let n = next(s.file.int("musicToast").clamp(0, 2) as u8, 3);
-                s.file
-                    .set("musicToast", crate::options_file::V::Int(i32::from(n)));
-            }
             Opt::ForceUnicode => s.force_unicode = !s.force_unicode,
             Opt::JapaneseGlyphs => s.japanese_glyphs = !s.japanese_glyphs,
             Opt::PadEnabled => s.controller.enabled = !s.controller.enabled,
@@ -1152,14 +1074,17 @@ impl Opt {
             }
             _ => {}
         }
-        if self.affects_preset() {
-            s.graphics_preset = "custom".into();
-        }
+        sync_graphics_preset(s);
     }
 }
-const PRESETS: [&str; 4] = ["fast", "fancy", "fabulous", "custom"];
+const PRESETS: [&str; 3] = ["fast", "fancy", "fabulous"];
 fn preset_index(p: &str) -> usize {
     PRESETS.iter().position(|x| *x == p).unwrap_or(1)
+}
+/// `Options.graphicsMode`'s name, kept in `Settings.graphics_preset` (1.21.5
+/// has no "Custom" preset: changing a quality field maps to Fast/Fancy/Fabulous).
+fn sync_graphics_preset(s: &mut Settings) {
+    s.graphics_preset = crate::settings::GRAPHICS_MODES[usize::from(s.graphics_mode())].into();
 }
 /// A slider moved to `v` (OptionInstance.set): the graphics preset applies
 /// its options when its value changes (`Options.applyGraphicsPreset`).
@@ -1237,11 +1162,10 @@ pub fn apply_preset(s: &mut Settings) {
         _ => {}
     }
 }
-/// The preset's `maxAnisotropyBit` and `textureFiltering` (0 none, 1 RGSS, 2 anisotropic).
+/// The preset's `anisotropy_bit` and `texture_filtering` (0 none, 1 RGSS, 2 anisotropic).
 fn set_filtering(s: &mut Settings, anisotropy_bit: i32, filtering: i32) {
-    use crate::options_file::V;
-    s.file.set("maxAnisotropyBit", V::Int(anisotropy_bit));
-    s.file.set("textureFiltering", V::Int(filtering));
+    s.anisotropy_bit = anisotropy_bit;
+    s.texture_filtering = filtering.clamp(0, 2) as u8;
 }
 
 /// `Options.preferredGraphicsBackend`'s tooltip: the restart note once the choice differs from
@@ -1764,7 +1688,7 @@ fn option_widget(s: &Settings, opt: Opt, x: f32, y: f32, w: f32) -> Widget {
         return inactive(button(x, y, w, opt.label(s), Act::Cycle(opt)));
     }
     // VideoSettingsScreen.tick: Max Anisotropy only works with Anisotropic filtering.
-    if opt == Opt::MaxAnisotropy && s.file.int("textureFiltering") != 2 {
+    if opt == Opt::MaxAnisotropy && s.texture_filtering != 2 {
         return inactive(button(x, y, w, opt.label(s), Act::Cycle(opt)));
     }
     match opt.kind(s) {
@@ -1951,6 +1875,16 @@ enum Row {
 /// A widget's tooltip (`setTooltip`), unwrapped: drawn while hovered, and
 /// its narration's hint.
 fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
+    // `AccessibilityOptionsScreen.init`: the High Contrast button is disabled
+    // with an error tooltip while the built-in `high_contrast` pack is absent.
+    if let WKind::Button {
+        act: Act::Cycle(Opt::HighContrast),
+        active: false,
+        ..
+    } = &wd.kind
+    {
+        return Some(tr("options.accessibility.high_contrast.error.tooltip"));
+    }
     let pack_text = match &wd.kind {
         WKind::Button {
             act: Act::NativePackOption(pack, option),
@@ -2175,6 +2109,18 @@ impl OptionsUi {
             Text::literal(item.value(&s.extras)),
         );
         button(0.0, 0.0, 150.0, label, Act::Extra(item))
+    }
+    /// `PackSelectionModel.EntryBase.updateHighContrastOptionInstance`: when
+    /// the built-in `high_contrast` pack moved in or out of the selection,
+    /// flip the High Contrast option as vanilla's `highContrast().set(!get())`
+    /// does.
+    fn sync_high_contrast(s: &mut Settings, before: bool, after: bool) -> bool {
+        if before != after {
+            s.high_contrast = !s.high_contrast;
+            true
+        } else {
+            false
+        }
     }
     /// Whether the resource pack screen is open (not Create World's data packs on the same
     /// page).
@@ -2669,10 +2615,7 @@ impl OptionsUi {
                 // SoundOptionsScreen (1.21.5): Master Volume, the other sources (1.21.5
                 // has no UI source), the device, then Subtitles and Directional Audio.
                 let mut rows = vec![Row::Big(Opt::Volume(0))];
-                let others: Vec<Opt> = (1..SOUND_SOURCES.len())
-                    .filter(|&i| SOUND_SOURCES[i] != "ui")
-                    .map(Opt::Volume)
-                    .collect();
+                let others: Vec<Opt> = (1..SOUND_SOURCES.len()).map(Opt::Volume).collect();
                 rows.extend(pairs(&others));
                 rows.push(Row::Big(Opt::SoundDevice));
                 rows.extend(pairs(&[Opt::ShowSubtitles, Opt::DirectionalAudio]));
@@ -3157,7 +3100,7 @@ impl OptionsUi {
                         last_category = category;
                         rows.begin(&out, y);
                         let label =
-                            Text::translate(&format!("key.category.minecraft.{category}"), &[])
+                            Text::translate(&keybinds::category_lang_key(category), &[])
                                 .with_style(&Style {
                                     bold: Some(true),
                                     underlined: Some(true),
@@ -3511,17 +3454,26 @@ impl OptionsUi {
         // shrink after a resize/search. Correct the rows in this same frame.
         let previous_scroll = self.scroll;
         self.clamp_scroll(top, bottom, content);
+        // `AccessibilityOptionsScreen.init`: High Contrast is inactive without
+        // the built-in `high_contrast` pack, and Rotate with Minecarts only
+        // with a world whose features include `minecart_improvements`.
+        let high_contrast_available = self.pack_infos.iter().any(|p| p.id == "high_contrast");
         for widget in &mut out {
             if widget.list {
                 widget.y += previous_scroll - self.scroll;
             }
-            if let WKind::Button {
-                act: Act::Cycle(Opt::RotateWithMinecarts),
-                active,
-                ..
-            } = &mut widget.kind
-            {
-                *active = self.in_world && self.minecart_improvements;
+            match &mut widget.kind {
+                WKind::Button {
+                    act: Act::Cycle(Opt::RotateWithMinecarts),
+                    active,
+                    ..
+                } => *active = self.in_world && self.minecart_improvements,
+                WKind::Button {
+                    act: Act::Cycle(Opt::HighContrast),
+                    active,
+                    ..
+                } if !high_contrast_available => *active = false,
+                _ => {}
             }
         }
         self.row_bands = rows
@@ -3716,8 +3668,9 @@ impl OptionsUi {
             self.narrate_list(&widgets, list_key, (top, bottom), w, cursor);
         }
         let mut tooltip = None;
-        // The widget a keyboard-focused tooltip belongs to: `MenuTooltipPositioner`
-        // keeps it against that widget, not at the pointer.
+        // The widget a keyboard-focused tooltip belongs to:
+        // `BelowOrAboveWidgetTooltipPositioner` keeps it under or over that
+        // widget, not at the pointer.
         let mut tooltip_rect: Option<[f32; 4]> = None;
         for (wd_idx, wd) in widgets.iter().enumerate() {
             if !visible(wd) {
@@ -3732,10 +3685,10 @@ impl OptionsUi {
                 && (!wd.list || cursor.1 >= top && cursor.1 < bottom);
             let hover = pointer_over || is_focused;
             // The tooltip is the pointer's (`setTooltip`, drawn while hovered);
-            // a keyboard-focused widget keeps it against the widget
-            // (`MenuTooltipPositioner`). Focus a mouse click leaves behind
-            // does not: the description goes when the mouse leaves, like
-            // vanilla's.
+            // a keyboard-focused widget keeps it below or above the widget
+            // (`BelowOrAboveWidgetTooltipPositioner`). Focus a mouse click
+            // leaves behind does not: the description goes when the mouse
+            // leaves, like vanilla's.
             let tip_hover = pointer_over || (is_focused && self.focus_from_keyboard);
             // A pack's option: its label within the widget (the name shortened), and on hover
             // the whole label when it was, then what the pack says of it.
@@ -4011,7 +3964,7 @@ impl OptionsUi {
         }
         if let Some(lines) = tooltip {
             match tooltip_rect {
-                Some(rect) => ui::tooltip_menu(batch, atlas, &lines, cursor, rect),
+                Some(rect) => ui::tooltip_below_or_above(batch, atlas, &lines, rect),
                 None => ui::tooltip(batch, atlas, &lines, cursor),
             }
         }
@@ -4128,9 +4081,15 @@ impl OptionsUi {
                 events.push(Event::ButtonClick);
             }
             let before = p.search_focused();
+            let high_contrast_before = p.model.selected.iter().any(|p| p.id == "high_contrast");
             let action = p.click(&m, x as f64, y as f64);
-            if !before && p.search_focused() {
+            let high_contrast_after = p.model.selected.iter().any(|p| p.id == "high_contrast");
+            let focused = p.search_focused();
+            if !before && focused {
                 self.pack_focus = Instant::now();
+            }
+            if Self::sync_high_contrast(s, high_contrast_before, high_contrast_after) {
+                events.push(Event::Changed);
             }
             match action {
                 crate::pack_screen::Action::OpenFolder => events.push(match &self.data_pack_dir {
@@ -4803,6 +4762,10 @@ impl OptionsUi {
             }
             Page::Packs => {
                 // PackSelectionScreen.onClose: PackSelectionModel.commit.
+                // `PackSelectionScreen.closeWatcher` has no handle to close:
+                // the folder watcher is polling, and dropping `data_pack_dir`
+                // and `pack_screen` stops `watch_data_packs` and the game's
+                // `watch_pack_folder`.
                 let data = self.data_pack_dir.take();
                 if let Some(p) = self.pack_screen.take()
                     && p.changed
@@ -4938,17 +4901,23 @@ impl OptionsUi {
             && let Some(p) = &mut self.pack_screen
         {
             let m = crate::screen_draw::Measure(&atlas.font);
-            match key {
-                // ConfirmScreen.keyPressed: Escape answers no.
-                K::Escape if p.confirming() => {
-                    p.cancel_confirm(&m);
-                    return Vec::new();
-                }
-                K::Backspace => {
-                    p.erase(&m, 1);
-                    return Vec::new();
-                }
-                _ => {}
+            // ConfirmScreen.keyPressed: Escape answers no.
+            if p.confirming() && key == K::Escape {
+                p.cancel_confirm(&m);
+                return Vec::new();
+            }
+            if key == K::Backspace {
+                p.erase(&m, 1);
+                return Vec::new();
+            }
+            let before = p.model.selected.iter().any(|p| p.id == "high_contrast");
+            let handled = p.key_pressed(key, shift);
+            let after = p.model.selected.iter().any(|p| p.id == "high_contrast");
+            if Self::sync_high_contrast(s, before, after) {
+                return vec![Event::Changed];
+            }
+            if handled {
+                return Vec::new();
             }
         }
         if let Some(action) = self.selected_pad_action.take() {
@@ -5357,6 +5326,94 @@ mod tests {
         assert!(!ui.typing(), "the pack screen's search is not open yet");
     }
 
+    /// OptionsScreen (1.21.5): HeaderAndFooterLayout(61, 33), the title at
+    /// (centre, 12), FOV and Online in the header's 150-wide row at y 29
+    /// (x centre-154 and centre+4), the two-column 150-wide grid with 158
+    /// spacing from y 91 (61 + 30) in 24-pixel rows, and Done (200 wide) at
+    /// height - 27; it has no search box.
+    #[test]
+    fn options_screen_main_page_is_1215s_layout() {
+        let s = Settings::default();
+        let mut ui = OptionsUi::default();
+        let (w, h): (f32, f32) = (427.0, 400.0);
+        let cx = (w / 2.0).floor();
+        let (widgets, top, bottom, _) = ui.layout(&s, w, h);
+        assert_eq!((top, bottom), (0.0, 0.0));
+        let title = widgets
+            .iter()
+            .find(|wd| matches!(wd.kind, WKind::Text { centered: true, .. }))
+            .expect("title");
+        assert_eq!((title.y, title.h), (12.0, 9.0));
+        let fov = widgets
+            .iter()
+            .find(|wd| matches!(wd.kind, WKind::Slider { opt: Opt::Fov, .. }))
+            .unwrap();
+        assert_eq!(
+            (fov.x, fov.y, fov.w, fov.h),
+            (cx - 154.0, 29.0, 150.0, 20.0)
+        );
+        let online = widgets
+            .iter()
+            .find(|wd| {
+                matches!(
+                    &wd.kind,
+                    WKind::Button {
+                        act: Act::Push(Page::Online),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            (online.x, online.y, online.w, online.h),
+            (cx + 4.0, 29.0, 150.0, 20.0)
+        );
+        let grid = [
+            (Page::Skin, 0usize),
+            (Page::Sound, 1),
+            (Page::Video, 2),
+            (Page::Controls, 3),
+            (Page::Language, 4),
+            (Page::Chat, 5),
+            (Page::Packs, 6),
+            (Page::Accessibility, 7),
+            (Page::Horizon, 8),
+            (Page::Mods, 9),
+            (Page::Credits, 10),
+        ];
+        for (page, i) in grid {
+            let wd = widgets
+                .iter()
+                .find(|wd| {
+                    matches!(
+                        &wd.kind,
+                        WKind::Button {
+                            act: Act::Push(p),
+                            ..
+                        } if *p == page
+                    )
+                })
+                .unwrap_or_else(|| panic!("{page:?}"));
+            let col = i % 2;
+            let row = i / 2;
+            assert_eq!(
+                (wd.x, wd.y),
+                (cx - 154.0 + col as f32 * 158.0, 91.0 + row as f32 * 24.0),
+                "{page:?}"
+            );
+            assert_eq!((wd.w, wd.h), (150.0, 20.0), "{page:?}");
+        }
+        let done = widgets
+            .iter()
+            .find(|wd| matches!(&wd.kind, WKind::Button { act: Act::Done, .. }))
+            .unwrap();
+        assert_eq!(
+            (done.x, done.y, done.w, done.h),
+            (cx - 100.0, h - 27.0, 200.0, 20.0)
+        );
+        assert!(!ui.typing(), "1.21.5 OptionsScreen has no search box");
+    }
+
     #[test]
     fn accessibility_sliders_and_toggles_survive_options_round_trip() {
         let mut s = Settings::default();
@@ -5428,15 +5485,20 @@ mod tests {
 
     #[test]
     fn mouse_settings_round_trip_with_java_defaults() {
+        // 1.21.5 has no invertXMouse or allowCursorChanges key: neither is saved.
         let mut settings = Settings::default();
         assert!(!settings.invert_x);
         assert!(settings.allow_cursor_changes);
         Opt::InvertX.cycle(&mut settings, false, [854, 480]);
         Opt::AllowCursorChanges.cycle(&mut settings, false, [854, 480]);
-        let loaded = Settings::parse(&settings.serialize());
-        assert!(loaded.invert_x);
-        assert!(!loaded.allow_cursor_changes);
-        assert!(!loaded.file.bool("allowCursorChanges"));
+        assert!(settings.invert_x);
+        assert!(!settings.allow_cursor_changes);
+        let saved = settings.serialize();
+        assert!(!saved.contains("invertXMouse"));
+        assert!(!saved.contains("allowCursorChanges"));
+        let loaded = Settings::parse(&saved);
+        assert!(!loaded.invert_x);
+        assert!(loaded.allow_cursor_changes);
     }
 
     #[test]
@@ -5494,6 +5556,169 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn accessibility_high_contrast_and_minecart_options_follow_their_sources() {
+        use crate::pack_screen::{Compat, PackInfo, Source};
+        fn pack(id: &str, required: bool) -> PackInfo {
+            PackInfo {
+                id: id.into(),
+                title: Text::literal(id),
+                description: Text::literal(""),
+                description_style: Style::default(),
+                source: Source::BuiltIn,
+                compat: Compat::Compatible,
+                icon: None,
+                required,
+                position: crate::packs::Position::Top,
+                fixed: false,
+            }
+        }
+        let widget = |ui: &mut OptionsUi, s: &Settings, opt: Opt| {
+            let (widgets, _, _, _) = ui.layout(s, 480.0, 1200.0);
+            let wd = widgets
+                .iter()
+                .find(|w| matches!(w.kind, WKind::Button { act: Act::Cycle(o), .. } if o == opt))
+                .expect("option has a control");
+            (
+                matches!(wd.kind, WKind::Button { active: true, .. }),
+                tooltip_text(s, wd).map(|t| t.plain()),
+            )
+        };
+        let s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::Accessibility);
+        // No high_contrast pack in pack_infos: disabled with the error tooltip.
+        let (active, tip) = widget(&mut ui, &s, Opt::HighContrast);
+        assert!(!active);
+        assert_eq!(
+            tip,
+            Some(tr("options.accessibility.high_contrast.error.tooltip").plain())
+        );
+        // Rotate with Minecarts needs a world with minecart_improvements.
+        assert!(!widget(&mut ui, &s, Opt::RotateWithMinecarts).0);
+        ui.in_world = true;
+        assert!(!widget(&mut ui, &s, Opt::RotateWithMinecarts).0);
+        ui.minecart_improvements = true;
+        assert!(widget(&mut ui, &s, Opt::RotateWithMinecarts).0);
+        // With the pack available, High Contrast is enabled again.
+        ui.pack_infos = vec![pack("high_contrast", false)];
+        let (active, tip) = widget(&mut ui, &s, Opt::HighContrast);
+        assert!(active);
+        assert_ne!(
+            tip,
+            Some(tr("options.accessibility.high_contrast.error.tooltip").plain())
+        );
+    }
+
+    #[test]
+    fn picking_the_high_contrast_pack_flips_the_high_contrast_option() {
+        use crate::pack_screen::{Compat, PackInfo, PackScreen, Source};
+        let atlas =
+            HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets")).unwrap();
+        let m = crate::screen_draw::Measure(&atlas.font);
+        let pack = |id: &str, required: bool| PackInfo {
+            id: id.into(),
+            title: Text::literal(id),
+            description: Text::literal(""),
+            description_style: Style::default(),
+            source: Source::BuiltIn,
+            compat: Compat::Compatible,
+            icon: None,
+            required,
+            position: crate::packs::Position::Top,
+            fixed: false,
+        };
+        let screen = PackScreen::new(
+            &m,
+            tr("resourcePack.title"),
+            480,
+            320,
+            false,
+            vec![pack("high_contrast", false), pack("vanilla", true)],
+            &[],
+        );
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.stack = vec![Page::Main, Page::Packs];
+        ui.pack_screen = Some(screen);
+        // Available list, row 0 (high_contrast), icon area.
+        let events = ui.click(
+            &mut s,
+            &atlas,
+            30.0,
+            55.0,
+            (480.0, 320.0),
+            [480, 320],
+            false,
+            false,
+        );
+        assert!(s.high_contrast);
+        assert!(events.contains(&Event::Changed));
+        let selected = ui.pack_screen.as_ref().unwrap().model.selected.clone();
+        assert!(selected.iter().any(|p| p.id == "high_contrast"));
+        // Selected list, row 0: click the unselect icon.
+        let events = ui.click(
+            &mut s,
+            &atlas,
+            260.0,
+            55.0,
+            (480.0, 320.0),
+            [480, 320],
+            false,
+            false,
+        );
+        assert!(!s.high_contrast);
+        assert!(events.contains(&Event::Changed));
+        let selected = ui.pack_screen.as_ref().unwrap().model.selected.clone();
+        assert!(!selected.iter().any(|p| p.id == "high_contrast"));
+    }
+
+    #[test]
+    fn keyboard_pick_of_the_high_contrast_pack_flips_the_high_contrast_option() {
+        use crate::pack_screen::{Compat, PackInfo, PackScreen, Source};
+        let atlas =
+            HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets")).unwrap();
+        let m = crate::screen_draw::Measure(&atlas.font);
+        let pack = |id: &str, required: bool| PackInfo {
+            id: id.into(),
+            title: Text::literal(id),
+            description: Text::literal(""),
+            description_style: Style::default(),
+            source: Source::BuiltIn,
+            compat: Compat::Compatible,
+            icon: None,
+            required,
+            position: crate::packs::Position::Top,
+            fixed: false,
+        };
+        let screen = PackScreen::new(
+            &m,
+            tr("resourcePack.title"),
+            480,
+            320,
+            false,
+            vec![pack("high_contrast", false), pack("vanilla", true)],
+            &[],
+        );
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.stack = vec![Page::Main, Page::Packs];
+        ui.pack_screen = Some(screen);
+        let events = ui.key_modifiers(
+            &mut s,
+            &atlas,
+            winit::keyboard::KeyCode::ArrowDown,
+            None,
+            false,
+        );
+        assert!(events.is_empty());
+        let events = ui.key_modifiers(&mut s, &atlas, winit::keyboard::KeyCode::Space, None, false);
+        assert!(s.high_contrast);
+        assert_eq!(events, vec![Event::Changed]);
+        let selected = ui.pack_screen.as_ref().unwrap().model.selected.clone();
+        assert!(selected.iter().any(|p| p.id == "high_contrast"));
     }
 
     #[test]
@@ -5580,12 +5805,25 @@ mod tests {
         settings.ctrl_click_emulates_right_click = true;
         settings.toggle_attack = true;
         settings.toggle_use = true;
-        let loaded = Settings::parse(&settings.serialize());
-        assert_eq!(loaded.sprint_window, 5);
+        assert_eq!(settings.sprint_window, 5);
+        let saved = settings.serialize();
+        // Only operatorItemsTab is a 1.21.5 options.txt key; the 26.x switches
+        // and sprintWindow are gone and load back as their defaults.
+        for gone in [
+            "sprintWindow",
+            "quitShortcuts",
+            "ctrlClickEmulatesRightClick",
+            "toggleAttack",
+            "toggleUse",
+        ] {
+            assert!(!saved.contains(gone), "{gone}");
+        }
+        let loaded = Settings::parse(&saved);
+        assert_eq!(loaded.sprint_window, 7);
         assert!(loaded.operator_items_tab);
-        assert!(!loaded.quit_shortcuts);
-        assert!(loaded.ctrl_click_emulates_right_click);
-        assert!(loaded.toggle_attack && loaded.toggle_use);
+        assert!(loaded.quit_shortcuts);
+        assert!(!loaded.ctrl_click_emulates_right_click);
+        assert!(!loaded.toggle_attack && !loaded.toggle_use);
     }
 
     #[test]
@@ -5607,9 +5845,6 @@ mod tests {
             Opt::ChunkFade,
             Opt::ImprovedTransparency,
             Opt::ChatDelay,
-            Opt::SaveChatDrafts,
-            Opt::MusicToast,
-            Opt::CtrlClickEmulatesRightClick,
         ] {
             assert!(opt.available(), "{opt:?} is read and must be clickable");
         }
@@ -6286,6 +6521,10 @@ mod tests {
         for mode in 0..3 {
             s.set_graphics_mode(mode);
             assert_eq!(s.graphics_mode(), mode);
+            assert_eq!(
+                s.graphics_preset,
+                ["fast", "fancy", "fabulous"][usize::from(mode)]
+            );
             assert_eq!(s.cutout_leaves, mode >= 1);
             assert_eq!(s.improved_transparency, mode == 2);
         }
@@ -6355,8 +6594,8 @@ mod tests {
         // The pointer moved off: the description goes with it. A mouse
         // focus a click left behind (the look-up keeps the click's widget,
         // `focus_from_keyboard` false) does not keep the tooltip against
-        // the widget, like vanilla's `MenuTooltipPositioner` does for a
-        // keyboard focus.
+        // the widget, like vanilla's `BelowOrAboveWidgetTooltipPositioner`
+        // does for a keyboard focus.
         let mut off = HudBatch::new([480, 480]);
         ui.draw(
             &s,
@@ -6376,17 +6615,23 @@ mod tests {
     #[test]
     fn exclusive_fullscreen_and_its_tooltips_follow_the_option() {
         let mut s = Settings::default();
-        assert!(!s.file.bool("exclusiveFullscreen"));
+        // 1.21.5 has no exclusiveFullscreen option: it is always off and not saved.
         assert_eq!(
             Opt::ExclusiveFullscreen.tooltip_key(&s),
             "options.exclusiveFullscreen.off.tooltip"
         );
         Opt::ExclusiveFullscreen.cycle(&mut s, false, [854, 480]);
-        assert!(s.file.bool("exclusiveFullscreen"));
         assert_eq!(
             Opt::ExclusiveFullscreen.tooltip_key(&s),
-            "options.exclusiveFullscreen.on.tooltip"
+            "options.exclusiveFullscreen.off.tooltip"
         );
+        // Like the other options' value text, this is the translation key when
+        // no language is loaded (plain() keeps raw keys).
+        assert_eq!(
+            Opt::ExclusiveFullscreen.value_text(&s).plain(),
+            tr("options.off").plain()
+        );
+        assert!(!s.serialize().contains("exclusiveFullscreen"));
         // 1.21.5's Fullscreen Resolution has no tooltip (OptionInstance.noTooltip).
         assert_eq!(
             Opt::ExclusiveMode.tooltip_key(&s),
@@ -6410,10 +6655,11 @@ mod tests {
         assert_eq!(seen[0], GraphicsApi::Auto);
         if offered.len() == 3 {
             assert_eq!(seen[1..], [GraphicsApi::OpenGl, GraphicsApi::Vulkan]);
-            assert_eq!(s.file.name("preferredGraphicsBackend"), "vulkan");
+            // Horizon's own graphics file keeps the API; 1.21.5's options.txt has no key.
+            assert!(!s.serialize().contains("preferredGraphicsBackend"));
             Opt::GraphicsBackend.cycle(&mut s, false, [854, 480]);
             assert_eq!(s.horizon.api, GraphicsApi::Auto);
-            assert_eq!(s.file.name("preferredGraphicsBackend"), "default");
+            assert!(!s.serialize().contains("preferredGraphicsBackend"));
         }
     }
 
@@ -6423,8 +6669,8 @@ mod tests {
         for (preset, bit, filtering) in [("fast", 1, 0), ("fancy", 1, 1), ("fabulous", 2, 2)] {
             s.graphics_preset = preset.into();
             apply_preset(&mut s);
-            assert_eq!(s.file.int("maxAnisotropyBit"), bit, "{preset}");
-            assert_eq!(s.file.int("textureFiltering"), filtering, "{preset}");
+            assert_eq!(s.anisotropy_bit, bit, "{preset}");
+            assert_eq!(s.texture_filtering, filtering, "{preset}");
         }
         assert!(Opt::TextureFiltering.available());
         assert!(Opt::MaxAnisotropy.available());
@@ -6435,11 +6681,9 @@ mod tests {
                 WKind::Button { active: false, .. }
             )
         };
-        s.file
-            .set("textureFiltering", crate::options_file::V::Int(1));
+        s.texture_filtering = 1;
         assert!(grey(&s));
-        s.file
-            .set("textureFiltering", crate::options_file::V::Int(2));
+        s.texture_filtering = 2;
         assert!(!grey(&s));
     }
 
@@ -6484,10 +6728,8 @@ mod tests {
                 .plain()
                 .starts_with("Which graphics API")
         );
-        s.file
-            .set("maxAnisotropyBit", crate::options_file::V::Int(2));
-        s.file
-            .set("textureFiltering", crate::options_file::V::Int(2));
+        s.anisotropy_bit = 2;
+        s.texture_filtering = 2;
         assert_eq!(
             Opt::MaxAnisotropy.label(&s).plain(),
             "Anisotropic Filtering: 4x"

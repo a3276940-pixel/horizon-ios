@@ -49,7 +49,7 @@ fn power_literal_selection_retains_signed_zeros_and_negative_fallback_behavior()
         compiler.compile_raw(invalid_raw).unwrap_err(),
         CompileError::UnpreparedCache
     );
-    for (root, expected) in roots.into_iter().zip([0.0_f32, -0.0, 0.0625, 0.0625]) {
+    for (root, expected) in roots.into_iter().zip([0.0_f64, -0.0, 0.0625, 0.0625]) {
         let value = compiler
             .compile_raw(root)
             .unwrap()
@@ -129,7 +129,9 @@ fn rounding_specializes_only_literal_one_and_preserves_input_on_multiple_failure
 #[test]
 fn end_islands_use_the_world_seed_independently_of_the_noise_algorithm() {
     let mut graph = DensityGraph::new();
-    let root = graph.insert(GraphNode::EndIslands).unwrap();
+    let root = graph
+        .insert(GraphNode::EndIslands(EndIslandMode::Full))
+        .unwrap();
     assert_eq!(graph.domain_axes(root), Ok(5));
     assert_eq!(
         graph.range(root).unwrap(),
@@ -160,10 +162,8 @@ fn end_islands_use_the_world_seed_independently_of_the_noise_algorithm() {
 }
 
 #[test]
-fn registered_noises_share_ordinary_instances_and_recreate_nether_instances() {
-    let mut builder = crate::noise::NormalNoise::builder();
-    builder.set_base_octave(-3).set_octave_count(3).unwrap();
-    let definition = builder.build().unwrap();
+fn registered_noises_share_ordinary_instances_and_recreate_legacy_nether_instances() {
+    let definition = crate::noise::v1215::NoiseParameters::new(-3, vec![1.0, 1.0, 1.0]);
     let mut graph = DensityGraph::new();
     let ordinary = graph
         .register_noise("horizon:sample".to_owned(), definition.clone())
@@ -187,30 +187,51 @@ fn registered_noises_share_ordinary_instances_and_recreate_nether_instances() {
         assert!(Arc::ptr_eq(&a, &b));
         let a = compiler.get_noise_sampler(nether).unwrap();
         let b = compiler.get_noise_sampler(nether).unwrap();
-        assert!(!Arc::ptr_eq(&a, &b));
+        // 1.21.5's legacy Nether biome noises bypass the named-noise cache;
+        // non-legacy worlds use the ordinary shared instance.
+        assert_eq!(Arc::ptr_eq(&a, &b), !legacy);
         assert_eq!(
-            a.get3(-17.25, 64.0, 32.5).to_bits(),
-            b.get3(-17.25, 64.0, 32.5).to_bits()
+            a.get_value(-17.25, 64.0, 32.5).to_bits(),
+            b.get_value(-17.25, 64.0, 32.5).to_bits()
         );
     }
 }
 
 #[test]
 fn noise_specialization_requires_literal_positive_zero_shifts() {
+    #[derive(Debug, Default)]
+    struct ZeroCount(std::sync::atomic::AtomicUsize);
+    impl DensitySampler for ZeroCount {
+        fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f64, SampleError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(0.0)
+        }
+        fn sample_volume(
+            &self,
+            _: &mut SamplerContext,
+            buffer: &mut [f64],
+            volume: DensityVolume,
+        ) -> Result<(), SampleError> {
+            self.0
+                .fetch_add(volume.size(), std::sync::atomic::Ordering::Relaxed);
+            buffer.fill(0.0);
+            Ok(())
+        }
+    }
+    let count = Arc::new(ZeroCount::default());
     let mut graph = DensityGraph::new();
     let noise = graph
         .register_noise(
-            "horizon:empty".to_owned(),
-            crate::noise::NormalNoise::builder()
-                .set_octave_count(0)
-                .unwrap()
-                .build()
-                .unwrap(),
+            "horizon:sample".to_owned(),
+            crate::noise::v1215::NoiseParameters::new(0, vec![1.0]),
         )
         .unwrap();
     let zero = graph.insert(GraphNode::Constant(0.0)).unwrap();
     let negative = graph.insert(GraphNode::Constant(-0.0)).unwrap();
-    let roots = [zero, negative].map(|shift_x| {
+    let bound_zero = graph
+        .bind(count.clone(), Interval::exact(0.0).unwrap(), 0)
+        .unwrap();
+    let roots = [zero, bound_zero, negative].map(|shift_x| {
         graph
             .insert(GraphNode::Noise {
                 noise,
@@ -224,20 +245,29 @@ fn noise_specialization_requires_literal_positive_zero_shifts() {
     });
     let compiler = DensityCompiler::new_seeded(graph, 1, false);
     let volume = DensityVolume::new([1; 3], [0; 3], [1; 3]).unwrap();
+    let mut first = [17.0; 2];
     let mut buffer = [17.0; 2];
     compiler
         .compile_raw(roots[0])
         .unwrap()
-        .sample_volume(&mut SamplerContext::default(), &mut buffer, volume)
+        .sample_volume(&mut SamplerContext::default(), &mut first, volume)
         .unwrap();
-    assert_eq!(buffer, [0.0; 2]);
+    // A literal positive-zero shift uses the direct Noise sampler; a bound
+    // zero-producing shift must be evaluated through ShiftedNoise instead.
+    assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), 0);
     compiler
         .compile_raw(roots[1])
         .unwrap()
         .sample_volume(&mut SamplerContext::default(), &mut buffer, volume)
         .unwrap();
-    assert_eq!(buffer[0].to_bits(), 0);
-    assert_eq!(buffer[1].to_bits(), (-0.0_f32).to_bits());
+    assert!(count.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert_eq!(buffer, first);
+    compiler
+        .compile_raw(roots[2])
+        .unwrap()
+        .sample_volume(&mut SamplerContext::default(), &mut buffer, volume)
+        .unwrap();
+    assert_eq!(buffer, first);
 }
 
 #[test]
@@ -246,7 +276,7 @@ fn spline_range_early_return_does_not_skip_coordinate_validation_during_compilat
     let unavailable = graph
         .bind(Arc::new(FailingSampler), Interval::NAI, 2)
         .unwrap();
-    let invalid = graph.insert(GraphNode::Constant(f32::NAN)).unwrap();
+    let invalid = graph.insert(GraphNode::Constant(f64::NAN)).unwrap();
     let nested = CubicSpline::multipoint(
         invalid,
         vec![SplinePoint {
@@ -331,12 +361,12 @@ fn interval_threshold_equality_and_hashing_preserve_distinct_cache_inputs() {
     let mut graph = DensityGraph::new();
     let one = graph.insert(GraphNode::Constant(1.0)).unwrap();
     let zero = graph.insert(GraphNode::Constant(0.0)).unwrap();
-    let shared_nan: Arc<[f32]> = Arc::from([f32::NAN]);
+    let shared_nan: Arc<[f64]> = Arc::from([f64::NAN]);
     let mut ids = Vec::new();
     for thresholds in [
         shared_nan.clone(),
         shared_nan,
-        Arc::from([f32::NAN]),
+        Arc::from([f64::NAN]),
         Arc::from([0.0]),
         Arc::from([-0.0]),
     ] {
@@ -386,11 +416,11 @@ fn structural_identity_preserves_java_float_keys_and_shared_cache_ids() {
     let positive = graph.insert(GraphNode::Constant(0.0)).unwrap();
     let negative = graph.insert(GraphNode::Constant(-0.0)).unwrap();
     assert_ne!(positive, negative);
-    let nan = graph.insert(GraphNode::Constant(f32::NAN)).unwrap();
+    let nan = graph.insert(GraphNode::Constant(f64::NAN)).unwrap();
     assert_eq!(
         nan,
         graph
-            .insert(GraphNode::Constant(f32::from_bits(0xffa00001)))
+            .insert(GraphNode::Constant(f64::from_bits(0xfff4_0000_0000_0001)))
             .unwrap()
     );
     let first = graph.insert(GraphNode::Cache(positive)).unwrap();
@@ -418,7 +448,7 @@ fn failed_parent_preparation_retains_successful_child_and_consumes_new_id_on_ret
     let mut graph = DensityGraph::new();
     let good = graph.insert(GraphNode::Constant(1.0)).unwrap();
     let child = graph.insert(GraphNode::Cache(good)).unwrap();
-    let bad = graph.insert(GraphNode::Constant(f32::NAN)).unwrap();
+    let bad = graph.insert(GraphNode::Constant(f64::NAN)).unwrap();
     let sum = graph
         .insert(GraphNode::Binary {
             kind: GraphBinary::Add,
@@ -449,7 +479,7 @@ fn failed_parent_preparation_retains_successful_child_and_consumes_new_id_on_ret
 #[derive(Debug)]
 struct FailingSampler;
 impl DensitySampler for FailingSampler {
-    fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
+    fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f64, SampleError> {
         Err(SampleError::ZeroGradientPeriod)
     }
 }
@@ -511,18 +541,18 @@ fn min_range_elimination_is_strict_and_does_not_skip_child_compilation() {
 #[derive(Debug, Default)]
 struct VerticalTrace(Mutex<Vec<DensityVolume>>);
 impl DensitySampler for VerticalTrace {
-    fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
-        Ok(position[1] as f32)
+    fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f64, SampleError> {
+        Ok(f64::from(position[1]))
     }
     fn sample_volume(
         &self,
         _: &mut SamplerContext,
-        buffer: &mut [f32],
+        buffer: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         self.0.lock().unwrap().push(volume);
         visit(volume, |index, position| {
-            buffer[index] = position[1] as f32;
+            buffer[index] = f64::from(position[1]);
             Ok(())
         })
     }
@@ -588,9 +618,10 @@ fn positive_y_bounds_read_a_y_range_choice_with_a_nonpositive_fallback() {
     assert_eq!(graph.positive_y_bounds(named), Ok(Some([0, 49])));
     let half = choice(&mut graph, y, -59.5, -8.0, minus_one);
     assert_eq!(graph.positive_y_bounds(half), Ok(Some([-59, -9])));
-    // The clamped gradient stays in range below its first coordinate.
-    let open = choice(&mut graph, y, f32::NEG_INFINITY, 10.0, minus_one);
-    assert_eq!(graph.positive_y_bounds(open), Ok(Some([i32::MIN, 9])));
+    // The clamped gradient stays in range below its first coordinate. In
+    // 1.21.5's double clampedMap, gradient(10) is 9.999999999999545 < 10.
+    let open = choice(&mut graph, y, f64::NEG_INFINITY, 10.0, minus_one);
+    assert_eq!(graph.positive_y_bounds(open), Ok(Some([i32::MIN, 10])));
     let never = choice(&mut graph, y, 5000.0, 6000.0, minus_one);
     assert_eq!(
         graph.positive_y_bounds(never),
@@ -602,4 +633,144 @@ fn positive_y_bounds_read_a_y_range_choice_with_a_nonpositive_fallback() {
     let not_y = choice(&mut graph, noise_like, 0.0, 50.0, minus_one);
     assert_eq!(graph.positive_y_bounds(not_y), Ok(None));
     assert_eq!(graph.positive_y_bounds(gradient), Ok(None));
+}
+
+#[test]
+fn resolving_interpolated_markers_rewrites_in_place_and_rebuilds_interning() {
+    let mut graph = DensityGraph::new();
+    let gradient = graph
+        .insert(GraphNode::Gradient {
+            axis: Axis::Y,
+            tiling: TilingMode::ClampToEdge,
+            from: 0,
+            to: 8,
+            low: 0.0,
+            high: 8.0,
+        })
+        .unwrap();
+    let squared = graph
+        .insert(GraphNode::Unary {
+            kind: GraphUnary::Square,
+            input: gradient,
+        })
+        .unwrap();
+    let marker_squared = graph
+        .insert(GraphNode::Marker {
+            kind: MarkerKind::Interpolated,
+            input: squared,
+        })
+        .unwrap();
+    let constant = graph.insert(GraphNode::Constant(1.0)).unwrap();
+    let marker_constant = graph
+        .insert(GraphNode::Marker {
+            kind: MarkerKind::Interpolated,
+            input: constant,
+        })
+        .unwrap();
+    let sum = graph
+        .insert(GraphNode::Binary {
+            kind: GraphBinary::Add,
+            left: marker_squared,
+            right: marker_constant,
+        })
+        .unwrap();
+    let explicit = graph
+        .insert(GraphNode::Interpolated {
+            input: squared,
+            xz: 2,
+            y: 2,
+        })
+        .unwrap();
+    let cache_once = graph
+        .insert(GraphNode::Marker {
+            kind: MarkerKind::CacheOnce,
+            input: squared,
+        })
+        .unwrap();
+
+    let mut context = SamplerContext::default();
+    let before = DensityCompiler::new(graph.clone());
+    assert_eq!(
+        before
+            .compile_raw(marker_squared)
+            .unwrap()
+            .sample_value(&mut context, [0, 4, 0])
+            .unwrap(),
+        16.0
+    );
+    assert_eq!(
+        before
+            .compile_raw(sum)
+            .unwrap()
+            .sample_value(&mut context, [0, 4, 0])
+            .unwrap(),
+        17.0
+    );
+
+    assert_eq!(graph.resolve_interpolated_markers(4, 8), 2);
+    assert!(matches!(
+        &graph.entry(marker_squared).unwrap().definition,
+        Definition::Node(GraphNode::Interpolated { input, xz: 4, y: 8 }) if *input == squared
+    ));
+    assert!(matches!(
+        &graph.entry(marker_constant).unwrap().definition,
+        Definition::Node(GraphNode::Interpolated { input, xz: 4, y: 8 }) if *input == constant
+    ));
+    assert!(matches!(
+        &graph.entry(explicit).unwrap().definition,
+        Definition::Node(GraphNode::Interpolated { input, xz: 2, y: 2 }) if *input == squared
+    ));
+    assert!(matches!(
+        &graph.entry(cache_once).unwrap().definition,
+        Definition::Node(GraphNode::Marker { kind: MarkerKind::CacheOnce, input })
+            if *input == squared
+    ));
+
+    // Rewritten nodes are interned under their explicit Interpolated key, and
+    // the old marker keys no longer resolve to them.
+    assert_eq!(
+        graph
+            .insert(GraphNode::Interpolated {
+                input: squared,
+                xz: 4,
+                y: 8,
+            })
+            .unwrap(),
+        marker_squared
+    );
+    assert_ne!(
+        graph
+            .insert(GraphNode::Marker {
+                kind: MarkerKind::Interpolated,
+                input: squared,
+            })
+            .unwrap(),
+        marker_squared
+    );
+
+    let after = DensityCompiler::new(graph);
+    assert_eq!(
+        after
+            .compile_raw(marker_squared)
+            .unwrap()
+            .sample_value(&mut context, [0, 4, 0])
+            .unwrap(),
+        32.0
+    );
+    assert_eq!(
+        after
+            .compile_raw(sum)
+            .unwrap()
+            .sample_value(&mut context, [0, 4, 0])
+            .unwrap(),
+        33.0
+    );
+    assert_eq!(
+        after
+            .compile_raw(explicit)
+            .unwrap()
+            .sample_value(&mut context, [0, 1, 0])
+            .unwrap(),
+        2.0
+    );
 }

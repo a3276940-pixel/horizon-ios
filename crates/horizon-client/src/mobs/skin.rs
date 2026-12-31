@@ -582,6 +582,7 @@ mod tests {
         let mut ids: Vec<_> = types.types.keys().cloned().collect();
         ids.sort();
         // The mobs posed at least once, without and with the tagged layers.
+        // copper_golem is 26.3-only and absent from the 1.21.5 prepared data.
         let mut taken = [std::collections::BTreeSet::new(), Default::default()];
         for eyes in [false, true] {
             for (n, id) in ids.iter().enumerate() {
@@ -668,6 +669,9 @@ mod tests {
             "minecraft:horse",
             "minecraft:slime",
         ] {
+            if !types.types.contains_key(id) {
+                continue;
+            }
             assert!(added.contains(&id), "{id} not posed with its tagged layers");
         }
         assert!(taken[0].is_subset(&taken[1]));
@@ -774,7 +778,13 @@ mod tests {
         let mut store = Vec::new();
         let mut drawn = 0;
         for model in ["armor_stand", "armor_stand_small"] {
-            for slot in ["main", "helmet", "chestplate", "leggings", "boots"] {
+            // 1.21.5's HumanoidArmorLayer models: `main`, the leggings' inner
+            // armour and the outer armour for the other slots.
+            for (slot, overlay) in [
+                ("main", 0),
+                ("inner_armor", 0),
+                ("outer_armor", render::ARMOR_GLINT),
+            ] {
                 let key = format!("minecraft:{model}#{slot}");
                 let part = Arc::new(document.model(&key).unwrap_or_else(|| panic!("no {key}")));
                 let mut poses = Poses::new(&part);
@@ -788,11 +798,6 @@ mod tests {
                         poses.get(hidden)[6..9].copy_from_slice(&[0.0; 3]);
                     }
                 }
-                let overlay = if slot == "chestplate" {
-                    render::ARMOR_GLINT
-                } else {
-                    0
-                };
                 let uv = [0.125, 0.25, 0.1875, 0.28125];
                 let mut cpu = Vec::new();
                 render::draw(
@@ -840,6 +845,7 @@ mod tests {
                 drawn += 1;
             }
         }
-        assert_eq!(drawn, 10);
+        // Two armor stand sizes, each with main, inner and outer armour models in 1.21.5.
+        assert_eq!(drawn, 6);
     }
 }

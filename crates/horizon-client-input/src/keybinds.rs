@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use winit::{event::MouseButton, keyboard::KeyCode};
 
-/// (name, default key, category) in Options.keyMappings order.
+/// (name, default key, category) in Options.keyMappings order (1.21.5).
 pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.attack", "key.mouse.left", "gameplay"),
     ("key.use", "key.mouse.right", "gameplay"),
@@ -22,26 +22,16 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.playerlist", "key.keyboard.tab", "multiplayer"),
     ("key.pickItem", "key.mouse.middle", "gameplay"),
     ("key.command", "key.keyboard.slash", "multiplayer"),
-    ("key.friends", "key.keyboard.o", "multiplayer"),
     ("key.socialInteractions", "key.keyboard.p", "multiplayer"),
-    ("key.toggleGui", "key.keyboard.f1", "misc"),
-    (
-        "key.toggleSpectatorShaderEffects",
-        "key.keyboard.f4",
-        "misc",
-    ),
     ("key.screenshot", "key.keyboard.f2", "misc"),
     ("key.togglePerspective", "key.keyboard.f5", "misc"),
     ("key.smoothCamera", "key.keyboard.unknown", "misc"),
     ("key.fullscreen", "key.keyboard.f11", "misc"),
-    ("key.spectatorOutlines", "key.keyboard.unknown", "spectator"),
-    ("key.spectatorHotbar", "key.mouse.middle", "spectator"),
+    ("key.spectatorOutlines", "key.keyboard.unknown", "misc"),
     ("key.swapOffhand", "key.keyboard.f", "inventory"),
     ("key.saveToolbarActivator", "key.keyboard.c", "creative"),
     ("key.loadToolbarActivator", "key.keyboard.x", "creative"),
     ("key.advancements", "key.keyboard.l", "misc"),
-    ("key.debug.overlay", "key.keyboard.f3", "debug"),
-    ("key.debug.modifier", "key.keyboard.f3", "debug"),
     ("key.hotbar.1", "key.keyboard.1", "inventory"),
     ("key.hotbar.2", "key.keyboard.2", "inventory"),
     ("key.hotbar.3", "key.keyboard.3", "inventory"),
@@ -51,41 +41,26 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.hotbar.7", "key.keyboard.7", "inventory"),
     ("key.hotbar.8", "key.keyboard.8", "inventory"),
     ("key.hotbar.9", "key.keyboard.9", "inventory"),
-    ("key.debug.reloadChunk", "key.keyboard.a", "debug"),
-    ("key.debug.showHitboxes", "key.keyboard.b", "debug"),
-    ("key.debug.clearChat", "key.keyboard.d", "debug"),
-    ("key.debug.crash", "key.keyboard.c", "debug"),
-    ("key.debug.showChunkBorders", "key.keyboard.g", "debug"),
-    ("key.debug.showAdvancedTooltips", "key.keyboard.h", "debug"),
-    ("key.debug.copyRecreateCommand", "key.keyboard.i", "debug"),
-    ("key.debug.spectate", "key.keyboard.n", "debug"),
-    ("key.debug.switchGameMode", "key.keyboard.f4", "debug"),
-    ("key.debug.focusPause", "key.keyboard.p", "debug"),
-    ("key.debug.dumpDynamicTextures", "key.keyboard.s", "debug"),
-    ("key.debug.reloadResourcePacks", "key.keyboard.t", "debug"),
-    ("key.debug.profiling", "key.keyboard.l", "debug"),
-    ("key.debug.copyLocation", "key.keyboard.c", "debug"),
-    ("key.debug.dumpVersion", "key.keyboard.v", "debug"),
-    ("key.debug.profilingChart", "key.keyboard.1", "debug"),
-    ("key.debug.fpsCharts", "key.keyboard.2", "debug"),
-    ("key.debug.networkCharts", "key.keyboard.3", "debug"),
-    ("key.debug.improvedTransparency", "key.keyboard.x", "debug"),
 ];
-/// Mappings Options builds as `ToggleKeyMapping` (hold or toggle by option).
+/// Mappings Options builds as `ToggleKeyMapping` (hold or toggle by option):
+/// 1.21.5 has sneak and sprint only.
 pub fn is_toggle(name: &str) -> bool {
-    matches!(name, "key.sneak" | "key.sprint" | "key.use" | "key.attack")
+    matches!(name, "key.sneak" | "key.sprint")
 }
-/// KeyMapping.Category sort order.
-pub const CATEGORIES: [&str; 8] = [
+/// `KeyMapping.CATEGORY_SORT_ORDER` (1.21.5), by the id's path.
+pub const CATEGORIES: [&str; 7] = [
     "movement",
-    "misc",
-    "multiplayer",
     "gameplay",
     "inventory",
     "creative",
-    "spectator",
-    "debug",
+    "multiplayer",
+    "ui",
+    "misc",
 ];
+/// The translation key of a key-mapping category (`KeyMapping.Category`).
+pub fn category_lang_key(category: &str) -> String {
+    format!("key.categories.{category}")
+}
 
 /// InputConstants key names <-> winit physical keys.
 const KEYS: &[(&str, KeyCode)] = &[
@@ -575,8 +550,6 @@ mod tests {
     }
     #[test]
     fn a_moved_key_keeps_no_default_action() {
-        // #3158: the debug keys (F3+A, F3+1...) share these keys' defaults,
-        // and must not hand them back their gameplay meaning.
         let mut k = KeyBinds::default();
         k.set("key.hotbar.1", "key.keyboard.q");
         assert_eq!(k.translate_all(KeyCode::Digit1), []);
@@ -590,11 +563,74 @@ mod tests {
         assert_eq!(k.translate_all(KeyCode::KeyE), [Ok(KeyCode::KeyA)]);
         k.set("key.back", "key.keyboard.down");
         assert_eq!(k.translate_all(KeyCode::KeyS), []);
-        // Keys left alone still act, and a moved debug key changes nothing.
-        k.set("key.debug.fpsCharts", "key.keyboard.9");
+        // Keys left alone still act, and F3 is not a mapping to move.
         assert_eq!(k.translate_all(KeyCode::Digit2), [Ok(KeyCode::Digit2)]);
         assert_eq!(k.translate_all(KeyCode::Digit9), [Ok(KeyCode::Digit9)]);
         assert_eq!(k.translate_all(KeyCode::F3), [Ok(KeyCode::F3)]);
+    }
+    #[test]
+    fn mappings_are_the_1_21_5_options_key_mappings() {
+        let names: Vec<&str> = MAPPINGS.iter().map(|m| m.0).collect();
+        assert_eq!(
+            names,
+            [
+                "key.attack",
+                "key.use",
+                "key.forward",
+                "key.left",
+                "key.back",
+                "key.right",
+                "key.jump",
+                "key.sneak",
+                "key.sprint",
+                "key.drop",
+                "key.inventory",
+                "key.chat",
+                "key.playerlist",
+                "key.pickItem",
+                "key.command",
+                "key.socialInteractions",
+                "key.screenshot",
+                "key.togglePerspective",
+                "key.smoothCamera",
+                "key.fullscreen",
+                "key.spectatorOutlines",
+                "key.swapOffhand",
+                "key.saveToolbarActivator",
+                "key.loadToolbarActivator",
+                "key.advancements",
+                "key.hotbar.1",
+                "key.hotbar.2",
+                "key.hotbar.3",
+                "key.hotbar.4",
+                "key.hotbar.5",
+                "key.hotbar.6",
+                "key.hotbar.7",
+                "key.hotbar.8",
+                "key.hotbar.9",
+            ]
+        );
+        // 1.21.5 has no key.debug.* mappings (F3 combinations are fixed keys).
+        assert!(!MAPPINGS.iter().any(|m| m.0.starts_with("key.debug")));
+        // Every category is one of KeyMapping.Category's, ordered as in 1.21.5.
+        assert_eq!(
+            CATEGORIES,
+            [
+                "movement",
+                "gameplay",
+                "inventory",
+                "creative",
+                "multiplayer",
+                "ui",
+                "misc"
+            ]
+        );
+        for (_, _, category) in MAPPINGS {
+            assert!(CATEGORIES.contains(category), "{category}");
+        }
+        assert_eq!(category_lang_key("movement"), "key.categories.movement");
+        assert!(is_toggle("key.sneak") && is_toggle("key.sprint"));
+        assert!(!is_toggle("key.attack") && !is_toggle("key.use"));
     }
     #[test]
     fn display_names() {

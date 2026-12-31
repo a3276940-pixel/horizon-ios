@@ -8,7 +8,7 @@ use super::{
     },
     density::identifier,
     feature::{BasicFeature, FeatureBlocks, FeatureError, FeatureWorld},
-    number_text,
+    number_text, optional,
     ore_feature::ScatteredOreFeature,
     placement::{
         FeaturePlacementError, FeaturePlacer, PlacementContext, PlacementModifier,
@@ -20,6 +20,13 @@ use super::{
 use horizon_core::random::{InvalidBound, RandomSource};
 use serde_json::value::RawValue;
 use std::{cell::Cell, collections::BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Auto,
+    Raw,
+    Prepared,
+}
 
 #[derive(Clone, Debug)]
 pub struct PlacedFeatureDefinition {
@@ -193,6 +200,19 @@ fn visit(depth: usize, remaining: &mut usize) -> Result<(), DecodeError> {
     *remaining -= 1;
     Ok(())
 }
+fn object_json(object: &Object) -> Result<String, DecodeError> {
+    let mut out = String::from("{");
+    for (index, (key, value)) in object.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(key)?);
+        out.push(':');
+        out.push_str(value.get());
+    }
+    out.push('}');
+    Ok(out)
+}
 fn list(raw: &RawValue) -> Result<Vec<Box<RawValue>>, DecodeError> {
     let values: Vec<Box<RawValue>> = serde_json::from_str(raw.get())?;
     if values.len() > 8192 {
@@ -202,20 +222,20 @@ fn list(raw: &RawValue) -> Result<Vec<Box<RawValue>>, DecodeError> {
 }
 impl PlacedFeatureDefinition {
     pub fn from_json(json: &str) -> Result<Self, DecodeError> {
-        Self::decode(json, 0, &mut 65536, &BTreeSet::new(), None)
+        Self::decode(json, 0, &mut 65536, &BTreeSet::new(), None, Shape::Auto)
     }
     pub fn from_json_with_blocks(
         json: &str,
         blocks: &FeatureBlockBindings<'_>,
     ) -> Result<Self, DecodeError> {
-        Self::decode(json, 0, &mut 65536, &BTreeSet::new(), Some(blocks))
+        Self::decode(json, 0, &mut 65536, &BTreeSet::new(), Some(blocks), Shape::Auto)
     }
     pub(crate) fn from_catalog_json(
         json: &str,
         empty_tags: &BTreeSet<String>,
         blocks: Option<&FeatureBlockBindings<'_>>,
     ) -> Result<Self, DecodeError> {
-        Self::decode(json, 0, &mut 65536, empty_tags, blocks)
+        Self::decode(json, 0, &mut 65536, empty_tags, blocks, Shape::Auto)
     }
     fn decode(
         json: &str,
@@ -223,15 +243,22 @@ impl PlacedFeatureDefinition {
         remaining: &mut usize,
         empty_tags: &BTreeSet<String>,
         blocks: Option<&FeatureBlockBindings<'_>>,
+        shape: Shape,
     ) -> Result<Self, DecodeError> {
         visit(depth, remaining)?;
         let object: Object = serde_json::from_str(json)?;
+        let nested_shape = match shape {
+            Shape::Raw => Shape::Raw,
+            Shape::Auto => Shape::Auto,
+            Shape::Prepared => Shape::Prepared,
+        };
         let feature = Box::new(FeatureDefinition::decode(
             required(&object, "feature")?.get(),
             depth + 1,
             remaining,
             empty_tags,
             blocks,
+            nested_shape,
         )?);
         let values = list(required(&object, "placement")?)?;
         if values.len() > 1024 {
@@ -293,20 +320,20 @@ impl PlacedFeatureDefinition {
 }
 impl FeatureDefinition {
     pub fn from_json(json: &str) -> Result<Self, DecodeError> {
-        Self::decode(json, 0, &mut 65536, &BTreeSet::new(), None)
+        Self::decode(json, 0, &mut 65536, &BTreeSet::new(), None, Shape::Auto)
     }
     pub fn from_json_with_blocks(
         json: &str,
         blocks: &FeatureBlockBindings<'_>,
     ) -> Result<Self, DecodeError> {
-        Self::decode(json, 0, &mut 65536, &BTreeSet::new(), Some(blocks))
+        Self::decode(json, 0, &mut 65536, &BTreeSet::new(), Some(blocks), Shape::Auto)
     }
     pub(crate) fn from_catalog_json(
         json: &str,
         empty_tags: &BTreeSet<String>,
         blocks: Option<&FeatureBlockBindings<'_>>,
     ) -> Result<Self, DecodeError> {
-        Self::decode(json, 0, &mut 65536, empty_tags, blocks)
+        Self::decode(json, 0, &mut 65536, empty_tags, blocks, Shape::Auto)
     }
     fn decode(
         json: &str,
@@ -314,15 +341,49 @@ impl FeatureDefinition {
         remaining: &mut usize,
         empty_tags: &BTreeSet<String>,
         blocks: Option<&FeatureBlockBindings<'_>>,
+        shape: Shape,
     ) -> Result<Self, DecodeError> {
         visit(depth, remaining)?;
-        let object: Object = serde_json::from_str(json)?;
+        let source: Object = serde_json::from_str(json)?;
+        let type_raw = required(&source, "type")?.to_owned();
+        let (object, raw) = match shape {
+            Shape::Prepared => (source, false),
+            Shape::Raw => {
+                let config = optional(&source, "config")
+                    .ok_or(DecodeError::Field("feature config"))?;
+                let mut object: Object = serde_json::from_str(config.get())?;
+                object.insert("type".into(), type_raw);
+                (object, true)
+            }
+            Shape::Auto => {
+                if source.contains_key("config") {
+                    let config = optional(&source, "config")
+                        .ok_or(DecodeError::Field("feature config"))?;
+                    let mut object: Object = serde_json::from_str(config.get())?;
+                    object.insert("type".into(), type_raw);
+                    (object, true)
+                } else {
+                    (source, false)
+                }
+            }
+        };
+        let nested_shape = if raw { Shape::Raw } else { Shape::Prepared };
+        let initial_kind = identifier(&serde_json::from_str::<String>(
+            required(&object, "type")?.get(),
+        )?)?;
+        // Normalize raw 1.21.5 block states, provider names, placement names
+        // and feature fields to the prepared form the decoders below read.
+        let flat_source = object_json(&object)?;
+        let mut value: serde_json::Value = serde_json::from_str(&flat_source)?;
+        super::features_1215::normalize_feature_value(&mut value, &initial_kind)?;
+        let flat = serde_json::to_string(&value)?;
+        let object: Object = serde_json::from_str(&flat)?;
         let kind = identifier(&serde_json::from_str::<String>(
             required(&object, "type")?.get(),
         )?)?;
         if let Some(bindings) = blocks {
             if let Some(feature) =
-                super::features_1215::LegacyFeature::decode(&kind, json, depth, remaining, bindings)
+                super::features_1215::LegacyFeature::decode(&kind, &flat, depth, remaining, bindings)
             {
                 return feature.map(|f| Self::Legacy(Box::new(f)));
             }
@@ -345,16 +406,17 @@ impl FeatureDefinition {
                         remaining,
                         empty_tags,
                         blocks,
+                        nested_shape,
                     )?),
                 })
             }
             "minecraft:template" => super::structure::features::TemplateFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("template bindings"))?,
             )
             .map(|f| Self::Template(Box::new(f))),
             "minecraft:fossil" => super::structure::features::FossilFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("fossil bindings"))?,
             )
             .map(|f| Self::Fossil(Box::new(f))),
@@ -363,20 +425,20 @@ impl FeatureDefinition {
             )
             .map(Self::SnowAndFreeze),
             "minecraft:delta_feature" => super::delta::DeltaFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("delta bindings"))?,
                 depth + 1,
                 remaining,
             )
             .map(Self::Delta),
             "minecraft:bamboo" => super::bamboo::BambooFeature::from_json(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("bamboo bindings"))?,
             )
             .map(Self::Bamboo),
             "minecraft:netherrack_replace_blobs" => {
                 super::replace_blobs::ReplaceBlobsFeature::decode(
-                    json,
+                    &flat,
                     blocks.ok_or(DecodeError::Field("replace blobs bindings"))?,
                     depth + 1,
                     remaining,
@@ -384,7 +446,7 @@ impl FeatureDefinition {
                 .map(Self::ReplaceBlobs)
             }
             "minecraft:speleothem" => super::speleothem::SpeleothemFeature::from_json(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("speleothem bindings"))?,
             )
             .map(Self::Speleothem),
@@ -397,17 +459,17 @@ impl FeatureDefinition {
             )
             .map(Self::BonusChest),
             "minecraft:end_gateway" => super::end_gateway::EndGatewayFeature::from_json(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("end gateway bindings"))?,
             )
             .map(Self::EndGateway),
             "minecraft:end_podium" => super::end_podium::EndPodiumFeature::from_json(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("end podium bindings"))?,
             )
             .map(Self::EndPodium),
             "minecraft:spike" => super::spike::SpikeFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("spike bindings"))?,
                 depth + 1,
                 remaining,
@@ -419,7 +481,7 @@ impl FeatureDefinition {
             .map(Self::BlueIce),
             "minecraft:underwater_magma" => {
                 super::underwater_magma::UnderwaterMagmaFeature::from_json(
-                    json,
+                    &flat,
                     blocks.ok_or(DecodeError::Field("underwater magma bindings"))?,
                 )
                 .map(Self::UnderwaterMagma)
@@ -429,26 +491,26 @@ impl FeatureDefinition {
             )
             .map(Self::Vines),
             "minecraft:spring_feature" => super::spring::SpringFeature::from_json(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("spring bindings"))?,
             )
             .map(Self::Spring),
             "minecraft:block_blob" => super::block_blob::BlockBlobFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("block blob bindings"))?,
                 depth,
                 remaining,
             )
             .map(Self::BlockBlob),
             "minecraft:disk" => super::disk::DiskFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("disk bindings"))?,
                 depth,
                 remaining,
             )
             .map(Self::Disk),
             "minecraft:block_pile" => super::block_pile::BlockPileFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("block pile bindings"))?,
                 depth,
                 remaining,
@@ -549,6 +611,7 @@ impl FeatureDefinition {
                             remaining,
                             empty_tags,
                             blocks,
+                            nested_shape,
                         )
                         .map(Box::new)
                     })
@@ -562,7 +625,7 @@ impl FeatureDefinition {
                 })
             }
             "minecraft:block_column" => super::block_column::BlockColumnFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("block column bindings unavailable"))?,
                 depth,
                 remaining,
@@ -573,19 +636,19 @@ impl FeatureDefinition {
                     .and_then(|blocks| blocks.simple_blocks.as_ref())
                     .ok_or(DecodeError::Field("simple block bindings unavailable"))?;
                 super::simple_block::SimpleBlockFeature::decode(
-                    json, providers, catalog, placement, depth, remaining,
+                    &flat, providers, catalog, placement, depth, remaining,
                 )
                 .map(Self::SimpleBlock)
             }
             "minecraft:fill_layer" => FillLayerFeature::from_json(
-                json,
+                &flat,
                 blocks.ok_or_else(|| {
                     DecodeError::Registry("feature block bindings unavailable".into())
                 })?,
             )
             .map(Self::FillLayer),
             "minecraft:replace_single_block" => ReplaceBlockFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or_else(|| {
                     DecodeError::Registry("feature block bindings unavailable".into())
                 })?,
@@ -594,7 +657,7 @@ impl FeatureDefinition {
             )
             .map(Self::ReplaceBlock),
             "minecraft:ore" => super::ore_feature::OreFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or_else(|| {
                     DecodeError::Registry("feature block bindings unavailable".into())
                 })?,
@@ -603,7 +666,7 @@ impl FeatureDefinition {
             )
             .map(Self::Ore),
             "minecraft:scattered_ore" => ScatteredOreFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or_else(|| {
                     DecodeError::Registry("feature block bindings unavailable".into())
                 })?,
@@ -613,34 +676,34 @@ impl FeatureDefinition {
             .map(Self::ScatteredOre),
             "minecraft:vegetation_patch" | "minecraft:waterlogged_vegetation_patch" => {
                 let bindings = blocks.ok_or(DecodeError::Field("vegetation patch bindings"))?;
-                let nested = |json: &str, depth: usize, remaining: &mut usize| {
-                    PlacedFeatureDefinition::decode(json, depth, remaining, empty_tags, blocks)
+                let nested = |flat: &str, depth: usize, remaining: &mut usize| {
+                    PlacedFeatureDefinition::decode(flat, depth, remaining, empty_tags, blocks, nested_shape)
                 };
                 super::vegetation::VegetationPatchFeature::decode(
-                    json, bindings, depth, remaining, &nested,
+                    &flat, bindings, depth, remaining, &nested,
                 )
                 .map(|f| Self::VegetationPatch(Box::new(f)))
             }
             "minecraft:root_system" => {
                 let bindings = blocks.ok_or(DecodeError::Field("root system bindings"))?;
-                let nested = |json: &str, depth: usize, remaining: &mut usize| {
-                    PlacedFeatureDefinition::decode(json, depth, remaining, empty_tags, blocks)
+                let nested = |flat: &str, depth: usize, remaining: &mut usize| {
+                    PlacedFeatureDefinition::decode(flat, depth, remaining, empty_tags, blocks, nested_shape)
                 };
                 super::root_system::RootSystemFeature::decode(
-                    json, bindings, depth, remaining, &nested,
+                    &flat, bindings, depth, remaining, &nested,
                 )
                 .map(|f| Self::RootSystem(Box::new(f)))
             }
             "minecraft:coral_tree" | "minecraft:coral_claw" => {
-                let nested = |json: &str, depth: usize, remaining: &mut usize| {
-                    PlacedFeatureDefinition::decode(json, depth, remaining, empty_tags, blocks)
+                let nested = |flat: &str, depth: usize, remaining: &mut usize| {
+                    PlacedFeatureDefinition::decode(flat, depth, remaining, empty_tags, blocks, nested_shape)
                 };
-                super::vegetation::CoralFeature::decode(json, depth, remaining, &nested)
+                super::vegetation::CoralFeature::decode(&flat, depth, remaining, &nested)
                     .map(|f| Self::Coral(Box::new(f)))
             }
             "minecraft:huge_red_mushroom" | "minecraft:huge_brown_mushroom" => {
                 super::vegetation::HugeMushroomFeature::decode(
-                    json,
+                    &flat,
                     blocks.ok_or(DecodeError::Field("huge mushroom bindings"))?,
                     depth,
                     remaining,
@@ -648,7 +711,7 @@ impl FeatureDefinition {
                 .map(|f| Self::HugeMushroom(Box::new(f)))
             }
             "minecraft:lake" => super::cave::LakeFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("lake bindings"))?,
                 depth,
                 remaining,
@@ -659,21 +722,21 @@ impl FeatureDefinition {
             )
             .map(|f| Self::MonsterRoom(Box::new(f))),
             "minecraft:geode" => super::cave::GeodeFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("geode bindings"))?,
                 depth,
                 remaining,
             )
             .map(|f| Self::Geode(Box::new(f))),
             "minecraft:speleothem_cluster" => super::dripstone::SpeleothemClusterFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("speleothem cluster bindings"))?,
                 depth,
                 remaining,
             )
             .map(|f| Self::SpeleothemCluster(Box::new(f))),
             "minecraft:large_dripstone" => super::dripstone::LargeDripstoneFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("large dripstone bindings"))?,
                 depth,
                 remaining,
@@ -681,7 +744,7 @@ impl FeatureDefinition {
             .map(|f| Self::LargeDripstone(Box::new(f))),
             "minecraft:projected_random_patchy_square" => {
                 super::projected::ProjectedPatchySquareFeature::decode(
-                    json,
+                    &flat,
                     blocks.ok_or(DecodeError::Field("patchy square bindings"))?,
                     depth,
                     remaining,
@@ -690,7 +753,7 @@ impl FeatureDefinition {
             }
             "minecraft:stepped_column_cluster" => {
                 super::projected::SteppedColumnClusterFeature::decode(
-                    json,
+                    &flat,
                     blocks.ok_or(DecodeError::Field("column cluster bindings"))?,
                     depth,
                     remaining,
@@ -698,43 +761,43 @@ impl FeatureDefinition {
                 .map(|f| Self::SteppedColumnCluster(Box::new(f)))
             }
             "minecraft:end_spike" => super::end_spike::EndSpikeFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("end spike bindings"))?,
             )
             .map(|f| Self::EndSpike(Box::new(f))),
             "minecraft:sculk_patch" => super::sculk::SculkPatchFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("sculk patch bindings"))?,
             )
             .map(|f| Self::SculkPatch(Box::new(f))),
             "minecraft:huge_fungus" => super::fungus::HugeFungusFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("huge fungus bindings"))?,
                 depth,
                 remaining,
             )
             .map(|f| Self::HugeFungus(Box::new(f))),
             "minecraft:iceberg" => super::iceberg::IcebergFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("iceberg bindings"))?,
             )
             .map(|f| Self::Iceberg(Box::new(f))),
             "minecraft:multiface_growth" => super::vegetation::MultifaceGrowthFeature::decode(
-                json,
+                &flat,
                 blocks.ok_or(DecodeError::Field("multiface bindings"))?,
             )
             .map(|f| Self::MultifaceGrowth(Box::new(f))),
             "minecraft:tree" | "minecraft:fallen_tree" => {
                 let bindings = blocks.ok_or(DecodeError::Field("tree bindings"))?;
-                let nested = |json: &str, depth: usize, remaining: &mut usize| {
-                    Self::decode(json, depth, remaining, empty_tags, blocks)
+                let nested = |flat: &str, depth: usize, remaining: &mut usize| {
+                    Self::decode(flat, depth, remaining, empty_tags, blocks, nested_shape)
                 };
                 if kind == "minecraft:tree" {
-                    super::tree::TreeFeature::decode(json, bindings, depth, remaining, &nested)
+                    super::tree::TreeFeature::decode(&flat, bindings, depth, remaining, &nested)
                         .map(|t| Self::Tree(Box::new(t)))
                 } else {
                     super::tree::FallenTreeFeature::decode(
-                        json, bindings, depth, remaining, &nested,
+                        &flat, bindings, depth, remaining, &nested,
                     )
                     .map(|t| Self::FallenTree(Box::new(t)))
                 }
@@ -747,6 +810,7 @@ impl FeatureDefinition {
                         remaining,
                         empty_tags,
                         blocks,
+                        nested_shape,
                     )
                 })?,
             )),
@@ -769,7 +833,7 @@ impl FeatureDefinition {
                 let values = if raw.get().trim_start().starts_with('[') {
                     list(raw)?
                 } else {
-                    vec![raw.to_owned()]
+                    return Err(DecodeError::Field("feature list"));
                 };
                 if values.is_empty() {
                     return Err(DecodeError::Field("empty feature list"));
@@ -783,6 +847,7 @@ impl FeatureDefinition {
                             remaining,
                             empty_tags,
                             blocks,
+                            nested_shape,
                         )
                     })
                     .collect::<Result<_, _>>()?;
@@ -799,6 +864,7 @@ impl FeatureDefinition {
                     remaining,
                     empty_tags,
                     blocks,
+                    nested_shape,
                 )?,
                 PlacedFeatureDefinition::decode(
                     required(&object, "feature_false")?.get(),
@@ -806,6 +872,7 @@ impl FeatureDefinition {
                     remaining,
                     empty_tags,
                     blocks,
+                    nested_shape,
                 )?,
             ]))),
             "minecraft:random_selector" => {
@@ -819,6 +886,7 @@ impl FeatureDefinition {
                         remaining,
                         empty_tags,
                         blocks,
+                        nested_shape,
                     )?;
                     let chance: f32 = number_text(required(&entry, "chance")?)?
                         .parse()
@@ -836,10 +904,11 @@ impl FeatureDefinition {
                         remaining,
                         empty_tags,
                         blocks,
+                        nested_shape,
                     )?),
                 })
             }
-            _ => BasicFeature::from_json(json).map(Self::Basic),
+            _ => BasicFeature::from_json(&flat).map(Self::Basic),
         }
     }
     pub fn place<W: FeatureWorld + PlacementContext>(
@@ -867,6 +936,14 @@ impl FeatureDefinition {
         origin: [i32; 3],
         run: &Run,
     ) -> Result<bool, FeatureExecutionError<W::Error>> {
+        // 1.21.5 ConfiguredFeature.place goes through Feature.place, which
+        // returns false before running the feature when ensureCanWrite fails.
+        if !world
+            .ensure_can_write(origin)
+            .map_err(FeatureExecutionError::Query)?
+        {
+            return Ok(false);
+        }
         if run.depth.get() >= 128 || run.remaining.get() == 0 {
             return Err(FeatureExecutionError::WorkLimit);
         }

@@ -278,6 +278,16 @@ impl Mat4 {
         }
         out
     }
+    /// `MatrixUtil.mulComponentWise`: multiply every entry of the matrix by
+    /// `scalar`, then work out the JOML property bits again as `Matrix4f.set` does.
+    pub fn mul_component_wise(&mut self, scalar: f32) {
+        for column in &mut self.0 {
+            for value in column {
+                *value *= scalar;
+            }
+        }
+        self.1 = self.determine_properties();
+    }
     pub fn is_finite(&self) -> bool {
         self.0.iter().flatten().all(|v| v.is_finite())
     }
@@ -518,6 +528,33 @@ mod tests {
         assert_eq!(m.0[1][1], -1.0);
         assert_eq!(m.0[3][..3], [1.0, 2.0, 3.0]);
         assert_eq!(s.mul(&t).0[3][..3], [2.0, -2.0, 3.0]);
+    }
+    #[test]
+    fn mul_component_wise_scales_every_entry_and_rederives_properties() {
+        let mut m = Mat4::from_row_major([
+            2.0, 1.0, 0.0, 3.0, //
+            0.0, 4.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+        m.mul_component_wise(0.5);
+        assert_eq!(
+            m.rows(),
+            [
+                [1.0, 0.5, 0.0, 1.5],
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.0, 0.5],
+            ]
+        );
+        // Scaling the homogeneous bottom-right 1 by one half leaves an
+        // affine matrix's m33 != 1, so JOML's properties drop the affine bit.
+        assert_eq!(m.1, 0);
+        let mut t = Mat4::translation([1.0, 2.0, 3.0]);
+        t.mul_component_wise(2.0);
+        assert_eq!(t.rows()[0], [2.0, 0.0, 0.0, 2.0]);
+        assert_eq!(t.rows()[3], [0.0, 0.0, 0.0, 2.0]);
+        assert_eq!(t.1, 0);
     }
     #[test]
     fn quarter_turn_about_z_rotates_x_into_y() {

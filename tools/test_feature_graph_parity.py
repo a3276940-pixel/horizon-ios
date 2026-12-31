@@ -15,37 +15,53 @@ except ImportError:
 
 
 def definitions():
-    placed=lambda kind,mods=[]:{'feature':{'type':kind},'placement':mods}
-    noop=placed('no_op');false=placed('no_op',[{'type':'count','count':0}]);island=placed('end_island')
-    platform=placed('end_platform',[{'type':'offset','x':1,'y':2,'z':-1}])
-    yield {'type':'no_op'}
-    for kind in ['sequence','overlay','simple_random_selector']:
-        for features in [[],[noop],[false],[island],[false,island],[island,false],[false,false],[noop,false,island,platform],[noop,island,platform],None,noop]:
-            yield {'type':kind,'features':features}
+    def feature(kind, **config):
+        return {'type':kind if ':' in kind else 'minecraft:'+kind,'config':config}
+    def placed(kind, mods=None, **config):
+        return {'feature':feature(kind, **config),'placement':[] if mods is None else mods}
+    noop=placed('no_op')
+    false=placed('no_op',[{'type':'count','count':0}])
+    island=placed('end_island')
+    platform=placed('end_platform',[{'type':'random_offset','xz_spread':1,'y_spread':2}])
+    jitter=placed('end_platform',[{'type':'random_offset','xz_spread':{'type':'minecraft:uniform','min_inclusive':-1,'max_inclusive':1},'y_spread':0}])
+    yield feature('no_op')
+    # 1.21.5 selectors: simple_random_selector is a non-empty holder set of inline placed features.
+    for features in [[],[noop],[false],[island],[false,island],[island,false],[false,false],[noop,false,island,platform],[noop,island,platform],None,noop]:
+        yield feature('simple_random_selector', features=features)
+    # sequence/overlay/weighted_random_selector do not exist in 1.21.5; random_selector
+    # covers ordered chance selection over the same feature lists.
+    for features in [[],[noop],[false],[island],[false,island],[island,false],[false,false],[noop,false,island,platform],[noop,island,platform]]:
+        yield feature('random_selector', features=[{'feature':f,'chance':1.0} for f in features], default=noop)
+    for chance in [0,0.5,1]:
+        yield feature('random_selector', features=[{'feature':island,'chance':chance},{'feature':platform,'chance':0.75}], default=noop)
     for yes,no in [(noop,false),(false,island),(island,platform),(false,false)]:
-        yield {'type':'random_boolean_selector','feature_true':yes,'feature_false':no}
+        yield feature('random_boolean_selector', feature_true=yes, feature_false=no)
     for chance in [-1,-0.,0,1e-100,0.25,0.5,1,1.01,None,False,'0.5']:
         for selected in [false,island]:
-            yield {'type':'random_selector','features':[{'feature':selected,'chance':chance},{'feature':platform,'chance':0.75}],'default':island}
-    yield {'type':'random_selector','features':[],'default':noop}
-    inner={'type':'random_boolean_selector','feature_true':island,'feature_false':false}
+            yield feature('random_selector', features=[{'feature':selected,'chance':chance},{'feature':platform,'chance':0.75}], default=island)
+    yield feature('random_selector', features=[], default=noop)
+    inner=feature('random_boolean_selector', feature_true=island, feature_false=false)
     nested={'feature':inner,'placement':[{'type':'count','count':2},{'type':'in_square'}]}
-    yield {'type':'sequence','features':[noop,nested,platform]}
-    yield {'type':'simple_random_selector','features':[nested,platform,false]}
-    overlay={'feature':{'type':'overlay','features':[false,nested,false,platform]},'placement':[{'type':'count','count':2},{'type':'in_square'}]}
-    yield {'type':'overlay','features':[false,overlay,nested,platform]}
-    yield {'type':'sequence','features':[overlay,nested]}
-    yield {'type':'random_selector','features':[{'feature':nested,'chance':0},{'feature':false,'chance':1}],'default':island}
-    for malformed in [None,False,{},'missing',{'feature':{'type':'no_op'}},{'feature':{'type':'no_op'},'placement':None}]:
-        yield {'type':'sequence','features':[malformed]}
-        yield {'type':'overlay','features':[noop,malformed]}
-        yield {'type':'random_boolean_selector','feature_true':noop,'feature_false':malformed}
+    nested_jitter={'feature':feature('random_boolean_selector', feature_true=platform, feature_false=false),'placement':[{'type':'count','count':2},{'type':'random_offset','xz_spread':{'type':'minecraft:uniform','min_inclusive':-1,'max_inclusive':1},'y_spread':1}]}
+    yield feature('simple_random_selector', features=[noop,nested,platform])
+    yield feature('simple_random_selector', features=[nested,platform,false])
+    yield feature('random_selector', features=[{'feature':nested,'chance':0.25},{'feature':platform,'chance':0.75}], default=noop)
+    yield feature('random_selector', features=[{'feature':nested,'chance':0.5},{'feature':nested_jitter,'chance':0.5}], default=island)
+    yield feature('random_boolean_selector', feature_true={'feature':feature('random_selector',features=[{'feature':nested,'chance':0.5}],default=platform),'placement':[{'type':'count','count':2}]}, feature_false=nested_jitter)
+    yield feature('random_selector', features=[{'feature':jitter,'chance':0.0},{'feature':nested,'chance':1.0}], default=noop)
+    yield feature('random_selector', features=[{'feature':nested,'chance':0},{'feature':false,'chance':1}], default=island)
+    for malformed in [None,False,{},'missing',{'feature':{'type':'minecraft:no_op'}},{'feature':{'type':'minecraft:no_op'},'placement':None},{'feature':{'type':'minecraft:no_op','config':None},'placement':[]}]:
+        yield feature('simple_random_selector', features=[malformed])
+        yield feature('random_selector', features=[{'feature':malformed,'chance':0.5}], default=island)
+        yield feature('random_boolean_selector', feature_true=noop, feature_false=malformed)
 
+    # 1.21.5 random_selector chance boundaries; 26.3 weighted_random_selector is absent.
     for weights in [[],[0],[1],[63],[64],[65],[2147483647],[0,0],[0,1],[1,0],[1,3],[31,32],[31,33],[31,34],[2147483647,1],[-1,2],[0.9,1],[False,1],['1',2],[4294967297,1]]:
-        yield {'type':'weighted_random_selector','features':[{'data':[noop,false,island,platform][i%4],'weight':w} for i,w in enumerate(weights)]}
-    for data in [noop,false,island,platform,nested,{'feature':{'type':'missing'},'placement':[]}]:
+        data=[noop,false,island,platform]
+        yield feature('random_selector', features=[{'feature':data[i%4],'chance':w} for i,w in enumerate(weights)], default=noop)
+    for data in [noop,false,island,platform,nested,{'feature':feature('missing'),'placement':[]}]:
         for weights in [(0,0),(0,1),(1,0),(1,3)]:
-            yield {'type':'weighted_random_selector','features':[{'data':data,'weight':weights[0]},{'data':island,'weight':weights[1]}]}
+            yield feature('random_selector', features=[{'feature':data,'chance':weights[0]},{'feature':island,'chance':weights[1]}], default=noop)
 
 
 def corpus():
@@ -76,16 +92,16 @@ def main():
     def run(command,name):
         with (build/(name+".log")).open("w",encoding="utf-8") as log:base.run(list(map(str,command)),stdout=log,stderr=subprocess.STDOUT)
     dependency_path=os.pathsep.join(map(str,libraries))
-    run(["javac","--release",lock["minecraft"]["java_major"],"-proc:none","-cp",str(jars["server"])+os.pathsep+dependency_path,"-d",classes,oracle,helper],"compile-java")
+    run(["javac","--release",lock["minecraft"]["java_major"],"-proc:none","-sourcepath",str(lab.ROOT/"mods/horizon/src/test/java"),"-cp",str(jars["server"])+os.pathsep+dependency_path,"-d",classes,oracle,helper],"compile-java")
     for side,jar in jars.items():
         path=build/f"facts-{side}.json"
         run(["java","-Xmx512M","-cp",os.pathsep.join([str(classes),str(jar),dependency_path]),"dev.horizonlab.parity.VanillaFeatureGraphOracle","export",path],side+"-export")
         fixture_paths.append(path)
     if json.loads((build/"facts-client.json").read_text())!=json.loads((build/"facts-server.json").read_text()):raise ValueError("reference feature block states differ")
     tested_fixtures=base.source_hashes(fixture_paths)
-    run(["cargo","build","--release","-p","horizon-world","--example","world_probe"],"compile-rust")
+    run(["cargo","build","--profile","fast","-p","horizon-world","--example","world_probe"],"compile-rust")
     metadata=json.loads(subprocess.check_output(["cargo","metadata","--no-deps","--format-version","1"],cwd=lab.ROOT,text=True))
-    binary=Path(metadata["target_directory"])/"release/examples"/("world_probe.exe" if os.name=="nt" else "world_probe")
+    binary=Path(metadata["target_directory"])/"fast/examples"/("world_probe.exe" if os.name=="nt" else "world_probe")
     run([binary,"feature_graph_fixture",build],"rust")
     references=[]
     for side,jar in jars.items():
@@ -97,9 +113,9 @@ def main():
     base.ensure_sources_unchanged(sources,tested_sources);base.ensure_sources_unchanged(fixture_paths,tested_fixtures)
     report={"schema":1,"minecraft":lock["minecraft"]["version"],"manifest_sha1":lock["minecraft"]["manifest_sha1"],"platform":platform.platform(),
             "java":subprocess.check_output(["java","--version"],text=True).splitlines()[0],"rustc":subprocess.check_output(["rustc","--version"],text=True).strip(),
-            "fixtures":len(fixtures),"basic_features":3,"composition_features":7,"definitions":len(list(definitions())),"block_states":5,"composed_fixtures":sum("placement" in f for f in fixtures),"requested_placements":sum(f["repeats"] for f in fixtures),
+            "fixtures":len(fixtures),"basic_features":3,"composition_features":3,"definitions":len(list(definitions())),"block_states":5,"composed_fixtures":sum("placement" in f for f in fixtures),"requested_placements":sum(f["repeats"] for f in fixtures),
             "sources_sha256":tested_sources,"fixtures_sha256":tested_fixtures,"rust_output_sha256":lab.digest(build/"rust.txt","sha256"),"references":references,
-            "scope":"Actual Feature.DIRECT_CODEC and native no-op, sequence, overlay, random-boolean-selector, simple-random-selector and chance-based random-selector and weighted-random-selector features compose three native block-writing features through inline PlacedFeature holders and actual nested FeaturePlacer calls. Ordered writes, reads, flags, accumulated states, boolean results, rejected writes, partial failures, shared randomness and top-level modifier chains are compared. Overlay exhaustive ordered execution with accumulated success, sequence short-circuiting, selector return propagation and empty/all-zero weighted choices without random draws are included. Named registry holders/tags, encoders, full feature registries and complete generated worlds remain pending. Rust bounds decode depth/nodes/lists, nested execution depth and feature/placed-feature visits; nested modifier-chain execution shares the feature work budget."}
+            "scope":"Actual 1.21.5 ConfiguredFeature.DIRECT_CODEC and native no-op, end-island, end-platform and void-start-platform features, inline PlacedFeature holders, random-boolean-selector, simple-random-selector and chance-based random-selector compose native block-writing features through inline PlacedFeature holders and actual placement modifier execution (count, in-square, random_offset). Ordered writes, reads, flags, accumulated states, boolean results, rejected writes, partial failures, shared randomness and top-level modifier chains are compared. Selector return propagation, empty feature-list and chance validation (including negative zero, fractional, boolean, string and out-of-range chances), malformed nested holders and 1.21.5 config-envelope errors are included. sequence, overlay and weighted_random_selector do not exist in 1.21.5 and are not part of its codec; their corpus coverage is translated to random_selector and simple_random_selector, and the Rust-prepared flat 26.3 resource form remains decodable alongside raw 1.21.5 config envelopes. Named registry holders/tags, encoders, full feature registries and complete generated worlds remain pending. Rust bounds decode depth/nodes/lists, nested execution depth and feature/placed-feature visits; nested modifier-chain execution shares the feature work budget."}
 
 
     lab.write_json(report_path,report);print(f"Scoped feature-graph parity passed: {report_path}")

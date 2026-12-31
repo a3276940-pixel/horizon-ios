@@ -13,7 +13,7 @@ public final class VanillaLivingHealthOracle {
         JsonObject world(){return f.getAsJsonObject(changed?"after":"world");}
         void query(String text){out.println(text);int n=calls++;if(n==f.get("fail").getAsInt())throw new Stop();if(n==f.get("mutate_at").getAsInt()){changed=true;active=1;try{entityData.set(actor,stores[active]);dead.setBoolean(actor,world().get("dead").getAsBoolean());}catch(Exception e){throw new AssertionError(e);}}}
     }
-    static final class Actor extends Player {Data d;Actor(){super(null,null);}
+    static final class Actor extends Player {Data d;Actor(){super(null,null,0f,null);}
         @Override public net.minecraft.world.level.GameType gameMode(){return net.minecraft.world.level.GameType.SURVIVAL;}
         @Override public float getHealth(){d.query("health");return super.getHealth();}
         @Override public double getAttributeValue(Holder<Attribute> a){String name=a==Attributes.MAX_HEALTH?"max-health":a==Attributes.MAX_ABSORPTION?"max-absorption":"unknown";d.query(name);return number(d.world().get(name));}

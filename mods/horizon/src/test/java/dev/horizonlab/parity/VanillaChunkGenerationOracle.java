@@ -11,6 +11,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.RegistryLayer;
 import net.minecraft.server.level.GenerationChunkHolder;
@@ -54,7 +55,7 @@ import net.minecraft.world.level.storage.LevelStorageSource;
 public final class VanillaChunkGenerationOracle {
     private static final class OracleCache extends ServerChunkCache {
         private OracleCache() {
-            super(null, null, null, null, null, null, 0, 0, false, null);
+            super(null, null, null, null, null, null, 0, 0, false, null, null, null);
         }
         static ChunkGeneratorStructureState state;
         static RandomState random;
@@ -75,26 +76,12 @@ public final class VanillaChunkGenerationOracle {
 
     private static final class OracleLevel extends ServerLevel {
         private OracleLevel() {
-            super(null, null, null, null, null, null, false, 0L, null, false);
+            super(null, null, null, null, null, null, null, false, 0L, List.of(), false, null);
         }
         static long seed;
-        static int nextEntityId;
-        @Override
-        public int getNextEntityId() {
-            return nextEntityId++;
-        }
-        @Override
-        public float getMoonBrightness(final BlockPos pos) {
-            return 0.0F;
-        }
-        @Override
-        public long getOverworldClockTime() {
-            return 0L;
-        }
         static RegistryAccess access;
         static net.minecraft.world.level.dimension.DimensionType type;
         static StructureManager structures;
-        static BiomeResolver resolver;
         static ServerChunkCache cache;
         static net.minecraft.server.MinecraftServer server;
         static ResourceKey<Level> key;
@@ -128,10 +115,6 @@ public final class VanillaChunkGenerationOracle {
         @Override
         public StructureManager structureManager() {
             return structures;
-        }
-        @Override
-        public BiomeResolver uncachedBiomeResolver() {
-            return resolver;
         }
         @Override
         public ServerChunkCache getChunkSource() {
@@ -172,7 +155,7 @@ public final class VanillaChunkGenerationOracle {
         public void updatePOIOnBlockStateChange(net.minecraft.core.BlockPos pos, net.minecraft.world.level.block.state.BlockState a, net.minecraft.world.level.block.state.BlockState b) {}
         @Override
         public ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean load) {
-            return chunks.get(ChunkPos.pack(x, z));
+            return chunks.get(ChunkPos.asLong(x, z));
         }
     }
 
@@ -185,6 +168,10 @@ public final class VanillaChunkGenerationOracle {
         @Override
         public ChunkAccess getChunkIfPresentUnchecked(ChunkStatus status) {
             return status.isOrBefore(chunk.getPersistedStatus()) ? chunk : null;
+        }
+        @Override
+        public ChunkStatus getPersistedStatus() {
+            return chunk.getPersistedStatus();
         }
         @Override
         protected void addSaveDependency(CompletableFuture<?> sync) {}
@@ -224,12 +211,12 @@ public final class VanillaChunkGenerationOracle {
         var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
         var layers = RegistryLayer.createRegistryAccess();
         var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        var loaded = net.minecraft.server.ReloadableServerRegistries.reload(layers.replaceFrom(RegistryLayer.WORLD, world), staticTags, resources, Runnable::run).join();
-        var components = BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(loaded.lookupWithUpdatedTags());
+        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLDGEN), staticTags);
+        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dimensionContext = java.util.stream.Stream.concat(context.stream(), world.listRegistries()).toList();
+        RegistryAccess.Frozen dimensions = RegistryDataLoader.load(resources, dimensionContext, RegistryDataLoader.DIMENSION_REGISTRIES);
+        var loaded = net.minecraft.server.ReloadableServerRegistries.reload(layers.replaceFrom(RegistryLayer.WORLDGEN, world, dimensions), staticTags, resources, Runnable::run).join();
         staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
         RegistryAccess access = loaded.layers().compositeAccess();
         net.minecraft.core.Holder<NoiseGeneratorSettings> settings = world.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(switch (dimension) {
             case "the_nether" -> NoiseGeneratorSettings.NETHER;
@@ -245,10 +232,10 @@ public final class VanillaChunkGenerationOracle {
         // A pack's level stem (dimension/<id>.json) stands in for the preset's, as when a world is
         // created with the pack: its generator's biome source and noise settings.
         if (datapacks != null) {
-            var dimensionLookups = TagLoader.buildUpdatedLookups(layers.replaceFrom(RegistryLayer.WORLD, world).getAccessForLoading(RegistryLayer.DIMENSIONS), staticTags);
-            var dimensions = RegistryDataLoader.load(resources, dimensionLookups, RegistryDataLoader.DIMENSION_REGISTRIES, Runnable::run).join();
-            var stemKey = ResourceKey.create(Registries.LEVEL_STEM, net.minecraft.resources.Identifier.withDefaultNamespace(dimension));
-            var stem = dimensions.lookupOrThrow(Registries.LEVEL_STEM).get(stemKey);
+            var dimensionLookups = TagLoader.buildUpdatedLookups(layers.replaceFrom(RegistryLayer.WORLDGEN, world).getAccessForLoading(RegistryLayer.DIMENSIONS), staticTags);
+            var loadedDimensions = RegistryDataLoader.load(resources, dimensionLookups, RegistryDataLoader.DIMENSION_REGISTRIES);
+            var stemKey = ResourceKey.create(Registries.LEVEL_STEM, ResourceLocation.withDefaultNamespace(dimension));
+            var stem = loadedDimensions.lookupOrThrow(Registries.LEVEL_STEM).get(stemKey);
             if (stem.isPresent() && stem.get().value().generator() instanceof NoiseBasedChunkGenerator noise) {
                 biomeSource = noise.getBiomeSource();
                 settings = noise.generatorSettings();
@@ -263,10 +250,13 @@ public final class VanillaChunkGenerationOracle {
         // (FlatLevelSource), with the random state ChunkMap makes for a generator without noise.
         String flatPreset = System.getenv("HORIZON_FLAT");
         var flat = flatPreset == null ? null : world.lookupOrThrow(Registries.FLAT_LEVEL_GENERATOR_PRESET)
-            .getOrThrow(ResourceKey.create(Registries.FLAT_LEVEL_GENERATOR_PRESET, net.minecraft.resources.Identifier.parse(flatPreset)))
+            .getOrThrow(ResourceKey.create(Registries.FLAT_LEVEL_GENERATOR_PRESET, ResourceLocation.parse(flatPreset)))
             .value().settings();
-        var randomState = flat == null ? RandomState.create(world.lookupOrThrow(Registries.NOISE), seed, settings.value())
-            : RandomState.create(world.lookupOrThrow(Registries.NOISE), seed, false, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), 63, NoiseRouterData.none());
+        var zero = DensityFunctions.zero();
+        var zeroRouter = new NoiseRouter(zero,zero,zero,zero,zero,zero,zero,zero,zero,zero,zero,zero,zero,zero,zero);
+        var flatStateSettings = new NoiseGeneratorSettings(new NoiseSettings(-64,384,1,2), net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), net.minecraft.world.level.block.Blocks.WATER.defaultBlockState(), zeroRouter, SurfaceRules.state(net.minecraft.world.level.block.Blocks.STONE.defaultBlockState()), List.of(), 63, false, false, false, false);
+        var randomState = flat == null ? RandomState.create(settings.value(), world.lookupOrThrow(Registries.NOISE), seed)
+            : RandomState.create(flatStateSettings, world.lookupOrThrow(Registries.NOISE), seed);
         ChunkGenerator generator = flat == null ? new NoiseBasedChunkGenerator(biomeSource, settings)
             : new FlatLevelSource(flat);
         if (flat != null) biomeSource = generator.getBiomeSource();
@@ -284,7 +274,7 @@ public final class VanillaChunkGenerationOracle {
         }
         // FlatLevelSource.createState: createForFlat, the structure sets of its overrides.
         var state = flat != null ? generator.createState(world.lookupOrThrow(Registries.STRUCTURE_SET), randomState, seed)
-            : ChunkGeneratorStructureState.createForNormal(randomState, seed, new ChunkPos(0, 0), biomeSource, world.lookupOrThrow(Registries.STRUCTURE_SET));
+            : ChunkGeneratorStructureState.createForNormal(randomState, seed, biomeSource, world.lookupOrThrow(Registries.STRUCTURE_SET));
         Path tmp = Files.createTempDirectory("horizon-chunks");
         var storage = LevelStorageSource.createDefault(tmp).createAccess("oracle");
         var templates = new StructureTemplateManager(resources, storage, DataFixers.getDataFixer(), BuiltInRegistries.BLOCK);
@@ -295,7 +285,7 @@ public final class VanillaChunkGenerationOracle {
         }).value();
         // The level's build range is its dimension type's: a data pack's when one changes it.
         LevelHeightAccessor height = LevelHeightAccessor.create(dimensionType.minY(), dimensionType.height());
-        var factory = PalettedContainerFactory.create(access);
+        var factory = access.lookupOrThrow(Registries.BIOME);
         var unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
         unsafeField.setAccessible(true);
         Object unsafe = unsafeField.get(null);
@@ -307,7 +297,6 @@ public final class VanillaChunkGenerationOracle {
         OracleLevel.seed = seed;
         OracleLevel.access = access;
         OracleLevel.type = dimensionType;
-        OracleLevel.resolver = biomeSource.createUncachedResolver(randomState);
         OracleLevel.cache = (ServerChunkCache) allocate.invoke(unsafe, OracleCache.class);
         OracleLevel.server = (net.minecraft.server.MinecraftServer) allocate.invoke(unsafe, net.minecraft.server.dedicated.DedicatedServer.class);
         var templateField = net.minecraft.server.MinecraftServer.class.getDeclaredField("structureTemplateManager");
@@ -348,18 +337,18 @@ public final class VanillaChunkGenerationOracle {
         if (oldSpec != null) {
             oldSeed = Long.parseLong(oldSpec.substring(0, oldSpec.indexOf(':')));
             String[] c = oldSpec.substring(oldSpec.indexOf(':') + 1).split(",");
-            for (int x = Integer.parseInt(c[0]); x <= Integer.parseInt(c[2]); x++) for (int z = Integer.parseInt(c[1]); z <= Integer.parseInt(c[3]); z++) oldChunks.add(ChunkPos.pack(x, z));
+            for (int x = Integer.parseInt(c[0]); x <= Integer.parseInt(c[2]); x++) for (int z = Integer.parseInt(c[1]); z <= Integer.parseInt(c[3]); z++) oldChunks.add(ChunkPos.asLong(x, z));
         }
-        java.util.function.BiFunction<Integer, Integer, ProtoChunk> chunkAt = (x, z) -> chunks.computeIfAbsent(ChunkPos.pack(x, z), k -> new ProtoChunk(new ChunkPos(x, z), UpgradeData.EMPTY, height, factory, null));
+        java.util.function.BiFunction<Integer, Integer, ProtoChunk> chunkAt = (x, z) -> chunks.computeIfAbsent(ChunkPos.asLong(x, z), k -> new ProtoChunk(new ChunkPos(x, z), UpgradeData.EMPTY, height, factory, null));
         java.util.function.BiFunction<ChunkStatus, ProtoChunk, WorldGenRegion> regionFor = (status, chunk) -> {
             var step = pyramid.getStepTo(status);
             int radius = step.directDependencies().size() - 1;
-            var cache = StaticCache2D.<GenerationChunkHolder>create(chunk.getPos().x(), chunk.getPos().z(), radius, (x, z) -> new ChunkHolder(chunkAt.apply(x, z)));
+            var cache = StaticCache2D.<GenerationChunkHolder>create(chunk.getPos().x, chunk.getPos().z, radius, (x, z) -> new ChunkHolder(chunkAt.apply(x, z)));
             return new WorldGenRegion(level, cache, step, chunk) {
                 @Override
                 public boolean isOldChunkAround(final ChunkPos pos, final int range) {
                     for (long key : oldChunks) {
-                        if (Math.abs(ChunkPos.getX(key) - pos.x()) <= range && Math.abs(ChunkPos.getZ(key) - pos.z()) <= range) return true;
+                        if (Math.abs(ChunkPos.getX(key) - pos.x) <= range && Math.abs(ChunkPos.getZ(key) - pos.z) <= range) return true;
                     }
                     return false;
                 }
@@ -404,7 +393,7 @@ public final class VanillaChunkGenerationOracle {
             for (int rect = 4; rect < args.length; rect++) {
             chunks.clear();
             if (!oldChunks.isEmpty()) {
-                var oldState = RandomState.create(world.lookupOrThrow(Registries.NOISE), oldSeed, settings.value());
+                var oldState = RandomState.create(settings.value(), world.lookupOrThrow(Registries.NOISE), oldSeed);
                 int ox0 = Integer.MAX_VALUE, oz0 = Integer.MAX_VALUE, ox1 = Integer.MIN_VALUE, oz1 = Integer.MIN_VALUE;
                 for (long key : oldChunks) { ox0 = Math.min(ox0, ChunkPos.getX(key)); ox1 = Math.max(ox1, ChunkPos.getX(key)); oz0 = Math.min(oz0, ChunkPos.getZ(key)); oz1 = Math.max(oz1, ChunkPos.getZ(key)); }
                 // The pyramid asks structure starts of every chunk within 8 (there are none here).
@@ -417,15 +406,21 @@ public final class VanillaChunkGenerationOracle {
                 }
                 for (int z = oz0; z <= oz1; z++) for (int x = ox0; x <= ox1; x++) {
                     var chunk = chunkAt.apply(x, z);
-                    var region = regionFor.apply(ChunkStatus.TERRAIN, chunk);
                     Set<Holder<Biome>> possible = new HashSet<>();
-                    for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) region.getChunk(x + dx, z + dz).collectBiomesInPalette(possible);
-                    generator.buildTerrain(chunk, Blender.empty(), oldState, OracleLevel.structures.forWorldGenRegion(region), region.getBiomeManager(), region, possible).join();
+                    var noiseRegion = regionFor.apply(ChunkStatus.NOISE, chunk);
+                    generator.fillFromNoise(Blender.empty(), oldState, OracleLevel.structures.forWorldGenRegion(noiseRegion), chunk).join();
+                    chunk.setPersistedStatus(ChunkStatus.NOISE);
+                    var surfaceRegion = regionFor.apply(ChunkStatus.SURFACE, chunk);
+                    generator.buildSurface(surfaceRegion, OracleLevel.structures.forWorldGenRegion(surfaceRegion), oldState, chunk);
+                    chunk.setPersistedStatus(ChunkStatus.SURFACE);
+                    var carverRegion = regionFor.apply(ChunkStatus.CARVERS, chunk);
+                    Blender.addAroundOldChunksCarvingMaskFilter(carverRegion, chunk);
+                    generator.applyCarvers(carverRegion, oldSeed, oldState, carverRegion.getBiomeManager(), OracleLevel.structures.forWorldGenRegion(carverRegion), chunk);
                     Heightmap.primeHeightmaps(chunk, EnumSet.of(Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE));
-                    chunk.setPersistedStatus(ChunkStatus.TERRAIN);
+                    chunk.setPersistedStatus(ChunkStatus.CARVERS);
                 }
                 // The ring around the old chunks was only there for their biomes; it is generated afresh below.
-                for (int z = oz0 - 9; z <= oz1 + 9; z++) for (int x = ox0 - 9; x <= ox1 + 9; x++) if (!oldChunks.contains(ChunkPos.pack(x, z))) chunks.remove(ChunkPos.pack(x, z));
+                for (int z = oz0 - 9; z <= oz1 + 9; z++) for (int x = ox0 - 9; x <= ox1 + 9; x++) if (!oldChunks.contains(ChunkPos.asLong(x, z))) chunks.remove(ChunkPos.asLong(x, z));
                 var blendingField = ChunkAccess.class.getDeclaredField("blendingData");
                 blendingField.setAccessible(true);
                 var heightmapsField = ChunkAccess.class.getDeclaredField("heightmaps");
@@ -444,23 +439,24 @@ public final class VanillaChunkGenerationOracle {
             int tx0 = fx0 - 1, tz0 = fz0 - 1, tx1 = fx1 + 1, tz1 = fz1 + 1;
             int bx0 = tx0 - 1, bz0 = tz0 - 1, bx1 = tx1 + 1, bz1 = tz1 + 1;
             int sm = oldChunks.isEmpty() ? 8 : 9; // blending reads the neighbours of old chunks 7 away
-            int sx0 = tx0 - sm, sz0 = tz0 - sm, sx1 = tx1 + sm, sz1 = tz1 + sm;
+            int sx0 = bx0 - sm, sz0 = bz0 - sm, sx1 = bx1 + sm, sz1 = bz1 + sm;
             for (int z = sz0; z <= sz1; z++) for (int x = sx0; x <= sx1; x++) {
-                if (oldChunks.contains(ChunkPos.pack(x, z))) continue;
+                if (oldChunks.contains(ChunkPos.asLong(x, z))) continue;
                 var chunk = chunkAt.apply(x, z);
                 generator.createStructures(access, state, OracleLevel.structures, chunk, templates, levelKey);
                 chunk.setPersistedStatus(ChunkStatus.STRUCTURE_STARTS);
             }
             int rm = oldChunks.isEmpty() ? 0 : 1; // Blender.of asks for the centre chunk itself at STRUCTURE_REFERENCES
-            for (int z = tz0 - rm; z <= tz1 + rm; z++) for (int x = tx0 - rm; x <= tx1 + rm; x++) {
-                if (oldChunks.contains(ChunkPos.pack(x, z))) continue;
+            int rx0 = Math.min(bx0, tx0 - rm), rz0 = Math.min(bz0, tz0 - rm), rx1 = Math.max(bx1, tx1 + rm), rz1 = Math.max(bz1, tz1 + rm);
+            for (int z = rz0; z <= rz1; z++) for (int x = rx0; x <= rx1; x++) {
+                if (oldChunks.contains(ChunkPos.asLong(x, z))) continue;
                 var chunk = chunkAt.apply(x, z);
                 var region = regionFor.apply(ChunkStatus.STRUCTURE_REFERENCES, chunk);
                 generator.createReferences(region, OracleLevel.structures.forWorldGenRegion(region), chunk);
                 chunk.setPersistedStatus(ChunkStatus.STRUCTURE_REFERENCES);
             }
             for (int z = bz0; z <= bz1; z++) for (int x = bx0; x <= bx1; x++) {
-                if (oldChunks.contains(ChunkPos.pack(x, z))) continue;
+                if (oldChunks.contains(ChunkPos.asLong(x, z))) continue;
                 var chunk = chunkAt.apply(x, z);
                 if (chunk.getPersistedStatus() != ChunkStatus.STRUCTURE_STARTS && chunk.getPersistedStatus() != ChunkStatus.EMPTY && chunk.getPersistedStatus() != ChunkStatus.STRUCTURE_REFERENCES) continue;
                 var region = regionFor.apply(ChunkStatus.BIOMES, chunk);
@@ -468,14 +464,19 @@ public final class VanillaChunkGenerationOracle {
                 chunk.setPersistedStatus(ChunkStatus.BIOMES);
             }
             for (int z = tz0; z <= tz1; z++) for (int x = tx0; x <= tx1; x++) {
-                if (oldChunks.contains(ChunkPos.pack(x, z))) continue;
+                if (oldChunks.contains(ChunkPos.asLong(x, z))) continue;
                 var chunk = chunkAt.apply(x, z);
-                var region = regionFor.apply(ChunkStatus.TERRAIN, chunk);
-                Set<Holder<Biome>> possible = new HashSet<>();
-                for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) region.getChunk(x + dx, z + dz).collectBiomesInPalette(possible);
-                generator.buildTerrain(chunk, Blender.of(region), randomState, OracleLevel.structures.forWorldGenRegion(region), region.getBiomeManager(), region, possible).join();
+                var noiseRegion = regionFor.apply(ChunkStatus.NOISE, chunk);
+                generator.fillFromNoise(Blender.of(noiseRegion), randomState, OracleLevel.structures.forWorldGenRegion(noiseRegion), chunk).join();
+                chunk.setPersistedStatus(ChunkStatus.NOISE);
+                var surfaceRegion = regionFor.apply(ChunkStatus.SURFACE, chunk);
+                generator.buildSurface(surfaceRegion, OracleLevel.structures.forWorldGenRegion(surfaceRegion), randomState, chunk);
+                chunk.setPersistedStatus(ChunkStatus.SURFACE);
+                var carverRegion = regionFor.apply(ChunkStatus.CARVERS, chunk);
+                Blender.addAroundOldChunksCarvingMaskFilter(carverRegion, chunk);
+                generator.applyCarvers(carverRegion, seed, randomState, carverRegion.getBiomeManager(), OracleLevel.structures.forWorldGenRegion(carverRegion), chunk);
                 Heightmap.primeHeightmaps(chunk, EnumSet.of(Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE));
-                chunk.setPersistedStatus(ChunkStatus.TERRAIN);
+                chunk.setPersistedStatus(ChunkStatus.CARVERS);
             }
             // HORIZON_ORDER: a file of "x z" lines, the chunks to decorate in that order (default: row-major).
             List<int[]> order = new ArrayList<>();
@@ -490,7 +491,7 @@ public final class VanillaChunkGenerationOracle {
             for (int[] at : order) {
                 if (phase.equals("terrain")) break;
                 int x = at[0], z = at[1];
-                if (oldChunks.contains(ChunkPos.pack(x, z))) continue; // an old chunk is not decorated, only written into
+                if (oldChunks.contains(ChunkPos.asLong(x, z))) continue; // an old chunk is not decorated, only written into
                 var chunk = chunkAt.apply(x, z);
                 var region = regionFor.apply(ChunkStatus.FEATURES, chunk);
                 generator.applyBiomeDecoration(region, chunk, OracleLevel.structures.forWorldGenRegion(region));
@@ -524,8 +525,7 @@ public final class VanillaChunkGenerationOracle {
                     // The value of each key Horizon leaves out: what loading a tag without
                     // it gives (BrewingStandBlockEntity reads a missing total_brew_time as 400).
                     var empty = block.newBlockEntity(pos, st);
-                    empty.loadWithComponents(net.minecraft.world.level.storage.TagValueInput.create(
-                        net.minecraft.util.ProblemReporter.DISCARDING, registry, new net.minecraft.nbt.CompoundTag()));
+                    empty.loadWithComponents(new net.minecraft.nbt.CompoundTag(), registry);
                     var absent = empty.saveWithFullMetadata(registry);
                     // A DUMMY pending entry becomes a fresh block entity, not a loaded one.
                     if ("DUMMY".equals(tag.getStringOr("id", ""))) tag = absent = fresh;

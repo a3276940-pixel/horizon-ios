@@ -7,7 +7,7 @@ TridentItem.createAttributes	skip:data		attack damage 8 and attack speed -2.9 ar
 TridentItem.asProjectile	skip:other		ProjectileItem override that no code calls: no dispenser behaviour is registered for the trident in vanilla
 WindChargeItem.asProjectile	port	crates/horizon-client/src/game/dispenser.rs::Game::shoot_projectile_item	gap: minor: aims with the level random as vanilla does, then shoots with the dispenser uncertainty (6.67); vanilla's shoot is a no-op for wind charges, so the spread is wider in Horizon
 WindChargeItem.createDispenseConfig	port	crates/horizon-client/src/game/dispenser.rs::Game::dispense_projectile	position function, uncertainty 6.6666665, power 1.0 and event 1051 match
-alchemy/Potion.hasInstantEffects	inline	crates/horizon-client/src/game/potions.rs::Game::splash	the instant check is written inline for the splash level event and sound (2007/1054 vs 2002/1053)
+alchemy/Potion.hasInstantEffects	inline	crates/horizon-client/src/game/potions.rs::Game::splash	the instant check is written inline for the splash level event (2007 vs 2002; 1.21.5 plays the sound in both)
 PotionContents.createItemStack	port	crates/horizon-items/src/item_data.rs::ItemStack::with_potion	item stack plus the potion in its data
 PotionContents.is	inline	crates/horizon-client/src/cauldron.rs::interact	gap: minor: only the water check is here; other callers compare the potion id themselves (dispenser.rs, Enderman)
 PotionContents.isPotionWithoutCustomEffects	inline	crates/horizon-client-render/src/effects.rs::PlayerEffects::potion_effects	Horizon has no custom effects on a potion stack, so this is always the potion alone
@@ -43,7 +43,7 @@ BundleContents.Mutable.tryTransfer	port	crates/horizon-client/src/menu/bundle.rs
 BundleContents.Mutable.toggleSelectedItem	port	crates/horizon-items/src/bundle.rs::toggle_selected	selects the index, or clears the selection when it is selected already or out of range
 BundleContents.Mutable.indexIsOutsideAllowedBounds	inline	crates/horizon-items/src/bundle.rs::toggle_selected	the bounds test is the inside check
 BundleContents.Mutable.getStackedWeight	port	crates/horizon-items/src/bundle.rs::Weight::times	weight times a count
-BundleContents.Mutable.setItem	missing		minor: a slot write into a bundle (container setItem, reached by /item replace) skips the weight limit and merge; Horizon's /item command has no bundle handling
+BundleContents.Mutable.setItem	skip:java		26.3-only container API: 1.21.5's BundleContents.Mutable has no setItem/GrowableMutableContainer and /item replace writes the slot, not bundle contents; nothing to port in 1.21.5
 BundleContents.Mutable.addSlotWithItem	inline	crates/horizon-items/src/bundle.rs::try_insert	the append with its weight check and merge lives in try_insert; the /item command's container write still does not go through it
 BundleContents.Mutable.getWeightWithAddedItems	inline	crates/horizon-items/src/bundle.rs::Contents::try_insert	the weight after adding must stay at or below one, computed from room_for
 BundleContents.Mutable.mergeIdenticalStacks	inline	crates/horizon-items/src/bundle.rs::Contents::try_insert	gap: minor: merges on insert only; no flatten pass for container writes
@@ -80,13 +80,13 @@ ResolvableProfile.Static.hashCode	skip:java		hash for collections
 Tool.Rule.minesAndDrops	port	crates/horizon-items/src/items.rs::Items::load_with	rule read from the item JSON: speed and correct_for_drops set to true
 TooltipDisplay.withHidden	port	crates/horizon-client/src/game/commands/items.rs::Game::apply_item_modifier	gap: minor: only the /item modify toggle_tooltips path; the loot-table toggle function is not ported, and the raid banner's hidden pattern is read in item_tooltip shows()
 WrittenBookContent.craftCopy	port	crates/horizon-client/src/crafting.rs::Special::assemble	book copy: generation plus one, pages kept
-WrittenBookContent.resolveForItem	missing		minor: selectors in a written book's text (@p and so on) are not resolved when the book reaches a player; the raw text shows
-WrittenBookContent.resolve	missing		minor: no selector resolution for written book pages; the raw text shows
-WrittenBookContent.markResolved	missing		minor: resolved flag is not kept, so a book is never marked as resolved
-WrittenBookContent.resolvePage	missing		minor: no per-page selector resolution, and no drop of pages over 32767 characters
-WrittenBookContent.isPageTooLarge	missing		minor: no check that a resolved page stays under the 32767 character limit
+WrittenBookContent.resolveForItem	port	crates/horizon-items/src/item_data.rs::WrittenBook::resolve_for_item	wired in game/books.rs::Game::resolve_written_book for held books, lecterns and the client open-book fallback; resolves pages for the player source and marks too-large books resolved
+WrittenBookContent.resolve	port	crates/horizon-items/src/item_data.rs::WrittenBook::resolve	resolves every page through resolvePage, refusing already resolved books or a page over the limit
+WrittenBookContent.markResolved	port	crates/horizon-items/src/item_data.rs::WrittenBook::mark_resolved	copies the book with resolved=true; the flag now round-trips through item_data, item_sync and guest stack encoding
+WrittenBookContent.resolvePage	port	crates/horizon-items/src/item_data.rs::WrittenBook::resolve_page	updates one page; a failed update keeps the raw component as vanilla's catch does, and a page over the limit rejects it
+WrittenBookContent.isPageTooLarge	port	crates/horizon-items/src/item_data.rs::WrittenBook::is_page_too_large	GsonHelper.encodesLongerThan equivalent: compact component JSON over 32767 UTF-16 units
 WrittenBookContent.getPages	port	crates/horizon-client/src/game/books.rs::view_pages	gap: minor: returns the stored pages; the filtered-text choice (filterEnabled) is not modelled
-WrittenBookContent.withReplacedPages	missing		minor: loot function set_written_book_pages is not in the loot modifiers, so a loot book gets no pages
+WrittenBookContent.withReplacedPages	port	crates/horizon-items/src/item_data.rs::WrittenBook::with_replaced_pages	pages replaced and resolved reset false; wired into set_written_book_pages and set_book_cover in both loot engines (horizon-world/src/loot.rs and horizon-items/src/items.rs)
 BookCloningRecipe.matches	port	crates/horizon-client/src/crafting.rs::Special::matches	BookCloning arm: one written book within the allowed generations, plus material
 BookCloningRecipe.assemble	port	crates/horizon-client/src/crafting.rs::Special::assemble	copies the book with generation plus one; material count sets the copies
 BookCloningRecipe.getRemainingItems	port	crates/horizon-client/src/crafting.rs::Recipes::remainders	the first written book is kept as one copy (BookCloning arm); the crafting remainder item is kept too
@@ -104,8 +104,8 @@ PotionIngredient.of	port	crates/horizon-client-render/src/brewing.rs::PotionIngr
 PotionIngredient.isPotionInput	port	crates/horizon-client-render/src/brewing.rs::Brewing::load	bottle input set (Brewing.inputs) built at load
 Recipe.BookInfo.mapCodec	skip:java		codec
 RecipeManager.finalizeRecipeLoading	port	crates/horizon-client/src/crafting.rs::Recipes::load	loads the recipes and their placements at load
-RecipeManager.filterDisabled	missing		minor: recipes whose ingredients sit behind a disabled feature flag are not hidden; Horizon's recipe loading has no feature flag check
-RecipeManager.isIngredientEnabled	missing		minor: no feature flag check for ingredients in recipe loading
+RecipeManager.filterDisabled	skip:data		1.21.5: no item sets Item.Properties.requiredFeatures (Items/Blocks/EntityType never call it, so only VANILLA_SET applies) and feature packs are selected at load; the filter never removes an ingredient
+RecipeManager.isIngredientEnabled	skip:data		1.21.5: Item.isEnabled is true for every item in an enabled world flag set (requiredFeatures is only VANILLA_SET); nothing to filter
 RecipeManager.byKeyTyped	port	crates/horizon-client/src/crafting.rs::Recipes::recipe_matches	gap: minor: lookup by id; no recipe type check
 RecipeManager.listDisplaysForRecipe	port	crates/horizon-client/src/recipe_book.rs::Book::entry	the entry holds the recipe's displays
 RecipeManager.IngredientCollector.accept	skip:other		collects ingredients for the synced property sets; Horizon's client reads its own recipe and brewing tables
@@ -116,24 +116,24 @@ ShapedRecipePattern.unpack	port	crates/horizon-client/src/crafting.rs::Recipes::
 ShapedRecipePattern.firstNonEmpty	port	crates/horizon-client/src/crafting.rs::shrink	trims empty rows and columns at both ends
 ShapedRecipePattern.lastNonEmpty	port	crates/horizon-client/src/crafting.rs::shrink	trims empty rows and columns at both ends
 ShapedRecipePattern.matches	port	crates/horizon-client/src/crafting.rs::Recipes::assemble_if_matches	shaped arm: exact size, cell tests, mirrored match
-SmithingTransformRecipe.display	missing		the book's entries are built from shaped, shapeless, furnace and special recipes only (Book::build), so a smithing transform gets its display count (1) and its station in RecipeIndex and no slot displays
-SmithingTrimRecipe.display	missing		same as SmithingTransformRecipe.display: the table's own screens come from StationRecipes::smithing_result, the book builds no smithing entry
+SmithingTransformRecipe.display	inline	crates/horizon-client/src/lan/advancements.rs::ServerAdvancements::book_entries	the smithing_transform arm writes SmithingRecipeDisplay (template/base/addition, empty when optional absent, ItemStackSlotDisplay result, smithing table), requirements and the smithing category; local Book::build never lists category smithing because no book tab uses it, and recipe toast uses RecipeIndex result
+SmithingTrimRecipe.display	inline	crates/horizon-client/src/lan/advancements.rs::ServerAdvancements::book_entries	the smithing_trim arm writes SmithingRecipeDisplay with SmithingTrimDemoSlotDisplay(base, addition, pattern holder), requirements and the smithing category; recipe toast uses StationRecipes::trim_demo
 TransmuteRecipe.computeResultSize	port	crates/horizon-client/src/crafting.rs::Special::assemble	result count plus the material count when it is added
 TransmuteRecipe.matches	port	crates/horizon-client/src/crafting.rs::Special::matches	Transmute arm: one input and the material list
 TransmuteRecipe.assemble	port	crates/horizon-client/src/crafting.rs::Special::assemble	Transmute arm: result with the input's components
 TransmuteRecipe.resultDisplay	port	crates/horizon-client/src/recipe_book.rs::RecipeIndex::result	the recipe's result id
 TransmuteRecipe.createPlacementInfo	port	crates/horizon-client/src/crafting.rs::Recipes::placement	the placement of the input and the materials
-RecipeDisplay.isEnabled	missing		no feature flag check: RecipeIndex::load and Book::build skip the level's enabled_features, so a display of a disabled feature still shows
+RecipeDisplay.isEnabled	skip:data		1.21.5: result and craftingStation SlotDisplays only check Item.isEnabled and no item requires a feature beyond VANILLA_SET; disabled experimental recipes live in unselected feature packs, not in the loaded recipe set
 SlotDisplay.applyDemoTransformation	port	crates/horizon-client/src/stations.rs::StationRecipes::trim_demo	gap: minor: only the trim demo draws (up to 256 tries); the dyed demo is not modelled
 SlotDisplay.AnyFuel.resolve	port	crates/horizon-client/src/recipe_book.rs::ghost	every item with a cooking fuel component, grouped by component value in registry order
-SlotDisplay.Composite.resolve	missing		the synced display parses SlotDisplay::Composite (horizon-protocol/src/packets/recipes.rs) but nothing resolves it into stacks; Book::items_of reads an Ingredient's own item list
+SlotDisplay.Composite.resolve	inline	crates/horizon-client/src/recipe_book.rs::Book::items_of	composites are flattened at load into Ingredient.order (Ingredient::parse expands item lists/tags); items_of yields every item in order, as Composite.resolve flat-maps its contents
 SlotDisplay.DyedSlotDemo.resolve	port	crates/horizon-client/src/crafting.rs::book_displays	the targets cycle fastest and the list stops at 16 stacks
 SlotDisplay.ItemSlotDisplay.resolve	port	crates/horizon-client/src/recipe_book.rs::Book::items_of	the item of a single-item slot
 SlotDisplay.ItemStackSlotDisplay.resolve	port	crates/horizon-client/src/recipe_book.rs::Book::items_of	gap: minor: keeps item ids only; the stack's components are not carried into the display
-SlotDisplay.OnlyWithComponent.resolve	missing		the book's displays hold item ids, not stacks (Book::items_of), so there is no component for a predicate to test
+SlotDisplay.OnlyWithComponent.resolve	skip:java		26.3-only slot display type: 1.21.5's SlotDisplays registers only empty, any_fuel, item, item_stack, tag, smithing_trim, with_remainder and composite; the 1.21.5 packet decoder never produces it and SlotDisplay writing maps it to its source display
 SlotDisplay.SmithingTrimDemoSlotDisplay.resolve	port	crates/horizon-client/src/stations.rs::StationRecipes::trim_demo	a random base trimmed by a random material
 SlotDisplay.WithAnyPotion.resolve	port	crates/horizon-client/src/crafting.rs::book_displays	every potion resolved onto the source item
-SlotDisplay.WithRemainder.resolve	missing		remainders are kept for play (Recipes::remainders), and the book's displays never apply them
-SlotDisplay.WithRemainder.isEnabled	missing		no feature flag check: the recipe load and the book never read the level's enabled_features
+SlotDisplay.WithRemainder.resolve	inline	crates/horizon-client/src/recipe_book.rs::Book::items_of	resolving for stacks uses ItemStackContentsFactory (ForStacks, not ForRemainders), so the remainder is ignored and the input items are returned as items_of does; ingredient_display still writes the WithRemainder wrapper on the wire
+SlotDisplay.WithRemainder.isEnabled	skip:data		1.21.5: input and remainder both resolve to items whose requiredFeatures are only VANILLA_SET, so a display is never disabled in an enabled world flag set
 BlockPlaceContext.at	port	crates/horizon-world/src/level/place.rs::Sim::placement_at	the placement position and face from the clicked block
 UseOnContext.isSecondaryUseActive	port	crates/horizon-client/src/game.rs::Game::use_hand	the shift key sets the context's sneaking flag

@@ -1,6 +1,6 @@
 //! Structure terrain adaptation from ordered rigid pieces and jigsaw junctions.
 //! Discovery/filtering of live structure starts is a separate world subsystem.
-use super::{DensitySampler, SampleError, SamplerContext, check_buffer};
+use super::{DensitySampler, SampleError, SamplerContext, check_buffer, visit};
 use crate::noise::DensityVolume;
 use std::sync::{Arc, OnceLock};
 
@@ -142,8 +142,13 @@ pub struct Beardifier {
     affected: Option<StructureBounds>,
 }
 impl Beardifier {
-    /// Matches the runtime constructor. A missing affected box makes the entire
-    /// sampler empty, even when the supplied component lists are nonempty.
+    /// Matches the 1.21.5 runtime constructor, which has no affected-bounds
+    /// field and evaluates every supplied piece and junction. `None` is
+    /// therefore unbounded. `Some(bounds)` is an optional optimization
+    /// envelope used by chunk terrain generation: the caller must ensure the
+    /// box covers every position where a piece, junction or kernel can
+    /// contribute; scalar samples outside it return zero and bulk sampling
+    /// clips to it.
     pub fn new(
         pieces: Vec<RigidPiece>,
         junctions: Vec<JigsawJunction>,
@@ -158,7 +163,8 @@ impl Beardifier {
     }
     /// Adds terrain kernels' pieces and junctions, summed after vanilla's
     /// density in double precision as the libraries' Beardifier mixins do.
-    /// `affected` must cover them.
+    /// When `affected` is `Some`, its bounds must cover them as well; with
+    /// `None` every kernel is evaluated everywhere.
     pub fn with_kernels(
         mut self,
         pieces: Vec<KernelPiece>,
@@ -168,8 +174,8 @@ impl Beardifier {
         self.kernel_junctions = junctions;
         self
     }
-    fn sample_unchecked(&self, [x, y, z]: [i32; 3]) -> f32 {
-        let mut value = 0.;
+    fn sample_unchecked(&self, [x, y, z]: [i32; 3]) -> f64 {
+        let mut value = 0.0;
         // The kernel is a process-wide constant; resolving it once keeps the
         // per-piece and per-junction beard evaluations off the OnceLock.
         let kernel = kernel();
@@ -191,14 +197,18 @@ impl Beardifier {
                 }
             };
             value += match piece.adjustment {
-                TerrainAdjustment::None => 0.,
-                TerrainAdjustment::Bury => bury(dx as f32, distance_y as f32 / 2., dz as f32),
+                TerrainAdjustment::None => 0.0,
+                TerrainAdjustment::Bury => {
+                    bury(f64::from(dx), f64::from(distance_y) / 2.0, f64::from(dz))
+                }
                 TerrainAdjustment::BeardThin | TerrainAdjustment::BeardBox => {
                     beard(kernel, dx, distance_y, dz, dy) * 0.8
                 }
-                TerrainAdjustment::Encapsulate => {
-                    bury(dx as f32 / 2., distance_y as f32 / 2., dz as f32 / 2.) * 0.8
-                }
+                TerrainAdjustment::Encapsulate => bury(
+                    f64::from(dx) / 2.0,
+                    f64::from(distance_y) / 2.0,
+                    f64::from(dz) / 2.0,
+                ) * 0.8,
             };
         }
         for junction in &self.junctions {
@@ -210,7 +220,7 @@ impl Beardifier {
         if self.kernel_pieces.is_empty() && self.kernel_junctions.is_empty() {
             return value;
         }
-        let mut density = f64::from(value);
+        let mut density = value;
         for piece in &self.kernel_pieces {
             let (low, high) = (piece.bounds.minimum, piece.bounds.maximum);
             let d: [i32; 3] = std::array::from_fn(|i| {
@@ -230,31 +240,29 @@ impl Beardifier {
                 std::array::from_fn(|i| [x, y, z][i].wrapping_sub(junction.source[i]));
             density += junction.kernel.factor(d[0], d[1], d[2], d[1]) * 0.4;
         }
-        density as f32
+        density
     }
 }
 impl DensitySampler for Beardifier {
-    fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
-        Ok(
-            if self
-                .affected
-                .is_some_and(|bounds| bounds.contains(position))
-            {
-                self.sample_unchecked(position)
-            } else {
-                0.
-            },
-        )
+    fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f64, SampleError> {
+        Ok(match self.affected {
+            Some(bounds) if !bounds.contains(position) => 0.0,
+            _ => self.sample_unchecked(position),
+        })
     }
     fn sample_volume(
         &self,
         _: &mut SamplerContext,
-        buffer: &mut [f32],
+        buffer: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         check_buffer(buffer, volume)?;
-        buffer.fill(0.);
+        buffer.fill(0.0);
         let Some(bounds) = self.affected else {
+            visit(volume, |index, point| {
+                buffer[index] = self.sample_unchecked(point);
+                Ok(())
+            })?;
             return Ok(());
         };
         let minimum = volume.minimum();
@@ -295,23 +303,23 @@ impl DensitySampler for Beardifier {
         Ok(())
     }
 }
-fn bury(x: f32, y: f32, z: f32) -> f32 {
+fn bury(x: f64, y: f64, z: f64) -> f64 {
+    // 1.21.5 Beardifier.getBuryContribution:
+    // Mth.clampedMap(Mth.length(x, y, z), 0.0, 6.0, 1.0, 0.0).
     let squared = (x * x + y * y) + z * z;
-    if squared >= 36. {
-        0.
-    } else {
-        1. - squared.sqrt() / 6.
-    }
+    let length = squared.sqrt();
+    crate::noise::v1215::clamped_lerp(1.0, 0.0, length / 6.0)
 }
-fn beard(kernel: &[f32; 13824], x: i32, y: i32, z: i32, ground_delta: i32) -> f32 {
+fn beard(kernel: &[f32; 13824], x: i32, y: i32, z: i32, ground_delta: i32) -> f64 {
     let indices = [x, y, z].map(|v| v.wrapping_add(12));
     if indices.iter().any(|v| !(0..24).contains(v)) {
-        return 0.;
+        return 0.0;
     }
-    let vertical = ground_delta as f32 + 0.5;
-    let squared = (x as f32 * x as f32 + vertical * vertical) + z as f32 * z as f32;
-    let factor = (-vertical * fast_inverse_sqrt(f64::from(squared / 2.)) as f32) / 2.;
-    factor * kernel[((indices[2] * 24 + indices[0]) * 24 + indices[1]) as usize]
+    let vertical = f64::from(ground_delta) + 0.5;
+    let squared = (f64::from(x) * f64::from(x) + vertical * vertical)
+        + f64::from(z) * f64::from(z);
+    let factor = (-vertical * fast_inverse_sqrt(squared / 2.0)) / 2.0;
+    factor * f64::from(kernel[((indices[2] * 24 + indices[0]) * 24 + indices[1]) as usize])
 }
 fn fast_inverse_sqrt(value: f64) -> f64 {
     let half = 0.5 * value;
@@ -336,7 +344,7 @@ fn kernel() -> &'static [f32; 13824] {
 mod tests {
     use super::*;
 
-    fn sample(beardifier: &Beardifier, position: [i32; 3]) -> f32 {
+    fn sample(beardifier: &Beardifier, position: [i32; 3]) -> f64 {
         beardifier
             .sample_value(&mut SamplerContext::default(), position)
             .unwrap()
@@ -424,5 +432,170 @@ mod tests {
                 .wrapping_add(u64::from(value.to_bits()));
         }
         assert_eq!(hash, 0xb44d_13f8_c3d9_8c65);
+    }
+
+    /// 1.21.5 `Beardifier` has no affected box: `None` evaluates pieces and
+    /// junctions everywhere, while `Some` remains an optional envelope for the
+    /// chunk generator's inflated structure bounds.
+    #[test]
+    fn none_affected_is_unbounded_and_some_remains_an_envelope() {
+        let pieces = vec![
+            RigidPiece {
+                bounds: StructureBounds::new([0, 0, 0], [7, 8, 9]).unwrap(),
+                adjustment: TerrainAdjustment::Bury,
+                ground_level_delta: 0,
+            },
+            RigidPiece {
+                bounds: StructureBounds::new([40, 20, 40], [44, 24, 44]).unwrap(),
+                adjustment: TerrainAdjustment::BeardThin,
+                ground_level_delta: 0,
+            },
+        ];
+        let junctions = vec![JigsawJunction {
+            source_x: -20,
+            source_ground_y: 10,
+            source_z: 5,
+        }];
+        let unbounded = Beardifier::new(pieces.clone(), junctions.clone(), None);
+        // Bury on the piece floor: clampedMap(0, 0, 6, 1, 0) == 1.
+        assert_eq!(sample(&unbounded, [3, 0, 3]).to_bits(), 1.0_f64.to_bits());
+        assert!(sample(&unbounded, [42, 20, 42]) != 0.0);
+        let junction = sample(&unbounded, [-20, 10, 5]);
+        assert!(junction.is_finite() && junction != 0.0);
+        assert_eq!(sample(&unbounded, [1000, 1000, 1000]), 0.0);
+        assert_eq!(sample(&unbounded, [30, 0, 3]), 0.0);
+        let empty = Beardifier::new(Vec::new(), Vec::new(), None);
+        assert_eq!(sample(&empty, [0; 3]), 0.0);
+
+        // An envelope that covers every kernel reach matches the unbounded sampler.
+        let envelope = StructureBounds::new([-32, -32, -32], [70, 70, 70]).unwrap();
+        let bounded = Beardifier::new(pieces, junctions, Some(envelope));
+        for position in [
+            [-32, -32, -32],
+            [0, 0, 0],
+            [3, 0, 3],
+            [42, 20, 42],
+            [-20, 10, 5],
+            [70, 70, 70],
+        ] {
+            assert_eq!(
+                sample(&bounded, position).to_bits(),
+                sample(&unbounded, position).to_bits(),
+                "{position:?}"
+            );
+        }
+        // A tight envelope clips scalar and bulk evaluation outside it.
+        let tight_bounds = StructureBounds::new([0, 0, 0], [1, 1, 1]).unwrap();
+        let piece = RigidPiece {
+            bounds: tight_bounds,
+            adjustment: TerrainAdjustment::Bury,
+            ground_level_delta: 0,
+        };
+        let tight = Beardifier::new(vec![piece], Vec::new(), Some(tight_bounds));
+        let volume = DensityVolume::new([2, 1, 1], [0; 3], [3, 1, 1]).unwrap();
+        let mut buffer = [9.0; 2];
+        tight
+            .sample_volume(&mut SamplerContext::default(), &mut buffer, volume)
+            .unwrap();
+        assert_eq!(buffer[0].to_bits(), sample(&tight, [0, 0, 0]).to_bits());
+        assert_eq!(buffer[1], 0.0);
+        let unbounded = Beardifier::new(vec![piece], Vec::new(), None);
+        assert_eq!(sample(&tight, [3, 0, 0]), 0.0);
+        assert_ne!(sample(&unbounded, [3, 0, 0]), 0.0);
+    }
+
+    #[test]
+    fn none_affected_bulk_volume_matches_scalar_including_extremes() {
+        let kernel = Arc::new(TerrainKernel::new(24, 24, -1, 0));
+        let beardifier = Beardifier::new(
+            vec![
+                RigidPiece {
+                    bounds: StructureBounds::new([0, 0, 0], [7, 8, 9]).unwrap(),
+                    adjustment: TerrainAdjustment::Bury,
+                    ground_level_delta: 3,
+                },
+                RigidPiece {
+                    bounds: StructureBounds::new([-10, -5, -10], [-5, 0, -5]).unwrap(),
+                    adjustment: TerrainAdjustment::BeardThin,
+                    ground_level_delta: -7,
+                },
+                RigidPiece {
+                    bounds: StructureBounds::new(
+                        [i32::MAX - 4, 64, 19],
+                        [i32::MAX, 68, 24],
+                    )
+                    .unwrap(),
+                    adjustment: TerrainAdjustment::BeardBox,
+                    ground_level_delta: 11,
+                },
+                RigidPiece {
+                    bounds: StructureBounds::new([-30, -20, -30], [-25, -15, -25]).unwrap(),
+                    adjustment: TerrainAdjustment::Encapsulate,
+                    ground_level_delta: 0,
+                },
+                RigidPiece {
+                    bounds: StructureBounds::new([100, 0, 100], [102, 2, 102]).unwrap(),
+                    adjustment: TerrainAdjustment::None,
+                    ground_level_delta: 5,
+                },
+            ],
+            vec![
+                JigsawJunction {
+                    source_x: -20,
+                    source_ground_y: -12,
+                    source_z: -20,
+                },
+                JigsawJunction {
+                    source_x: i32::MAX - 2,
+                    source_ground_y: 65,
+                    source_z: 21,
+                },
+            ],
+            None,
+        )
+        .with_kernels(
+            vec![KernelPiece {
+                bounds: StructureBounds::new([2, 2, 2], [6, 6, 6]).unwrap(),
+                kernel: kernel.clone(),
+            }],
+            vec![KernelJunction {
+                source: [0, 64, 0],
+                kernel,
+            }],
+        );
+        let volumes = [
+            DensityVolume::new([8, 7, 8], [-16, -12, -16], [5, 4, 5]).unwrap(),
+            DensityVolume::new([3, 2, 3], [i32::MAX - 3, 63, 19], [2, 4, 3]).unwrap(),
+        ];
+        for volume in volumes {
+            let [sx, sy, sz] = volume.sizes();
+            let mut buffer = vec![77.5; volume.size() + 3];
+            beardifier
+                .sample_volume(&mut SamplerContext::default(), &mut buffer, volume)
+                .unwrap();
+            assert!(buffer[volume.size()..].iter().all(|v| v.to_bits() == 0));
+            for z in 0..sz {
+                let bz = volume.block(crate::geometry::Axis::Z, z).unwrap();
+                for x in 0..sx {
+                    let bx = volume.block(crate::geometry::Axis::X, x).unwrap();
+                    for y in 0..sy {
+                        let by = volume.block(crate::geometry::Axis::Y, y).unwrap();
+                        let index = (x + z * sx) * sy + y;
+                        assert_eq!(
+                            buffer[index].to_bits(),
+                            sample(&beardifier, [bx, by, bz]).to_bits(),
+                            "volume {volume:?} at {:?}",
+                            [bx, by, bz]
+                        );
+                    }
+                }
+            }
+            let mut short = [88.5; 1];
+            assert_eq!(
+                beardifier.sample_volume(&mut SamplerContext::default(), &mut short, volume),
+                Err(SampleError::Volume(crate::noise::DensityError::BufferTooShort))
+            );
+            assert_eq!(short, [88.5]);
+        }
     }
 }

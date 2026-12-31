@@ -8,9 +8,12 @@ use std::{fs, path::Path};
 
 pub use horizon_client_core::sound_source::SOUND_SOURCES;
 
+/// 1.21.5's `graphicsMode` names, by id (Fast, Fancy, Fabulous).
+pub const GRAPHICS_MODES: [&str; 3] = ["fast", "fancy", "fabulous"];
+
 /// Per-source volumes for the mixer (soundCategory_* except master).
-static SOURCE_VOLUMES: std::sync::RwLock<[f32; 11]> = std::sync::RwLock::new([1.0; 11]);
-pub fn set_source_volumes(volumes: [f32; 11]) {
+static SOURCE_VOLUMES: std::sync::RwLock<[f32; 10]> = std::sync::RwLock::new([1.0; 10]);
+pub fn set_source_volumes(volumes: [f32; 10]) {
     *SOURCE_VOLUMES.write().unwrap_or_else(|e| e.into_inner()) = volumes;
 }
 /// The SoundSource an event plays on. Vanilla callers pick the source; this
@@ -18,13 +21,15 @@ pub fn set_source_volumes(volumes: [f32; 11]) {
 pub fn sound_source(event: &str) -> usize {
     let e = event.trim_start_matches("minecraft:");
     let index = |name: &str| SOUND_SOURCES.iter().position(|n| *n == name).unwrap_or(0);
-    const HOSTILE: [&str; 25] = [
+    const HOSTILE: [&str; 39] = [
         "zombie",
+        "zombie_villager",
         "skeleton",
         "creeper",
         "spider",
         "cave_spider",
         "enderman",
+        "endermite",
         "witch",
         "slime",
         "magma_cube",
@@ -33,17 +38,29 @@ pub fn sound_source(event: &str) -> usize {
         "drowned",
         "husk",
         "stray",
+        "bogged",
         "phantom",
         "pillager",
         "vindicator",
         "evoker",
         "illusioner",
         "ravager",
+        "vex",
         "guardian",
         "elder_guardian",
         "silverfish",
         "zombified_piglin",
         "wither_skeleton",
+        "wither",
+        "ender_dragon",
+        "shulker",
+        "breeze",
+        "hoglin",
+        "zoglin",
+        "piglin",
+        "piglin_brute",
+        "warden",
+        "creaking",
     ];
     if e == "block.potent_sulfur.noxious_gas" {
         // PotentSulfurBlock.animateTick, its only caller, plays it as AMBIENT.
@@ -61,8 +78,7 @@ pub fn sound_source(event: &str) -> usize {
         index("block")
     } else if e.starts_with("ambient.") {
         index("ambient")
-    } else if e.starts_with("ui.") {
-        index("ui")
+    // 1.21.5's SimpleSoundInstance.forUI plays on MASTER (there is no UI source).
     } else if e.starts_with("entity.player.")
         || e.starts_with("item.")
         || e.starts_with("entity.item.")
@@ -72,7 +88,7 @@ pub fn sound_source(event: &str) -> usize {
         index("player")
     } else if let Some(rest) = e.strip_prefix("entity.") {
         let mob = rest.split('.').next().unwrap_or("");
-        if HOSTILE.contains(&mob) {
+        if mob == "hostile" || HOSTILE.contains(&mob) {
             index("hostile")
         } else {
             index("neutral")
@@ -103,7 +119,7 @@ pub struct Settings {
     /// 0..1 (soundCategory_master).
     pub master_volume: f32,
     /// Volumes of every other sound source, indexed like SOUND_SOURCES.
-    pub volumes: [f32; 11],
+    pub volumes: [f32; 10],
     /// Empty for system default, or a specific audio device name.
     pub sound_device: String,
     /// Requested scale (0 = auto); rendering caps it to the current framebuffer.
@@ -125,7 +141,11 @@ pub struct Settings {
     pub entity_distance: f32,
     pub entity_shadows: bool,
     pub biome_blend: i32,
-    /// "fast", "fancy", "fabulous" or "custom".
+    /// Horizon's texture filtering (0 none, 1 RGSS, 2 anisotropic) and
+    /// anisotropy bit (0 off, else 2^n), kept out of 1.21.5's options.txt.
+    pub texture_filtering: u8,
+    pub anisotropy_bit: i32,
+    /// "fast", "fancy" or "fabulous", derived from `graphicsMode`.
     pub graphics_preset: String,
     pub mipmap_levels: i32,
     pub weather_radius: i32,
@@ -213,7 +233,7 @@ impl Default for Settings {
             simulation_distance: 12,
             sensitivity: 0.5,
             master_volume: 1.0,
-            volumes: [1.0; 11],
+            volumes: [1.0; 10],
             sound_device: String::new(),
             gui_scale: 0,
             view_bobbing: true,
@@ -230,6 +250,8 @@ impl Default for Settings {
             entity_distance: 1.0,
             entity_shadows: true,
             biome_blend: 2,
+            texture_filtering: 0,
+            anisotropy_bit: 2,
             graphics_preset: "fancy".into(),
             mipmap_levels: 4,
             weather_radius: 10,
@@ -336,6 +358,7 @@ impl Settings {
         self.vignette = mode >= 1;
         self.weather_radius = if mode >= 1 { 10 } else { 5 };
         self.improved_transparency = mode == 2;
+        self.graphics_preset = GRAPHICS_MODES[usize::from(mode)].to_owned();
     }
 
     /// The index in `video_modes` of the preferred fullscreen mode, -1 (the desktop's own mode)
@@ -408,7 +431,7 @@ impl Settings {
                 "render distance {}, simulation distance {}, graphics {}, FOV {:.0}, max FPS {}, VSync {}, fullscreen {}, GUI scale {scale}, smooth lighting {}, clouds {}, biome blend {}, mipmap levels {}",
                 self.render_distance,
                 self.simulation_distance,
-                self.graphics_preset,
+                GRAPHICS_MODES[usize::from(self.graphics_mode())],
                 self.fov,
                 if self.max_fps >= 260 {
                     "unlimited".to_owned()
@@ -441,10 +464,14 @@ impl Settings {
         for (name, _, _) in crate::keybinds::MAPPINGS {
             keys.set(name, &f.key_binding(name));
         }
-        let mut volumes = [1.0; 11];
+        let mut volumes = [1.0; 10];
         for (i, source) in SOUND_SOURCES.iter().enumerate() {
             volumes[i] = f.double(&format!("soundCategory_{source}")) as f32;
         }
+        // Options.graphicsMode is 1.21.5's only graphics quality switch; the
+        // fields below mirror Fast (0), Fancy (1) and Fabulous (2).
+        let graphics_mode = f.int("graphicsMode").clamp(0, 2) as u8;
+        let graphics_preset = GRAPHICS_MODES[usize::from(graphics_mode)].to_owned();
         Self {
             fov: f.int("fov") as f32,
             render_distance: f.int("renderDistance"),
@@ -461,36 +488,38 @@ impl Settings {
             fullscreen: f.bool("fullscreen"),
             smooth_lighting: f.bool("ao"),
             clouds: f.name("renderClouds"),
-            cloud_range: f.int("cloudRange"),
+            cloud_range: 128,
             particles: f.int("particles") as u8,
             entity_distance: f.double("entityDistanceScaling") as f32,
             entity_shadows: f.bool("entityShadows"),
             biome_blend: f.int("biomeBlendRadius"),
-            graphics_preset: f.name("graphicsPreset"),
+            texture_filtering: 0,
+            anisotropy_bit: 2,
+            graphics_preset,
             mipmap_levels: f.int("mipmapLevels"),
-            weather_radius: f.int("weatherRadius"),
-            chunk_fade: f.double("chunkSectionFadeInTime") as f32,
-            vignette: f.bool("vignette"),
+            weather_radius: if graphics_mode >= 1 { 10 } else { 5 },
+            chunk_fade: 0.75,
+            vignette: graphics_mode >= 1,
             autosave_indicator: f.bool("showAutosaveIndicator"),
-            cutout_leaves: f.bool("cutoutLeaves"),
-            improved_transparency: f.bool("improvedTransparency"),
+            cutout_leaves: graphics_mode >= 1,
+            improved_transparency: graphics_mode == 2,
             attack_indicator: f.int("attackIndicator") as u8,
             inactivity_fps_limit: f.name("inactivityFpsLimit"),
             prioritize_chunk_updates: f.int("prioritizeChunkUpdates") as u8,
             menu_blur: f.int("menuBackgroundBlurriness"),
-            invert_x: f.bool("invertXMouse"),
+            invert_x: false,
             invert_y: f.bool("invertYMouse"),
             mouse_wheel_sensitivity: f.double("mouseWheelSensitivity") as f32,
             discrete_scroll: f.bool("discrete_mouse_scroll"),
-            allow_cursor_changes: f.bool("allowCursorChanges"),
+            allow_cursor_changes: true,
             toggle_crouch: f.bool("toggleCrouch"),
             toggle_sprint: f.bool("toggleSprint"),
-            toggle_attack: f.bool("toggleAttack"),
-            toggle_use: f.bool("toggleUse"),
-            sprint_window: f.int("sprintWindow"),
+            toggle_attack: false,
+            toggle_use: false,
+            sprint_window: 7,
             operator_items_tab: f.bool("operatorItemsTab"),
-            quit_shortcuts: f.bool("quitShortcuts"),
-            ctrl_click_emulates_right_click: f.bool("ctrlClickEmulatesRightClick"),
+            quit_shortcuts: true,
+            ctrl_click_emulates_right_click: false,
             horizon: Default::default(),
             startup_api: Default::default(),
             video_modes: Vec::new(),
@@ -559,24 +588,18 @@ impl Settings {
         put_i(&mut f, "guiScale", self.gui_scale as i32);
         put_b(&mut f, "bobView", self.view_bobbing);
         put_f(&mut f, "gamma", self.gamma);
+        put_i(&mut f, "graphicsMode", i32::from(self.graphics_mode()));
         put_i(&mut f, "maxFps", self.max_fps as i32);
         put_b(&mut f, "enableVsync", self.vsync);
         put_b(&mut f, "fullscreen", self.fullscreen);
         put_b(&mut f, "ao", self.smooth_lighting);
         put_name(&mut f, "renderClouds", &self.clouds);
-        put_i(&mut f, "cloudRange", self.cloud_range);
         put_i(&mut f, "particles", i32::from(self.particles));
         put_f(&mut f, "entityDistanceScaling", self.entity_distance);
         put_b(&mut f, "entityShadows", self.entity_shadows);
         put_i(&mut f, "biomeBlendRadius", self.biome_blend);
-        put_name(&mut f, "graphicsPreset", &self.graphics_preset);
         put_i(&mut f, "mipmapLevels", self.mipmap_levels);
-        put_i(&mut f, "weatherRadius", self.weather_radius);
-        put_f(&mut f, "chunkSectionFadeInTime", self.chunk_fade);
-        put_b(&mut f, "vignette", self.vignette);
         put_b(&mut f, "showAutosaveIndicator", self.autosave_indicator);
-        put_b(&mut f, "cutoutLeaves", self.cutout_leaves);
-        put_b(&mut f, "improvedTransparency", self.improved_transparency);
         put_i(&mut f, "attackIndicator", i32::from(self.attack_indicator));
         put_name(&mut f, "inactivityFpsLimit", &self.inactivity_fps_limit);
         put_i(
@@ -585,7 +608,6 @@ impl Settings {
             i32::from(self.prioritize_chunk_updates),
         );
         put_i(&mut f, "menuBackgroundBlurriness", self.menu_blur);
-        put_b(&mut f, "invertXMouse", self.invert_x);
         put_b(&mut f, "invertYMouse", self.invert_y);
         put_f(
             &mut f,
@@ -593,19 +615,9 @@ impl Settings {
             self.mouse_wheel_sensitivity,
         );
         put_b(&mut f, "discrete_mouse_scroll", self.discrete_scroll);
-        put_b(&mut f, "allowCursorChanges", self.allow_cursor_changes);
         put_b(&mut f, "toggleCrouch", self.toggle_crouch);
         put_b(&mut f, "toggleSprint", self.toggle_sprint);
-        put_b(&mut f, "toggleAttack", self.toggle_attack);
-        put_b(&mut f, "toggleUse", self.toggle_use);
-        put_i(&mut f, "sprintWindow", self.sprint_window);
         put_b(&mut f, "operatorItemsTab", self.operator_items_tab);
-        put_b(&mut f, "quitShortcuts", self.quit_shortcuts);
-        put_b(
-            &mut f,
-            "ctrlClickEmulatesRightClick",
-            self.ctrl_click_emulates_right_click,
-        );
         put_b(&mut f, "autoJump", self.auto_jump);
         put_s(&mut f, "lang", &self.language);
         put_b(&mut f, "forceUnicodeFont", self.force_unicode);
@@ -868,6 +880,40 @@ pub enum Opt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 1.21.5 calls Mob/Monster's SoundSource, not a name guess: every
+    /// Monster (and the HOSTILE overrides) plays on the hostile slider.
+    #[test]
+    fn hostile_mobs_and_voice_events_use_the_hostile_source() {
+        let source = |event: &str| SOUND_SOURCES[sound_source(event)];
+        for event in [
+            "minecraft:entity.warden.heartbeat",
+            "minecraft:entity.breeze.whirl",
+            "minecraft:entity.bogged.ambient",
+            "minecraft:entity.bogged.step",
+            "minecraft:entity.endermite.hurt",
+            "minecraft:entity.vex.charge",
+            "minecraft:entity.shulker.shoot",
+            "minecraft:entity.wither.spawn",
+            "minecraft:entity.ender_dragon.growl",
+            "minecraft:entity.hoglin.angry",
+            "minecraft:entity.zoglin.attack",
+            "minecraft:entity.piglin.angry",
+            "minecraft:entity.piglin_brute.ambient",
+            "minecraft:entity.zombie_villager.cure",
+            "minecraft:entity.creaking.spawn",
+            "minecraft:entity.hostile.hurt",
+            "minecraft:entity.hostile.death",
+        ] {
+            assert_eq!(source(event), "hostile", "{event}");
+        }
+        // The remaining families keep their vanilla sounds.
+        assert_eq!(source("minecraft:entity.cow.ambient"), "neutral");
+        assert_eq!(source("minecraft:entity.player.attack.strong"), "player");
+        assert_eq!(source("minecraft:block.stone.break"), "block");
+        assert_eq!(source("minecraft:item.trident.throw"), "player");
+        // 1.21.5's SimpleSoundInstance.forUI plays on MASTER; there is no UI source.
+        assert_eq!(source("minecraft:ui.button.click"), "master");
+    }
     #[test]
     fn the_narrator_reads_its_status_and_the_voice_under_master() {
         let s = Settings::parse("narrator:2\nsoundCategory_master:0.5\nsoundCategory_voice:0.5\n");
@@ -967,6 +1013,46 @@ mod tests {
         let again = Settings::parse(&out);
         assert_eq!(again.fov, 90.0);
         assert_eq!(again.keys.get("key.jump"), "key.keyboard.j");
+    }
+    #[test]
+    fn graphics_mode_drives_the_quality_fields_and_round_trips() {
+        for (mode, preset, leaves, vignette, radius, transparency) in [
+            (0, "fast", false, false, 5, false),
+            (1, "fancy", true, true, 10, false),
+            (2, "fabulous", true, true, 10, true),
+        ] {
+            let s = Settings::parse(&format!(
+                "graphicsMode:{mode}\ngraphicsPreset:\"custom\"\ncutoutLeaves:false\n"
+            ));
+            assert_eq!(s.graphics_preset, preset);
+            assert_eq!(s.cutout_leaves, leaves);
+            assert_eq!(s.vignette, vignette);
+            assert_eq!(s.weather_radius, radius);
+            assert_eq!(s.improved_transparency, transparency);
+            assert_eq!(s.graphics_mode(), mode);
+            let out = s.serialize();
+            assert!(out.contains(&format!("graphicsMode:{mode}\n")));
+            assert!(!out.contains("graphicsPreset"));
+            assert!(!out.contains("cutoutLeaves"));
+            assert!(!out.contains("improvedTransparency"));
+            assert!(!out.contains("weatherRadius"));
+            let mut again = Settings::parse(&out);
+            assert_eq!(again.graphics_preset, preset);
+            again.set_graphics_mode(mode);
+            assert_eq!(again.graphics_preset, preset);
+            assert_eq!(again.graphics_mode(), mode);
+        }
+    }
+    #[test]
+    fn sound_volumes_are_the_ten_1215_sources() {
+        let s = Settings::parse("soundCategory_master:0.8\nsoundCategory_ui:0.5\n");
+        assert_eq!(SOUND_SOURCES.len(), 10);
+        assert_eq!(s.volumes.len(), 10);
+        assert!(!s.serialize().contains("soundCategory_ui"));
+        let out = s.serialize();
+        for source in SOUND_SOURCES {
+            assert!(out.contains(&format!("soundCategory_{source}:")), "{source}");
+        }
     }
     #[test]
     fn client_information_maps_the_stored_main_hand() {

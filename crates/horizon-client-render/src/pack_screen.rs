@@ -761,6 +761,223 @@ impl PackScreen {
         }
         false
     }
+    /// `TransferableSelectionList.keyPressed`: Space or Enter selects or
+    /// unselects the focused pack, Shift+Up/Down moves it in its list, and the
+    /// arrow keys and Tab move focus and selection like `Screen.keyPressed`.
+    pub fn key_pressed(&mut self, key: winit::keyboard::KeyCode, shift: bool) -> bool {
+        use winit::keyboard::KeyCode as K;
+        if self.confirm.is_some() || self.browser.is_some() {
+            return false;
+        }
+        match key {
+            K::Space | K::Enter => {
+                let Focus::List(side) = self.focus else {
+                    return false;
+                };
+                let Some(i) = self.selected_entry(side) else {
+                    return false;
+                };
+                let Row::Pack(id) = self.lists[side].entries[i].row.clone();
+                self.keyboard_select(side, &id);
+                true
+            }
+            K::ArrowDown | K::ArrowUp if shift => {
+                let Focus::List(side) = self.focus else {
+                    return false;
+                };
+                let Some(i) = self.selected_entry(side) else {
+                    return false;
+                };
+                let Row::Pack(id) = self.lists[side].entries[i].row.clone();
+                self.keyboard_move(side, &id, key == K::ArrowUp);
+                true
+            }
+            K::ArrowDown | K::ArrowUp => {
+                self.arrow_key(key == K::ArrowDown);
+                true
+            }
+            K::ArrowLeft | K::ArrowRight => {
+                self.horizontal_arrow(key == K::ArrowRight);
+                true
+            }
+            K::Tab => {
+                self.tab_focus(!shift);
+                true
+            }
+            _ => false,
+        }
+    }
+    fn selected_entry(&self, side: usize) -> Option<usize> {
+        self.lists[side]
+            .selected
+            .filter(|&i| i < self.lists[side].entries.len())
+    }
+    /// Move keyboard focus to a list and select one of its entries.
+    fn focus_list(&mut self, side: usize, index: Option<usize>) {
+        if self.lists[side].entries.is_empty() {
+            self.set_focus(Focus::None);
+            for l in &mut self.lists {
+                l.focused = false;
+            }
+            return;
+        }
+        self.set_focus(Focus::List(side));
+        for (i, l) in self.lists.iter_mut().enumerate() {
+            l.focused = i == side;
+        }
+        self.lists[side].selected = index.filter(|&i| i < self.lists[side].entries.len());
+        self.ensure_visible(side);
+    }
+    /// `AbstractSelectionList.ensureVisible`: scroll the selected row into view.
+    fn ensure_visible(&mut self, side: usize) {
+        let Some(i) = self.selected_entry(side) else {
+            return;
+        };
+        let l = &mut self.lists[side];
+        let top = l.row_top(i);
+        let bottom = top + ITEM_HEIGHT;
+        let (list_top, list_bottom) = (l.y, l.bottom());
+        if top < list_top {
+            l.set_scroll(l.scroll - f64::from(list_top - top));
+        } else if bottom > list_bottom {
+            l.set_scroll(l.scroll + f64::from(bottom - list_bottom));
+        }
+    }
+    /// `TransferableSelectionList.PackEntry.keyboardSelection`: select or
+    /// unselect the pack, then focus the first entry of the other list. An
+    /// incompatible pack opens its confirmation instead of being selected.
+    fn keyboard_select(&mut self, side: usize, id: &str) {
+        let Some(index) = self.model_index(side, id) else {
+            return;
+        };
+        let selected = side == 1;
+        let can_select = self.model.can_select(selected, index);
+        let can_unselect = self.model.can_unselect(selected, index);
+        if can_select {
+            if self
+                .info(id)
+                .is_some_and(|p| p.compat != Compat::Compatible)
+            {
+                self.open_confirm(id);
+                return;
+            }
+            if self.model.activate(selected, index, true) {
+                self.changed = true;
+                self.populate();
+                self.focus_list(1 - side, Some(0));
+            }
+        } else if can_unselect && self.model.activate(selected, index, false) {
+            self.changed = true;
+            self.populate();
+            self.focus_list(1 - side, Some(0));
+        }
+    }
+    /// `PackEntry.keyboardMoveUp` / `keyboardMoveDown`.
+    fn keyboard_move(&mut self, side: usize, id: &str, up: bool) {
+        let Some(index) = self.model_index(side, id) else {
+            return;
+        };
+        if self.model.move_by(side == 1, index, up) {
+            self.changed = true;
+            self.populate();
+            self.ensure_visible(side);
+        }
+    }
+    /// `ObjectSelectionList.nextFocusPath` / `Screen.keyPressed` for Up/Down.
+    fn arrow_key(&mut self, down: bool) {
+        match self.focus {
+            Focus::List(side) => {
+                let len = self.lists[side].entries.len();
+                if len == 0 {
+                    return;
+                }
+                let next = match self.lists[side].selected {
+                    Some(i) if down => (i + 1 < len).then_some(i + 1),
+                    Some(i) => i.checked_sub(1),
+                    None if down => Some(0),
+                    None => Some(len - 1),
+                };
+                self.lists[side].selected = next;
+                self.ensure_visible(side);
+            }
+            Focus::Button(i) => {
+                if !down {
+                    self.focus_list(if i == 0 { 0 } else { 1 }, Some(0));
+                }
+            }
+            Focus::None => {
+                let Some(side) = [0usize, 1]
+                    .into_iter()
+                    .find(|&side| !self.lists[side].entries.is_empty())
+                else {
+                    return;
+                };
+                let len = self.lists[side].entries.len();
+                let index = if down { 0 } else { len - 1 };
+                self.focus_list(side, Some(index));
+            }
+        }
+    }
+    /// Left/Right arrow focus navigation between the two lists and buttons.
+    fn horizontal_arrow(&mut self, right: bool) {
+        match self.focus {
+            Focus::List(side) => {
+                let target = if right {
+                    side + 1
+                } else {
+                    side.checked_sub(1).unwrap_or(1)
+                };
+                if target < 2 && !self.lists[target].entries.is_empty() {
+                    let keep = self.selected_entry(target).unwrap_or(0);
+                    self.focus_list(target, Some(keep));
+                }
+            }
+            Focus::Button(i) => self.set_focus(Focus::Button(1 - i)),
+            Focus::None => {
+                let side = usize::from(right);
+                let side = if self.lists[side].entries.is_empty() {
+                    1 - side
+                } else {
+                    side
+                };
+                if !self.lists[side].entries.is_empty() {
+                    self.focus_list(side, Some(0));
+                }
+            }
+        }
+    }
+    /// Tab focus navigation over the children in `PackSelectionScreen.init`
+    /// order: the available list, the selected list, Open Pack Folder, Done.
+    fn tab_focus(&mut self, forward: bool) {
+        let order: Vec<usize> = [0usize, 1, 2, 3]
+            .into_iter()
+            .filter(|&slot| slot >= 2 || !self.lists[slot].entries.is_empty())
+            .collect();
+        if order.is_empty() {
+            return;
+        }
+        let current = match self.focus {
+            Focus::None => None,
+            Focus::List(side) => Some(side),
+            Focus::Button(i) => Some(2 + i),
+        };
+        let at = current.and_then(|c| order.iter().position(|&s| s == c));
+        let next = match at {
+            Some(i) if forward => order[(i + 1) % order.len()],
+            Some(i) => order[(i + order.len() - 1) % order.len()],
+            None if forward => order[0],
+            None => *order.last().unwrap(),
+        };
+        if next < 2 {
+            let keep = self.selected_entry(next).unwrap_or(0);
+            self.focus_list(next, Some(keep));
+        } else {
+            self.set_focus(Focus::Button(next - 2));
+            for l in &mut self.lists {
+                l.focused = false;
+            }
+        }
+    }
     /// The mouse wheel (`AbstractScrollArea.mouseScrolled`).
     /// The pointer moved with the button held: a held scrollbar follows it.
     pub fn drag(&mut self, y: f64) {
@@ -1949,5 +2166,166 @@ mod layout_tests {
         l.set_scroll(1e9);
         assert_eq!(l.scroll as i32, l.max_scroll());
         assert_eq!(l.scroller_top(), l.bottom() - 32);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+    use winit::keyboard::KeyCode as K;
+
+    fn pack(id: &str, required: bool, compat: Compat) -> PackInfo {
+        PackInfo {
+            id: id.into(),
+            title: Text::literal(id),
+            description: Text::literal(""),
+            description_style: Style::default(),
+            source: Source::BuiltIn,
+            compat,
+            icon: None,
+            required,
+            position: if required {
+                Position::Bottom
+            } else {
+                Position::Top
+            },
+            fixed: false,
+        }
+    }
+    fn entries(screen: &PackScreen, side: usize) -> Vec<String> {
+        screen.lists[side]
+            .entries
+            .iter()
+            .map(|e| {
+                let Row::Pack(id) = &e.row;
+                id.clone()
+            })
+            .collect()
+    }
+    fn make(atlas: &HudAtlas, packs: Vec<PackInfo>, selected: &[&str]) -> PackScreen {
+        let m = crate::screen_draw::Measure(&atlas.font);
+        let selected: Vec<String> = selected.iter().map(|s| (*s).to_owned()).collect();
+        PackScreen::new(
+            &m,
+            tr("resourcePack.title"),
+            480,
+            320,
+            false,
+            packs,
+            &selected,
+        )
+    }
+
+    #[test]
+    fn space_selects_and_unselects_and_moves_focus_to_the_other_list() {
+        let atlas =
+            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
+                .unwrap();
+        let mut s = make(
+            &atlas,
+            vec![
+                pack("file/A", false, Compat::Compatible),
+                pack("file/B", false, Compat::Compatible),
+                pack("vanilla", true, Compat::Compatible),
+            ],
+            &[],
+        );
+        assert_eq!(entries(&s, 0), ["file/A", "file/B"]);
+        assert!(s.key_pressed(K::ArrowDown, false));
+        assert_eq!(s.focus, Focus::List(0));
+        assert_eq!(s.lists[0].selected, Some(0));
+        assert!(s.key_pressed(K::Space, false));
+        assert_eq!(entries(&s, 0), ["file/B"]);
+        assert_eq!(entries(&s, 1)[0], "file/A");
+        assert_eq!(s.focus, Focus::List(1));
+        assert_eq!(s.lists[1].selected, Some(0));
+        assert!(s.changed);
+        s.changed = false;
+        assert!(s.key_pressed(K::Enter, false));
+        assert_eq!(entries(&s, 0), ["file/A", "file/B"]);
+        assert!(!entries(&s, 1).iter().any(|id| id == "file/A"));
+        assert_eq!(s.focus, Focus::List(0));
+        assert_eq!(s.lists[0].selected, Some(0));
+        assert!(s.changed);
+    }
+
+    #[test]
+    fn shift_arrows_move_the_selected_pack_and_keep_selection_on_it() {
+        let atlas =
+            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
+                .unwrap();
+        let mut s = make(
+            &atlas,
+            vec![
+                pack("file/A", false, Compat::Compatible),
+                pack("file/B", false, Compat::Compatible),
+                pack("vanilla", true, Compat::Compatible),
+            ],
+            &["file/A", "file/B"],
+        );
+        let order = entries(&s, 1);
+        assert_eq!(order.len(), 3);
+        s.focus = Focus::List(1);
+        s.lists[1].focused = true;
+        s.lists[1].selected = Some(0);
+        let moved = order[0].clone();
+        assert!(s.key_pressed(K::ArrowDown, true));
+        let after = entries(&s, 1);
+        assert_eq!(after[1], moved);
+        assert_eq!(s.lists[1].selected, Some(1));
+        assert!(s.changed);
+        assert!(s.key_pressed(K::ArrowUp, true));
+        assert_eq!(entries(&s, 1), order);
+        assert_eq!(s.lists[1].selected, Some(0));
+    }
+
+    #[test]
+    fn an_incompatible_pack_opens_its_confirmation_from_the_keyboard() {
+        let atlas =
+            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
+                .unwrap();
+        let mut s = make(
+            &atlas,
+            vec![
+                pack("file/Bad", false, Compat::TooNew),
+                pack("vanilla", true, Compat::Compatible),
+            ],
+            &[],
+        );
+        assert!(s.key_pressed(K::ArrowDown, false));
+        assert!(s.key_pressed(K::Enter, false));
+        assert!(s.confirming());
+        assert!(!s.model.selected.iter().any(|p| p.id == "file/Bad"));
+        assert_eq!(s.focus, Focus::None);
+    }
+
+    #[test]
+    fn arrows_and_tab_navigate_lists_and_footer_buttons() {
+        let atlas =
+            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
+                .unwrap();
+        let mut s = make(
+            &atlas,
+            vec![
+                pack("file/A", false, Compat::Compatible),
+                pack("file/B", false, Compat::Compatible),
+                pack("vanilla", true, Compat::Compatible),
+            ],
+            &[],
+        );
+        assert!(s.key_pressed(K::ArrowDown, false));
+        assert_eq!(s.lists[0].selected, Some(0));
+        assert!(s.key_pressed(K::ArrowDown, false));
+        assert_eq!(s.lists[0].selected, Some(1));
+        assert!(s.key_pressed(K::ArrowUp, false));
+        assert_eq!(s.lists[0].selected, Some(0));
+        assert!(s.key_pressed(K::Tab, false));
+        assert_eq!(s.focus, Focus::List(1));
+        assert!(s.key_pressed(K::Tab, false));
+        assert_eq!(s.focus, Focus::Button(0));
+        assert!(s.key_pressed(K::Tab, false));
+        assert_eq!(s.focus, Focus::Button(1));
+        assert!(s.key_pressed(K::Tab, true));
+        assert_eq!(s.focus, Focus::Button(0));
     }
 }

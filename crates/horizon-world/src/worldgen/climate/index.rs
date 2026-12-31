@@ -210,7 +210,8 @@ pub struct ClimateIndex<T> {
 }
 impl<T> ClimateIndex<T> {
     pub fn new(entries: Vec<(ParameterPoint, T)>) -> Result<Self, IndexError> {
-        Self::with_branching(entries, 19)
+        // 1.21.5 Climate.RTree.CHILDREN_PER_NODE = 6.
+        Self::with_branching(entries, 6)
     }
     pub fn with_branching(
         entries: Vec<(ParameterPoint, T)>,

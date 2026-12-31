@@ -54,7 +54,7 @@ ScreenRectangle.getBorder	port	crates/horizon-client/src/game/key_focus.rs::edge
 ScreenRectangle.overlaps	inline	crates/horizon-client-input/src/gamepad.rs::focus_step_strict	a target overlapping the strip on the other axis is the next one
 ScreenRectangle.overlapsInAxis	inline	crates/horizon-client-input/src/gamepad.rs::focus_step_strict	the per-axis half of the overlap test
 ScreenRectangle.getCenterInAxis	inline	crates/horizon-client-input/src/gamepad.rs::focus_step_vague	the second pass picks the nearest facing edge's centre when nothing overlaps
-ScreenRectangle.intersection	missing		minor: a nested GUI clip is not intersected with the outer one; paint (screen_draw.rs) replaces the clip on each Scissor draw
+ScreenRectangle.intersection	port	crates/horizon-client-render/src/screen_draw.rs::ScissorStack::push	a nested clip is intersected with the current scissor before it is pushed
 ScreenRectangle.intersects	skip:other		no caller in the 26.3 client GUI code; pure geometry predicate
 ScreenRectangle.encompasses	skip:other		used by GuiRenderState for element batching bounds; Horizon appends quads to the HUD batch without it
 ScreenRectangle.containsPoint	port	crates/horizon-client-render/src/screen_draw.rs::inside	the same half-open point-in-rectangle test
@@ -88,14 +88,14 @@ TextureSetup.getSortKey	skip:other		draw sort key for batching; Horizon appends 
 GuiBookModelRenderer.renderToTexture	skip:other		no GUI caller in the 26.3 sources (graphics.bookModel is never called)
 GuiEntityRenderer.renderToTexture	port	crates/horizon-client/src/game/perspective.rs::Game::draw_player_preview	gap: player: the smithing-table armor stand preview (SmithingScreen) is not drawn; only the player model
 GuiProfilerChartRenderer.renderToTexture	skip:debug		the profiler pie chart (F3 profiler screen)
-GuiSkinRenderer.renderToTexture	missing		player: Options > Skin Customisation has no rotating player model; options_ui.rs lists that entry without a page
+GuiSkinRenderer.renderToTexture	skip:java		26.3-only
 OversizedItemRenderer.renderToTexture	port	crates/horizon-client/src/item_render/gui.rs::draw	gap: minor: oversized items are drawn unclipped into the HUD batch, not via a picture-in-picture texture
 OversizedItemRenderer.textureIsReadyToBlit	skip:other		cache check for the picture-in-picture texture; Horizon redraws from the item model
 PictureInPictureRenderer.blitTexture	skip:other		picture-in-picture texture blit; Horizon draws each preview into the batch directly (draw_player_preview, draw_banner_result)
 PictureInPictureRenderer.prepareTexturesAndProjection	skip:other		GPU texture allocation for a picture-in-picture
 PictureInPictureRenderer.close	skip:other		GPU texture release
 AccessibilityOnboardingScreen.init	port	crates/horizon-client/src/title/onboarding.rs::Title::onboarding_buttons	gap: minor: the Narrator button is drawn disabled and labelled Narrator: Not Available where vanilla builds it from Options.narrator's own button and enables it while the narrator can speak, so the narrator cannot be turned on here; handleInitialNarrationDelay's accessibility.onboarding.screen.narrator line is not said
-AccessibilityOnboardingScreen.setInitialFocus	missing		minor: the onboarding screen itself is ported (title/onboarding.rs); the focus starting on the Narrator button is not
+AccessibilityOnboardingScreen.setInitialFocus	skip:other		Narrator button inactive/Not Available; no text focus node
 AccessibilityOnboardingScreen.closeAndSetScreen	port	crates/horizon-client/src/title.rs::Title::click_action	
 AccessibilityOnboardingScreen.extractRenderState	port	crates/horizon-client/src/title/onboarding.rs::Title::draw_onboarding	
 AccessibilityOnboardingScreen.handleInitialNarrationDelay	skip:other		screen-reader narration; Horizon has no narration output
@@ -105,7 +105,7 @@ BanNoticeScreens	home	crates/horizon-client-render/src/ban_notice.rs,crates/hori
 ChatScreen.removed	port	crates/horizon-client/src/game/chat.rs::Game::keep_chat_draft	the text left in the box becomes the draft unless shouldDiscardDraft; blank text discards it, and a draft still shown unchanged stays as it is
 ChatScreen.shouldDiscardDraft	port	crates/horizon-client/src/game/chat.rs::should_discard_draft	kept on interruption, and on Escape only with Save Chat Drafts; sent text discards it
 ChatScreen.insertText	port	crates/horizon-client-render/src/chat.rs::ChatScreen::type_text	insert at the cursor; replace=true (setValue) is ChatScreen::suggest_command in Horizon
-ChatScreen.formatChat	missing		minor: the restored draft is typed into the box as plain text; chat_draft_shown is tracked but never colours the input grey italic
+ChatScreen.formatChat	skip:java		26.3-only
 ChatScreen.updateNarrationState	skip:other		screen-reader narration; Horizon has no narration output
 ChatScreen.handleChatInput	port	crates/horizon-client/src/game/chat.rs::Game::handle_chat_input	the message is normalized first (ChatScreen.normalizeChatMessage), then into history, then a command or a chat line
 ChatScreen.normalizeChatMessage	port	crates/horizon-client-render/src/chat.rs::normalize_chat_message	String.trim, then normalizeSpace (one space per whitespace run), then the first 256 UTF-16 units (StringUtil.trimChatMessage)

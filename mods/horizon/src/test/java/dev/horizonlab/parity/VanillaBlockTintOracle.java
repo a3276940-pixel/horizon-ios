@@ -25,8 +25,7 @@ public final class VanillaBlockTintOracle {
                 var row = value.getAsJsonArray();
                 int stateId = row.get(0).getAsInt(), index = row.get(1).getAsInt();
                 var state = Block.stateById(stateId);
-                var source = index < 0 ? null : colors.getTintSource(state, index);
-                int color = source == null ? -1 : source.color(state);
+                int color = index < 0 ? -1 : colors.getColor(state, (net.minecraft.world.level.BlockAndTintGetter) null, null, index);
                 output.write(stateId + " " + index + " " + color + "\n");
             }
         }

@@ -3,7 +3,8 @@ use horizon_core::{
         CachingDensitySampler, ConstantSampler, ContextBoundSampler, DensitySampler, SampleError,
         SamplerContext, WorldField, WorldFields,
     },
-    noise::{DensityVolume, NanRange, Noise},
+    density::NoiseSource,
+    noise::DensityVolume,
     position::{BlockPos, ChunkPos},
     random::{RandomSource, XoroshiroRandom},
 };
@@ -55,15 +56,12 @@ impl TerrainBlockStates for Properties {
 }
 #[derive(Debug)]
 struct Zero;
-impl Noise for Zero {
-    fn range(&self) -> Result<[f32; 2], NanRange> {
-        Ok([0.; 2])
+impl NoiseSource for Zero {
+    fn get_value(&self, _: f64, _: f64, _: f64) -> f64 {
+        0.0
     }
-    fn get2(&self, _: f64, _: f64) -> f32 {
-        0.
-    }
-    fn get3(&self, _: f64, _: f64, _: f64) -> f32 {
-        0.
+    fn max_value(&self) -> f64 {
+        0.0
     }
 }
 struct Surface {
@@ -89,7 +87,7 @@ impl MaterialSurfaceQueries for Surface {
 #[derive(Debug)]
 struct Count(Arc<AtomicUsize>);
 impl DensitySampler for Count {
-    fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
+    fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f64, SampleError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(42.)
     }
@@ -97,7 +95,7 @@ impl DensitySampler for Count {
 #[derive(Debug)]
 struct Fails;
 impl DensitySampler for Fails {
-    fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
+    fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f64, SampleError> {
         Err(SampleError::RecursiveCache)
     }
 }
@@ -197,6 +195,7 @@ fn density_context_survives_success_binding_failure_and_partial_chunk_failure() 
                 density_context: &mut context,
                 write_min_y: 0,
                 write_max_y: 15,
+                legacy: false,
             },
             &extensions,
         );

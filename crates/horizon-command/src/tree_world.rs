@@ -59,7 +59,7 @@ pub fn register(d: &mut Dispatcher, root: usize) {
     let f = d.argument(
         feature,
         "feature",
-        ArgType::ResKey("worldgen/configured_feature"),
+        ArgType::ResKey("minecraft:worldgen/configured_feature"),
     );
     d.executes(f, "place.feature");
     let pos = d.argument(f, "pos", ArgType::BlockPos);
@@ -179,8 +179,7 @@ fn sounds(d: &mut Dispatcher, root: usize) {
     let any = d.literal(stop_targets, "*");
     let any_sound = d.argument(any, "sound", ArgType::Id("sounds"));
     d.executes(any_sound, "stopsound");
-    // SoundSource (1.21.5) has no `ui`.
-    for source in SOUND_SOURCES.into_iter().filter(|s| *s != "ui") {
+    for source in SOUND_SOURCES {
         let s = d.literal(sound, source);
         d.executes(s, "playsound");
         let targets = d.argument(s, "targets", PLAYERS);

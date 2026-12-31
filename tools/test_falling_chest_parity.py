@@ -76,7 +76,7 @@ def run_side(command, out, label):
         server.wait_for(r'Done \(')
         reply('tick freeze')
         reply('tick rate 200')
-        reply('gamerule minecraft:spawn_mobs false')
+        reply('gamerule doMobSpawning false')
         reply('forceload add 0 0 31 31')
         deadline = time.monotonic() + 300
         while True:

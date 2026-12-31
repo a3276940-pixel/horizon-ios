@@ -8,8 +8,11 @@
 //!   `SimulationDistanceValidator`, `CarpetPermissionLevel`), `Validators.CommandLevel` for the
 //!   rules in the `command` category;
 //! - `opPlayerNoCheat`, `optimizedFastEntityMovement`, `optimizedHardHitBoxEntityCollision`,
-//!   `dustTrapdoorReintroduced`: Carpet TIS Addition 1.71.1 (`CarpetTISAdditionSettings`, texts
-//!   from its `en_us.json`), which also adds the `Carpet TIS Addition version:` line;
+//!   `dustTrapdoorReintroduced`, `commandLifeTime`, `lifeTimeTrackerConsidersMobcap`,
+//!   `HUDLoggerUpdateInterval`, `syncServerMsptMetricsData`, `tiscmNetworkProtocol`: Carpet
+//!   TIS Addition 1.71.1 (`CarpetTISAdditionSettings`, `TISCMProtocolRuleListener`, texts
+//!   from its `en_us`, plus its `SettingsMigration` and rule-disabling notes), which also
+//!   adds the `Carpet TIS Addition version:` line;
 //! - ShulkerFix 1.7.4's seven rules (`ShulkerFixSettings`, texts from `shulkerfix/lang/en_us.json`);
 //! - `/carpet`, `carpet.conf`: `carpet.api.settings.SettingsManager`, `ParsedRule`, `Validator`,
 //!   `RuleHelper`, `Messenger`, `Translations`.
@@ -67,9 +70,19 @@ enum Check {
     Stackable,
     Distance(&'static str),
     CarpetPermission,
+    /// TIS's `PositiveNumber` validator: an Int rule must be greater than 0.
+    PositiveNumber,
 }
 
-#[derive(Debug)]
+/// Why a rule is disabled: TIS rule-disabling (`@Rule(…, disabled = …)`), shown as a note
+/// at the top of the rule's menu instead of the rule being usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisabledNote {
+    pub message: &'static str,
+    pub reasons: &'static [&'static str],
+}
+
+#[derive(Clone, Debug)]
 pub struct RuleDef {
     pub name: &'static str,
     pub module: Module,
@@ -83,6 +96,8 @@ pub struct RuleDef {
     check: Check,
     /// `<manager>.rule.<name>.name` exists: the menu shows `Name (rule)`.
     tr_name: Option<&'static str>,
+    /// Set when the rule is disabled and its menu shows why.
+    disabled: Option<DisabledNote>,
 }
 
 const BOOL: &[&str] = &["true", "false"];
@@ -114,6 +129,7 @@ const fn rule(
         default,
         check: Check::None,
         tr_name: None,
+        disabled: None,
     }
 }
 
@@ -248,6 +264,52 @@ static RULES: &[RuleDef] = &[
         ),
         Check::Distance("simulation distance"),
     ),
+    rule(
+        "hopperCounters",
+        Core,
+        "hoppers pointing to wool will count items passing through them",
+        &[
+            "Enables /counter command, and actions while placing red and green carpets on wool blocks",
+            "Use /counter <color?> reset to reset the counter, and /counter <color?> to query",
+            "In survival, place green carpet on same color wool to query, red to reset the counters",
+            "Counters are global and shared between players, 16 channels available",
+            "Items counted are destroyed, count up to one stack per tick per hopper",
+        ],
+        &["command", "creative", "feature"],
+        Bool,
+        "false",
+    ),
+    rule(
+        "allowSpawningOfflinePlayers",
+        Core,
+        "Spawn offline players in online mode if online-mode player with specified name does not exist",
+        &[],
+        &["command"],
+        Bool,
+        "true",
+    ),
+    rule(
+        "allowListingFakePlayers",
+        Core,
+        "Allows listing fake players on the multiplayer screen",
+        &[],
+        &["command"],
+        Bool,
+        "false",
+    ),
+    with_options(
+        rule(
+            "defaultLoggers",
+            Core,
+            "sets these loggers in their default configurations for all new players",
+            &["use csv, like 'tps,mobcaps' for multiple loggers, none for nothing"],
+            &["creative", "survival"],
+            Str,
+            "none",
+        ),
+        &["none", "tps", "mobcaps,tps"],
+        false,
+    ),
     // Carpet TIS Addition 1.71.1
     named(
         rule(
@@ -309,6 +371,114 @@ static RULES: &[RuleDef] = &[
             "false",
         ),
         "optimizedHardHitBoxEntityCollision",
+    ),
+    named(
+        with_options(
+            rule(
+                "commandLifeTime",
+                CarpetTis,
+                "Enables /lifetime command to track entity lifetime and so on",
+                &["Useful for mob farm debugging etc."],
+                &["TIS", "command"],
+                Str,
+                "true",
+            ),
+            COMMAND_OPTIONS,
+            true,
+        ),
+        "commandLifeTime",
+    ),
+    named(
+        rule(
+            "lifeTimeTrackerConsidersMobcap",
+            CarpetTis,
+            "Strategy for lifetime tracker to deal with mob that doesn't count towards mobcap",
+            &[
+                "true: Don't track mobs that don't count towards mobcap, and treat mobs as removal as soon as they don't affect mobcap e.g. right when they pick up some items. Good for mob farm designing",
+                "false: Tracks everything it can track and mark mobs as removal when they actually get removed. Good for raid testing or non-mobfarms",
+            ],
+            &["TIS", "creative"],
+            Bool,
+            "true",
+        ),
+        "lifeTimeTrackerConsidersMobcap",
+    ),
+    named(
+        with_options(
+            rule(
+                "HUDLoggerUpdateInterval",
+                CarpetTis,
+                "Overwrite HUD loggers update interval (gametick)",
+                &[],
+                &["TIS", "carpet_mod"],
+                Int,
+                "20",
+            ),
+            &["1", "5", "20", "100"],
+            false,
+        ),
+        "HUDLoggerUpdateInterval",
+    ),
+    named(
+        rule(
+            "syncServerMsptMetricsData",
+            CarpetTis,
+            "Sync server's mspt metrics data to the client, so players can see that in the debug screen with F3 + ALT",
+            &["Carpet TIS Addition is required to be installed on the client"],
+            &["TIS", "TISCM_protocol"],
+            Bool,
+            "false",
+        ),
+        "syncServerMsptMetricsData",
+    ),
+    named(
+        rule(
+            "tiscmNetworkProtocol",
+            CarpetTis,
+            "The switch of the TISCM network protocol",
+            &[],
+            &["TIS", "TISCM_protocol"],
+            Bool,
+            "false",
+        ),
+        "tiscmNetworkProtocol",
+    ),
+    named(
+        with_options(
+            rule(
+                "commandSpeedTest",
+                CarpetTis,
+                "Enables /speedtest command for network speed test",
+                &[
+                    "You can change the maximum allowed test size with rule speedTestCommandMaxTestSize",
+                ],
+                &["TIS", "command", "TISCM_protocol"],
+                Str,
+                "false",
+            ),
+            COMMAND_OPTIONS,
+            true,
+        ),
+        "commandSpeedTest",
+    ),
+    named(
+        with_check(
+            with_options(
+                rule(
+                    "speedTestCommandMaxTestSize",
+                    CarpetTis,
+                    "The max test size in MiB when using the /speedtest command for network speed test",
+                    &[],
+                    &["TIS", "command"],
+                    Int,
+                    "10",
+                ),
+                &["10", "100", "1024", "10240"],
+                false,
+            ),
+            Check::PositiveNumber,
+        ),
+        "speedTestCommandMaxTestSize",
     ),
     // ShulkerFix 1.7.4
     named(
@@ -535,6 +705,15 @@ fn canonical(kind: Kind, text: &str) -> Option<String> {
     }
 }
 
+/// TIS `SettingsMigration`: names in `carpet.conf` that were renamed (the old spelling is
+/// replaced by the new one when Carpet TIS is on).
+fn migrate_rule_name(name: &str) -> &str {
+    match name {
+        "natualSpawningUse13Heightmap" => "naturalSpawningUse13Heightmap",
+        other => other,
+    }
+}
+
 /// `StringReader.isAllowedInUnquotedString`.
 fn word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+')
@@ -704,6 +883,27 @@ impl Carpet {
                     );
                 }
             }
+            Check::PositiveNumber => {
+                if !value.parse::<i32>().is_ok_and(|n| n > 0) {
+                    return fail(out, Some("Must be a positive number"));
+                }
+            }
+        }
+        // TIS `TISCMProtocolRuleListener` (attached to every `TISCM_protocol` rule): a
+        // boolean rule there other than `tiscmNetworkProtocol` turning on while
+        // `tiscmNetworkProtocol` is off warns the source (`tiscm_protocol.protocol_not_enabled`
+        // in TIS's en_us, shown gray italic).
+        if source.is_some()
+            && def.kind == Kind::Bool
+            && value.as_str() == "true"
+            && def.name != "tiscmNetworkProtocol"
+            && def.categories.contains(&"TISCM_protocol")
+            && self.get("tiscmNetworkProtocol") != Some("true")
+        {
+            out.push(c([format!(
+                "gi [Warning] TISCM network protocol is not enabled. You need to set rule tiscmNetworkProtocol to true to make rule {} work",
+                def.name
+            )]));
         }
         if source.is_none() || self.value(def) != value {
             self.values.insert(def.name, value);
@@ -720,7 +920,7 @@ impl Carpet {
             if line.eq_ignore_ascii_case("locked") {
                 locked = true;
             }
-            let (name, value) = match line.find(char::is_whitespace) {
+            let (raw_name, value) = match line.find(char::is_whitespace) {
                 Some(_) => {
                     // `line.split("\\s+", 2)`: a leading run of whitespace gives an empty name.
                     let end = line.find(char::is_whitespace).unwrap_or(line.len());
@@ -732,6 +932,12 @@ impl Carpet {
             if value.is_empty() {
                 continue;
             }
+            // TIS's `SettingsMigration` applies only when the TIS module is on.
+            let name = if self.modules.carpet_tis {
+                migrate_rule_name(raw_name)
+            } else {
+                raw_name
+            };
             if (rules.is_empty() && name.starts_with('#')) || value.starts_with('#') {
                 continue;
             }
@@ -937,15 +1143,20 @@ impl Carpet {
 
     /// `displayRuleMenu`.
     fn rule_menu(&self, def: &'static RuleDef) -> Vec<Message> {
-        let mut out = vec![
-            c([""]),
-            c([
-                format!("wb {}", Self::translated_name(def)),
-                format!("!/carpet {}", def.name),
-                "^g refresh".into(),
-            ]),
-            c([format!("w {}", def.desc)]),
-        ];
+        let mut out = Vec::new();
+        if let Some(note) = def.disabled {
+            out.push(c([format!("r {}", note.message)]));
+            for reason in note.reasons {
+                out.push(c([format!("n - {reason}")]));
+            }
+        }
+        out.push(c([""]));
+        out.push(c([
+            format!("wb {}", Self::translated_name(def)),
+            format!("!/carpet {}", def.name),
+            "^g refresh".into(),
+        ]));
+        out.push(c([format!("w {}", def.desc)]));
         out.extend(def.extra.iter().map(|e| c([format!("g {e}")])));
         let mut tags: Vec<Field> = vec![c(["w Tags: "]).into()];
         for t in def.categories {
@@ -1312,7 +1523,67 @@ impl Carpet {
         a.wire_ignores_trapdoors = dust;
         a.wire_survives_anywhere = dust;
         a.fast_redstone_dust = flag("fastRedstoneDust");
+        a.hopper_counters = self.hopper_counters();
+        a.op_player_no_cheat = self.op_player_no_cheat();
+        a.life_time_tracker_considers_mobcap = self.lifetime_considers_mobcap();
         a
+    }
+
+    /// Carpet `hopperCounters`.
+    pub fn hopper_counters(&self) -> bool {
+        self.get("hopperCounters") == Some("true")
+    }
+
+    /// TIS `opPlayerNoCheat`.
+    pub fn op_player_no_cheat(&self) -> bool {
+        self.get("opPlayerNoCheat") == Some("true")
+    }
+
+    /// Carpet `allowSpawningOfflinePlayers` (true when the rule is absent).
+    pub fn allow_spawning_offline_players(&self) -> bool {
+        self.get("allowSpawningOfflinePlayers")
+            .is_none_or(|v| v == "true")
+    }
+
+    /// Carpet `allowListingFakePlayers`.
+    pub fn allow_listing_fake_players(&self) -> bool {
+        self.get("allowListingFakePlayers") == Some("true")
+    }
+
+    /// Carpet `defaultLoggers` (`"none"` when the rule is absent).
+    pub fn default_loggers(&self) -> &str {
+        self.get("defaultLoggers").unwrap_or("none")
+    }
+
+    /// TIS `HUDLoggerUpdateInterval` in gameticks (20 when the rule is absent).
+    pub fn hud_logger_update_interval(&self) -> i32 {
+        self.get("HUDLoggerUpdateInterval")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20)
+    }
+
+    /// TIS `lifeTimeTrackerConsidersMobcap` (true when the rule is absent).
+    pub fn lifetime_considers_mobcap(&self) -> bool {
+        self.get("lifeTimeTrackerConsidersMobcap")
+            .is_none_or(|v| v == "true")
+    }
+
+    /// TIS `tiscmNetworkProtocol`.
+    pub fn tiscm_network_protocol(&self) -> bool {
+        self.get("tiscmNetworkProtocol") == Some("true")
+    }
+
+    /// TIS `syncServerMsptMetricsData`.
+    pub fn sync_server_mspt_metrics_data(&self) -> bool {
+        self.get("syncServerMsptMetricsData") == Some("true")
+    }
+
+    /// TIS `speedTestCommandMaxTestSize` (10 when the rule is absent or not a positive number).
+    pub fn speed_test_command_max_test_size(&self) -> i32 {
+        self.get("speedTestCommandMaxTestSize")
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(10)
     }
 
     /// `viewDistance` as set (0: use server.properties).
@@ -1405,6 +1676,19 @@ mod tests {
         assert_eq!(carpet.get("commandPlayer"), Some("0"));
         assert!(carpet.command_rule_allows("commandPlayer", 0));
         assert!(carpet.get("optimizedFastEntityMovement") == Some("true"));
+        // The new rules keep their defaults (or the conf's value: opPlayerNoCheat true).
+        assert!(!a.hopper_counters);
+        assert!(a.op_player_no_cheat);
+        assert!(a.life_time_tracker_considers_mobcap);
+        assert!(!carpet.hopper_counters());
+        assert!(carpet.op_player_no_cheat());
+        assert!(carpet.allow_spawning_offline_players());
+        assert!(!carpet.allow_listing_fake_players());
+        assert_eq!(carpet.default_loggers(), "none");
+        assert_eq!(carpet.hud_logger_update_interval(), 20);
+        assert!(carpet.lifetime_considers_mobcap());
+        assert!(!carpet.tiscm_network_protocol());
+        assert!(!carpet.sync_server_mspt_metrics_data());
     }
 
     #[test]
@@ -1422,6 +1706,637 @@ mod tests {
         assert!(!a.wire_ignores_trapdoors);
         assert_eq!(a.shulker.shulker_box_stack_size, 64);
         assert!(carpet.def("hopperShulkerStacking").is_none());
+        // New core rules exist, the new TIS rules do not.
+        assert!(carpet.def("hopperCounters").is_some());
+        assert!(carpet.def("allowSpawningOfflinePlayers").is_some());
+        assert!(carpet.def("allowListingFakePlayers").is_some());
+        assert!(carpet.def("defaultLoggers").is_some());
+        assert!(carpet.def("commandLifeTime").is_none());
+        assert!(carpet.def("lifeTimeTrackerConsidersMobcap").is_none());
+        assert!(carpet.def("HUDLoggerUpdateInterval").is_none());
+        assert!(carpet.def("syncServerMsptMetricsData").is_none());
+        assert!(carpet.def("tiscmNetworkProtocol").is_none());
+        assert!(carpet.def("commandSpeedTest").is_none());
+        assert!(carpet.def("speedTestCommandMaxTestSize").is_none());
+    }
+
+    #[test]
+    fn modules_gate_the_new_rules() {
+        let core_only = Carpet::new(Modules {
+            carpet: true,
+            ..Modules::default()
+        });
+        assert!(core_only.def("hopperCounters").is_some());
+        assert!(core_only.def("defaultLoggers").is_some());
+        assert!(core_only.def("commandLifeTime").is_none());
+        assert!(core_only.def("lifeTimeTrackerConsidersMobcap").is_none());
+        assert!(core_only.def("HUDLoggerUpdateInterval").is_none());
+        assert!(core_only.def("syncServerMsptMetricsData").is_none());
+        assert!(core_only.def("tiscmNetworkProtocol").is_none());
+        assert!(core_only.def("commandSpeedTest").is_none());
+        assert!(core_only.def("speedTestCommandMaxTestSize").is_none());
+
+        let tis_only = Carpet::new(Modules {
+            carpet_tis: true,
+            ..Modules::default()
+        });
+        assert!(tis_only.def("commandLifeTime").is_some());
+        assert!(tis_only.def("lifeTimeTrackerConsidersMobcap").is_some());
+        assert!(tis_only.def("HUDLoggerUpdateInterval").is_some());
+        assert!(tis_only.def("opPlayerNoCheat").is_some());
+        assert!(tis_only.def("syncServerMsptMetricsData").is_some());
+        assert!(tis_only.def("tiscmNetworkProtocol").is_some());
+        assert!(tis_only.def("commandSpeedTest").is_some());
+        assert!(tis_only.def("speedTestCommandMaxTestSize").is_some());
+        assert!(tis_only.def("hopperCounters").is_none());
+        assert!(tis_only.def("defaultLoggers").is_none());
+    }
+
+    #[test]
+    fn new_rules_keep_their_metadata() {
+        let carpet = Carpet::new(ALL);
+        let hopper = carpet.def("hopperCounters").unwrap();
+        assert_eq!(hopper.kind, Bool);
+        assert_eq!(hopper.default, "false");
+        assert_eq!(
+            hopper.desc,
+            "hoppers pointing to wool will count items passing through them"
+        );
+        assert_eq!(hopper.extra.len(), 5);
+        assert_eq!(hopper.categories, &["command", "creative", "feature"][..]);
+        assert_eq!(hopper.options, BOOL);
+        assert!(hopper.strict);
+        assert_eq!(hopper.tr_name, None);
+
+        let offline = carpet.def("allowSpawningOfflinePlayers").unwrap();
+        assert_eq!(offline.kind, Bool);
+        assert_eq!(offline.default, "true");
+        assert_eq!(
+            offline.desc,
+            "Spawn offline players in online mode if online-mode player with specified name does not exist"
+        );
+        assert!(offline.extra.is_empty());
+        assert_eq!(offline.categories, &["command"][..]);
+
+        let fake = carpet.def("allowListingFakePlayers").unwrap();
+        assert_eq!(fake.kind, Bool);
+        assert_eq!(fake.default, "false");
+        assert_eq!(
+            fake.desc,
+            "Allows listing fake players on the multiplayer screen"
+        );
+        assert!(fake.extra.is_empty());
+        assert_eq!(fake.categories, &["command"][..]);
+
+        let loggers = carpet.def("defaultLoggers").unwrap();
+        assert_eq!(loggers.kind, Str);
+        assert_eq!(loggers.default, "none");
+        assert_eq!(
+            loggers.desc,
+            "sets these loggers in their default configurations for all new players"
+        );
+        assert_eq!(
+            loggers.extra,
+            &["use csv, like 'tps,mobcaps' for multiple loggers, none for nothing"][..]
+        );
+        assert_eq!(loggers.categories, &["creative", "survival"][..]);
+        assert_eq!(loggers.options, &["none", "tps", "mobcaps,tps"][..]);
+        assert!(!loggers.strict);
+        assert_eq!(loggers.tr_name, None);
+
+        let life_time_cmd = carpet.def("commandLifeTime").unwrap();
+        assert_eq!(life_time_cmd.kind, Str);
+        assert_eq!(life_time_cmd.default, "true");
+        assert_eq!(
+            life_time_cmd.desc,
+            "Enables /lifetime command to track entity lifetime and so on"
+        );
+        assert_eq!(
+            life_time_cmd.extra,
+            &["Useful for mob farm debugging etc."][..]
+        );
+        assert_eq!(life_time_cmd.categories, &["TIS", "command"][..]);
+        assert_eq!(life_time_cmd.options, COMMAND_OPTIONS);
+        assert!(life_time_cmd.strict);
+        assert_eq!(life_time_cmd.tr_name, Some("commandLifeTime"));
+
+        let considers = carpet.def("lifeTimeTrackerConsidersMobcap").unwrap();
+        assert_eq!(considers.kind, Bool);
+        assert_eq!(considers.default, "true");
+        assert_eq!(
+            considers.desc,
+            "Strategy for lifetime tracker to deal with mob that doesn't count towards mobcap"
+        );
+        assert_eq!(considers.extra.len(), 2);
+        assert_eq!(considers.categories, &["TIS", "creative"][..]);
+        assert_eq!(considers.options, BOOL);
+        assert_eq!(considers.tr_name, Some("lifeTimeTrackerConsidersMobcap"));
+
+        let hud = carpet.def("HUDLoggerUpdateInterval").unwrap();
+        assert_eq!(hud.kind, Int);
+        assert_eq!(hud.default, "20");
+        assert_eq!(hud.desc, "Overwrite HUD loggers update interval (gametick)");
+        assert!(hud.extra.is_empty());
+        assert_eq!(hud.categories, &["TIS", "carpet_mod"][..]);
+        assert_eq!(hud.options, &["1", "5", "20", "100"][..]);
+        assert!(!hud.strict);
+        assert_eq!(hud.tr_name, Some("HUDLoggerUpdateInterval"));
+
+        let mspt_sync = carpet.def("syncServerMsptMetricsData").unwrap();
+        assert_eq!(mspt_sync.kind, Bool);
+        assert_eq!(mspt_sync.default, "false");
+        assert_eq!(
+            mspt_sync.desc,
+            "Sync server's mspt metrics data to the client, so players can see that in the debug screen with F3 + ALT"
+        );
+        assert_eq!(
+            mspt_sync.extra,
+            &["Carpet TIS Addition is required to be installed on the client"][..]
+        );
+        assert_eq!(mspt_sync.categories, &["TIS", "TISCM_protocol"][..]);
+        assert_eq!(mspt_sync.options, BOOL);
+        assert!(mspt_sync.strict);
+        assert_eq!(mspt_sync.tr_name, Some("syncServerMsptMetricsData"));
+
+        let protocol = carpet.def("tiscmNetworkProtocol").unwrap();
+        assert_eq!(protocol.kind, Bool);
+        assert_eq!(protocol.default, "false");
+        assert_eq!(protocol.desc, "The switch of the TISCM network protocol");
+        assert!(protocol.extra.is_empty());
+        assert_eq!(protocol.categories, &["TIS", "TISCM_protocol"][..]);
+        assert_eq!(protocol.options, BOOL);
+        assert!(protocol.strict);
+        assert_eq!(protocol.tr_name, Some("tiscmNetworkProtocol"));
+
+        let speed_test = carpet.def("commandSpeedTest").unwrap();
+        assert_eq!(speed_test.kind, Str);
+        assert_eq!(speed_test.default, "false");
+        assert_eq!(
+            speed_test.desc,
+            "Enables /speedtest command for network speed test"
+        );
+        assert_eq!(
+            speed_test.extra,
+            &["You can change the maximum allowed test size with rule speedTestCommandMaxTestSize"]
+                [..]
+        );
+        assert_eq!(
+            speed_test.categories,
+            &["TIS", "command", "TISCM_protocol"][..]
+        );
+        assert_eq!(speed_test.options, COMMAND_OPTIONS);
+        assert!(speed_test.strict);
+        assert_eq!(speed_test.tr_name, Some("commandSpeedTest"));
+
+        let max_size = carpet.def("speedTestCommandMaxTestSize").unwrap();
+        assert_eq!(max_size.kind, Int);
+        assert_eq!(max_size.default, "10");
+        assert_eq!(
+            max_size.desc,
+            "The max test size in MiB when using the /speedtest command for network speed test"
+        );
+        assert!(max_size.extra.is_empty());
+        assert_eq!(max_size.categories, &["TIS", "command"][..]);
+        assert_eq!(max_size.options, &["10", "100", "1024", "10240"][..]);
+        assert!(!max_size.strict);
+        assert_eq!(max_size.check, Check::PositiveNumber);
+        assert_eq!(max_size.tr_name, Some("speedTestCommandMaxTestSize"));
+        // No rule is disabled today.
+        assert!(carpet.rules().iter().all(|r| r.disabled.is_none()));
+    }
+
+    #[test]
+    fn new_rule_accessors_and_active_rules() {
+        // With no modules/rules, missing rules fall back to their defaults.
+        let none = Carpet::new(Modules::default());
+        assert!(!none.hopper_counters());
+        assert!(!none.op_player_no_cheat());
+        assert!(none.allow_spawning_offline_players());
+        assert!(!none.allow_listing_fake_players());
+        assert_eq!(none.default_loggers(), "none");
+        assert_eq!(none.hud_logger_update_interval(), 20);
+        assert!(none.lifetime_considers_mobcap());
+        assert!(!none.tiscm_network_protocol());
+        assert!(!none.sync_server_mspt_metrics_data());
+        assert_eq!(none.speed_test_command_max_test_size(), 10);
+        let a = none.active_rules();
+        assert!(!a.hopper_counters);
+        assert!(!a.op_player_no_cheat);
+        assert!(a.life_time_tracker_considers_mobcap);
+
+        let mut carpet = Carpet::new(ALL);
+        assert!(!carpet.hopper_counters());
+        assert!(!carpet.op_player_no_cheat());
+        assert!(carpet.allow_spawning_offline_players());
+        assert!(!carpet.allow_listing_fake_players());
+        assert_eq!(carpet.default_loggers(), "none");
+        assert_eq!(carpet.hud_logger_update_interval(), 20);
+        assert!(carpet.lifetime_considers_mobcap());
+        assert!(!carpet.tiscm_network_protocol());
+        assert!(!carpet.sync_server_mspt_metrics_data());
+        assert_eq!(carpet.speed_test_command_max_test_size(), 10);
+
+        let log = carpet.load_conf(Some(
+            "hopperCounters true\nopPlayerNoCheat true\nallowSpawningOfflinePlayers false\nallowListingFakePlayers true\ndefaultLoggers mobcaps,tps\nHUDLoggerUpdateInterval 100\nlifeTimeTrackerConsidersMobcap false\n",
+        ));
+        assert_eq!(
+            log,
+            vec![Log {
+                level: "INFO",
+                text: "[CM] Loaded 7 settings from carpet.conf".into()
+            }]
+        );
+        assert!(carpet.hopper_counters());
+        assert!(carpet.op_player_no_cheat());
+        assert!(!carpet.allow_spawning_offline_players());
+        assert!(carpet.allow_listing_fake_players());
+        assert_eq!(carpet.default_loggers(), "mobcaps,tps");
+        assert_eq!(carpet.hud_logger_update_interval(), 100);
+        assert!(!carpet.lifetime_considers_mobcap());
+        assert_eq!(carpet.speed_test_command_max_test_size(), 10);
+        let a = carpet.active_rules();
+        assert!(a.hopper_counters);
+        assert!(a.op_player_no_cheat);
+        assert!(!a.life_time_tracker_considers_mobcap);
+
+        // USER_CONF leaves hopperCounters false, sets opPlayerNoCheat true, lifetime true.
+        let mut user = Carpet::new(ALL);
+        user.load_conf(Some(USER_CONF));
+        let a = user.active_rules();
+        assert!(!a.hopper_counters);
+        assert!(a.op_player_no_cheat);
+        assert!(a.life_time_tracker_considers_mobcap);
+    }
+
+    #[test]
+    fn new_rules_set_via_command() {
+        let mut carpet = Carpet::new(ALL);
+        let mut io = Mem::default();
+        for (rule, value) in [
+            ("hopperCounters", "true"),
+            ("allowSpawningOfflinePlayers", "false"),
+            ("allowListingFakePlayers", "true"),
+            ("defaultLoggers", "mobcaps,tps"),
+            ("commandLifeTime", "ops"),
+            ("lifeTimeTrackerConsidersMobcap", "false"),
+            ("HUDLoggerUpdateInterval", "100"),
+        ] {
+            let out = carpet
+                .command(&format!(" {rule} {value}"), OP, &mut io)
+                .unwrap();
+            assert_eq!(
+                plain(&out),
+                format!("{rule}: {value}, [Change permanently?]")
+            );
+            assert_eq!(carpet.get(rule), Some(value));
+        }
+        assert!(carpet.hopper_counters());
+        assert!(!carpet.allow_spawning_offline_players());
+        assert!(carpet.allow_listing_fake_players());
+        assert_eq!(carpet.default_loggers(), "mobcaps,tps");
+        assert!(!carpet.lifetime_considers_mobcap());
+        assert_eq!(carpet.hud_logger_update_interval(), 100);
+
+        // A strict rule still refuses a value outside its options.
+        let out = carpet.command(" commandLifeTime 7", OP, &mut io).unwrap();
+        assert_eq!(
+            plain(&out),
+            "Valid options: [true, false, ops, 0, 1, 2, 3, 4]|Wrong value for commandLifeTime: 7"
+        );
+        // Non-strict rules accept any number / text.
+        let out = carpet
+            .command(" HUDLoggerUpdateInterval 40", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "HUDLoggerUpdateInterval: 40, [Change permanently?]"
+        );
+        assert_eq!(carpet.hud_logger_update_interval(), 40);
+        let out = carpet
+            .command(" defaultLoggers tps,mobcaps", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "defaultLoggers: tps,mobcaps, [Change permanently?]"
+        );
+        assert_eq!(carpet.default_loggers(), "tps,mobcaps");
+    }
+
+    #[test]
+    fn settings_migration_renames_tis_rule() {
+        assert_eq!(
+            migrate_rule_name("natualSpawningUse13Heightmap"),
+            "naturalSpawningUse13Heightmap"
+        );
+        assert_eq!(migrate_rule_name("hopperCounters"), "hopperCounters");
+
+        let tis = Carpet::new(ALL);
+        let mut log = Vec::new();
+        let (rules, _) = tis.read_conf("natualSpawningUse13Heightmap true\n", &mut log);
+        assert!(rules.is_empty());
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0]
+                .text
+                .contains("Setting naturalSpawningUse13Heightmap is not a valid rule")
+        );
+
+        let no_tis = Carpet::new(Modules {
+            carpet: true,
+            ..Modules::default()
+        });
+        let mut log = Vec::new();
+        let (rules, _) = no_tis.read_conf("natualSpawningUse13Heightmap true\n", &mut log);
+        assert!(rules.is_empty());
+        assert_eq!(log.len(), 1);
+        assert!(
+            log[0]
+                .text
+                .contains("Setting natualSpawningUse13Heightmap is not a valid rule")
+        );
+    }
+
+    #[test]
+    fn disabled_rule_menu_shows_the_note() {
+        let carpet = Carpet::new(ALL);
+        let base: RuleDef = (*carpet.def("fastRedstoneDust").unwrap()).clone();
+        let def: &'static RuleDef = Box::leak(Box::new(RuleDef {
+            disabled: Some(DisabledNote {
+                message: "This rule is disabled",
+                reasons: &["it is broken in this version", "use another rule instead"],
+            }),
+            ..base
+        }));
+        let lines = carpet.rule_menu(def);
+        let plain_lines: Vec<String> = lines.iter().map(Message::plain).collect();
+        assert_eq!(plain_lines[0], "This rule is disabled");
+        assert_eq!(plain_lines[1], "- it is broken in this version");
+        assert_eq!(plain_lines[2], "- use another rule instead");
+        assert!(plain_lines[3].is_empty());
+        assert_eq!(plain_lines[4], "fastRedstoneDust");
+        assert_eq!(
+            lines[0].0[0].style.color,
+            Some(crate::messenger::color::RED)
+        );
+        assert_eq!(
+            lines[1].0[0].style.color,
+            Some(crate::messenger::color::DARK_RED)
+        );
+        assert_eq!(
+            lines[2].0[0].style.color,
+            Some(crate::messenger::color::DARK_RED)
+        );
+        // A rule with no disabled note starts with the usual blank line.
+        let normal = carpet.def("lagFreeSpawning").unwrap();
+        assert!(carpet.rule_menu(normal)[0].plain().is_empty());
+    }
+
+    #[test]
+    fn list_all_has_new_rules_in_name_order() {
+        let mut carpet = Carpet::new(ALL);
+        let mut io = Mem::default();
+        let out = carpet.command(" list", OP, &mut io).unwrap();
+        let text = plain(&out);
+        let lines: Vec<&str> = text.split('|').collect();
+        assert_eq!(lines[0], "All Carpet Mod settings:");
+        assert_eq!(lines.len(), RULES.len() + 1);
+        assert!(lines[1..].iter().all(|l| l.starts_with("- ")));
+        assert!(carpet.rules().windows(2).all(|w| w[0].name < w[1].name));
+        for line in [
+            "- HUDLoggerUpdateInterval (HUDLoggerUpdateInterval) [1] [5] [20] [100]",
+            "- allowListingFakePlayers [true] [false]",
+            "- allowSpawningOfflinePlayers [true] [false]",
+            "- commandLifeTime (commandLifeTime) [true] [false] [ops] [0] [1] [2] [3] [4]",
+            "- commandSpeedTest (commandSpeedTest) [true] [false] [ops] [0] [1] [2] [3] [4]",
+            "- defaultLoggers [none] [tps] [mobcaps,tps]",
+            "- hopperCounters [true] [false]",
+            "- lifeTimeTrackerConsidersMobcap (lifeTimeTrackerConsidersMobcap) [true] [false]",
+            "- speedTestCommandMaxTestSize (speedTestCommandMaxTestSize) [10] [100] [1024] [10240]",
+            "- syncServerMsptMetricsData (syncServerMsptMetricsData) [true] [false]",
+            "- tiscmNetworkProtocol (tiscmNetworkProtocol) [true] [false]",
+        ] {
+            assert!(lines.contains(&line), "missing {line}");
+        }
+    }
+
+    #[test]
+    fn tiscm_protocol_rules_set_from_command_and_conf() {
+        let mut carpet = Carpet::new(ALL);
+        let mut io = Mem::default();
+        assert!(!carpet.tiscm_network_protocol());
+        assert!(!carpet.sync_server_mspt_metrics_data());
+
+        // Turning the mspt rule on while `tiscmNetworkProtocol` is off warns first, then
+        // reports the set (TIS `TISCMProtocolRuleListener`), and the value is still stored.
+        let out = carpet
+            .command(" syncServerMsptMetricsData true", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "[Warning] TISCM network protocol is not enabled. You need to set rule tiscmNetworkProtocol to true to make rule syncServerMsptMetricsData work|syncServerMsptMetricsData: true, [Change permanently?]"
+        );
+        assert!(carpet.sync_server_mspt_metrics_data());
+        assert_eq!(carpet.get("syncServerMsptMetricsData"), Some("true"));
+        // The warning is gray italic, matching `Messenger.formatting(..., GRAY, ITALIC)`.
+        let style = &out[0].0[0].style;
+        assert_eq!(style.color, Some(crate::messenger::color::GRAY));
+        assert!(style.italic);
+        assert!(!style.bold);
+
+        // `tiscmNetworkProtocol` itself never warns.
+        let out = carpet
+            .command(" tiscmNetworkProtocol true", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "tiscmNetworkProtocol: true, [Change permanently?]"
+        );
+        assert!(carpet.tiscm_network_protocol());
+
+        // With the protocol on, turning the mspt rule on has no warning (even when set again).
+        carpet
+            .command(" syncServerMsptMetricsData false", OP, &mut io)
+            .unwrap();
+        let out = carpet
+            .command(" syncServerMsptMetricsData true", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "syncServerMsptMetricsData: true, [Change permanently?]"
+        );
+        let out = carpet
+            .command(" syncServerMsptMetricsData true", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "syncServerMsptMetricsData: true, [Change permanently?]"
+        );
+
+        // Both are strict boolean rules: only true/false parse.
+        let out = carpet
+            .command(" syncServerMsptMetricsData maybe", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "Couldn't set value for rule syncServerMsptMetricsData: Invalid boolean value"
+        );
+        let out = carpet
+            .command(" tiscmNetworkProtocol maybe", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "Couldn't set value for rule tiscmNetworkProtocol: Invalid boolean value"
+        );
+        assert!(carpet.sync_server_mspt_metrics_data());
+        assert!(carpet.tiscm_network_protocol());
+
+        // The category listing and rule menus use TIS's texts.
+        let out = carpet.command(" list TISCM_protocol", OP, &mut io).unwrap();
+        assert_eq!(
+            plain(&out),
+            "Carpet Mod settings matching \"TISCM Network Protocol\" :|- commandSpeedTest (commandSpeedTest) [true] [false] [ops] [0] [1] [2] [3] [4]|- syncServerMsptMetricsData (syncServerMsptMetricsData) [true] [false]|- tiscmNetworkProtocol (tiscmNetworkProtocol) [true] [false]"
+        );
+        let out = carpet
+            .command(" syncServerMsptMetricsData", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "|syncServerMsptMetricsData (syncServerMsptMetricsData)|Sync server's mspt metrics data to the client, so players can see that in the debug screen with F3 + ALT|Carpet TIS Addition is required to be installed on the client|Tags: [TIS], [TISCM Network Protocol]|current value: true (modified value)|Options: [ true false ]"
+        );
+
+        // `carpet.conf` loads them like any boolean rule (file order, so protocol first means
+        // no warning line in the discarded output).
+        let mut conf = Carpet::new(ALL);
+        let log = conf.load_conf(Some(
+            "tiscmNetworkProtocol true\nsyncServerMsptMetricsData true\n",
+        ));
+        assert_eq!(
+            log,
+            vec![Log {
+                level: "INFO",
+                text: "[CM] Loaded 2 settings from carpet.conf".into()
+            }]
+        );
+        assert!(conf.tiscm_network_protocol());
+        assert!(conf.sync_server_mspt_metrics_data());
+        // A later load resets omitted rules back to their false defaults.
+        let log = conf.load_conf(Some("syncServerMsptMetricsData true\n"));
+        assert_eq!(
+            log,
+            vec![Log {
+                level: "INFO",
+                text: "[CM] Loaded 1 settings from carpet.conf".into()
+            }]
+        );
+        assert!(!conf.tiscm_network_protocol());
+        assert!(conf.sync_server_mspt_metrics_data());
+    }
+
+    #[test]
+    fn speed_test_rules_set_and_validate() {
+        let mut carpet = Carpet::new(ALL);
+        let mut io = Mem::default();
+        assert_eq!(carpet.get("commandSpeedTest"), Some("false"));
+        assert_eq!(carpet.get("speedTestCommandMaxTestSize"), Some("10"));
+        assert_eq!(carpet.speed_test_command_max_test_size(), 10);
+        assert!(!carpet.command_rule_allows("commandSpeedTest", 4));
+        assert!(!carpet.command_rule_allows("commandSpeedTest", 0));
+
+        // commandSpeedTest is a String command rule: true/ops/levels parse, and unlike a
+        // boolean TISCM_protocol rule it never emits the "protocol is not enabled" warning.
+        for value in ["true", "false", "ops", "0", "4"] {
+            let out = carpet
+                .command(&format!(" commandSpeedTest {value}"), OP, &mut io)
+                .unwrap();
+            assert_eq!(
+                plain(&out),
+                format!("commandSpeedTest: {value}, [Change permanently?]")
+            );
+            assert!(!plain(&out).contains("[Warning]"), "value {value}");
+            assert_eq!(carpet.get("commandSpeedTest"), Some(value));
+        }
+        let out = carpet
+            .command(" commandSpeedTest ops", OP, &mut io)
+            .unwrap();
+        assert!(!plain(&out).contains("[Warning]"));
+        assert!(carpet.command_rule_allows("commandSpeedTest", 2));
+        assert!(!carpet.command_rule_allows("commandSpeedTest", 1));
+        // The rule is strict about its command options.
+        let out = carpet.command(" commandSpeedTest 7", OP, &mut io).unwrap();
+        assert_eq!(
+            plain(&out),
+            "Valid options: [true, false, ops, 0, 1, 2, 3, 4]|Wrong value for commandSpeedTest: 7"
+        );
+        assert_eq!(carpet.get("commandSpeedTest"), Some("ops"));
+
+        // speedTestCommandMaxTestSize accepts its listed values and any positive integer...
+        for (value, expected) in [("100", 100), ("1024", 1024), ("10240", 10240), ("7", 7)] {
+            let out = carpet
+                .command(
+                    &format!(" speedTestCommandMaxTestSize {value}"),
+                    OP,
+                    &mut io,
+                )
+                .unwrap();
+            assert_eq!(
+                plain(&out),
+                format!("speedTestCommandMaxTestSize: {value}, [Change permanently?]")
+            );
+            assert_eq!(carpet.speed_test_command_max_test_size(), expected);
+        }
+        // ...but its positive-number validator rejects zero and negatives.
+        for bad in ["0", "-1", "-100"] {
+            let out = carpet
+                .command(&format!(" speedTestCommandMaxTestSize {bad}"), OP, &mut io)
+                .unwrap();
+            assert_eq!(
+                plain(&out),
+                format!(
+                    "Wrong value for speedTestCommandMaxTestSize: {bad}|Must be a positive number"
+                ),
+                "value {bad}"
+            );
+            assert_eq!(carpet.speed_test_command_max_test_size(), 7);
+        }
+        // Non-numbers are still rejected by the Int converter.
+        let out = carpet
+            .command(" speedTestCommandMaxTestSize abc", OP, &mut io)
+            .unwrap();
+        assert_eq!(
+            plain(&out),
+            "Couldn't set value for rule speedTestCommandMaxTestSize: Invalid number for rule"
+        );
+
+        // carpet.conf keeps only valid values; an invalid one is an error and keeps the default.
+        let mut conf = Carpet::new(ALL);
+        let log = conf.load_conf(Some(
+            "commandSpeedTest true\nspeedTestCommandMaxTestSize 1024\n",
+        ));
+        assert_eq!(
+            log,
+            vec![Log {
+                level: "INFO",
+                text: "[CM] Loaded 2 settings from carpet.conf".into()
+            }]
+        );
+        assert_eq!(conf.get("commandSpeedTest"), Some("true"));
+        assert_eq!(conf.speed_test_command_max_test_size(), 1024);
+
+        let log = conf.load_conf(Some("speedTestCommandMaxTestSize 0\n"));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].level, "ERROR");
+        assert!(
+            log[0]
+                .text
+                .contains("Failed to load setting: speedTestCommandMaxTestSize")
+        );
+        assert!(log[0].text.contains("Must be a positive number"));
+        assert_eq!(conf.speed_test_command_max_test_size(), 10);
+
+        // Defaults for a non-TIS module set: accessors fall back safely.
+        let none = Carpet::new(Modules::default());
+        assert_eq!(none.speed_test_command_max_test_size(), 10);
+        assert!(!none.command_rule_allows("commandSpeedTest", 4));
     }
 
     #[test]

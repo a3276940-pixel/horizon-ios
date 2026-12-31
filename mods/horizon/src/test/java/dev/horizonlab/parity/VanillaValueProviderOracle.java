@@ -19,16 +19,16 @@ public final class VanillaValueProviderOracle {
                 RandomSource random=f.get("legacy").getAsBoolean()?new LegacyRandomSource(seed):new XoroshiroRandomSource(seed);
                 var json=JsonParser.parseString(f.get("definition").getAsString());int count=f.get("samples").getAsInt();
                 if(f.get("kind").getAsString().equals("float")) {
-                    var decoded=FloatProviders.CODEC.parse(JsonOps.INSTANCE,json);
+                    var decoded=FloatProvider.CODEC.parse(JsonOps.INSTANCE,json);
                     if(decoded.result().isEmpty())out.println("decode error");else {
-                        var provider=decoded.result().get();out.println("float "+bits(provider.min())+" "+bits(provider.max()));
+                        var provider=decoded.result().get();out.println("float "+bits(provider.getMinValue())+" "+bits(provider.getMaxValue()));
                         for(int i=0;i<count;i++){out.println("sample "+bits(provider.sample(random)));out.println("next "+random.nextLong());}
                     }
                 } else {
                     com.mojang.serialization.DataResult<IntProvider> decoded;
-                    try {decoded=IntProviders.CODEC.parse(JsonOps.INSTANCE,json);} catch(IllegalArgumentException error) {out.println("decode error");out.println("tail "+random.nextLong());continue;}
+                    try {decoded=IntProvider.CODEC.parse(JsonOps.INSTANCE,json);} catch(IllegalArgumentException error) {out.println("decode error");out.println("tail "+random.nextLong());continue;}
                     if(decoded.result().isEmpty())out.println("decode error");else {
-                        var provider=decoded.result().get();out.println("int "+provider.minInclusive()+" "+provider.maxInclusive());
+                        var provider=decoded.result().get();out.println("int "+provider.getMinValue()+" "+provider.getMaxValue());
                         for(int i=0;i<count;i++){try{out.println("sample "+provider.sample(random));}catch(IllegalArgumentException error){out.println("sample error");}out.println("next "+random.nextLong());}
                     }
                 }

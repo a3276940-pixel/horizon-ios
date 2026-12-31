@@ -13,12 +13,12 @@ public final class VanillaLivingMotionOracle {
     static final class Data {JsonObject f;PrintWriter out;int calls;Vec3 velocity;LivingEntity passenger;
         void query(String s){out.println(s);int n=calls++;if(n==f.get("fail").getAsInt())throw new Stop();if(n==f.get("mutate_at").getAsInt())velocity=vec(f.get("after_velocity"));}
         boolean flag(String k){return f.get(k).getAsBoolean();}}
-    static final class Human extends net.minecraft.world.entity.player.Player {Human(){super(null,null);}@Override public net.minecraft.world.level.GameType gameMode(){return net.minecraft.world.level.GameType.SURVIVAL;}}
+    static final class Human extends net.minecraft.world.entity.player.Player {Human(){super(null,null,0f,null);}@Override public net.minecraft.world.level.GameType gameMode(){return net.minecraft.world.level.GameType.SURVIVAL;}}
     static final class Actor extends net.minecraft.world.entity.decoration.ArmorStand {
         Data d;Actor(){super(null,null);}
         @Override public Vec3 getDeltaMovement(){return d.velocity;}
         @Override public void setDeltaMovement(Vec3 v){d.query("set "+vector(v));d.velocity=v;}
-        @Override public double getAttributeValue(Holder<Attribute> attribute){String name=attribute==Attributes.JUMP_STRENGTH?"strength":attribute==Attributes.GRAVITY?"gravity":attribute==Attributes.AIR_DRAG_MODIFIER?"drag-modifier":null;if(name==null)throw new AssertionError(attribute);d.query(name);return number(d.f.get(name.replace('-','_')));}
+        @Override public double getAttributeValue(Holder<Attribute> attribute){String name=attribute==Attributes.JUMP_STRENGTH?"strength":attribute==Attributes.GRAVITY?"gravity":null;if(name==null)throw new AssertionError(attribute);d.query(name);return number(d.f.get(name.replace('-','_')));}
         @Override protected float getBlockJumpFactor(){d.query("block-factor");return single(d.f.get("block_factor"));}
         @Override public boolean hasEffect(Holder<MobEffect> effect){if(effect==MobEffects.JUMP_BOOST){d.query("has-boost");return d.flag("boost");}if(effect==MobEffects.SLOW_FALLING){d.query("slow-falling");return d.flag("slow_falling");}throw new AssertionError(effect);}
         @Override public MobEffectInstance getEffect(Holder<MobEffect> effect){if(effect!=MobEffects.JUMP_BOOST)throw new AssertionError(effect);d.query("get-boost");var e=new MobEffectInstance(effect,100,0);try{amplifier.setInt(e,d.f.get("amplifier").getAsInt());}catch(ReflectiveOperationException ex){throw new AssertionError(ex);}return e;}
@@ -27,16 +27,26 @@ public final class VanillaLivingMotionOracle {
         @Override public boolean isNoGravity(){d.query("no-gravity");return d.flag("no_gravity");}
         @Override public LivingEntity getControllingPassenger(){d.query("passenger");return d.passenger;}
         @Override public float getSpeed(){d.query("speed");return single(d.f.get("speed"));}
-        @Override protected boolean omnidirectionalAirMover(){d.query("omni");return d.flag("omni");}
+        // 1.21.5 has no omnidirectionalAirMover / getAirDrag / AIR_DRAG_MODIFIER attribute: 26.3's
+        // method bodies over the same oracle queries, with 26.3's modified-friction formula.
+        boolean omnidirectionalAirMover(){d.query("omni");return d.flag("omni");}
+        float airDrag(){
+            float base=omnidirectionalAirMover()?0.91f:0.98f;
+            d.query("drag-modifier");
+            float modifier=(float)number(d.f.get("drag_modifier"));
+            return net.minecraft.util.Mth.clamp(1.0f-(1.0f-base)*modifier,0.0f,1.0f);
+        }
+        // 26.3's addDeltaMovement ignores non-finite vectors; 1.21.5's adds them unconditionally.
+        @Override public void addDeltaMovement(Vec3 v){if(Double.isFinite(v.x)&&Double.isFinite(v.y)&&Double.isFinite(v.z))super.addDeltaMovement(v);}
     }
     static Method method(Class<?> c,String name,Class<?>... args)throws Exception{var m=c.getDeclaredMethod(name,args);m.setAccessible(true);return m;}
     public static void main(String[] args)throws Exception{
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();var u=Class.forName("sun.misc.Unsafe");var uf=u.getDeclaredField("theUnsafe");uf.setAccessible(true);var unsafe=uf.get(null);var allocate=u.getMethod("allocateInstance",Class.class);amplifier=MobEffectInstance.class.getDeclaredField("amplifier");amplifier.setAccessible(true);
-        var power=method(LivingEntity.class,"getJumpPower",float.class);var effective=method(LivingEntity.class,"getEffectiveGravity");var apply=method(Entity.class,"applyGravity");var up=method(LivingEntity.class,"jumpInLiquid",net.minecraft.tags.TagKey.class);var down=method(LivingEntity.class,"goDownInWater");var speed=method(LivingEntity.class,"getFlyingSpeed");var drag=method(LivingEntity.class,"getAirDrag");Path dir=Path.of(args[1]);
+        var power=method(LivingEntity.class,"getJumpPower",float.class);var effective=method(LivingEntity.class,"getEffectiveGravity");var apply=method(Entity.class,"applyGravity");var up=method(LivingEntity.class,"jumpInLiquid",net.minecraft.tags.TagKey.class);var down=method(LivingEntity.class,"goDownInWater");var speed=method(LivingEntity.class,"getFlyingSpeed");var drag=Actor.class.getDeclaredMethod("airDrag");Path dir=Path.of(args[1]);
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt")));var lines=Files.lines(dir.resolve("inputs.txt"))){for(var line:(Iterable<String>)lines::iterator){
-            var f=JsonParser.parseString(line).getAsJsonObject();var d=new Data();d.f=f;d.out=out;d.velocity=vec(f.get("velocity"));int p=f.get("passenger").getAsInt();d.passenger=p==0?null:(LivingEntity)allocate.invoke(unsafe,p==2?Human.class:Actor.class);var entity=(Actor)allocate.invoke(unsafe,Actor.class);entity.d=d;entity.needsSync=d.flag("sync");
+            var f=JsonParser.parseString(line).getAsJsonObject();var d=new Data();d.f=f;d.out=out;d.velocity=vec(f.get("velocity"));int p=f.get("passenger").getAsInt();d.passenger=p==0?null:(LivingEntity)allocate.invoke(unsafe,p==2?Human.class:Actor.class);var entity=(Actor)allocate.invoke(unsafe,Actor.class);entity.d=d;entity.hasImpulse=d.flag("sync");
             try{Object result=switch(f.get("mode").getAsString()){case "boost"->entity.getJumpBoostPower();case "power"->power.invoke(entity,single(f.get("scale")));case "jump"->{entity.jumpFromGround();yield null;}case "gravity"->entity.getGravity();case "effective"->effective.invoke(entity);case "apply"->apply.invoke(entity);case "up"->up.invoke(entity,net.minecraft.tags.FluidTags.WATER);case "down"->down.invoke(entity);case "speed"->speed.invoke(entity);case "drag"->drag.invoke(entity);case "add"->{entity.addDeltaMovement(vec(f.get("delta")));yield null;}default->throw new AssertionError();};if(result instanceof Float v)out.printf("float %08x%n",Float.floatToIntBits(v));else if(result instanceof Double v)out.printf("double %016x%n",Double.doubleToLongBits(v));out.println("result ok");}catch(Stop e){out.println("result error");}catch(InvocationTargetException e){if(e.getCause() instanceof Stop)out.println("result error");else throw e;}
-            out.println("final "+vector(d.velocity)+" "+entity.needsSync);out.println("queries "+d.calls);
+            out.println("final "+vector(d.velocity)+" "+entity.hasImpulse);out.println("queries "+d.calls);
         }}
     }
 }

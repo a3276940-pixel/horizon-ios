@@ -42,7 +42,7 @@ public final class VanillaMover {
         while (true) {
             Thread.sleep(250);
             Minecraft mc = Minecraft.getInstance();
-            if (mc != null && mc.player != null && mc.level != null && mc.gui.screen() == null) {
+            if (mc != null && mc.player != null && mc.level != null && mc.screen == null) {
                 return mc;
             }
         }
@@ -70,7 +70,7 @@ public final class VanillaMover {
                 System.out.println("[VanillaMover] attacked " + mc.hitResult.getType());
             }
             case "where" -> System.out.println("[VanillaMover] at " + mc.player.getX() + " " + mc.player.getY()
-                    + " " + mc.player.getZ() + " screen " + mc.gui.screen());
+                    + " " + mc.player.getZ() + " screen " + mc.screen);
             default -> System.out.println("[VanillaMover] unknown: " + String.join(" ", words));
         }
     }

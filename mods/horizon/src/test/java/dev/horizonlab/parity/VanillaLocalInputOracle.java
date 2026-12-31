@@ -13,28 +13,26 @@ import net.minecraft.core.component.PatchedDataComponentMap;
 import net.minecraft.world.entity.ai.attributes.*;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.item.*;
-import net.minecraft.world.item.component.UseEffects;
 import net.minecraft.world.phys.Vec2;
 
 /** Calls real KeyboardInput.tick and private LocalPlayer.modifyInput. */
 public final class VanillaLocalInputOracle {
-    static Object unsafe;static Method allocate;static Constructor<ItemStack> stackConstructor;
+    static Object unsafe;static Method allocate;
     static <T>T make(Class<T> type)throws Exception{return type.cast(allocate.invoke(unsafe,type));}
     static Field field(Class<?> type,String name)throws Exception{var f=type.getDeclaredField(name);f.setAccessible(true);return f;}
     static float number(JsonElement v){return Float.intBitsToFloat(Integer.parseUnsignedInt(v.getAsString(),16));}
     static final class Actor extends LocalPlayer {
         boolean using,riding,slow;float sneak;
-        Actor(){super(null,null,null,null,null,Input.EMPTY,false,null,null);}
+        Actor(){super(null,null,null,null,null,false,false);}
         @Override public boolean isUsingItem(){return using;}
         @Override public boolean isPassenger(){return riding;}
         @Override public boolean isMovingSlowly(){return slow;}
         @Override public double getAttributeValue(Holder<Attribute> attribute){if(attribute!=Attributes.SNEAKING_SPEED)throw new AssertionError(attribute);return sneak;}
-        void item(float speed)throws Exception{useItem=stackConstructor.newInstance(Holder.direct(Items.STONE),1,new PatchedDataComponentMap(DataComponentMap.EMPTY));useItem.set(DataComponents.USE_EFFECTS,new UseEffects(false,false,speed));}
+        void item(float speed)throws Exception{}
     }
     public static void main(String[] args)throws Exception{
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
         var u=Class.forName("sun.misc.Unsafe");unsafe=field(u,"theUnsafe").get(null);allocate=u.getMethod("allocateInstance",Class.class);
-        stackConstructor=ItemStack.class.getDeclaredConstructor(Holder.class,int.class,PatchedDataComponentMap.class);stackConstructor.setAccessible(true);
         var options=make(Options.class);String[] names={"keyUp","keyDown","keyLeft","keyRight","keyJump","keyShift","keySprint"};
         var keys=new KeyMapping[names.length];var down=field(KeyMapping.class,"isDown");
         for(int i=0;i<names.length;i++){keys[i]=make(KeyMapping.class);field(Options.class,names[i]).set(options,keys[i]);}

@@ -213,9 +213,20 @@ public class FacadeGen {
                 w.println("HW     NEW      " + e.getKey());
             }
         }
+        widenHwCrossClassAccess(out);
         // resources the copied code loads
         try (ZipFile z = new ZipFile(spike + "/game/client-intermediary.jar")) {
             for (String r : new String[]{"assets/minecraft/lang/en_us.json", "version.json"}) { ZipEntry e = z.getEntry(r); if (e != null) out.put(r, z.getInputStream(e).readAllBytes()); }
+        }
+        // Intermediary -> Mojang field names: facade stubs keep intermediary member names, while
+        // reflection helpers (Blocks/Items/Fluids/BlockStateProperties constants) look up Mojang names.
+        {
+            StringBuilder names = new StringBuilder();
+            for (var e : new TreeMap<>(Scan.fNamed).entrySet()) {
+                names.append(e.getKey()).append('\t').append(e.getValue()).append('\n');
+            }
+            out.put("dev/horizon/facade/field-names.tsv",
+                names.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
         out.putAll(hwRes);
         try (JarOutputStream jo = new JarOutputStream(new FileOutputStream(a[2]))) {
@@ -278,6 +289,13 @@ public class FacadeGen {
         // nest info: keep entries for classes that exist in the facade
         for (InnerClassNode ic : v.innerClasses) if (present.contains(ic.name) && (ic.outerName == null || present.contains(ic.outerName))) s.innerClasses.add(ic);
         if (v.outerClass != null && present.contains(v.outerClass)) { s.outerClass = v.outerClass; }
+        // keep vanilla nest membership for classes that exist in the facade
+        if (v.nestHostClass != null && present.contains(v.nestHostClass)) s.nestHostClass = v.nestHostClass;
+        if (v.nestMembers != null && !v.nestMembers.isEmpty()) {
+            List<String> kept = new ArrayList<>();
+            for (String nm : v.nestMembers) if (present.contains(nm)) kept.add(nm);
+            if (!kept.isEmpty()) s.nestMembers = kept;
+        }
         return s;
     }
 
@@ -332,9 +350,14 @@ public class FacadeGen {
         il.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, sup, "<init>", desc, false));
     }
 
-    /** hand-written class wins member by member; hierarchy stays vanilla's. */
+    /** hand-written class wins member by member; hierarchy follows the hand-written class when it differs. */
     static ClassNode merge(ClassNode base, ClassNode h, List<String> warn) {
-        if (!Objects.equals(base.superName, h.superName)) warn.add(Scan.nc(base.name) + ": hand-written super " + h.superName + " != vanilla " + base.superName);
+        boolean superChanged = !Objects.equals(base.superName, h.superName);
+        if (superChanged) {
+            warn.add(Scan.nc(base.name) + ": hand-written super " + h.superName + " != vanilla " + base.superName + " (adopting hand-written)");
+            base.superName = h.superName;
+            base.signature = h.signature;
+        }
         Map<String, MethodNode> hm = new LinkedHashMap<>();
         for (MethodNode m : h.methods) hm.put(m.name + m.desc, m);
         List<MethodNode> ms = new ArrayList<>();
@@ -343,6 +366,11 @@ public class FacadeGen {
             if (r == null && m.name.equals("<init>") && m.desc.equals("()V") && (m.access & Opcodes.ACC_SYNTHETIC) != 0) {
                 // keep a ()V ctor for generated stub subclasses, but it must chain to the hand-written super correctly: rebuild it
                 MethodNode n = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_SYNTHETIC, "<init>", "()V", null, null);
+                body(base, n, false); ms.add(n); continue;
+            }
+            if (r == null && superChanged && m.name.equals("<init>")) {
+                // hand-written super adopted: rebuild this stub constructor to chain to the new superclass
+                MethodNode n = new MethodNode(m.access, m.name, m.desc, m.signature, m.exceptions.toArray(new String[0]));
                 body(base, n, false); ms.add(n); continue;
             }
             if (r == null && hm.isEmpty() && false) continue;
@@ -368,6 +396,156 @@ public class FacadeGen {
         Set<String> seen = new HashSet<>();
         for (InnerClassNode ic : base.innerClasses) seen.add(ic.name);
         for (InnerClassNode ic : h.innerClasses) if (seen.add(ic.name)) base.innerClasses.add(ic);
+        if ((h.access & Opcodes.ACC_PUBLIC) != 0) base.access |= Opcodes.ACC_PUBLIC;
         return base;
+    }
+
+    static Set<String> widenTargets;
+    static boolean widenRestricted;
+    /**
+     * FacadeGen drops NestHost/NestMembers when merging and tiny-remapper can leave hand-written-only nested
+     * classes in their Mojang-named package while the mapped outer moves to an intermediary package. Java 21
+     * nestmate/private access across classes then throws IllegalAccessError at runtime even though the source
+     * compiled. Widen every non-public member/class that hand-written output code references from another class:
+     * private cross-class accesses become public, and package-private/protected ones become public when caller and
+     * declaration are in different packages. All output classes are scanned as callers; hand-written callers may
+     * widen any output class, while copied/vanilla callers only widen hand-written facade targets.
+     */
+    static void widenHwCrossClassAccess(Map<String, byte[]> out) {
+        Map<String, ClassNode> nodes = new LinkedHashMap<>();
+        for (var e : out.entrySet()) {
+            if (!e.getKey().endsWith(".class")) continue;
+            ClassNode cn = new ClassNode();
+            new ClassReader(e.getValue()).accept(cn, 0);
+            nodes.put(cn.name, cn);
+        }
+        Set<String> hwTargets = new HashSet<>();
+        for (String n : hw.keySet()) if (!(Scan.vIdx.containsKey(n) && Scan.copied(n))) hwTargets.add(n);
+        widenTargets = hwTargets;
+        Set<String> changed = new TreeSet<>();
+        int[] counts = new int[2];
+        for (ClassNode caller : nodes.values()) {
+            widenRestricted = !hwTargets.contains(caller.name);
+            String callerPkg = pkgOf(caller.name);
+            for (MethodNode m : caller.methods) {
+                if (m.instructions == null) continue;
+                for (AbstractInsnNode in : m.instructions) {
+                    if (in instanceof MethodInsnNode mi) widenMember(nodes, changed, counts, caller, callerPkg, mi.owner, mi.name, mi.desc, true);
+                    else if (in instanceof FieldInsnNode fi) widenMember(nodes, changed, counts, caller, callerPkg, fi.owner, fi.name, fi.desc, false);
+                    else if (in instanceof TypeInsnNode ti) widenClass(nodes, changed, counts, caller, typeName(ti.desc));
+                    else if (in instanceof MultiANewArrayInsnNode ma) widenClass(nodes, changed, counts, caller, typeName(ma.desc));
+                    else if (in instanceof InvokeDynamicInsnNode id) {
+                        widenHandle(nodes, changed, counts, caller, callerPkg, id.bsm);
+                        if (id.bsmArgs != null) for (Object arg : id.bsmArgs) widenConst(nodes, changed, counts, caller, callerPkg, arg);
+                    } else if (in instanceof LdcInsnNode ld) widenConst(nodes, changed, counts, caller, callerPkg, ld.cst);
+                }
+            }
+        }
+        widenRestricted = false;
+        widenTargets = null;
+        for (String c : changed) {
+            ClassWriter cw = new ClassWriter(0);
+            nodes.get(c).accept(cw);
+            out.put(c + ".class", cw.toByteArray());
+        }
+        System.out.println("widen cross-class access: " + counts[0] + " classes, " + counts[1] + " members (hand-written facade calls)");
+    }
+
+    static String pkgOf(String internal) {
+        int i = internal.lastIndexOf('/');
+        return i < 0 ? "" : internal.substring(0, i);
+    }
+
+    static String typeName(String desc) {
+        if (desc == null) return null;
+        if (!desc.startsWith("[")) return desc;
+        Type t = Type.getType(desc);
+        while (t.getSort() == Type.ARRAY) t = t.getElementType();
+        return t.getSort() == Type.OBJECT ? t.getInternalName() : null;
+    }
+
+    static void widenClass(Map<String, ClassNode> nodes, Set<String> changed, int[] counts, ClassNode caller, String target) {
+        if (target == null || target.equals(caller.name)) return;
+        ClassNode tn = nodes.get(target);
+        if (tn == null || (tn.access & Opcodes.ACC_PUBLIC) != 0) return;
+        if (widenRestricted && !widenTargets.contains(target)) return;
+        tn.access |= Opcodes.ACC_PUBLIC;
+        changed.add(target);
+        counts[0]++;
+    }
+
+    static void widenConst(Map<String, ClassNode> nodes, Set<String> changed, int[] counts, ClassNode caller, String callerPkg, Object c) {
+        if (c instanceof Type t) {
+            Type e = t;
+            while (e.getSort() == Type.ARRAY) e = e.getElementType();
+            if (e.getSort() == Type.OBJECT) widenClass(nodes, changed, counts, caller, e.getInternalName());
+        } else if (c instanceof Handle h) {
+            widenHandle(nodes, changed, counts, caller, callerPkg, h);
+        } else if (c instanceof ConstantDynamic cd) {
+            widenHandle(nodes, changed, counts, caller, callerPkg, cd.getBootstrapMethod());
+            for (int i = 0; i < cd.getBootstrapMethodArgumentCount(); i++) {
+                widenConst(nodes, changed, counts, caller, callerPkg, cd.getBootstrapMethodArgument(i));
+            }
+        }
+    }
+
+    static void widenHandle(Map<String, ClassNode> nodes, Set<String> changed, int[] counts, ClassNode caller, String callerPkg, Handle h) {
+        if (h == null) return;
+        int tag = h.getTag();
+        boolean field = tag >= Opcodes.H_GETFIELD && tag <= Opcodes.H_PUTSTATIC;
+        widenMember(nodes, changed, counts, caller, callerPkg, h.getOwner(), h.getName(), h.getDesc(), !field);
+    }
+
+    static void widenMember(Map<String, ClassNode> nodes, Set<String> changed, int[] counts, ClassNode caller, String callerPkg, String owner, String name, String desc, boolean method) {
+        if (owner == null) return;
+        widenClass(nodes, changed, counts, caller, owner);
+        if (owner.equals(caller.name)) return;
+        ClassNode decl = findDeclaring(nodes, owner, name, desc, method);
+        if (decl == null || decl.name.equals(caller.name)) return;
+        if (widenRestricted && !widenTargets.contains(decl.name)) return;
+        boolean samePkg = pkgOf(decl.name).equals(callerPkg);
+        if (method) {
+            for (MethodNode m : decl.methods) {
+                if (!m.name.equals(name) || !m.desc.equals(desc)) continue;
+                boolean priv = (m.access & Opcodes.ACC_PRIVATE) != 0;
+                if ((m.access & Opcodes.ACC_PUBLIC) == 0 && (priv || !samePkg)) {
+                    m.access = (m.access & ~(Opcodes.ACC_PRIVATE | Opcodes.ACC_PROTECTED)) | Opcodes.ACC_PUBLIC;
+                    changed.add(decl.name);
+                    counts[1]++;
+                }
+                return;
+            }
+        } else {
+            for (FieldNode f : decl.fields) {
+                if (!f.name.equals(name) || !f.desc.equals(desc)) continue;
+                boolean priv = (f.access & Opcodes.ACC_PRIVATE) != 0;
+                if ((f.access & Opcodes.ACC_PUBLIC) == 0 && (priv || !samePkg)) {
+                    f.access = (f.access & ~(Opcodes.ACC_PRIVATE | Opcodes.ACC_PROTECTED)) | Opcodes.ACC_PUBLIC;
+                    changed.add(decl.name);
+                    counts[1]++;
+                }
+                return;
+            }
+        }
+    }
+
+    static ClassNode findDeclaring(Map<String, ClassNode> nodes, String owner, String name, String desc, boolean method) {
+        Deque<String> q = new ArrayDeque<>();
+        Set<String> seen = new HashSet<>();
+        q.add(owner);
+        while (!q.isEmpty()) {
+            String c = q.poll();
+            if (!seen.add(c)) continue;
+            ClassNode n = nodes.get(c);
+            if (n == null) continue;
+            if (method) {
+                for (MethodNode m : n.methods) if (m.name.equals(name) && m.desc.equals(desc)) return n;
+            } else {
+                for (FieldNode f : n.fields) if (f.name.equals(name) && f.desc.equals(desc)) return n;
+            }
+            if (n.superName != null) q.add(n.superName);
+            if (n.interfaces != null) q.addAll(n.interfaces);
+        }
+        return null;
     }
 }

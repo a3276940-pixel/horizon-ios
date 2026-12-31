@@ -97,7 +97,7 @@ public final class VanillaEffectSyncOracle {
             }
         }
     }
-    static final class Actor extends net.minecraft.world.entity.monster.zombie.Zombie {
+    static final class Actor extends net.minecraft.world.entity.monster.Zombie {
         Data d; Actor() { super(null, null); }
         @Override protected void updateInvisibilityStatus() { d.event("invisibility"); super.updateInvisibilityStatus(); }
         @Override protected void removeEffectParticles() { d.event("remove-particles"); super.removeEffectParticles(); }

@@ -5,10 +5,10 @@ ActiveTextCollector.defaultScrollingHelper	port	crates/horizon-client-render/src
 ActiveTextCollector.findElementUnderCursor	port	crates/horizon-client-render/src/chat.rs::Chat::style_at	gap: minor: hit test covers chat lines only; book links use game/books.rs book_link_at
 ActiveTextCollector.isPointInRectangle	port	crates/horizon-client-render/src/ui.rs::hovered	half-open rectangle test with the same bounds
 ActiveTextCollector.ClickableStyleFinder.accept	port	crates/horizon-client-render/src/chat.rs::Chat::style_at	gap: minor: only chat lines are searched for click and hover styles
-ActiveTextCollector.ClickableStyleFinder.acceptScrolling	missing		minor: scrolling text is not hit-tested for click and hover styles (Chat::style_at searches chat lines only)
+ActiveTextCollector.ClickableStyleFinder.acceptScrolling	skip:java		26.3-only: ActiveTextCollector is absent from the 1.21.5 client jar; 1.21.5 hit-tests click and hover styles through ChatComponent.getClickedComponentStyleAt (Chat::style_at, chat lines only), and GuiGraphics.drawString/renderScrollingString build no style spans
 ActiveTextCollector.Parameters.withScale	skip:java		record copy-with helper; Horizon has no pose matrix per text
 ActiveTextCollector.Parameters.withOpacity	skip:java		record copy-with helper; opacity is the colour's alpha byte in Horizon
-ActiveTextCollector.Parameters.withScissor	missing		minor: a nested scissor is not intersected with the enclosing rectangle; Draw::Scissor replaces it
+ActiveTextCollector.Parameters.withScissor	skip:java		26.3-only: ActiveTextCollector.Parameters is absent from the 1.21.5 client jar; 1.21.5 clips through GuiGraphics.ScissorStack, ported in screen_draw.rs::ScissorStack (nested pushes intersect)
 ComponentPath.path	skip:other		focus path builder for nested containers; Horizon focus is a flat per-screen state
 ComponentPath.Path.applyFocus	skip:other		focus path propagation; Horizon focus is a flat per-screen state
 Font.bidirectionalShaping	port	crates/horizon-client-render/src/bidi.rs::visual_str	Arabic shaping and bidi reorder
@@ -33,9 +33,9 @@ Gui.openChatScreen	port	crates/horizon-client/src/game/chat.rs::Game::open_chat
 Gui.openChatAndAddText	port	crates/horizon-client/src/game/chat.rs::Game::open_chat	the text is passed as the initial input
 Gui.buildInitialScreens	port	crates/horizon-client/src/title.rs::Title::next_ban_notice	the queue ban_notice::initial_notices fills (from Title::poll_account) is popped one notice at a time, the title last
 Gui.addInitialScreens	port	crates/horizon-client-render/src/ban_notice.rs::initial_notices	the ban notices in vanilla's order; the accessibility onboarding is queued by Title::start_onboarding
-Gui.canInterruptScreen	missing		minor: unsure: no check that stops a server-opened screen from replacing an open one was found
+Gui.canInterruptScreen	skip:java		26.3-only: no canInterruptScreen method or string in the 1.21.5 named client jar; ClientPacketListener.handleOpenScreen calls MenuScreens.create directly and Minecraft.setScreen replaces the open screen unconditionally
 Gui.renderActiveTextDebug	skip:debug		debug overlay of text bounds
-GuiGraphicsExtractor.enableScissor	port	crates/horizon-client-render/src/screen_draw.rs::paint	gap: minor: callers push a rectangle; there is no stack, so enclosing rectangles are not intersected
+GuiGraphicsExtractor.enableScissor	port	crates/horizon-client-render/src/screen_draw.rs::paint	Draw::Scissor pushes the rectangle onto screen_draw::ScissorStack, intersected with any enclosing scissor; Draw::NoScissor pops it
 GuiGraphicsExtractor.outline	port	crates/horizon-client/src/game/key_focus.rs::draw_outline	gap: minor: the one-pixel outline is drawn only as the keyboard focus ring, in white; no other screen outlines a rectangle
 GuiGraphicsExtractor.innerFill	port	crates/horizon-client-render/src/hud.rs::HudBatch::fill	gap: minor: one colour only; a second gradient colour (color2) is not drawn
 GuiGraphicsExtractor.textWithWordWrap	port	crates/horizon-client-render/src/screen_draw.rs::Measure::split	gap: minor: only the wrap; the caller draws each line at y+9
@@ -50,7 +50,7 @@ GuiGraphicsExtractor.itemBar	inline	crates/horizon-client-render/src/hud_overlay
 GuiGraphicsExtractor.itemCount	inline	crates/horizon-client-render/src/hud_overlays.rs::item_decorations	stack count drawn in item_decorations
 GuiGraphicsExtractor.map	port	crates/horizon-client/src/game/cartography.rs::Game::draw_cartography	
 GuiGraphicsExtractor.entity	port	crates/horizon-client/src/game/perspective.rs::Game::draw_player_preview	gap: player: only the local player is previewed; the smithing armour-stand preview has no port
-GuiGraphicsExtractor.skin	missing		minor: no skin customisation preview was found; the inventory preview is draw_player_preview
+GuiGraphicsExtractor.skin	skip:java		26.3-only: 1.21.5 GuiGraphics has no skin method and SkinCustomizationScreen only adds options (no model preview); the inventory preview is InventoryScreen.renderEntityInInventoryFollowsMouse (perspective.rs::Game::draw_player_preview) and the report screen's PlayerSkinWidget is skip:service
 GuiGraphicsExtractor.book	port	crates/horizon-client/src/item_render/gui.rs::draw_enchanting_book	the enchanting table's open book, from the book's open amount and page flip (Game::tick_enchanting_book drives it)
 GuiGraphicsExtractor.profilerChart	skip:debug		F3 profiler pie chart; Horizon's debug_chart.rs covers its own charts
 GuiGraphicsExtractor.setTooltipForNextFrame	inline	crates/horizon-client-render/src/screen_draw.rs::tooltip	the overloads route to the tooltip draw
@@ -63,16 +63,16 @@ GuiGraphicsExtractor.textRenderer	skip:ui		builds a text collector; Horizon draw
 GuiGraphicsExtractor.createDefaultTextParameters	skip:ui		default pose, opacity and scissor for text; Horizon passes colour and rectangle directly
 GuiGraphicsExtractor.RenderingTextCollector.accept	port	crates/horizon-client-render/src/screen_draw.rs::text	gap: minor: no hover or click registration here (see Chat::style_at)
 GuiGraphicsExtractor.RenderingTextCollector.acceptScrolling	port	crates/horizon-client-render/src/screen_draw.rs::scrolling_text	the font's width and a 9 px line into defaultScrollingHelper, for the screen_draw widgets; ui.rs::scrolling_text_around_at is the same for the HudBatch widgets
-GuiGraphicsExtractor.ScissorStack.push	inline	crates/horizon-client-render/src/screen_draw.rs::paint	gap: minor: the pushed rectangle replaces the current one; it is not intersected
-GuiGraphicsExtractor.ScissorStack.pop	inline	crates/horizon-client-render/src/screen_draw.rs::paint	gap: minor: Draw::NoScissor clears the scissor instead of restoring the enclosing one
-GuiGraphicsExtractor.ScissorStack.containsPoint	missing		minor: hover ignores the scissor, so a widget clipped out of view can still highlight
+GuiGraphicsExtractor.ScissorStack.push	port	crates/horizon-client-render/src/screen_draw.rs::ScissorStack::push	intersects the pushed rectangle with the enclosing scissor; no overlap is the empty rectangle [0,0,0,0], which contains no point
+GuiGraphicsExtractor.ScissorStack.pop	port	crates/horizon-client-render/src/screen_draw.rs::ScissorStack::pop	removes the top scissor and returns the enclosing rectangle; paint clips the draws since a push with its effective rectangle when it pops
+GuiGraphicsExtractor.ScissorStack.containsPoint	port	crates/horizon-client-render/src/screen_draw.rs::ScissorStack::contains_point	half-open test against the innermost active scissor, true when the stack is empty; gap: minor: hover checks (ui::hovered, screen_draw::inside) do not query an active scissor yet
 Hud.extractHotbarAndDecorations	port	crates/horizon-client-render/src/hud_layout.rs::hotbar	items and decorations are drawn by Game::draw_item
 Hud.<init>	skip:java		constructor state setup
 Hud.extractSubtitleOverlay	port	crates/horizon-client-render/src/hud_overlays.rs::SubtitleOverlay::extract	
 Hud.extractChat	port	crates/horizon-client-render/src/chat.rs::Chat::layout	
 Hud.getMobEffectSprite	port	crates/horizon-client/src/game/potions.rs::Game::draw_effect_icons	sprite lookup is inside the effect icon draw
 Hud.extractDemoOverlay	skip:other		Horizon has no demo mode, so there is no demo timer overlay
-Hud.getCameraPlayer	missing		minor: unsure: no camera-entity lookup found; the HUD always uses the local player
+Hud.getCameraPlayer	inline	crates/horizon-client/src/game.rs::Game::hud_layers	gap: minor: the HUD reads the local player; the camera override is remote_camera.rs::Game::camera_mob (a mob camera, for which vanilla's getCameraPlayer returns null) and a camera on another player is not tracked
 Hud.getPlayerVehicleWithHealth	port	crates/horizon-client-render/src/hud_layout.rs::vehicle_health	gap: minor: the vehicle is chosen by the caller
 Hud.extractArmor	inline	crates/horizon-client-render/src/hud_layout.rs::HealthHud::layout	armour row inside the health layout
 Hud.extractHearts	inline	crates/horizon-client-render/src/hud_layout.rs::HealthHud::layout	heart row inside the health layout
@@ -127,9 +127,9 @@ AbstractSliderButton.setFocused	port	crates/horizon-client/src/game/key_focus.rs
 AbstractSliderButton.keyPressed	port	crates/horizon-client/src/game/key_focus.rs::act	left and right nudge a focused slider once Tab or Enter let them (Act::Nudge), Enter toggles it (Act::ToggleSlider)
 AbstractSliderButton.setValue	port	crates/horizon-client-render/src/options_ui.rs::set_slider	gap: minor: the 0..1 clamp is done by the caller (ui.rs slider_value)
 AbstractStringWidget.extractWidgetRenderState	port	crates/horizon-client-render/src/screen_draw.rs::string_widget	gap: minor: hover tooltip and click cursor for styled text are not drawn
-AbstractStringWidget.onClick	missing		minor: clicking a styled label with a click event does nothing here; book links and chat links do work
+AbstractStringWidget.onClick	skip:java		26.3-only: 1.21.5 AbstractStringWidget has no onClick (only the constructor, updateWidgetNarration, setColor and the font/colour getters); StringWidget sets active=false, and styled click handling is only Screen.handleComponentClicked / ChatComponent.getClickedComponentStyleAt
 AbstractStringWidget.setMessage	skip:ui		width is measured at draw time
-AbstractStringWidget.handleStyleClick	missing		minor: same as onClick: no click handling for labels
+AbstractStringWidget.handleStyleClick	skip:java		26.3-only: no handleStyleClick method or string in the 1.21.5 named client jar; StringWidget draws its component with GuiGraphics.drawString and registers no style hits
 AbstractTextAreaWidget.mouseClicked	port	crates/horizon-client/src/game/books.rs::Game::book_page_click	gap: minor: a scrollbar press inside the area is not checked
 AbstractTextAreaWidget.keyPressed	port	crates/horizon-client/src/game/books.rs::Game::book_page_key	gap: minor: up and down scroll the area in vanilla; not checked here
 AbstractTextAreaWidget.extractWidgetRenderState	port	crates/horizon-client/src/game/books.rs::Game::draw_book	gap: minor: scroll offset inside the page not verified

@@ -1,13 +1,13 @@
 //! Biome temperature sampling and a worker-local vanilla temperature cache.
 use super::{DecodeError, Object, number_text, optional, required};
 use horizon_core::{
-    noise::{Noise, NoiseStack, SimplexNoise},
+    noise::v1215::PerlinSimplexNoise,
     position::BlockPos,
     random::LegacyRandom,
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,30 +29,24 @@ pub struct BiomeTemperatureSettings {
     pub downfall: f32,
 }
 struct TemperatureNoises {
-    height: SimplexNoise,
-    frozen: NoiseStack,
-    info: SimplexNoise,
+    height: PerlinSimplexNoise,
+    frozen: PerlinSimplexNoise,
+    info: PerlinSimplexNoise,
 }
 fn noises() -> &'static TemperatureNoises {
     static NOISES: OnceLock<TemperatureNoises> = OnceLock::new();
     NOISES.get_or_init(|| {
-        let mut random = LegacyRandom::new(3456);
-        let mut frozen = NoiseStack::builder();
-        for (frequency, amplitude) in [
-            (1.0, 1.0f32 / 7.0),
-            (0.5, 2.0f32 / 7.0),
-            (0.25, 4.0f32 / 7.0),
-        ] {
-            frozen.add(
-                Arc::new(SimplexNoise::with_skipped_offsets(&mut random, true)),
-                frequency,
-                amplitude,
-            );
-        }
+        // 1.21.5 Biome statics: WorldgenRandom(new LegacyRandomSource(seed)).
+        let height = PerlinSimplexNoise::new(&mut LegacyRandom::new(1234), [0])
+            .expect("the temperature noise octave");
+        let frozen = PerlinSimplexNoise::new(&mut LegacyRandom::new(3456), [-2, -1, 0])
+            .expect("the frozen temperature noise octaves");
+        let info = PerlinSimplexNoise::new(&mut LegacyRandom::new(2345), [0])
+            .expect("the biome info noise octave");
         TemperatureNoises {
-            height: SimplexNoise::with_skipped_offsets(&mut LegacyRandom::new(1234), true),
-            frozen: frozen.build().expect("fixed finite noise layers"),
-            info: SimplexNoise::with_skipped_offsets(&mut LegacyRandom::new(2345), true),
+            height,
+            frozen,
+            info,
         }
     })
 }
@@ -62,10 +56,14 @@ impl TemperatureModifier {
             let sources = noises();
             let x = f64::from(position.x);
             let z = f64::from(position.z);
-            let frozen = f64::from(sources.frozen.get2(x * 0.05, z * 0.05) * 7.0);
-            let info = f64::from(sources.info.get2(x * 0.2, z * 0.2));
-            if frozen + info < 0.3 && f64::from(sources.info.get2(x * 0.09, z * 0.09)) < 0.8 {
-                return 0.2;
+            let frozen = sources.frozen.get_value(x * 0.05, z * 0.05, false) * 7.0;
+            let info = sources.info.get_value(x * 0.2, z * 0.2, false);
+            let combined = frozen + info;
+            if combined < 0.3 {
+                let second = sources.info.get_value(x * 0.09, z * 0.09, false);
+                if second < 0.8 {
+                    return 0.2;
+                }
             }
         }
         base
@@ -101,10 +99,12 @@ impl BiomeTemperatureSettings {
         let base = self.modifier.modify(position, self.base_temperature);
         let start = sea_level.wrapping_add(17);
         if position.y > start {
-            let variation = noises().height.get2(
+            // 1.21.5: (float)(TEMPERATURE_NOISE.getValue(x / 8.0F, z / 8.0F, false) * 8.0).
+            let variation = (noises().height.get_value(
                 f64::from(position.x as f32 / 8.0),
                 f64::from(position.z as f32 / 8.0),
-            ) * 8.0;
+                false,
+            ) * 8.0) as f32;
             base - ((variation + position.y as f32 - start as f32) * 0.05 / 40.0)
         } else {
             base
@@ -190,6 +190,6 @@ impl BiomeTemperature {
 }
 
 /// Fixed biome-information noise shared by temperature and placement rules.
-pub fn biome_info_noise(x: f64, z: f64) -> f32 {
-    noises().info.get2(x, z)
+pub fn biome_info_noise(x: f64, z: f64) -> f64 {
+    noises().info.get_value(x, z, false)
 }

@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn vanilla_post_shaders_translate() {
         let Some(root) = root() else { return };
-        let vs = ["minecraft:core/screenquad", "minecraft:post/rotscale"];
+        let vs = ["minecraft:post/screenquad", "minecraft:post/rotscale"];
         let fs = [
             "bits",
             "blit",

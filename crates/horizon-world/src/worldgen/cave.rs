@@ -18,8 +18,8 @@ use super::{
 use crate::registry::BlockStateId;
 use horizon_core::{
     geometry::Direction,
-    noise::{Noise, NormalNoise},
-    random::{LegacyRandom, RandomSource},
+    noise::v1215::{NoiseParameters, NormalNoise},
+    random::{LegacyRandom, RandomSource, WorldgenRandom},
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -67,6 +67,7 @@ pub struct LakeFeature {
     can_place: BlockPredicate,
     can_replace_air_or_fluid: BlockPredicate,
     can_replace_barrier: BlockPredicate,
+    raw_origin: bool,
     blocks: Arc<TreeBlocks>,
 }
 impl LakeFeature {
@@ -102,6 +103,10 @@ impl LakeFeature {
             can_place: predicate("can_place_feature")?,
             can_replace_air_or_fluid: predicate("can_replace_with_air_or_fluid")?,
             can_replace_barrier: predicate("can_replace_with_barrier")?,
+            raw_origin: optional(&object, "raw_lake_origin")
+                .map(|raw| serde_json::from_str(raw.get()))
+                .transpose()?
+                .unwrap_or(false),
             blocks,
         })
     }
@@ -114,7 +119,11 @@ impl LakeFeature {
         if origin[1] <= world.min_y().map_err(query)?.wrapping_add(4) {
             return Ok(false);
         }
-        let origin = tb::offset(origin, -8, -4, -8);
+        let origin = if self.raw_origin {
+            tb::offset(origin, 0, -4, 0)
+        } else {
+            tb::offset(origin, -8, -4, -8)
+        };
         let mut grid = [false; 2048];
         let spots = random.next_int_bound(4)? + 4;
         for _ in 0..spots {
@@ -426,7 +435,7 @@ pub struct GeodeFeature {
     max_gen_offset: i32,
     noise_multiplier: f64,
     invalid_threshold: i32,
-    noise: NormalNoise,
+    noise: NoiseParameters,
     blocks: Arc<TreeBlocks>,
 }
 fn chance(object: &Object, name: &'static str, default: f64) -> Result<f64, DecodeError> {
@@ -532,7 +541,7 @@ impl GeodeFeature {
             max_gen_offset: int_or("max_gen_offset", 16)?,
             noise_multiplier: chance(&object, "noise_multiplier", 0.05)?,
             invalid_threshold: super::integer(required(&object, "invalid_blocks_threshold")?)?,
-            noise: NormalNoise::create_parity(-4, &[1.0])?,
+            noise: NoiseParameters::new(-4, vec![1.0]),
             blocks,
         })
     }
@@ -546,10 +555,10 @@ impl GeodeFeature {
         let cannot = |s: BlockStateId| self.cannot_replace.contains(&s);
         let num_points = self.distribution_points.sample(random)?;
         let seed = world.world_seed().map_err(query)?;
-        let noise = self
-            .noise
-            .create(&mut LegacyRandom::new(seed))
-            .map_err(|_| FeatureExecutionError::InvalidState)?;
+        let noise = NormalNoise::create(
+            &mut WorldgenRandom::new(LegacyRandom::new(seed)),
+            self.noise.clone(),
+        );
         let crack_adjust = f64::from(num_points) / f64::from(self.outer_wall_distance.bounds()[1]);
         let [filling, inner, middle, outer] = self.layers;
         let inner_air = 1.0 / filling.sqrt();
@@ -610,9 +619,11 @@ impl GeodeFeature {
             for dy in lo..=hi {
                 for dx in lo..=hi {
                     let p = tb::offset(origin, dx, dy, dz);
-                    let noise_offset =
-                        f64::from(noise.get3(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
-                            * self.noise_multiplier;
+                    let noise_offset = noise.get_value(
+                        f64::from(p[0]),
+                        f64::from(p[1]),
+                        f64::from(p[2]),
+                    ) * self.noise_multiplier;
                     let mut shell = 0.0;
                     for (point, offset) in &points {
                         shell +=

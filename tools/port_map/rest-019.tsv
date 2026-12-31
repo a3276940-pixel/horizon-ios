@@ -35,7 +35,7 @@ PackRepository.isAbleToClearAnyPack	port	crates/horizon-client-render/src/packs.
 PackRepository.addPack	inline	crates/horizon-client-render/src/packs.rs::SelectionModel::activate	gap: minor: vanilla appends by id with no position rules
 PackRepository.removePack	inline	crates/horizon-client-render/src/packs.rs::SelectionModel::activate	gap: minor: vanilla removes by id even when the pack is required; the screen never offers that
 PackRepository.getAvailablePacks	inline	crates/horizon-client-render/src/packs.rs::SelectionModel::rebuild	rebuild also adds required packs (vanilla and active downloaded server packs from Game::pack_infos)
-PackRepository.getRequestedFeatureFlags	missing		no pack's `feature_flags` are read from its metadata: the only feature list is the world's own `enabled_features` (`world_loading.rs`), which the game rules, the datapack function filter and the command dispatcher read
+PackRepository.getRequestedFeatureFlags	port	crates/horizon-client-render/src/packs.rs::requested_feature_flags	packs.rs::feature_flags_of reads a resource pack's `features.enabled` (`FeatureFlagsMetadataSection`: known 1.21.5 flags, unknown ones dropped, invalid section empty) into Pack::requested_features, and requested_feature_flags joins the selected packs; gap: minor: data packs keep their own list (DataPack::features / WorldOptions::enabled_features), and resource pack requested flags are not consumed yet
 PackSource.decorateWithSource	port	crates/horizon-client-render/src/pack_screen.rs::PackInfo::extended_description	source label after the pack name (built-in, world, server)
 ServerPacksSource.createVanillaPackSource	port	crates/horizon-client-render/src/datapack.rs::DataPack::builtin	the built-in vanilla data source (id vanilla), used by functions.rs
 ServerPacksSource.createPackRepository	port	crates/horizon-client-render/src/datapack.rs::discover	gap: minor: finds world datapacks; the enable list is kept by functions.rs::reload_datapacks
@@ -105,15 +105,15 @@ IpBanList.remove	port	crates/horizon-client/src/game/dedicated.rs::Game::console
 IpBanList.clear	skip:server		only the JSON-RPC ban API calls clear (MinecraftBanListServiceImpl); Horizon has no JSON-RPC server
 IpBanListEntry.createIpInfo	port	crates/horizon-server-files/src/user_lists.rs::BanEntry::from_json	reads the ip field of an entry
 IpBanListEntry.serialize	port	crates/horizon-server-files/src/user_lists.rs::BanEntry::serialize	writes the ip field and the ban fields
-OldUsersConverter.readOldListFormat	missing		the server reads `ops.json`, `whitelist.json` and `banned-players.json` (`game/dedicated.rs:439-441`); the pre-1.7 text lists have no reader
-OldUsersConverter.lookupPlayers	missing		part of the old list conversion, which has no counterpart: names are resolved by the json lists' own uuids
-OldUsersConverter.convertUserBanlist	missing		no conversion of an old `banned-players.txt`: the ban list is `banned-players.json` (`game/dedicated.rs:441`)
-OldUsersConverter.convertIpBanlist	missing		no conversion of an old `banned-ips.txt`
-OldUsersConverter.convertOpsList	missing		no conversion of an old `ops.txt`: the op list is `ops.json` (`game/dedicated.rs:439`)
-OldUsersConverter.convertWhiteList	missing		no conversion of an old `whitelist.txt`: the whitelist is `whitelist.json` (`game/dedicated.rs:440`)
-OldUsersConverter.convertMobOwnerIfNecessary	missing		a name owner on an old tamed mob is not turned into a uuid; the datafix handles `OwnerUUID` only
-OldUsersConverter.convertPlayers	missing		old `world/players/*.dat` files are not moved into `playerdata`
-OldUsersConverter.ensureDirectoryExists	skip:other		helper of the file moves, which Horizon does not do
-OldUsersConverter.areOldUserlistsRemoved	missing		the server does not refuse to start while old list files are still there
-OldUsersConverter.renameOldFile	missing		nothing renames a converted file to `.converted`
+OldUsersConverter.readOldListFormat	port	crates/horizon-server-files/src/old_users.rs::read_old_list_format	reads the UTF-8 old text list, trims lines, skips `#` comments and blanks, splits on `|` (trailing empties dropped as Java split does) and keys the map by the lowercased first field
+OldUsersConverter.lookupPlayers	port	crates/horizon-server-files/src/old_users.rs::lookup_players	non-empty names: offline mode mints offline profiles, authenticated mode calls the profile service closure and reports found / ProfileNotFoundException / failed
+OldUsersConverter.convertUserBanlist	port	crates/horizon-server-files/src/old_users.rs::convert_user_banlist	`banned-players.txt` to `banned-players.json`: loads existing entries, resolves names, fills created/source/expires/reason with BanListEntry defaults, saves and renames the old file; wired by convert_old_users in dedicated startup
+OldUsersConverter.convertIpBanlist	port	crates/horizon-server-files/src/old_users.rs::convert_ip_banlist	`banned-ips.txt` to `banned-ips.json` with the same date/source/expiry/reason fields, keeping existing entries; wired in dedicated startup
+OldUsersConverter.convertOpsList	port	crates/horizon-server-files/src/old_users.rs::convert_ops_list	`ops.txt` to `ops.json`: resolves names and adds ops at server.properties' op permission level with bypassesPlayerLimit false; wired in dedicated startup
+OldUsersConverter.convertWhiteList	port	crates/horizon-server-files/src/old_users.rs::convert_white_list	`white-list.txt` to `whitelist.json`: resolves names and adds whitelist entries; wired in dedicated startup
+OldUsersConverter.convertMobOwnerIfNecessary	port	crates/horizon-server-files/src/old_users.rs::convert_mob_owner_if_necessary	empty or >16 UTF-16 chars parses a UUID; else profile-cache lookup, offline fallback for singleplayer/unauthenticated, then one lookupPlayers attempt; gap: minor: saved mob Owner strings are not passed through it by entity_nbt loading yet (only UUID tags are read)
+OldUsersConverter.convertPlayers	port	crates/horizon-server-files/src/old_users.rs::convert_players	moves `world/players/<name>.dat` to `playerdata/<uuid>.dat` (or `unknownplayers/<name>.dat` when an online lookup is not found); wired in dedicated startup
+OldUsersConverter.ensureDirectoryExists	inline	crates/horizon-server-files/src/old_users.rs::ensure_directory_exists	creates the playerdata/unknownplayers directories, refusing a path that is a file or cannot be created with vanilla's error message
+OldUsersConverter.areOldUserlistsRemoved	port	crates/horizon-server-files/src/old_users.rs::are_old_userlists_removed	true only when none of banned-players.txt, banned-ips.txt, ops.txt and white-list.txt are present as files; otherwise logs vanilla's failed-conversion warnings and dedicated startup stops via server_ready_after_user_conversion (with are_old_players_converted for the old players folder)
+OldUsersConverter.renameOldFile	port	crates/horizon-server-files/src/old_users.rs::rename_old_file	renames a converted old file to `<name>.converted` beside it
 OldUsersConverter.parseDate	port	crates/horizon-server-files/src/user_lists.rs::parse_date	parses the ban date format

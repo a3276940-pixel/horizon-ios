@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn macros_and_defined() {
         assert_eq!(eval("MC_VERSION >= 11300"), Ok(1));
-        assert_eq!(eval("MC_VERSION <= 12111"), Ok(0));
+        assert_eq!(eval("MC_VERSION <= 12111"), Ok(1));
         assert_eq!(eval("QUALITY == 2"), Ok(1));
         assert_eq!(eval("defined WAVES && defined(SHADOW_RES)"), Ok(1));
         assert_eq!(eval("!defined NOPE"), Ok(1));

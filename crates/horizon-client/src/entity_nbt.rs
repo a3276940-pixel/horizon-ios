@@ -29,8 +29,21 @@ fn string(s: &str) -> Tag {
 pub fn kind(tag: &Tag) -> Option<String> {
     horizon_client_core::identifier::normalize_id(&text(tag.get("id"))?)
 }
+/// The clamp `Entity.load` applies to every saved position: ±3.0000512E7 on x
+/// and z, ±2.0E7 on y.
+pub fn clamp_loaded_position(p: [f64; 3]) -> [f64; 3] {
+    [
+        p[0].clamp(-30_000_512.0, 30_000_512.0),
+        p[1].clamp(-20_000_000.0, 20_000_000.0),
+        p[2].clamp(-30_000_512.0, 30_000_512.0),
+    ]
+}
+/// `Entity.load`'s `Pos`: the saved coordinates, clamped to the world's limits.
 pub fn position(tag: &Tag) -> Option<Vec3> {
-    read_doubles::<3>(tag.get("Pos")).map(|p| Vec3::new(p[0], p[1], p[2]))
+    read_doubles::<3>(tag.get("Pos")).map(|p| {
+        let p = clamp_loaded_position(p);
+        Vec3::new(p[0], p[1], p[2])
+    })
 }
 pub fn uuid(tag: &Tag) -> Option<[i32; 4]> {
     uuid_from_tag(tag.get("UUID"))
@@ -56,6 +69,10 @@ struct Base<'a> {
 }
 impl Base<'_> {
     fn tag(&self, raw: Option<&Tag>) -> Tag {
+        let raw_compound = match raw {
+            Some(t @ Tag::Compound(_)) => Some(t),
+            _ => None,
+        };
         let mut tag = match raw {
             Some(t @ Tag::Compound(_)) => t.clone(),
             _ => Tag::Compound(Compound::new()),
@@ -77,25 +94,38 @@ impl Base<'_> {
         ] {
             put(&mut tag, key, value);
         }
-        if let Tag::Compound(map) = &mut tag {
-            for (key, value) in [
-                // Entity.remainingFireTicks starts at 0 (-1 was the old default).
-                ("Fire", Tag::Short(0)),
-                ("Air", Tag::Short(300)),
-                ("Invulnerable", Tag::Byte(0)),
-                ("PortalCooldown", Tag::Int(0)),
-            ] {
-                map.entry(key.into()).or_insert(value);
+        // `Entity.load` reads Fire, Air, Invulnerable and PortalCooldown from
+        // the compound and `Entity.saveWithoutId` writes those loaded values
+        // back: a loaded raw value passes through unchanged. Only an absent
+        // key (or a fresh entity with no loaded compound) takes the default.
+        // Callers with live gameplay state overwrite these afterwards.
+        for (key, default) in [
+            ("Fire", Tag::Short(0)),
+            ("Air", Tag::Short(300)),
+            ("Invulnerable", Tag::Byte(0)),
+            ("PortalCooldown", Tag::Int(0)),
+        ] {
+            if raw_compound.is_none_or(|t| t.get(key).is_none()) {
+                put(&mut tag, key, default);
             }
         }
         tag
     }
 }
+/// Writes an optional flag only when set, clearing a stale raw value otherwise.
+fn put_flag(tag: &mut Tag, key: &str, on: bool) {
+    if on {
+        put(tag, key, Tag::Byte(1));
+    } else if let Tag::Compound(map) = tag {
+        map.remove(&horizon_world::nbt::JavaString::from(key));
+    }
+}
 
-/// The mobs that save `Age` and `AgeLocked`.
+/// The mobs that save `Age` and `ForcedAge` in 1.21.5: every `AgeableMob`
+/// subclass (including parrots and frogs), plus the tadpole's own `Age`.
 fn saves_age(s: crate::mobs::Species) -> bool {
-    use crate::mobs::{Species, drops::can_be_baby, finalize::ageable};
-    s == Species::Tadpole || (ageable(s) && can_be_baby(s))
+    use crate::mobs::{Species, finalize::ageable};
+    s == Species::Tadpole || ageable(s)
 }
 /// `LivingEntity` + `Mob` (+ `AgeableMob`, creeper and skeleton specifics).
 /// The mobs whose class extends vanilla's `Animal` (and so save `InLove`):
@@ -151,7 +181,7 @@ fn persistent_anger(s: crate::mobs::Species) -> bool {
 }
 /// The single player's UUID (`offline_uuid("Player")`): the entity the
 /// neutral mobs are angry at.
-fn player_uuid() -> [i32; 4] {
+pub fn player_uuid() -> [i32; 4] {
     let u = horizon_protocol::crypto::offline_uuid("Player");
     [
         (u >> 96) as u32 as i32,
@@ -159,6 +189,15 @@ fn player_uuid() -> [i32; 4] {
         (u >> 32) as u32 as i32,
         u as u32 as i32,
     ]
+}
+/// Name the player a mob's `angry_at` save names by `uuid`: the game writes
+/// the guest a neutral mob answers to (`mob_players`), not the single player.
+pub fn set_angry_at_uuid(tag: &mut Tag, uuid: [i32; 4]) {
+    if let Tag::Compound(c) = tag
+        && c.contains_key(&"angry_at".into())
+    {
+        c.insert("angry_at".into(), Tag::IntArray(uuid.to_vec()));
+    }
 }
 /// `ResolvableProfile.CODEC`: the name, id and properties of a profile, then the
 /// skin's texture ids and model (`PlayerSkin.Patch`: "texture", "cape", "elytra", "model").
@@ -329,6 +368,122 @@ fn is_air(registry: &BlockRegistry, state: BlockStateId) -> bool {
         )
     })
 }
+/// `AngerManagement.codec` (write): the resolved suspects' UUID/anger pairs
+/// and the unresolved UUID pairs as `{suspects: [{uuid, anger}]}`.
+pub fn warden_anger_to_nbt(
+    anger: &crate::mobs::warden::AngerManagement,
+    uuid_of: impl FnMut(crate::mobs::Who) -> Option<[i32; 4]>,
+) -> Tag {
+    let suspects = anger
+        .create_uuid_anger_pairs(uuid_of)
+        .into_iter()
+        .map(|(uuid, anger)| {
+            Tag::compound([
+                ("uuid", Tag::IntArray(uuid.to_vec())),
+                ("anger", Tag::Int(anger)),
+            ])
+        })
+        .collect();
+    Tag::compound([("suspects", Tag::List(suspects))])
+}
+/// `AngerManagement.codec` (read): the saved UUID/anger pairs stay unresolved
+/// (`angerByUuid`) until the entities are in the level. A malformed compound
+/// fails the codec, as vanilla's `orElseGet(empty)` does.
+pub fn warden_anger_from_nbt(tag: Option<&Tag>) -> crate::mobs::warden::AngerManagement {
+    use crate::mobs::warden::AngerManagement;
+    let Some(tag) = tag else {
+        return AngerManagement::default();
+    };
+    let Some(Tag::List(suspects)) = tag.get("suspects") else {
+        return AngerManagement::default();
+    };
+    let mut pairs = Vec::with_capacity(suspects.len());
+    for e in suspects {
+        let Some(uuid) = crate::save::uuid_from_tag(e.get("uuid")) else {
+            return AngerManagement::default();
+        };
+        let Some(anger) = number(e.get("anger")) else {
+            return AngerManagement::default();
+        };
+        let Ok(anger) = i32::try_from(anger) else {
+            return AngerManagement::default();
+        };
+        if anger < 0 {
+            return AngerManagement::default();
+        }
+        pairs.push((uuid, anger));
+    }
+    AngerManagement::from_uuid_pairs(pairs)
+}
+/// `LivingEntity.addAdditionalSaveData` / `readAdditionalSaveData`: the
+/// 1.21.5 last-hurt-by bookkeeping (`HurtByTimestamp` plus `last_hurt_by_mob`,
+/// `ticks_since_last_hurt_by_mob` and `last_hurt_by_player` /
+/// `last_hurt_by_player_memory_time`). UUIDs the entity id cannot name are
+/// filled by the world's save (persist) and read back as an unresolved target.
+fn write_last_hurt_by(m: &Mob, map: &mut Compound, raw: Option<&Tag>) {
+    use crate::mobs::Who;
+    for key in [
+        "last_hurt_by_mob",
+        "ticks_since_last_hurt_by_mob",
+        "last_hurt_by_player",
+        "last_hurt_by_player_memory_time",
+    ] {
+        map.remove(&key.into());
+    }
+    if let Some(Who::Mob(_)) = m.ai.last_hurt_by {
+        let ticks = (m.age as i32)
+            .saturating_sub(m.ai.last_hurt_by_time)
+            .max(0);
+        let raw_ticks = raw.and_then(|t| number(t.get("ticks_since_last_hurt_by_mob")));
+        if raw_ticks == Some(i64::from(ticks))
+            && let Some(tag @ Tag::IntArray(_)) = raw.and_then(|t| t.get("last_hurt_by_mob"))
+        {
+            map.insert("last_hurt_by_mob".into(), tag.clone());
+        }
+        map.insert("ticks_since_last_hurt_by_mob".into(), Tag::Int(ticks));
+    }
+    if m.ai.last_hurt_by_player > 0 {
+        let raw_player = raw.and_then(|t| t.get("last_hurt_by_player"));
+        let uuid = match raw_player {
+            Some(Tag::IntArray(a)) if a.len() == 4 => a.clone(),
+            _ => player_uuid().to_vec(),
+        };
+        map.insert("last_hurt_by_player".into(), Tag::IntArray(uuid));
+        map.insert(
+            "last_hurt_by_player_memory_time".into(),
+            Tag::Int(m.ai.last_hurt_by_player),
+        );
+    }
+}
+fn read_last_hurt_by(m: &mut Mob, tag: &Tag) {
+    use crate::mobs::Who;
+    m.ai.last_hurt_by_time = number(tag.get("HurtByTimestamp")).unwrap_or(0) as i32;
+    let player = tag
+        .get("last_hurt_by_player")
+        .and_then(|t| uuid_from_tag(Some(t)));
+    m.ai.last_hurt_by_player = if player.is_some() {
+        number(tag.get("last_hurt_by_player_memory_time"))
+            .unwrap_or(0)
+            .max(0) as i32
+    } else {
+        0
+    };
+    m.ai.last_hurt_by = None;
+    let ticks = number(tag.get("ticks_since_last_hurt_by_mob"));
+    let has_mob = tag
+        .get("last_hurt_by_mob")
+        .and_then(|t| uuid_from_tag(Some(t)))
+        .is_some();
+    if has_mob || ticks.is_some() {
+        if let Some(ticks) = ticks {
+            m.ai.last_hurt_by_time = (m.age as i32).saturating_sub(ticks as i32);
+        }
+        m.ai.last_hurt_by = Some(Who::Mob(0));
+    }
+    if m.ai.last_hurt_by_player > 0 && player.is_some() {
+        m.ai.last_hurt_by = Some(Who::Player);
+    }
+}
 /// The mob's entity compound. `registry` is what writes a field holding a block
 /// state (an enderman's `carriedBlockState`): without one, a caller that has no
 /// resources (unit tests, structure templates) keeps whatever the loaded
@@ -366,22 +521,31 @@ pub fn mob_to_nbt(
             "DeathTime",
             Tag::Short(m.death_time.clamp(0, i32::from(i16::MAX)) as i16),
         ),
+        ("HurtByTimestamp", Tag::Int(m.ai.last_hurt_by_time)),
         ("PersistenceRequired", Tag::Byte(i8::from(m.persistent))),
     ] {
         put(&mut tag, key, value);
     }
-    // Mob.addAdditionalSaveData: hasHome means radius != -1, including -2.
-    // Species writers below retain their own home_pos override.
+    // 1.21.5 `Mob.addAdditionalSaveData` persists neither `home_radius` nor
+    // `home_pos` (runtime `restrictCenter`/`restrictRadius` are not saved).
+    // The species that own `home_pos` (Turtle, Creaking) write it below; clear
+    // stale raw keys for every other species first.
     let Tag::Compound(map) = &mut tag else {
         unreachable!()
     };
-    if let Some((pos, radius)) = m.ai.home.filter(|(_, radius)| *radius != -1) {
-        map.insert("home_radius".into(), Tag::Int(radius));
-        map.insert("home_pos".into(), Tag::IntArray(pos.to_vec()));
-    } else {
-        map.remove(&"home_radius".into());
-        map.remove(&"home_pos".into());
+    write_last_hurt_by(m, map, raw);
+    // LivingEntity.addAdditionalSaveData: `sleeping_pos` while asleep; cleared
+    // otherwise so a stale raw position does not keep a mob in bed.
+    match crate::mobs::villager::sleeping_pos(m) {
+        Some(p) => {
+            map.insert("sleeping_pos".into(), Tag::IntArray(p.to_vec()));
+        }
+        None => {
+            map.remove(&"sleeping_pos".into());
+        }
     }
+    map.remove(&"home_radius".into());
+    map.remove(&"home_pos".into());
     // AbstractFish/Axolotl.addAdditionalSaveData always write the flag.
     // Tadpole.fromBucket is always true, and its setter ignores loaded input.
     let from_bucket = match m.species() {
@@ -394,9 +558,12 @@ pub fn mob_to_nbt(
     if let Some(value) = from_bucket {
         put(&mut tag, "FromBucket", Tag::Byte(i8::from(value)));
     }
-    // Mob.addAdditionalSaveData: the death loot table, and its seed when set.
+    // Mob.addAdditionalSaveData: the death loot table, and its seed when set;
+    // both clear when unset so a stale raw value cannot come back.
     if let Some(table) = &m.extra.death_loot_table {
         put(&mut tag, "DeathLootTable", string(table));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"DeathLootTable".into());
     }
     if m.extra.death_loot_seed != 0 {
         put(
@@ -404,21 +571,55 @@ pub fn mob_to_nbt(
             "DeathLootTableSeed",
             Tag::Long(m.extra.death_loot_seed),
         );
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"DeathLootTableSeed".into());
     }
-    // `NeutralMob.addPersistentAngerSaveData`: the anger ends at an
-    // absolute game time, and the target is the entity the mob is angry at.
+    // `NeutralMob.addPersistentAngerSaveData`: only an angry mob saves its
+    // anger. The end is an absolute game time and the target is the entity
+    // the mob is angry at; a calm one leaves both keys out (1.21.5, and V0
+    // passive wolves, iron golems and endermen had neither).
     if persistent_anger(m.species()) {
-        put(
-            &mut tag,
-            "anger_end_time",
-            Tag::Long(if m.extra.anger_end > 0 {
-                m.extra.anger_end
-            } else {
-                -1
-            }),
-        );
-        if m.extra.angry_at == Some(crate::mobs::Who::Player) {
-            put(&mut tag, "angry_at", Tag::IntArray(player_uuid().to_vec()));
+        let angry = m.extra.anger_end > 0
+            || m.extra.anger > 0
+            || m.extra.angry_at.is_some()
+            || m.ai.angry_at_ref.is_some();
+        if angry {
+            put(
+                &mut tag,
+                "anger_end_time",
+                Tag::Long(if m.extra.anger_end > 0 {
+                    m.extra.anger_end
+                } else {
+                    -1
+                }),
+            );
+            match m.extra.angry_at {
+                Some(crate::mobs::Who::Player) => {
+                    let uuid = m.ai.angry_at_ref.unwrap_or_else(player_uuid);
+                    put(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec()));
+                }
+                Some(crate::mobs::Who::Mob(_)) => match m.ai.angry_at_ref {
+                    Some(uuid) => put(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec())),
+                    None => {
+                        if let Tag::Compound(map) = &mut tag {
+                            map.remove(&"angry_at".into());
+                        }
+                    }
+                },
+                None => {
+                    // A loaded target UUID still unresolved (no target yet) stays
+                    // named by the save while its anger runs (`mob_tree_nbt`
+                    // stamps anger_end_time -1 once the anger is over).
+                    if let Some(uuid) = m.ai.angry_at_ref.filter(|_| m.extra.anger_end > 0) {
+                        put(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec()));
+                    } else if let Tag::Compound(map) = &mut tag {
+                        map.remove(&"angry_at".into());
+                    }
+                }
+            }
+        } else if let Tag::Compound(map) = &mut tag {
+            map.remove(&"anger_end_time".into());
+            map.remove(&"angry_at".into());
         }
     }
     // `Mannequin.addAdditionalSaveData`: the profile whose skin it wears, whether it
@@ -448,11 +649,18 @@ pub fn mob_to_nbt(
     } else if let Tag::Compound(map) = &mut tag {
         map.remove(&"CustomNameVisible".into());
     }
-    // A styled name from the save stays unless the name changed.
-    if custom_name(&tag) != m.custom_name
-        && let Some(name) = &m.custom_name
-    {
-        put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
+    // A styled name from the save stays unless the name changed; an unset name
+    // clears a stale raw value.
+    match &m.custom_name {
+        Some(name) if custom_name(&tag).as_deref() != Some(name.as_str()) => {
+            put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
+        }
+        Some(_) => {}
+        None => {
+            if let Tag::Compound(map) = &mut tag {
+                map.remove(&"CustomName".into());
+            }
+        }
     }
     let Tag::Compound(map) = &mut tag else {
         return tag;
@@ -483,17 +691,23 @@ pub fn mob_to_nbt(
                 let shown = !m.extra.hidden_effects.contains(&effect);
                 let ambient = m.extra.ambient_effects.contains(&effect);
                 let mut e = vec![("id", string(crate::brewing::namespaced(effect)))];
-                // The codec leaves out an amplifier of 0 (its default).
+                // MobEffectInstance.CODEC: an amplifier of 0 (its default) and
+                // a duration of 0 (its default) are both omitted. The codec's
+                // amplifier is a Byte clamped to 0..=255.
+                let amplifier = amplifier.clamp(0, 255);
                 if amplifier != 0 {
-                    e.push(("amplifier", Tag::Byte(amplifier.clamp(0, 255) as u8 as i8)));
+                    e.push(("amplifier", Tag::Byte(amplifier as u8 as i8)));
                 }
-                e.push(("duration", Tag::Int(duration)));
+                if duration != 0 {
+                    e.push(("duration", Tag::Int(duration)));
+                }
                 if ambient {
                     e.push(("ambient", Tag::Byte(1)));
                 }
                 if !shown {
                     e.push(("show_particles", Tag::Byte(0)));
                 }
+                // show_icon is always written, at its default too.
                 e.push(("show_icon", Tag::Byte(i8::from(shown))));
                 Tag::compound(e)
             });
@@ -514,8 +728,10 @@ pub fn mob_to_nbt(
         "HandDropChances",
         "ArmorDropChances",
         "Dimension",
-        "HurtByTimestamp",
         "Leashed",
+        "SleepingX",
+        "SleepingY",
+        "SleepingZ",
     ] {
         map.remove(&horizon_world::nbt::JavaString::from(key));
     }
@@ -524,50 +740,48 @@ pub fn mob_to_nbt(
     } else {
         map.remove(&horizon_world::nbt::JavaString::from("TicksFrozen"));
     }
-    for (key, value) in [
-        ("AbsorptionAmount", Tag::Float(0)),
-        ("FallFlying", Tag::Byte(0)),
-        ("CanPickUpLoot", Tag::Byte(i8::from(m.can_pick_up_loot()))),
-        ("current_impulse_context_reset_grace_time", Tag::Int(0)),
-        (
-            "Brain",
-            Tag::compound([("memories", Tag::Compound(Compound::new()))]),
-        ),
-    ] {
-        map.entry(key.into()).or_insert(value);
+    map.insert("FallFlying".into(), Tag::Byte(i8::from(m.extra.fall_flying)));
+    // Mob.addAdditionalSaveData writes the live pick-up flag, overwriting
+    // whatever the raw compound carried.
+    map.insert(
+        "CanPickUpLoot".into(),
+        Tag::Byte(i8::from(m.can_pick_up_loot())),
+    );
+    // 26.3-only fields: not part of the 1.21.5 schema.
+    for key in ["current_impulse_context_reset_grace_time", "AgeLocked"] {
+        map.remove(&horizon_world::nbt::JavaString::from(key));
     }
+    map.entry("Brain".into())
+        .or_insert_with(|| Tag::compound([("memories", Tag::Compound(Compound::new()))]));
     // What the mob's class saves: a content mod's living type saves as its
     // template does (the `id` written above stays its own).
     let id = m.kind.class_id();
-    // AgeableMob.addAdditionalSaveData, only if canBeABaby (not a frog or a
-    // parrot); a tadpole saves its own age.
+    // AgeableMob.addAdditionalSaveData: every AgeableMob saves Age and
+    // ForcedAge; a tadpole saves its own Age.
     let species = m.species();
     if saves_age(species) {
         map.insert("Age".into(), Tag::Int(m.extra.age));
-        map.insert("AgeLocked".into(), Tag::Byte(i8::from(m.extra.age_locked)));
         if species != crate::mobs::Species::Tadpole {
             map.insert("ForcedAge".into(), Tag::Int(m.extra.forced_age));
         }
-    } else if matches!(
-        species,
-        crate::mobs::Species::Parrot
-            | crate::mobs::Species::Slime
-            | crate::mobs::Species::MagmaCube
-            | crate::mobs::Species::ZombieNautilus
-    ) {
-        // AgeableMob.addAdditionalSaveData writes nothing when canBeABaby is
-        // false: drop the ignored values a raw input compound carried.
-        for key in ["Age", "ForcedAge", "AgeLocked"] {
+    } else {
+        // Not an AgeableMob: drop any Age/ForcedAge a raw input compound carried.
+        for key in ["Age", "ForcedAge"] {
             map.remove(&key.into());
         }
     }
-    // Animal.addAdditionalSaveData: the love ticks left, whatever the save had.
+    // Animal.addAdditionalSaveData: the love ticks left, whatever the save had;
+    // LoveCause is cleared when there is none.
     if is_animal(id) {
         map.insert("InLove".into(), Tag::Int(m.extra.in_love));
         // Animal.addAdditionalSaveData: the player who fed it.
         if let Some(cause) = m.extra.love_cause {
             map.insert("LoveCause".into(), Tag::IntArray(cause.to_vec()));
+        } else {
+            map.remove(&"LoveCause".into());
         }
+    } else {
+        map.remove(&"LoveCause".into());
     }
     let species = m.species();
     // `VariantUtils.writeVariant`: only the species that store the name. A
@@ -582,14 +796,25 @@ pub fn mob_to_nbt(
     if species == crate::mobs::Species::Chicken {
         map.insert("EggLayTime".into(), Tag::Int(m.extra.egg_time));
     }
-    let sounds = crate::mobs::finalize::sound_variants(species);
-    if !sounds.is_empty() {
-        let sound = m.extra.sound_variant.and_then(|i| sounds.get(i as usize));
-        let sound = sound.copied().unwrap_or("classic");
+    // `Wolf.addAdditionalSaveData` writes `sound_variant` unconditionally,
+    // the default `minecraft:classic` included; `WolfSoundVariants` is the
+    // only sound variant registry in 1.21.5. Every other species saves no
+    // `sound_variant` (cats, chickens, cows and pigs got theirs in 26.3), so
+    // a stale raw key is dropped.
+    if species == crate::mobs::Species::Wolf {
+        let sounds = crate::mobs::finalize::sound_variants(species);
+        let sound = m
+            .extra
+            .sound_variant
+            .and_then(|i| sounds.get(i as usize))
+            .copied()
+            .unwrap_or("classic");
         map.insert(
             "sound_variant".into(),
             string(&format!("minecraft:{sound}")),
         );
+    } else {
+        map.remove(&"sound_variant".into());
     }
     match id {
         // Fox.addAdditionalSaveData; Horizon models only the type, the
@@ -707,12 +932,12 @@ pub fn mob_to_nbt(
             );
             map.insert("TimeInOverworld".into(), Tag::Int(m.extra.counter2));
             if id == "minecraft:hoglin" {
-                // Hoglin.addAdditionalSaveData writes it only when set.
-                if m.extra.cannot_be_hunted {
-                    map.insert("CannotBeHunted".into(), Tag::Byte(1));
-                } else {
-                    map.remove(&"CannotBeHunted".into());
-                }
+                // Hoglin.addAdditionalSaveData always writes the flag, 0/1
+                // (V0 hoglins saved CannotBeHunted:0b).
+                map.insert(
+                    "CannotBeHunted".into(),
+                    Tag::Byte(i8::from(m.extra.cannot_be_hunted)),
+                );
             }
             if id == "minecraft:piglin" {
                 // InventoryCarrier.writeInventoryToTag.
@@ -833,12 +1058,18 @@ pub fn mob_to_nbt(
         }
         "minecraft:turtle" => {
             map.insert("has_egg".into(), Tag::Byte(i8::from(m.extra.flag)));
-            if let Some(home) = m.extra.home {
-                map.insert("home_pos".into(), Tag::IntArray(home.to_vec()));
-            }
+            // Turtle.addAdditionalSaveData always writes home_pos; a turtle
+            // without one saved is at home where it stands.
+            let home = m.extra.home.unwrap_or([
+                m.position.x.floor() as i32,
+                m.position.y.floor() as i32,
+                m.position.z.floor() as i32,
+            ]);
+            map.insert("home_pos".into(), Tag::IntArray(home.to_vec()));
         }
         "minecraft:creaking" => {
-            // home_pos: the heart it is bound to.
+            // home_pos: the heart it is bound to (storeNullable: absent when
+            // it is not bound).
             if let Some(home) = m.extra.home {
                 map.insert("home_pos".into(), Tag::IntArray(home.to_vec()));
             } else {
@@ -1005,10 +1236,22 @@ pub fn mob_to_nbt(
                 Tag::Byte(i8::from(m.extra.player_created)),
             );
         }
+        "minecraft:vindicator" => {
+            if m.extra.johnny {
+                map.insert("Johnny".into(), Tag::Byte(1));
+            } else {
+                map.remove(&"Johnny".into());
+            }
+        }
         "minecraft:warden" => {
             if let Some(st) = &m.extra.warden {
                 map.insert("listener".into(), st.vibration.to_nbt());
-                map.insert("anger".into(), Tag::compound(Vec::<(&str, Tag)>::new()));
+                // Resolved suspects have no UUIDs here; the game's save
+                // (`persist::mob_tree_nbt`) rewrites this with them.
+                map.insert(
+                    "anger".into(),
+                    warden_anger_to_nbt(&st.anger, |_| None),
+                );
             }
         }
         // Armadillo.addAdditionalSaveData: the time left to the next scute.
@@ -1089,12 +1332,11 @@ pub fn mob_to_nbt(
             }
         }
         "minecraft:skeleton" => {
-            for (key, value) in [
-                ("StrayConversionTime", conversion_time(m)),
-                ("FreezingTime", m.extra.counter),
-            ] {
-                map.entry(key.into()).or_insert(Tag::Int(value));
-            }
+            // 1.21.5 Skeleton saves only the ConversionTracker's
+            // StrayConversionTime; FreezingTime (Parched) is a later key.
+            map.remove(&"FreezingTime".into());
+            map.entry("StrayConversionTime".into())
+                .or_insert(Tag::Int(conversion_time(m)));
         }
         // Drowned.convertsInWater is false, so its tracker never ticks: vanilla
         // saves -1 for both.
@@ -1136,8 +1378,11 @@ pub fn mob_to_nbt(
             Tag::Byte(i8::from(m.extra.can_break_doors)),
         );
         // ConversionTracker.addAdditionalSaveData reads isAfflicted at save
-        // time. Zombie supplies its cached isEyeInFluid(WATER), even with NoAI.
-        if !m.fluids.eye_in_water {
+        // time. 1.21.5 Zombie.addAdditionalSaveData saves
+        // `InWaterTime = isInWater() ? inWaterTime : -1`, where `isInWater()`
+        // is the cached `wasTouchingWater` (`fluids.in_water`), not eye
+        // immersion (`eye_in_water`).
+        if !m.fluids.in_water {
             map.insert("InWaterTime".into(), Tag::Int(-1));
         }
     }
@@ -1152,17 +1397,6 @@ pub fn mob_to_nbt(
             | "minecraft:zoglin"
     ) {
         map.insert("IsBaby".into(), Tag::Byte(i8::from(m.is_baby())));
-    }
-    // NeutralMob.addPersistentAngerSaveData; the bee saves its own.
-    if matches!(
-        id,
-        "minecraft:iron_golem"
-            | "minecraft:wolf"
-            | "minecraft:polar_bear"
-            | "minecraft:zombified_piglin"
-            | "minecraft:enderman"
-    ) {
-        map.entry("anger_end_time".into()).or_insert(Tag::Long(-1));
     }
     if let Some(a) = m.extra.attributes.as_deref() {
         put_attributes(map, m, a);
@@ -1189,10 +1423,31 @@ pub fn mob_to_nbt(
             .iter()
             .any(|t| text(t.get("id")).as_deref() == Some(attr_id.as_str()))
         {
-            list.push(Tag::compound([
-                ("id", string(&attr_id)),
-                ("base", Tag::Double(base.to_bits())),
-            ]));
+            // `AttributeMap.pack`'s order for the instances construction
+            // makes: in `Attr::ALL` order among the known attributes
+            // (movement_speed before armor), not appended after them.
+            let made = Attr::ALL
+                .iter()
+                .position(|a| *a == attr)
+                .unwrap_or(usize::MAX);
+            let at = list
+                .iter()
+                .position(|t| {
+                    let name = text(t.get("id")).unwrap_or_default();
+                    let name = name.strip_prefix("minecraft:").unwrap_or(&name);
+                    Attr::ALL
+                        .iter()
+                        .position(|a| a.name() == name)
+                        .is_some_and(|i| i > made)
+                })
+                .unwrap_or(list.len());
+            list.insert(
+                at,
+                Tag::compound([
+                    ("id", string(&attr_id)),
+                    ("base", Tag::Double(base.to_bits())),
+                ]),
+            );
             map.insert("attributes".into(), Tag::List(list));
         }
     }
@@ -1441,25 +1696,15 @@ pub(crate) fn spawn_bonus(tag: &Tag) -> Option<f64> {
         .find(|x| text(x.get("id")).as_deref() == Some("minecraft:random_spawn_bonus"))?;
     float(bonus.get("amount"))
 }
-/// `Mob.readAdditionalSaveData`: negative radii retain the live homePosition.
-/// Used after the command adapter restores runtime AI, as well as fresh load.
-pub fn read_mob_home(m: &mut Mob, tag: &Tag) {
-    let radius = match tag.get("home_radius") {
-        Some(Tag::Float(v)) => Some(f32::from_bits(*v).floor() as i32),
-        Some(Tag::Double(v)) => Some(f64::from_bits(*v).floor() as i32),
-        other => number(other).map(|v| v as i32),
-    }
-    .unwrap_or(-1);
-    let pos = if radius >= 0 {
-        home_block_pos(tag.get("home_pos")).unwrap_or([0; 3])
-    } else {
-        m.ai.home_position()
-    };
-    m.ai.restore_home(pos, radius);
-}
+/// 1.21.5 `Mob.readAdditionalSaveData` reads neither `home_radius` nor
+/// `home_pos`: `Mob.restrictCenter`/`restrictRadius` are runtime-only and are
+/// not persisted. Turtle and Creaking keep their own `home_pos` reader in
+/// [`mob_from_nbt`]. Kept as a no-op for the `/data` adapter, where loading a
+/// merged compound leaves the live restriction untouched.
+pub fn read_mob_home(_m: &mut Mob, _tag: &Tag) {}
 /// `BlockPos.CODEC` through NbtOps.getIntStream: numeric collection entries
 /// use Java Number's int conversion (floating entries truncate, unlike getIntOr above).
-fn home_block_pos(tag: Option<&Tag>) -> Option<[i32; 3]> {
+fn block_pos_codec(tag: Option<&Tag>) -> Option<[i32; 3]> {
     match tag? {
         Tag::IntArray(v) => v.as_slice().try_into().ok(),
         Tag::ByteArray(v) if v.len() == 3 => Some([
@@ -1494,7 +1739,6 @@ pub fn mob_from_nbt(
     let mut m = Mob::new(id, kind, position, yaw);
     m.velocity = motion(tag);
     m.head_pitch = pitch;
-    read_mob_home(&mut m, tag);
     m.on_ground = flag(tag, "OnGround");
     m.fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
     // LivingEntity.readAdditionalSaveData: the saved attribute bases, then
@@ -1641,12 +1885,19 @@ pub fn mob_from_nbt(
     // target come back with the mob.
     if persistent_anger(m.species()) {
         m.extra.anger_end = number(tag.get("anger_end_time")).unwrap_or(-1);
-        if tag
-            .get("angry_at")
-            .is_some_and(|t| uuid_from_tag(Some(t)) == Some(player_uuid()))
-        {
-            m.extra.angry_at = Some(crate::mobs::Who::Player);
-        }
+        // Anger at an entity other than the player is anger at a mob or guest
+        // that may not be resolved yet (`EntityReference`): kept as its UUID
+        // beside the `Who::Mob(0)` sentinel.
+        let angry_at_uuid = tag.get("angry_at").and_then(|t| uuid_from_tag(Some(t)));
+        m.ai.angry_at_ref = match angry_at_uuid {
+            Some(uuid) if uuid != player_uuid() => Some(uuid),
+            _ => None,
+        };
+        m.extra.angry_at = match angry_at_uuid {
+            Some(uuid) if uuid == player_uuid() => Some(crate::mobs::Who::Player),
+            Some(_) => Some(crate::mobs::Who::Mob(0)),
+            None => None,
+        };
     }
     // `Mannequin.readAdditionalSaveData`: the profile comes back with the skin, then
     // validated pose, `immovable`, `hide_description` and `description` (`updateDescription`).
@@ -1674,6 +1925,7 @@ pub fn mob_from_nbt(
         };
     }
     m.extra.pick_up_loot = flag(tag, "CanPickUpLoot");
+    read_last_hurt_by(&mut m, tag);
     m.custom_name = custom_name(tag);
     m.custom_name_text = tag.get("CustomName").map(name_text);
     m.extra.left_handed = flag(tag, "LeftHanded");
@@ -1689,7 +1941,6 @@ pub fn mob_from_nbt(
     if saves_age(m.species()) {
         m.extra.age = number(tag.get("Age")).unwrap_or(0) as i32;
         m.extra.forced_age = number(tag.get("ForcedAge")).unwrap_or(0) as i32;
-        m.extra.age_locked = flag(tag, "AgeLocked");
     }
     if is_animal(&m.kind.id) {
         m.extra.in_love = number(tag.get("InLove")).unwrap_or(0) as i32;
@@ -1700,6 +1951,7 @@ pub fn mob_from_nbt(
     m.no_ai = flag(tag, "NoAI");
     m.no_gravity = flag(tag, "NoGravity");
     m.glowing = flag(tag, "Glowing");
+    m.extra.fall_flying = flag(tag, "FallFlying");
     m.ticks_frozen = number(tag.get("TicksFrozen")).unwrap_or(0) as i32;
     // LivingEntity.readAdditionalSaveData: the saved `active_effects`, the last
     // entry of an effect winning.
@@ -1709,13 +1961,20 @@ pub fn mob_from_nbt(
                 continue;
             };
             let effect = crate::brewing::namespaced(def.id);
+            // MobEffectInstance.CODEC: optional duration and amplifier default
+            // to 0; the amplifier is a Byte, clamped to 0..=255 (so -1 is 255).
             let duration = number(e.get("duration")).unwrap_or(0) as i32;
-            let amplifier = number(e.get("amplifier")).unwrap_or(0) as i32;
+            let amplifier = (number(e.get("amplifier")).unwrap_or(0) as i8 as u8) as i32;
             m.extra.effects.retain(|x| x.0 != effect);
             m.extra.effects.push((effect, duration, amplifier));
-            // Details.CODEC: `show_particles` defaults to true.
+            // Details.CODEC: `show_particles` defaults to true and an absent
+            // `show_icon` defaults to `show_particles`. The single hidden flag
+            // models either being off; an explicit show_icon:0b with
+            // show_particles:1b cannot keep particles visible without the icon.
+            let show_particles = number(e.get("show_particles")).is_none_or(|v| v != 0);
+            let show_icon = number(e.get("show_icon")).map_or(show_particles, |v| v != 0);
             m.extra.hidden_effects.retain(|h| *h != effect);
-            if number(e.get("show_particles")) == Some(0) {
+            if !show_particles || !show_icon {
                 m.extra.hidden_effects.push(effect);
             }
             // Details.CODEC: `ambient` defaults to false.
@@ -1825,7 +2084,12 @@ pub fn mob_from_nbt(
     {
         m.extra.egg_time = t as i32;
     }
-    if let Some(v) = text(tag.get("sound_variant")) {
+    // `Wolf.readAdditionalSaveData`: the wolf's `sound_variant`, defaulting to
+    // `classic` when the key is absent, unknown or not a string. No other mob
+    // saves one in 1.21.5, so a stray raw key on another species is ignored.
+    if m.species() == crate::mobs::Species::Wolf
+        && let Some(v) = text(tag.get("sound_variant"))
+    {
         let v = v.trim_start_matches("minecraft:");
         let sounds = crate::mobs::finalize::sound_variants(m.species());
         m.extra.sound_variant = sounds.iter().position(|n| *n == v).map(|i| i as u8);
@@ -1931,6 +2195,19 @@ pub fn mob_from_nbt(
         crate::mobs::Species::Villager | crate::mobs::Species::WanderingTrader
     ) {
         read_villager(&mut m, tag);
+    }
+    if m.species() == crate::mobs::Species::WanderingTrader {
+        // LivingEntity.readAdditionalSaveData: a saved `sleeping_pos` puts a
+        // wandering trader back to sleep in its bed too.
+        let sleeping_pos = match tag.get("sleeping_pos") {
+            Some(Tag::IntArray(a)) if a.len() == 3 => Some([a[0], a[1], a[2]]),
+            _ => None,
+        };
+        let asleep = sleeping_pos.is_some();
+        crate::mobs::villager::ext_mut(&mut m).sleeping_pos = sleeping_pos;
+        if asleep {
+            m.extra.ints[1] = crate::mobs::villager::bed_facing_code(None);
+        }
     }
     if m.species() == crate::mobs::Species::ZombieVillager {
         read_villager(&mut m, tag);
@@ -2066,11 +2343,21 @@ pub fn mob_from_nbt(
             .unwrap_or(0) as u8;
     }
     m.extra.leash_pending = crate::mobs::leash::pending_from_nbt(tag.get("leash"));
+    if m.species() == crate::mobs::Species::Vindicator {
+        // Vindicator.readAdditionalSaveData.
+        m.extra.johnny = flag(tag, "Johnny");
+    }
     if m.species() == crate::mobs::Species::Warden {
         // The brain starts afresh: a minute before it digs back down.
         crate::mobs::warden::finalize(&mut m, false, &mut Vec::new());
-        if let (Some(st), Some(listener)) = (m.extra.warden.as_mut(), tag.get("listener")) {
-            st.vibration = crate::sculk::Data::from_nbt(listener);
+        if let Some(st) = m.extra.warden.as_mut() {
+            if let Some(listener) = tag.get("listener") {
+                st.vibration = crate::sculk::Data::from_nbt(listener);
+            }
+            // `Warden.readAdditionalSaveData`: anger and listener, then
+            // `syncClientAngerLevel`.
+            st.anger = warden_anger_from_nbt(tag.get("anger"));
+            st.client_anger = st.anger.active_anger(None);
         }
     }
     // Armadillo.readAdditionalSaveData: keeps the constructor's time when absent.
@@ -2166,16 +2453,19 @@ pub fn mob_from_nbt(
     }
     // Zombie and Skeleton.readAdditionalSaveData: `ConversionTracker` reads its
     // affliction time (0 when absent) and starts a conversion from a saved time
-    // other than -1, -1 stopping one (`setConverting(false)`).
+    // other than -1, -1 stopping one (`setConverting(false)`). 1.21.5 Skeleton
+    // has only StrayConversionTime: FreezingTime is ignored.
     let tracker = match m.species() {
         crate::mobs::Species::Zombie | crate::mobs::Species::Husk => {
-            Some(("InWaterTime", "DrownedConversionTime"))
+            Some((Some("InWaterTime"), "DrownedConversionTime"))
         }
-        crate::mobs::Species::Skeleton => Some(("FreezingTime", "StrayConversionTime")),
+        crate::mobs::Species::Skeleton => Some((None, "StrayConversionTime")),
         _ => None,
     };
     if let Some((affliction, conversion)) = tracker {
-        m.extra.counter = number(tag.get(affliction)).unwrap_or(0) as i32;
+        if let Some(affliction) = affliction {
+            m.extra.counter = number(tag.get(affliction)).unwrap_or(0) as i32;
+        }
         let time = number(tag.get(conversion)).unwrap_or(-1) as i32;
         // Any other time starts a conversion (`startConversion`), a negative
         // one spent on the next tick.
@@ -2235,15 +2525,14 @@ pub fn item_entity_to_nbt(e: &ItemEntity, uuid: [i32; 4], raw: Option<&Tag>) -> 
     } else if let Tag::Compound(map) = &mut tag {
         map.remove(&"Owner".into());
     }
+    put_flag(&mut tag, "NoGravity", e.no_gravity);
     tag
 }
 /// `PrimedTnt.readAdditionalSaveData`: `explosion_power`, 4 by default and
-/// clamped to 0..128.
+/// clamped to 0..128. The NBT codec accepts any numeric tag.
 pub fn tnt_power(tag: &Tag) -> f32 {
-    match tag.get("explosion_power") {
-        Some(Tag::Float(bits)) => f32::from_bits(*bits).clamp(0.0, 128.0),
-        _ => 4.0,
-    }
+    float(tag.get("explosion_power"))
+        .map_or(4.0, |v| (v as f32).clamp(0.0, 128.0))
 }
 
 /// `PrimedTnt.addAdditionalSaveData`: its `fuse` and, when it is not the
@@ -2271,8 +2560,11 @@ pub fn tnt_to_nbt(
     }
     .tag(raw);
     put(&mut tag, "fuse", Tag::Short(fuse as i16));
+    let power = power.clamp(0.0, 128.0);
     if power != 4.0 {
         put(&mut tag, "explosion_power", Tag::Float(power.to_bits()));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"explosion_power".into());
     }
     put(&mut tag, "block_state", block_state);
     tag
@@ -2382,8 +2674,10 @@ pub fn ominous_item_spawner_from_nbt(tag: &Tag) -> Option<(crate::items::ItemSta
     Some((item, position(tag)?, after))
 }
 
-/// `ExperienceOrb`: Health, Age, Value, Count.
-pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
+/// `ExperienceOrb`: Health, Age, Value, Count. `raw` is the compound the orb
+/// was loaded with: `Base` keeps its loaded `Fire`, `Air`, `Invulnerable` and
+/// `PortalCooldown` and defaults only the absent ones.
+pub fn orb_to_nbt_loaded(o: &ExperienceOrb, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
     let base = Base {
         id: "minecraft:experience_orb",
         uuid,
@@ -2393,7 +2687,7 @@ pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
         on_ground: o.on_ground,
         fall_distance: 0.0,
     };
-    let mut tag = base.tag(None);
+    let mut tag = base.tag(raw);
     for (key, value) in [
         ("Health", Tag::Short(o.health as i16)),
         ("Age", Tag::Short(o.age.min(i16::MAX as u32) as i16)),
@@ -2402,11 +2696,14 @@ pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
     ] {
         put(&mut tag, key, value);
     }
-    // Entity.saveWithoutId writes NoGravity only when set.
-    if o.no_gravity {
-        put(&mut tag, "NoGravity", Tag::Byte(1));
-    }
+    // Entity.saveWithoutId writes NoGravity only when set; a stale raw one is
+    // cleared when the live orb has gravity.
+    put_flag(&mut tag, "NoGravity", o.no_gravity);
     tag
+}
+/// `ExperienceOrb` with no loaded compound.
+pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
+    orb_to_nbt_loaded(o, uuid, None)
 }
 /// One orb with its merged `Count`.
 pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
@@ -2432,7 +2729,204 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
     vec![orb]
 }
 
-/// `Projectile` + `AbstractArrow.addAdditionalSaveData` of a live arrow;
+/// `MobEffectInstance.CODEC` for one effect: its namespaced id, `amplifier`
+/// (Byte, omitted at 0, clamped to 0..=255), `duration` (Int, omitted at 0)
+/// and `show_icon` (always written).
+pub fn mob_effect_tag(effect: &str, duration: i32, amplifier: i32) -> Tag {
+    let id = match crate::brewing::effect(effect) {
+        Some(def) => crate::brewing::namespaced(def.id).to_owned(),
+        None if effect.contains(':') => effect.to_owned(),
+        None => format!("minecraft:{effect}"),
+    };
+    let mut entries = vec![("id", string(&id))];
+    let amplifier = amplifier.clamp(0, 255);
+    if amplifier != 0 {
+        entries.push(("amplifier", Tag::Byte(amplifier as u8 as i8)));
+    }
+    if duration != 0 {
+        entries.push(("duration", Tag::Int(duration)));
+    }
+    entries.push(("show_icon", Tag::Byte(1)));
+    Tag::compound(entries)
+}
+/// The full `PotionContents` form of one custom effect:
+/// `{custom_effects:[{id, duration?, show_icon:1b}]}`.
+pub fn custom_effect_potion_contents(effect: &str, duration: i32) -> Tag {
+    Tag::compound([(
+        "custom_effects",
+        Tag::List(vec![mob_effect_tag(effect, duration, 0)]),
+    )])
+}
+/// Whether a stack carries a non-empty `minecraft:potion_contents` (a potion
+/// id or non-empty custom effects), in its modelled components or as a raw
+/// unmodelled component.
+pub fn item_has_potion_effect(stack: &crate::items::ItemStack) -> bool {
+    if stack.potion().is_some() || !stack.custom_potion_effects().is_empty() {
+        return true;
+    }
+    match stack
+        .data()
+        .and_then(|d| d.other("minecraft:potion_contents"))
+    {
+        Some(Tag::Compound(map)) => {
+            map.get(&"potion".into()).is_some()
+                || matches!(map.get(&"custom_effects".into()), Some(Tag::List(list)) if !list.is_empty())
+        }
+        Some(Tag::String(_)) => true,
+        _ => false,
+    }
+}
+/// Put `effect` for `duration` into a stack's `minecraft:potion_contents`
+/// `custom_effects`, preserving its other components.
+pub fn set_item_custom_effect(stack: &mut crate::items::ItemStack, effect: &str, duration: i32) {
+    let data = stack.data_mut();
+    // Fold a raw unmodelled component into the modelled potion fields.
+    if let Some(pos) = data
+        .other
+        .iter()
+        .position(|(k, _)| k == "minecraft:potion_contents")
+    {
+        let (_, raw) = data.other.remove(pos);
+        match raw {
+            Tag::String(s) => {
+                if data.potion.is_none() {
+                    data.potion = Some(Arc::from(s.to_string_lossy().as_str()));
+                }
+            }
+            Tag::Compound(map) => {
+                for (k, v) in map {
+                    let key = k.to_string_lossy();
+                    if key == "potion" {
+                        if data.potion.is_none()
+                            && let Tag::String(s) = v
+                        {
+                            data.potion = Some(Arc::from(s.to_string_lossy().as_str()));
+                        }
+                    } else if !data
+                        .potion_extra
+                        .iter()
+                        .any(|(existing, _)| existing.as_str() == key.as_str())
+                    {
+                        data.potion_extra.push((key, v));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    data.potion_extra.retain(|(k, _)| k != "custom_effects");
+    data.potion_extra.push((
+        "custom_effects".to_owned(),
+        Tag::List(vec![mob_effect_tag(effect, duration, 0)]),
+    ));
+    data.potion_extra.sort_by(|a, b| a.0.cmp(&b.0));
+}
+/// The effects of a stack's `minecraft:potion_contents`: modelled custom
+/// effects, then a raw unmodelled component, then the potion's own table.
+fn item_potion_effects(stack: &crate::items::ItemStack) -> Vec<(String, i32, i32)> {
+    let custom = stack.custom_potion_effects();
+    if !custom.is_empty() {
+        return custom;
+    }
+    if let Some(Tag::Compound(map)) = stack
+        .data()
+        .and_then(|d| d.other("minecraft:potion_contents"))
+    {
+        if let Some(Tag::List(list)) = map.get(&"custom_effects".into()) {
+            let effects: Vec<_> = list
+                .iter()
+                .filter_map(|e| {
+                    Some((
+                        text(e.get("id"))?,
+                        number(e.get("duration")).unwrap_or(0) as i32,
+                        (number(e.get("amplifier")).unwrap_or(0) as i8 as u8) as i32,
+                    ))
+                })
+                .collect();
+            if !effects.is_empty() {
+                return effects;
+            }
+        }
+        if let Some(potion) = map.get(&"potion".into()).and_then(|t| text(Some(t)))
+            && let Some(def) = crate::brewing::potion(&potion)
+        {
+            return def
+                .effects
+                .iter()
+                .map(|&(id, duration, amplifier)| (id.to_owned(), duration, amplifier))
+                .collect();
+        }
+    }
+    stack
+        .potion()
+        .and_then(crate::brewing::potion)
+        .map(|def| {
+            def.effects
+                .iter()
+                .map(|&(id, duration, amplifier)| (id.to_owned(), duration, amplifier))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// `PotionContents.getColorOptional` of a stack: the stack's `custom_color`
+/// or the amplifier-weighted mix of its effects; None when the stack has no
+/// potion id and no custom effects (an empty `PotionContents`).
+pub fn item_potion_color(stack: &crate::items::ItemStack) -> Option<u32> {
+    let custom_color = stack
+        .data()
+        .and_then(|d| {
+            d.potion_extra
+                .iter()
+                .find(|(k, _)| k == "custom_color")
+                .and_then(|(_, t)| crate::save::number(Some(t)))
+                .or_else(|| match d.other("minecraft:potion_contents") {
+                    Some(Tag::Compound(map)) => map
+                        .get(&"custom_color".into())
+                        .and_then(|t| crate::save::number(Some(t))),
+                    _ => None,
+                })
+        })
+        .map(|c| (c as u32) & 0x00FF_FFFF);
+    if stack.potion().is_none()
+        && stack.custom_potion_effects().is_empty()
+        && custom_color.is_none()
+        && !item_has_potion_effect(stack)
+    {
+        return None;
+    }
+    if let Some(color) = custom_color {
+        return Some(color);
+    }
+    // PotionContents.getAllEffects: the potion's effects then custom_effects.
+    let contents = crate::brewing::contents_effects(stack);
+    if contents.is_empty() {
+        let effects = item_potion_effects(stack);
+        return Some(horizon_client_core::potions::effects_color(
+            effects
+                .iter()
+                .map(|(id, _, amplifier)| (id.as_str(), *amplifier)),
+        ));
+    }
+    Some(horizon_client_core::potions::effects_color(
+        contents.iter().map(|(id, _, amplifier)| (*id, *amplifier)),
+    ))
+}
+/// The first non-instant effect in a stack's `minecraft:potion_contents`,
+/// with `ItemStack.potion_duration_scale()` applied (0.125 for a tipped arrow,
+/// 1 for a plain arrow, or the stack's component): (namespaced id, duration).
+/// Custom effects take precedence over the potion's effect table.
+pub fn item_arrow_effect(stack: &crate::items::ItemStack) -> Option<(&'static str, i32)> {
+    let (id, duration, _) = item_potion_effects(stack)
+        .into_iter()
+        .find(|(id, _, _)| !crate::brewing::effect(id).is_some_and(|e| e.instant))?;
+    let def = crate::brewing::effect(&id)?;
+    let scale = stack.potion_duration_scale();
+    let scaled = (duration as f32 * scale).floor() as i32;
+    Some((crate::brewing::namespaced(def.id), scaled.max(1)))
+}
+
+/// `Projectile` + `AbstractArrow.addAdditionalSaveData` of a live arrow (or
+/// `ThrownTrident` of a mob with `ProjectileKind::Trident`);
 /// `in_block` is its `inBlockState`, `raw` the compound it was loaded with.
 pub fn arrow_to_nbt(
     p: &Projectile,
@@ -2442,17 +2936,33 @@ pub fn arrow_to_nbt(
     raw: Option<&Tag>,
 ) -> Option<Tag> {
     let a = p.arrow.as_deref()?;
-    let ProjectileKind::Arrow {
-        base_damage,
-        critical,
-        ..
-    } = p.kind
-    else {
-        return None;
+    let trident = matches!(p.kind, ProjectileKind::Trident);
+    let (base_damage, critical, effect) = match &p.kind {
+        ProjectileKind::Arrow {
+            base_damage,
+            critical,
+            effect,
+        } => (*base_damage, *critical, *effect),
+        ProjectileKind::Trident => (2.0, false, None),
+        _ => return None,
     };
+    let spectral = !trident
+        && (a.spectral || &*a.pickup_item.item == "minecraft:spectral_arrow");
+    // 1.21.5 carries an arrow's lasting effect in its pickup item's
+    // `minecraft:potion_contents` (`custom_effects`); write it there when the
+    // live arrow has an effect and the item does not already carry one.
+    let mut item = a.pickup_item.clone();
+    if !spectral
+        && let Some((id, duration)) = effect
+        && !item_has_potion_effect(&item)
+    {
+        set_item_custom_effect(&mut item, id, duration);
+    }
     let base = Base {
         // A spectral arrow is its own entity type.
-        id: if a.spectral || &*a.pickup_item.item == "minecraft:spectral_arrow" {
+        id: if trident {
+            "minecraft:trident"
+        } else if spectral {
             "minecraft:spectral_arrow"
         } else {
             "minecraft:arrow"
@@ -2475,39 +2985,58 @@ pub fn arrow_to_nbt(
         ("crit", Tag::Byte(i8::from(critical))),
         ("PierceLevel", Tag::Byte(a.pierce as i8)),
         ("HasBeenShot", Tag::Byte(i8::from(a.has_been_shot))),
-        ("item", item_to_nbt(&a.pickup_item)),
+        ("item", item_to_nbt(&item)),
     ] {
         put(&mut tag, key, value);
     }
     if let Tag::Compound(map) = &mut tag {
-        map.entry("SoundEvent".into())
-            .or_insert_with(|| string("minecraft:entity.arrow.hit"));
+        map.entry("SoundEvent".into()).or_insert_with(|| {
+            string(if trident {
+                "minecraft:item.trident.hit_ground"
+            } else {
+                "minecraft:entity.arrow.hit"
+            })
+        });
         // Projectile: LeftOwner only when set; Owner as the UUID.
         map.remove(&"LeftOwner".into());
         map.remove(&"inBlockState".into());
         map.remove(&"weapon".into());
+        if !trident {
+            map.remove(&"DealtDamage".into());
+        }
+    }
+    if trident {
+        // ThrownTrident.addAdditionalSaveData always writes DealtDamage.
+        put(&mut tag, "DealtDamage", Tag::Byte(i8::from(a.dealt_damage)));
+    }
+    // SpectralArrow.addAdditionalSaveData: `Duration`, the live field (200 when
+    // freshly made); a normal arrow and a trident never save it.
+    if spectral {
+        put(&mut tag, "Duration", Tag::Int(a.duration));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"Duration".into());
     }
     if let Some(weapon) = &a.fired_from_weapon {
         put(&mut tag, "weapon", item_to_nbt(weapon));
     }
-    if p.left_owner {
-        put(&mut tag, "LeftOwner", Tag::Byte(1));
-    }
+    put_flag(&mut tag, "LeftOwner", p.left_owner);
     if let Some(state) = in_block {
         put(&mut tag, "inBlockState", state);
     }
-    // Entity.saveWithoutId writes NoGravity only when set.
-    if p.no_gravity {
-        put(&mut tag, "NoGravity", Tag::Byte(1));
-    }
+    put_flag(&mut tag, "NoGravity", p.no_gravity);
     if let Some(owner) = owner {
         put(&mut tag, "Owner", Tag::IntArray(owner.to_vec()));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"Owner".into());
     }
     Some(tag)
 }
 /// A saved arrow as a live one (`readAdditionalSaveData`), with its
 /// `inBlockState` compound for the caller to resolve. `effect` is the tipped
-/// arrow's lasting effect from its item.
+/// arrow's lasting effect from its item; when the closure returns None the
+/// stack's own `minecraft:potion_contents` (potion or custom_effects) is read
+/// instead; a spectral arrow ignores it and always glows for its saved
+/// `Duration`.
 pub fn arrow_from_nbt(
     tag: &Tag,
     player: Option<[i32; 4]>,
@@ -2518,6 +3047,12 @@ pub fn arrow_from_nbt(
     let from_player = player.is_some() && owner == player;
     // `getDefaultPickupItem`: a `SpectralArrow` is picked up as its own item.
     let spectral = kind(tag).as_deref() == Some("minecraft:spectral_arrow");
+    // `SpectralArrow.addAdditionalSaveData`: `Duration`, 200 when absent.
+    let duration = if spectral {
+        number(tag.get("Duration")).unwrap_or(200) as i32
+    } else {
+        200
+    };
     let default_item = if spectral {
         "minecraft:spectral_arrow"
     } else {
@@ -2527,10 +3062,16 @@ pub fn arrow_from_nbt(
         .get("item")
         .and_then(item_from_nbt)
         .unwrap_or_else(|| crate::items::ItemStack::new(default_item, 1));
+    let loaded_effect = if spectral {
+        // `SpectralArrow.doPostHurtEffects`: always Glowing for its `duration`.
+        Some(("minecraft:glowing", duration))
+    } else {
+        effect(&item).or_else(|| item_arrow_effect(&item))
+    };
     let kind = ProjectileKind::Arrow {
         base_damage: float(tag.get("damage")).unwrap_or(2.0),
         critical: flag(tag, "crit"),
-        effect: effect(&item),
+        effect: loaded_effect,
     };
     let mut p = Projectile::new(kind, position, from_player.then_some(Who::Player));
     p.velocity = motion(tag);
@@ -2548,14 +3089,18 @@ pub fn arrow_from_nbt(
     a.fire_ticks = number(tag.get("Fire")).unwrap_or(0) as i16 as i32;
     a.fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
     a.spectral = spectral;
+    a.duration = duration;
     a.pickup_item = item;
     a.fired_from_weapon = tag.get("weapon").and_then(item_from_nbt);
+    a.dealt_damage = flag(tag, "DealtDamage");
     p.stuck = a.in_ground;
     Some((p, tag.get("inBlockState").cloned()))
 }
 
-/// `LargeFireball` and `SmallFireball`: `AbstractHurtingProjectile`'s
-/// `acceleration_power`, `Projectile`'s owner and flags, `ExplosionPower`.
+/// `LargeFireball`, `SmallFireball` and `WitherSkull`:
+/// `AbstractHurtingProjectile`'s `acceleration_power`, `Projectile`'s owner and
+/// flags, and the kind's own save keys (`ExplosionPower` for a large fireball,
+/// `Item` for a `Fireball`, `dangerous` for a wither skull).
 pub fn fireball_to_nbt(
     p: &Projectile,
     uuid: [i32; 4],
@@ -2566,7 +3111,8 @@ pub fn fireball_to_nbt(
         ProjectileKind::LargeFireball { power } => Some(power),
         ProjectileKind::SmallFireball
         | ProjectileKind::WindCharge
-        | ProjectileKind::BreezeWindCharge => None,
+        | ProjectileKind::BreezeWindCharge
+        | ProjectileKind::WitherSkull { .. } => None,
         _ => return None,
     };
     let base = Base {
@@ -2585,19 +3131,34 @@ pub fn fireball_to_nbt(
         Tag::Double(p.acceleration.to_bits()),
     );
     put_projectile(&mut tag, p, owner);
-    // AbstractHurtingProjectile.tick: shouldBurn is true for both fireballs, so
-    // once ticked they igniteForSeconds(1) every tick.
+    // AbstractHurtingProjectile.tick: shouldBurn is true for the fireballs
+    // and the wither skull, so once ticked they igniteForSeconds(1) every
+    // tick. Wind charges are no hurting projectile and do not burn.
     if p.age > 0 && !p.kind.ignores_blast() {
         let fire = number(tag.get("Fire")).unwrap_or(0).max(20);
         put(&mut tag, "Fire", Tag::Short(fire as i16));
     }
     if let Some(power) = power {
         put(&mut tag, "ExplosionPower", Tag::Byte(power as i8));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"ExplosionPower".into());
+    }
+    match p.kind {
+        ProjectileKind::WitherSkull { dangerous } => {
+            put(&mut tag, "dangerous", Tag::Byte(i8::from(dangerous)));
+        }
+        _ => {
+            if let Tag::Compound(map) = &mut tag {
+                map.remove(&"dangerous".into());
+            }
+        }
     }
     // Fireball.addAdditionalSaveData: the item `getItem` returns, a fire
     // charge unless `setItem` was given another (kept as a single one).
     if let Some(item) = &p.item {
         put(&mut tag, "Item", item_to_nbt(item));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"Item".into());
     }
     Some(tag)
 }
@@ -2605,19 +3166,13 @@ pub fn fireball_to_nbt(
 /// `Projectile.addAdditionalSaveData`: Owner, LeftOwner only when set, and
 /// the explicit HasBeenShot flag.
 fn put_projectile(tag: &mut Tag, p: &Projectile, owner: Option<[i32; 4]>) {
-    if let Tag::Compound(map) = tag {
-        map.remove(&"LeftOwner".into());
-    }
-    if p.left_owner {
-        put(tag, "LeftOwner", Tag::Byte(1));
-    }
-    // Entity.saveWithoutId writes NoGravity only when set.
-    if p.no_gravity {
-        put(tag, "NoGravity", Tag::Byte(1));
-    }
+    put_flag(tag, "LeftOwner", p.left_owner);
+    put_flag(tag, "NoGravity", p.no_gravity);
     put(tag, "HasBeenShot", Tag::Byte(i8::from(p.has_been_shot)));
     if let Some(owner) = owner {
         put(tag, "Owner", Tag::IntArray(owner.to_vec()));
+    } else if let Tag::Compound(map) = tag {
+        map.remove(&"Owner".into());
     }
 }
 
@@ -2672,22 +3227,18 @@ pub fn saved_with_chunk(p: &Projectile) -> bool {
         | ProjectileKind::SmallFireball
         | ProjectileKind::WindCharge
         | ProjectileKind::BreezeWindCharge
+        | ProjectileKind::WitherSkull { .. }
         | ProjectileKind::Snowball
         | ProjectileKind::Egg
         | ProjectileKind::EnderPearl
         | ProjectileKind::Potion(..)
         | ProjectileKind::ExperienceBottle
         | ProjectileKind::LlamaSpit
-        | ProjectileKind::ShulkerBullet { target: None, .. }
+        | ProjectileKind::ShulkerBullet { .. }
         | ProjectileKind::Thrown(_) => true,
-        ProjectileKind::Arrow { .. } => p.arrow.is_some(),
-        // Not written yet: tridents save from their own list, and a bullet
-        // with a target would lose it.
-        ProjectileKind::Trident
-        | ProjectileKind::ShulkerBullet {
-            target: Some(_), ..
-        }
-        | ProjectileKind::WitherSkull { .. } => false,
+        // Arrows and a mob's thrown trident share `arrow_to_nbt`; both need
+        // their live `ArrowState`.
+        ProjectileKind::Arrow { .. } | ProjectileKind::Trident => p.arrow.is_some(),
     }
 }
 
@@ -2711,19 +3262,18 @@ pub fn throwable_to_nbt(
     };
     let mut tag = base.tag(raw);
     put_projectile(&mut tag, p, owner);
-    // Entity.saveWithoutId writes NoGravity only when set.
-    if p.no_gravity {
-        put(&mut tag, "NoGravity", Tag::Byte(1));
-    }
-    // the loaded item stays (a blue egg's, a renamed one's, a potion's
-    // effects); when there is none, `getItem`'s default is written.
-    if tag.get("Item").is_none() {
-        let stack = match &p.kind {
-            ProjectileKind::Potion(stack, _) => (**stack).clone(),
-            _ => crate::items::ItemStack::new(item, 1),
-        };
-        put(&mut tag, "Item", item_to_nbt(&stack));
-    }
+    // ThrowableItemProjectile.addAdditionalSaveData writes the `Item` it flies
+    // as: a potion's live stack, or the loaded custom stack a kind without its
+    // own item field keeps, else `getItem`'s default. It always replaces the
+    // raw value so a changed stack is written.
+    let stack = match &p.kind {
+        ProjectileKind::Potion(stack, _) => (**stack).clone(),
+        _ => raw
+            .and_then(|t| t.get("Item"))
+            .and_then(item_from_nbt)
+            .unwrap_or_else(|| crate::items::ItemStack::new(item, 1)),
+    };
+    put(&mut tag, "Item", item_to_nbt(&stack));
     Some(tag)
 }
 
@@ -2751,18 +3301,48 @@ pub fn throwable_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Project
 }
 
 /// `LlamaSpit` and `ShulkerBullet` as `/summon` or a chunk loads them:
-/// `Projectile`'s `Owner`, `LeftOwner`, `NoGravity` and the motion. A bullet
-/// loaded without a `Target` has none, so it falls (`ShulkerBullet.tick`).
-pub fn spit_or_bullet_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Projectile> {
+/// `Projectile`'s `Owner`, `LeftOwner`, `NoGravity` and the motion, and for a
+/// bullet `Target`, `Dir`, `Steps`, `TXD`, `TYD` and `TZD`
+/// (`ShulkerBullet.readAdditionalSaveData`). A `Target` that is not the
+/// player is resolved through `resolve_mob`; one that resolves to nothing
+/// has no target, so the bullet falls (`ShulkerBullet.tick`). The bullet's
+/// move direction is read with `Direction.LEGACY_ID_CODEC`
+/// (`Direction.from3DDataValue`: the 3D data value modulo 6).
+pub fn spit_or_bullet_from_nbt_with(
+    tag: &Tag,
+    player: Option<[i32; 4]>,
+    resolve_mob: impl FnOnce([i32; 4]) -> Option<u32>,
+) -> Option<Projectile> {
+    let target_uuid = uuid_from_tag(tag.get("Target"));
     let kind = match kind(tag)?.as_str() {
         "minecraft:llama_spit" => ProjectileKind::LlamaSpit,
-        "minecraft:shulker_bullet" => ProjectileKind::ShulkerBullet {
-            target: None,
-            dir: None,
-            steps: 0,
-            delta: [0.0; 3],
-            seed: 0,
-        },
+        "minecraft:shulker_bullet" => {
+            let dir = match tag.get("Dir") {
+                None => None,
+                Some(t) => number(Some(t)).map(|v| {
+                    // `Direction.LEGACY_ID_CODEC`: Codec.BYTE, then
+                    // `from3DDataValue` wraps by `abs(value % 6)`.
+                    let b = v as i8 as i32;
+                    (b % 6).abs() as u8
+                }),
+            };
+            let target = match target_uuid {
+                Some(uuid) if player == Some(uuid) => Some(Who::Player),
+                Some(uuid) => resolve_mob(uuid).map(Who::Mob),
+                None => None,
+            };
+            ProjectileKind::ShulkerBullet {
+                target,
+                dir,
+                steps: number(tag.get("Steps")).unwrap_or(0) as i32,
+                delta: [
+                    float(tag.get("TXD")).unwrap_or(0.0),
+                    float(tag.get("TYD")).unwrap_or(0.0),
+                    float(tag.get("TZD")).unwrap_or(0.0),
+                ],
+                seed: 0,
+            }
+        }
         _ => return None,
     };
     let owner = owner_uuid(tag);
@@ -2776,17 +3356,25 @@ pub fn spit_or_bullet_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Pr
     p.no_gravity = flag(tag, "NoGravity");
     Some(p)
 }
+/// [`spit_or_bullet_from_nbt_with`] with no mob table: a bullet's `Target`
+/// resolves only when it is the player.
+pub fn spit_or_bullet_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Projectile> {
+    spit_or_bullet_from_nbt_with(tag, player, |_| None)
+}
 
-/// The save of [`spit_or_bullet_from_nbt`]'s kinds: `Projectile`'s keys.
+/// The save of [`spit_or_bullet_from_nbt`]'s kinds: `Projectile`'s keys, and
+/// `ShulkerBullet.addAdditionalSaveData`'s `Target` (uuid), `Dir`, `Steps`,
+/// `TXD`, `TYD` and `TZD`.
 pub fn spit_or_bullet_to_nbt(
     p: &Projectile,
     uuid: [i32; 4],
     owner: Option<[i32; 4]>,
+    target: Option<[i32; 4]>,
     raw: Option<&Tag>,
 ) -> Option<Tag> {
     if !matches!(
         p.kind,
-        ProjectileKind::LlamaSpit | ProjectileKind::ShulkerBullet { target: None, .. }
+        ProjectileKind::LlamaSpit | ProjectileKind::ShulkerBullet { .. }
     ) {
         return None;
     }
@@ -2801,6 +3389,28 @@ pub fn spit_or_bullet_to_nbt(
     };
     let mut tag = base.tag(raw);
     put_projectile(&mut tag, p, owner);
+    if let ProjectileKind::ShulkerBullet {
+        dir,
+        steps,
+        delta,
+        ..
+    } = &p.kind
+    {
+        if let Tag::Compound(map) = &mut tag {
+            map.remove(&"Target".into());
+            map.remove(&"Dir".into());
+        }
+        if let Some(target) = target {
+            put(&mut tag, "Target", Tag::IntArray(target.to_vec()));
+        }
+        if let Some(dir) = dir {
+            put(&mut tag, "Dir", Tag::Byte(*dir as i8));
+        }
+        put(&mut tag, "Steps", Tag::Int(*steps));
+        put(&mut tag, "TXD", Tag::Double(delta[0].to_bits()));
+        put(&mut tag, "TYD", Tag::Double(delta[1].to_bits()));
+        put(&mut tag, "TZD", Tag::Double(delta[2].to_bits()));
+    }
     Some(tag)
 }
 
@@ -2812,7 +3422,8 @@ pub fn owner_uuid(tag: &Tag) -> Option<[i32; 4]> {
 /// `Fireball.readAdditionalSaveData` (and, around it, `Projectile`'s Owner and
 /// LeftOwner and `AbstractHurtingProjectile`'s acceleration power): a fireball
 /// also reads the item it is drawn as through `setItem`, whose default is the
-/// fire charge; a wind charge is no `Fireball` and has none.
+/// fire charge; a wind charge is no `Fireball` and has none, and a wither skull
+/// reads its `dangerous` flag instead.
 pub fn fireball_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Projectile> {
     let kind = match kind(tag)?.as_str() {
         "minecraft:fireball" => ProjectileKind::LargeFireball {
@@ -2821,6 +3432,9 @@ pub fn fireball_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Projecti
         "minecraft:small_fireball" => ProjectileKind::SmallFireball,
         "minecraft:wind_charge" => ProjectileKind::WindCharge,
         "minecraft:breeze_wind_charge" => ProjectileKind::BreezeWindCharge,
+        "minecraft:wither_skull" => ProjectileKind::WitherSkull {
+            dangerous: flag(tag, "dangerous"),
+        },
         _ => return None,
     };
     let owner = uuid_from_tag(tag.get("Owner"));
@@ -2845,24 +3459,31 @@ pub fn fireball_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Projecti
 pub struct RocketNbt {
     pub position: Vec3,
     pub motion: Vec3,
+    pub rotation: [f32; 2],
     pub life: i32,
     pub lifetime: i32,
     pub item: Option<crate::items::ItemStack>,
     pub angled: bool,
     pub owner: Option<Who>,
+    /// `Projectile.ownerUUID`: any owner, including a mob or a guest.
+    pub owner_uuid: Option<[i32; 4]>,
     pub left_owner: bool,
+    pub has_been_shot: bool,
 }
 pub fn firework_rocket_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<RocketNbt> {
     let owner = uuid_from_tag(tag.get("Owner"));
     Some(RocketNbt {
         position: position(tag)?,
         motion: motion(tag),
+        rotation: rotation(tag),
         life: number(tag.get("Life")).unwrap_or(0) as i32,
         lifetime: number(tag.get("LifeTime")).unwrap_or(0) as i32,
         item: tag.get("FireworksItem").and_then(item_from_nbt),
         angled: flag(tag, "ShotAtAngle"),
         owner: (player.is_some() && owner == player).then_some(Who::Player),
+        owner_uuid: owner,
         left_owner: flag(tag, "LeftOwner"),
+        has_been_shot: flag(tag, "HasBeenShot"),
     })
 }
 
@@ -2878,6 +3499,8 @@ pub struct RocketSave<'a> {
     pub angled: bool,
     pub owner: Option<[i32; 4]>,
     pub left_owner: bool,
+    /// `Projectile.hasBeenShot`: true once it has flown.
+    pub has_been_shot: bool,
 }
 pub fn firework_rocket_to_nbt(r: &RocketSave, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
     let mut tag = Base {
@@ -2895,13 +3518,17 @@ pub fn firework_rocket_to_nbt(r: &RocketSave, uuid: [i32; 4], raw: Option<&Tag>)
         ("LifeTime", Tag::Int(r.lifetime)),
         ("FireworksItem", item_to_nbt(r.item)),
         ("ShotAtAngle", Tag::Byte(i8::from(r.angled))),
-        ("HasBeenShot", Tag::Byte(1)),
+        // Projectile.hasBeenShot: false before the first tick, true once it has flown.
+        ("HasBeenShot", Tag::Byte(i8::from(r.has_been_shot))),
     ] {
         put(&mut tag, key, value);
     }
-    if r.left_owner {
-        put(&mut tag, "LeftOwner", Tag::Byte(1));
+    if let Tag::Compound(map) = &mut tag {
+        // 26.3-only key: 1.21.5 stores the owner as Projectile's `Owner`.
+        map.remove(&"AttachedToEntity".into());
+        map.remove(&"Owner".into());
     }
+    put_flag(&mut tag, "LeftOwner", r.left_owner);
     if let Some(owner) = r.owner {
         put(&mut tag, "Owner", Tag::IntArray(owner.to_vec()));
     }
@@ -2918,12 +3545,51 @@ pub struct TridentSave<'a> {
     pub life: i32,
     pub shake: u32,
     pub dealt_damage: bool,
-    pub creative_only: bool,
+    /// `AbstractArrow.pickup`: 0 disallowed (a mob's), 1 allowed, 2 creative only.
+    pub pickup: Pickup,
     pub no_gravity: bool,
     pub fire_ticks: i32,
     pub item: &'a crate::items::ItemStack,
 }
+/// The remaining 1.21.5 `ThrownTrident` / `AbstractArrow` / `Projectile`
+/// fields a caller with live state can supply; the default is a freshly
+/// summoned trident (no owner, 2 damage, no crit, pierce 0, default sound,
+/// not yet shot, owner not left).
+pub struct TridentSaveExtra<'a> {
+    pub owner: Option<[i32; 4]>,
+    pub damage: f64,
+    pub critical: bool,
+    pub pierce_level: u8,
+    pub weapon: Option<&'a crate::items::ItemStack>,
+    pub sound_event: Option<&'a str>,
+    pub has_been_shot: bool,
+    pub left_owner: bool,
+}
+impl Default for TridentSaveExtra<'_> {
+    fn default() -> Self {
+        Self {
+            owner: None,
+            damage: 2.0,
+            critical: false,
+            pierce_level: 0,
+            weapon: None,
+            sound_event: None,
+            has_been_shot: false,
+            left_owner: false,
+        }
+    }
+}
 pub fn trident_to_nbt(t: &TridentSave, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
+    trident_to_nbt_full(t, &TridentSaveExtra::default(), uuid, raw)
+}
+/// `AbstractArrow.addAdditionalSaveData` + `ThrownTrident.addAdditionalSaveData`
+/// + `Projectile`'s keys.
+pub fn trident_to_nbt_full(
+    t: &TridentSave,
+    extra: &TridentSaveExtra,
+    uuid: [i32; 4],
+    raw: Option<&Tag>,
+) -> Tag {
     let mut tag = Base {
         id: "minecraft:trident",
         uuid,
@@ -2934,38 +3600,44 @@ pub fn trident_to_nbt(t: &TridentSave, uuid: [i32; 4], raw: Option<&Tag>) -> Tag
         fall_distance: 0.0,
     }
     .tag(raw);
-    // Projectile.addAdditionalSaveData: LeftOwner once set. A trident keeps no
-    // owner, and an ownerless projectile has left it on its first tick.
-    if let Tag::Compound(map) = &mut tag {
-        map.entry("LeftOwner".into()).or_insert(Tag::Byte(1));
-    }
     for (key, value) in [
         ("life", Tag::Short(t.life as i16)),
         ("shake", Tag::Byte(t.shake as i8)),
         ("inGround", Tag::Byte(i8::from(t.in_ground))),
         // AbstractArrow.Pickup: 0 disallowed, 1 allowed, 2 creative only.
-        ("pickup", Tag::Byte(if t.creative_only { 2 } else { 1 })),
-        ("damage", Tag::Double(2.0_f64.to_bits())),
-        ("HasBeenShot", Tag::Byte(1)),
-        ("crit", Tag::Byte(0)),
-        ("PierceLevel", Tag::Byte(0)),
-        ("SoundEvent", string("minecraft:item.trident.hit_ground")),
+        ("pickup", Tag::Byte(t.pickup.byte())),
+        ("damage", Tag::Double(extra.damage.to_bits())),
+        ("HasBeenShot", Tag::Byte(i8::from(extra.has_been_shot))),
+        ("crit", Tag::Byte(i8::from(extra.critical))),
+        ("PierceLevel", Tag::Byte(extra.pierce_level as i8)),
+        (
+            "SoundEvent",
+            string(extra.sound_event.unwrap_or("minecraft:item.trident.hit_ground")),
+        ),
         ("item", item_to_nbt(t.item)),
         ("DealtDamage", Tag::Byte(i8::from(t.dealt_damage))),
         ("Fire", Tag::Short(t.fire_ticks as i16)),
     ] {
         put(&mut tag, key, value);
     }
-    // Entity.saveWithoutId writes NoGravity only when set.
-    if t.no_gravity {
-        put(&mut tag, "NoGravity", Tag::Byte(1));
-    } else if let Tag::Compound(map) = &mut tag {
-        map.remove(&"NoGravity".into());
+    if let Tag::Compound(map) = &mut tag {
+        map.remove(&"Owner".into());
+        map.remove(&"weapon".into());
     }
+    if let Some(owner) = extra.owner {
+        put(&mut tag, "Owner", Tag::IntArray(owner.to_vec()));
+    }
+    if let Some(weapon) = extra.weapon {
+        put(&mut tag, "weapon", item_to_nbt(weapon));
+    }
+    // Entity.saveWithoutId writes NoGravity only when set; Projectile writes
+    // LeftOwner only when true.
+    put_flag(&mut tag, "NoGravity", t.no_gravity);
+    put_flag(&mut tag, "LeftOwner", extra.left_owner);
     tag
 }
 /// (position, motion, yaw, pitch, in ground, life, shake, dealt damage,
-/// creative only, the trident item)
+/// pickup, the trident item, and the 1.21.5 arrow/projectile fields)
 pub struct TridentNbt {
     pub position: Vec3,
     pub motion: Vec3,
@@ -2975,10 +3647,18 @@ pub struct TridentNbt {
     pub life: i32,
     pub shake: u32,
     pub dealt_damage: bool,
-    pub creative_only: bool,
+    pub pickup: Pickup,
     pub no_gravity: bool,
     pub fire_ticks: i32,
     pub item: crate::items::ItemStack,
+    pub owner: Option<[i32; 4]>,
+    pub damage: f64,
+    pub critical: bool,
+    pub pierce_level: u8,
+    pub weapon: Option<crate::items::ItemStack>,
+    pub sound_event: String,
+    pub has_been_shot: bool,
+    pub left_owner: bool,
 }
 pub fn trident_from_nbt(tag: &Tag) -> Option<TridentNbt> {
     let [yaw, pitch] = rotation(tag);
@@ -2989,18 +3669,108 @@ pub fn trident_from_nbt(tag: &Tag) -> Option<TridentNbt> {
         pitch,
         in_ground: flag(tag, "inGround"),
         life: number(tag.get("life")).unwrap_or(0) as i32,
-        shake: number(tag.get("shake")).unwrap_or(0).max(0) as u32,
+        shake: (number(tag.get("shake")).unwrap_or(0) as i8 as u8) as u32,
         dealt_damage: flag(tag, "DealtDamage"),
-        creative_only: number(tag.get("pickup")) == Some(2),
+        pickup: Pickup::from_byte(number(tag.get("pickup")).unwrap_or(0)),
         no_gravity: flag(tag, "NoGravity"),
         fire_ticks: number(tag.get("Fire")).unwrap_or(0) as i32,
         item: tag
             .get("item")
             .and_then(item_from_nbt)
             .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:trident", 1)),
+        owner: uuid_from_tag(tag.get("Owner")),
+        damage: float(tag.get("damage")).unwrap_or(2.0),
+        critical: flag(tag, "crit"),
+        pierce_level: number(tag.get("PierceLevel")).unwrap_or(0) as u8,
+        weapon: tag.get("weapon").and_then(item_from_nbt),
+        sound_event: text(tag.get("SoundEvent"))
+            .unwrap_or_else(|| "minecraft:item.trident.hit_ground".to_string()),
+        has_been_shot: flag(tag, "HasBeenShot"),
+        left_owner: flag(tag, "LeftOwner"),
     })
 }
 
+/// Full 1.21.5 `FallingBlockEntity` save state, including the base `Rotation`
+/// and `OnGround` and the carried block entity's `TileEntityData`.
+pub struct FallingBlockSave<'a> {
+    pub state: Tag,
+    pub position: Vec3,
+    pub motion: Vec3,
+    pub rotation: [f32; 2],
+    pub on_ground: bool,
+    pub time: i32,
+    pub drop_item: bool,
+    pub damage: crate::falling_block::Damage,
+    pub fall_distance: f64,
+    pub tile_entity_data: Option<&'a Tag>,
+    pub uuid: [i32; 4],
+}
+/// `FallingBlockEntity` as loaded, including base `Rotation`/`OnGround` and
+/// `TileEntityData`.
+pub struct FallingBlockNbt {
+    pub state: Tag,
+    pub position: Vec3,
+    pub motion: Vec3,
+    pub rotation: [f32; 2],
+    pub on_ground: bool,
+    pub time: i32,
+    pub fall_distance: f64,
+    pub no_gravity: bool,
+    pub drop_item: bool,
+    pub tile_entity_data: Option<Tag>,
+}
+/// `FallingBlockEntity.addAdditionalSaveData`: BlockState, Time, DropItem,
+/// damage settings, optional TileEntityData, over the base fields.
+pub fn falling_block_to_nbt_full(s: &FallingBlockSave) -> Tag {
+    falling_block_to_nbt_full_loaded(s, None)
+}
+/// [`falling_block_to_nbt_full`] over the compound the block was loaded with:
+/// `Base` keeps its loaded `Fire`, `Air`, `Invulnerable` and `PortalCooldown`
+/// and defaults only the absent ones.
+pub fn falling_block_to_nbt_full_loaded(s: &FallingBlockSave, raw: Option<&Tag>) -> Tag {
+    let base = Base {
+        id: "minecraft:falling_block",
+        uuid: s.uuid,
+        position: s.position,
+        motion: s.motion,
+        rotation: s.rotation,
+        on_ground: s.on_ground,
+        fall_distance: s.fall_distance,
+    };
+    let mut tag = base.tag(raw);
+    for (key, value) in [
+        ("BlockState", s.state.clone()),
+        ("Time", Tag::Int(s.time)),
+        ("DropItem", Tag::Byte(i8::from(s.drop_item))),
+    ] {
+        put(&mut tag, key, value);
+    }
+    s.damage.save(&mut tag);
+    falling_block_set_tile_entity_data(&mut tag, s.tile_entity_data);
+    tag
+}
+/// `FallingBlockEntity.addAdditionalSaveData`: writes `TileEntityData` only
+/// while the block carries a non-null block entity compound.
+pub fn falling_block_set_tile_entity_data(tag: &mut Tag, data: Option<&Tag>) {
+    if let Tag::Compound(map) = tag {
+        match data {
+            Some(Tag::Compound(c)) => {
+                map.insert("TileEntityData".into(), Tag::Compound(c.clone()));
+            }
+            _ => {
+                map.remove(&"TileEntityData".into());
+            }
+        }
+    }
+}
+/// `FallingBlockEntity.readAdditionalSaveData`: the carried block entity's
+/// compound, when present.
+pub fn falling_block_tile_entity_data(tag: &Tag) -> Option<Tag> {
+    match tag.get("TileEntityData") {
+        Some(Tag::Compound(_)) => tag.get("TileEntityData").cloned(),
+        _ => None,
+    }
+}
 /// `FallingBlockEntity`: BlockState, Time, DropItem, HurtEntities.
 #[allow(clippy::too_many_arguments)]
 pub fn falling_block_to_nbt(
@@ -3014,25 +3784,19 @@ pub fn falling_block_to_nbt(
     rotation: [f32; 2],
     uuid: [i32; 4],
 ) -> Tag {
-    let base = Base {
-        id: "minecraft:falling_block",
-        uuid,
+    falling_block_to_nbt_full(&FallingBlockSave {
+        state,
         position,
         motion,
         rotation,
         on_ground: false,
+        time,
+        drop_item,
+        damage,
         fall_distance,
-    };
-    let mut tag = base.tag(None);
-    for (key, value) in [
-        ("BlockState", state),
-        ("Time", Tag::Int(time)),
-        ("DropItem", Tag::Byte(i8::from(drop_item))),
-    ] {
-        put(&mut tag, key, value);
-    }
-    damage.save(&mut tag);
-    tag
+        tile_entity_data: None,
+        uuid,
+    })
 }
 /// (block state tag, position, motion, time, fall distance)
 pub fn falling_block_from_nbt(tag: &Tag) -> Option<(Tag, Vec3, Vec3, i32, f64)> {
@@ -3043,6 +3807,24 @@ pub fn falling_block_from_nbt(tag: &Tag) -> Option<(Tag, Vec3, Vec3, i32, f64)> 
         number(tag.get("Time")).unwrap_or(0) as i32,
         float(tag.get("fall_distance")).unwrap_or(0.0),
     ))
+}
+/// Full `FallingBlockEntity.readAdditionalSaveData`.
+pub fn falling_block_from_nbt_full(tag: &Tag) -> Option<FallingBlockNbt> {
+    Some(FallingBlockNbt {
+        state: tag
+            .get("BlockState")
+            .cloned()
+            .unwrap_or_else(|| Tag::compound([("Name", string("minecraft:sand"))])),
+        position: position(tag)?,
+        motion: motion(tag),
+        rotation: rotation(tag),
+        on_ground: flag(tag, "OnGround"),
+        time: number(tag.get("Time")).unwrap_or(0) as i32,
+        fall_distance: float(tag.get("fall_distance")).unwrap_or(0.0),
+        no_gravity: flag(tag, "NoGravity"),
+        drop_item: number(tag.get("DropItem")).is_none_or(|v| v != 0),
+        tile_entity_data: falling_block_tile_entity_data(tag),
+    })
 }
 
 /// `NoGravity` and `DropItem` (true when absent) of a saved falling block.
@@ -3075,27 +3857,35 @@ pub fn painting_to_nbt(p: &Painting, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
     put(&mut tag, "block_pos", Tag::IntArray(p.pos.to_vec()));
     tag
 }
-/// `BlockAttachedEntity.readAdditionalSaveData`: `block_pos` when saved; a
-/// summoned one has none, and `setPos` puts its block at the block holding
-/// the summon position.
-fn attached_block_pos(tag: &Tag) -> Option<[i32; 3]> {
-    match tag.get("block_pos") {
-        Some(Tag::IntArray(v)) if v.len() == 3 => Some([v[0], v[1], v[2]]),
-        _ => {
-            let at = position(tag)?;
-            Some([
-                at.x.floor() as i32,
-                at.y.floor() as i32,
-                at.z.floor() as i32,
-            ])
-        }
-    }
+/// `BlockAttachedEntity.readAdditionalSaveData`: `block_pos` is accepted only
+/// when it is less than 16 blocks from `blockPosition()` (the block holding
+/// `Pos`); a missing, malformed or farther one falls back to that block. A
+/// missing `Pos` reads as `Vec3.ZERO` (`Entity.load`).
+fn attached_block_pos(tag: &Tag) -> [i32; 3] {
+    let at = position(tag).unwrap_or(Vec3::ZERO);
+    let derived = [
+        at.x.floor() as i32,
+        at.y.floor() as i32,
+        at.z.floor() as i32,
+    ];
+    let Some(pos) = block_pos_codec(tag.get("block_pos")) else {
+        return derived;
+    };
+    let d = [0, 1, 2].map(|i| i64::from(pos[i]) - i64::from(derived[i]));
+    let dist_sqr = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    // `BlockPos.closerThan(other, 16.0)`: strictly less than 16^2.
+    if dist_sqr < 16 * 16 { pos } else { derived }
 }
-/// The block position, facing and variant of a saved painting.
+/// The block position, facing and variant of a saved painting. A missing
+/// `variant` is 1.21.5's default painting (`minecraft:kebab`); `facing` is
+/// `Direction.LEGACY_ID_CODEC`'s 2D byte (`Codec.BYTE` then
+/// `Direction.from2DDataValue`: `abs(b % 4)`, 0 SOUTH .. 3 EAST).
 pub fn painting_from_nbt(tag: &Tag) -> Option<([i32; 3], u8, String)> {
-    let pos = attached_block_pos(tag)?;
-    let facing = (number(tag.get("facing")).unwrap_or(0) & 3) as u8;
-    Some((pos, facing, text(tag.get("variant"))?))
+    let pos = attached_block_pos(tag);
+    let b = number(tag.get("facing")).unwrap_or(0) as i8 as i32;
+    let facing = (b % 4).abs() as u8;
+    let variant = text(tag.get("variant")).unwrap_or_else(|| "minecraft:kebab".to_string());
+    Some((pos, facing, variant))
 }
 /// Cushion.addAdditionalSaveData: the block it sits on and its colour.
 pub fn cushion_to_nbt(c: &Cushion, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
@@ -3143,6 +3933,324 @@ pub fn cushion_from_nbt(tag: &Tag, id: u32) -> Option<Cushion> {
     })
 }
 
+/// `EyeOfEnder.addAdditionalSaveData`: Entity base fields and the `Item`
+/// stack (`EyeOfEnder.getDefaultItem` is a plain eye of ender).
+pub fn eye_of_ender_to_nbt(
+    position: Vec3,
+    motion: Vec3,
+    rotation: [f32; 2],
+    uuid: [i32; 4],
+    raw: Option<&Tag>,
+) -> Tag {
+    let base = Base {
+        id: "minecraft:eye_of_ender",
+        uuid,
+        position,
+        motion,
+        rotation,
+        on_ground: false,
+        fall_distance: 0.0,
+    };
+    let mut tag = base.tag(raw);
+    // EyeOfEnder.addAdditionalSaveData saves its `Item` stack; Horizon draws
+    // the eye itself and has no live item, so the loaded stack is preserved
+    // and a fresh eye writes `getDefaultItem`'s plain eye of ender.
+    let item = raw
+        .and_then(|t| t.get("Item"))
+        .cloned()
+        .unwrap_or_else(|| {
+            item_to_nbt(&crate::items::ItemStack::new("minecraft:ender_eye", 1))
+        });
+    put(&mut tag, "Item", item);
+    tag
+}
+/// `EyeOfEnder.readAdditionalSaveData`: the saved `Item` stack, or the
+/// default eye of ender when the key is absent.
+pub fn eye_of_ender_item(tag: &Tag) -> crate::items::ItemStack {
+    tag.get("Item")
+        .and_then(item_from_nbt)
+        .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:ender_eye", 1))
+}
+/// `EyeOfEnder.readAdditionalSaveData` / `Entity.load`: the position, motion
+/// and rotation of a saved eye of ender. The saved `Item` is the fixed
+/// ender-eye sprite Horizon draws itself (`EyeOfEnder.setItem` skip:ui); the
+/// eye's target, life and survive flag are not saved in 1.21.5 and start at
+/// their defaults after a load.
+pub fn eye_of_ender_from_nbt(tag: &Tag) -> Option<(Vec3, Vec3, [f32; 2])> {
+    Some((position(tag)?, motion(tag), rotation(tag)))
+}
+
+/// `AreaEffectCloud.addAdditionalSaveData`: the base entity fields, `Owner`
+/// (a UUID), the 1.21.5 `Particle` compound and `potion_contents`.
+pub struct CloudSave<'a> {
+    pub position: Vec3,
+    pub motion: Vec3,
+    pub rotation: [f32; 2],
+    pub on_ground: bool,
+    pub fall_distance: f64,
+    pub uuid: [i32; 4],
+    pub owner: Option<[i32; 4]>,
+    pub particle: Option<&'a Tag>,
+    pub potion_contents: Option<&'a Tag>,
+}
+/// Shared cloud builder: base keys, `Owner`, `Particle` and `potion_contents`
+/// (26.3's `custom_particle` is removed). Callers overwrite the timing and
+/// radius fields with the live cloud's values afterwards, or rely on the
+/// 1.21.5 defaults filled in here.
+pub fn area_effect_cloud_to_nbt(s: &CloudSave, raw: Option<&Tag>) -> Tag {
+    let base = Base {
+        id: "minecraft:area_effect_cloud",
+        uuid: s.uuid,
+        position: s.position,
+        motion: s.motion,
+        rotation: s.rotation,
+        on_ground: s.on_ground,
+        fall_distance: s.fall_distance,
+    };
+    let mut tag = base.tag(raw);
+    if let Tag::Compound(map) = &mut tag {
+        // Entity.saveWithoutId: a fresh entity saves Fire:-1s (its
+        // remainingFireTicks is -getFireImmuneTicks()); a loaded value passes
+        // through. Air, Invulnerable and PortalCooldown likewise keep what the
+        // loaded compound carried, or their vanilla defaults from Base.
+        map.insert(
+            "Fire".into(),
+            raw.and_then(|t| t.get("Fire")).cloned().unwrap_or(Tag::Short(-1)),
+        );
+        for key in ["Air", "Invulnerable", "PortalCooldown"] {
+            if let Some(value) = raw.and_then(|t| t.get(key)) {
+                map.insert(key.into(), value.clone());
+            }
+        }
+        map.remove(&"custom_particle".into());
+        match s.particle {
+            Some(p) => {
+                map.insert("Particle".into(), p.clone());
+            }
+            None => {
+                map.insert(
+                    "Particle".into(),
+                    Tag::compound([
+                        ("type", string("minecraft:entity_effect")),
+                        ("color", Tag::Int(-1)),
+                    ]),
+                );
+            }
+        }
+        match s.potion_contents {
+            Some(p) => {
+                map.insert("potion_contents".into(), p.clone());
+            }
+            None => {
+                map.remove(&"potion_contents".into());
+            }
+        }
+        match s.owner {
+            Some(owner) => {
+                map.insert("Owner".into(), Tag::IntArray(owner.to_vec()));
+            }
+            None => {
+                map.remove(&"Owner".into());
+            }
+        }
+        for (key, value) in [
+            ("Age", Tag::Int(0)),
+            ("Duration", Tag::Int(-1)),
+            ("WaitTime", Tag::Int(20)),
+            ("ReapplicationDelay", Tag::Int(20)),
+            ("DurationOnUse", Tag::Int(0)),
+            ("Radius", Tag::Float(3.0f32.to_bits())),
+            ("RadiusPerTick", Tag::Float(0.0f32.to_bits())),
+            ("RadiusOnUse", Tag::Float(0.0f32.to_bits())),
+        ] {
+            map.entry(key.into()).or_insert(value);
+        }
+    }
+    tag
+}
+/// The shared base, `Owner`, `Particle` and `potion_contents` read back from
+/// an area effect cloud compound.
+pub struct CloudNbt {
+    pub position: Vec3,
+    pub motion: Vec3,
+    pub rotation: [f32; 2],
+    pub on_ground: bool,
+    pub fall_distance: f64,
+    pub owner: Option<[i32; 4]>,
+    pub particle: Option<Tag>,
+    pub potion_contents: Option<Tag>,
+}
+pub fn area_effect_cloud_from_nbt(tag: &Tag) -> Option<CloudNbt> {
+    Some(CloudNbt {
+        position: position(tag).unwrap_or(Vec3::ZERO),
+        motion: motion(tag),
+        rotation: rotation(tag),
+        on_ground: flag(tag, "OnGround"),
+        fall_distance: float(tag.get("fall_distance")).unwrap_or(0.0),
+        owner: uuid_from_tag(tag.get("Owner")),
+        particle: tag
+            .get("Particle")
+            .filter(|p| matches!(p, Tag::Compound(_) | Tag::String(_)))
+            .cloned(),
+        potion_contents: match tag.get("potion_contents") {
+            Some(t @ Tag::Compound(_)) => Some(t.clone()),
+            // A bare potion id string is the codec's alternative form; wrap it
+            // in the full compound so callers always see `{potion: <id>}`.
+            Some(Tag::String(s)) => Some(Tag::compound([("potion", Tag::String(s.clone()))])),
+            _ => None,
+        },
+    })
+}
+
+/// `Entity.saveWithoutId` base fields for an entity Horizon keeps only as a
+/// compound (a display, interaction or other unsimulated type). The live
+/// position, rotation and UUID are written, and the required 1.21.5 defaults
+/// for interaction/display entities are filled when the raw compound lacks
+/// them.
+pub fn other_entity_to_nbt(
+    id: &str,
+    position: Vec3,
+    rotation: [f32; 2],
+    uuid: [i32; 4],
+    raw: Option<&Tag>,
+) -> Tag {
+    let motion = raw.map(motion).unwrap_or(Vec3::ZERO);
+    let on_ground = raw.is_some_and(|t| flag(t, "OnGround"));
+    let fall_distance = raw
+        .and_then(|t| float(t.get("fall_distance")))
+        .unwrap_or(0.0);
+    let base = Base {
+        id,
+        uuid,
+        position,
+        motion,
+        rotation,
+        on_ground,
+        fall_distance,
+    };
+    let mut tag = base.tag(raw);
+    // 1.21.5 `Entity.load` reads Fire/Air/Invulnerable/PortalCooldown from the
+    // compound and saves those loaded values back; a fresh entity saves
+    // Fire:-1s and the Base defaults (300, 0b, 0). Keep the raw tag untouched
+    // here so a loaded value passes through and only absent keys take defaults.
+    if let Tag::Compound(map) = &mut tag {
+        map.insert(
+            "Fire".into(),
+            raw.and_then(|t| t.get("Fire")).cloned().unwrap_or(Tag::Short(-1)),
+        );
+        for key in ["Air", "Invulnerable", "PortalCooldown"] {
+            if let Some(value) = raw.and_then(|t| t.get(key)) {
+                map.insert(key.into(), value.clone());
+            }
+        }
+    }
+    apply_other_entity_defaults(id, &mut tag);
+    tag
+}
+/// The defaults 1.21.5 writes for the fields an unsimulated compound does not
+/// carry (interaction width/height/response; display transformation fields).
+pub fn apply_other_entity_defaults(id: &str, tag: &mut Tag) {
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    // Display.teleport_duration: `Mth.clamp(getInt("teleport_duration"), 0, 59)`
+    // on read, written as an Int at its default too.
+    let teleport_duration = number(tag.get("teleport_duration"))
+        .unwrap_or(0)
+        .clamp(0, 59) as i32;
+    let Tag::Compound(map) = tag else {
+        return;
+    };
+    match short {
+        "interaction" => {
+            for (key, value) in [
+                ("width", Tag::Float(1.0f32.to_bits())),
+                ("height", Tag::Float(1.0f32.to_bits())),
+                ("response", Tag::Byte(0)),
+            ] {
+                map.entry(key.into()).or_insert(value);
+            }
+        }
+        "item_display" | "block_display" | "text_display" => {
+            for (key, value) in [
+                ("billboard", string("fixed")),
+                ("width", Tag::Float(0.0f32.to_bits())),
+                ("height", Tag::Float(0.0f32.to_bits())),
+                ("view_range", Tag::Float(1.0f32.to_bits())),
+                ("shadow_radius", Tag::Float(0.0f32.to_bits())),
+                ("shadow_strength", Tag::Float(1.0f32.to_bits())),
+                ("glow_color_override", Tag::Int(-1)),
+                ("interpolation_duration", Tag::Int(0)),
+            ] {
+                map.entry(key.into()).or_insert(value);
+            }
+            map.insert("teleport_duration".into(), Tag::Int(teleport_duration));
+            // Display transformation: the identity when the raw compound had none.
+            map.entry("transformation".into()).or_insert_with(|| {
+                Tag::compound([
+                    ("left_rotation", floats(&[0.0_f32, 0.0, 0.0, 1.0])),
+                    ("right_rotation", floats(&[0.0_f32, 0.0, 0.0, 1.0])),
+                    ("scale", floats(&[1.0_f32, 1.0, 1.0])),
+                    ("translation", floats(&[0.0_f32, 0.0, 0.0])),
+                ])
+            });
+            match short {
+                "item_display" => {
+                    map.entry("item_display".into())
+                        .or_insert_with(|| string("none"));
+                }
+                "block_display" => {
+                    map.entry("block_state".into()).or_insert_with(|| {
+                        Tag::compound([("Name", string("minecraft:air"))])
+                    });
+                }
+                "text_display" => {
+                    map.entry("alignment".into())
+                        .or_insert_with(|| string("center"));
+                    for (key, value) in [
+                        ("text", Tag::String("".into())),
+                        ("line_width", Tag::Int(200)),
+                        ("background", Tag::Int(0x4000_0000)),
+                        ("text_opacity", Tag::Byte(-1)),
+                        ("default_background", Tag::Byte(0)),
+                        ("shadow", Tag::Byte(0)),
+                        ("see_through", Tag::Byte(0)),
+                    ] {
+                        map.entry(key.into()).or_insert(value);
+                    }
+                }
+                _ => {}
+            }
+            // Display.Brightness is nullable and written only when set; a raw
+            // `brightness` keeps passing through untouched.
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod eye_of_ender_nbt_tests {
+    use super::*;
+
+    #[test]
+    fn an_eye_of_ender_round_trips_its_flight() {
+        let position = Vec3::new(1.25, 70.5, -3.5);
+        let motion = Vec3::new(0.4, 0.1, -0.25);
+        let raw = Tag::compound([("CustomName", string("Watcher"))]);
+        let tag = eye_of_ender_to_nbt(position, motion, [12.0, -30.0], [1, 2, 3, 4], Some(&raw));
+        assert_eq!(kind(&tag).as_deref(), Some("minecraft:eye_of_ender"));
+        assert_eq!(text(tag.get("CustomName")).as_deref(), Some("Watcher"));
+        assert!(tag.get("Item").is_some());
+        let (back, velocity, rotation) = eye_of_ender_from_nbt(&tag).unwrap();
+        assert_eq!(back, position);
+        assert_eq!(velocity, motion);
+        assert_eq!(rotation, [12.0, -30.0]);
+        // A compound without Pos cannot become an eye.
+        assert!(
+            eye_of_ender_from_nbt(&Tag::compound([("Motion", doubles(&[1.0, 0.0, 0.0]))]))
+                .is_none()
+        );
+    }
+}
+
 #[cfg(test)]
 mod cushion_tests {
     use super::*;
@@ -3170,6 +4278,17 @@ mod cushion_tests {
         assert_eq!(loaded.bounds(), cushion.bounds());
     }
 }
+/// `HangingEntity`'s `Direction.toYRot` for an item frame's 3D `Facing`:
+/// north 180, south 0, west 90, east 270; DOWN and UP keep 0.
+fn hanging_yaw(facing: u8) -> f32 {
+    match facing {
+        2 => 180.0,
+        3 => 0.0,
+        4 => 90.0,
+        5 => 270.0,
+        _ => 0.0,
+    }
+}
 /// ItemFrame.addAdditionalSaveData.
 pub fn item_frame_to_nbt(f: &ItemFrame, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
     let (lo, hi) = f.bounds();
@@ -3182,7 +4301,7 @@ pub fn item_frame_to_nbt(f: &ItemFrame, uuid: [i32; 4], raw: Option<&Tag>) -> Ta
             (lo[2] + hi[2]) / 2.0,
         ),
         motion: Vec3::ZERO,
-        rotation: [0.0, 0.0],
+        rotation: [hanging_yaw(f.facing), 0.0],
         on_ground: false,
         fall_distance: 0.0,
     };
@@ -3207,18 +4326,29 @@ pub fn item_frame_to_nbt(f: &ItemFrame, uuid: [i32; 4], raw: Option<&Tag>) -> Ta
         map.remove(&horizon_world::nbt::JavaString::from("Item"));
     }
     if let Some(item) = &f.item {
-        put(&mut tag, "Item", item_to_nbt(item));
+        // An item frame holds a single item; vanilla copies it with count 1.
+        let mut item = item.clone();
+        item.count = 1;
+        put(&mut tag, "Item", item_to_nbt(&item));
     }
     tag
 }
 pub fn item_frame_from_nbt(tag: &Tag, id: u32) -> Option<ItemFrame> {
-    let pos = attached_block_pos(tag)?;
+    let pos = attached_block_pos(tag);
+    // `ItemFrame.addAdditionalSaveData`: `Facing` is
+    // `Direction.LEGACY_ID_CODEC` (`Codec.BYTE` then
+    // `Direction.from3DDataValue`: `abs(b % 6)`), DOWN (0) when missing.
+    let b = number(tag.get("Facing")).unwrap_or(0) as i8 as i32;
+    let facing = (b % 6).abs() as u8;
     Some(ItemFrame {
         id,
         pos,
-        facing: number(tag.get("Facing")).unwrap_or(2).clamp(0, 5) as u8,
+        facing,
         glow: kind(tag).as_deref() == Some("minecraft:glow_item_frame"),
-        item: tag.get("Item").and_then(item_from_nbt),
+        item: tag.get("Item").and_then(item_from_nbt).map(|mut stack| {
+            stack.count = 1;
+            stack
+        }),
         rotation: (number(tag.get("ItemRotation")).unwrap_or(0) & 7) as u8,
         drop_chance: float(tag.get("ItemDropChance")).map_or(1.0, |v| v as f32),
         fixed: flag(tag, "Fixed"),
@@ -3277,15 +4407,22 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     } else if let Tag::Compound(map) = &mut tag {
         map.remove(&"CustomNameVisible".into());
     }
-    // A name from the save keeps its own shape unless it changed.
-    if let Some(name) = &a.custom_name
-        && !tag.get("CustomName").is_some_and(|t| name_text(t) == *name)
-    {
-        put(
-            &mut tag,
-            "CustomName",
-            crate::scoreboard::json_to_tag(&name.component()),
-        );
+    // A name from the save keeps its own shape unless it changed; an unset
+    // name clears a stale raw CustomName.
+    match &a.custom_name {
+        Some(name) if !tag.get("CustomName").is_some_and(|t| name_text(t) == *name) => {
+            put(
+                &mut tag,
+                "CustomName",
+                crate::scoreboard::json_to_tag(&name.component()),
+            );
+        }
+        Some(_) => {}
+        None => {
+            if let Tag::Compound(map) = &mut tag {
+                map.remove(&"CustomName".into());
+            }
+        }
     }
     put(&mut tag, "Health", Tag::Float(a.health.to_bits()));
     put(&mut tag, "Fire", Tag::Short(a.fire_ticks as i16));
@@ -3300,41 +4437,45 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     put(&mut tag, "Pose", Tag::compound(pose));
     // LivingEntity.addAdditionalSaveData and ArmorStand's own fields.
     if let Tag::Compound(map) = &mut tag {
+        let hurt_by_timestamp = raw
+            .and_then(|t| number(t.get("HurtByTimestamp")))
+            .unwrap_or(0) as i32;
         for (key, value) in [
             ("HurtTime", Tag::Short(0)),
             ("DeathTime", Tag::Short(0)),
+            ("HurtByTimestamp", Tag::Int(hurt_by_timestamp)),
             ("AbsorptionAmount", Tag::Float(0)),
             ("FallFlying", Tag::Byte(0)),
-            ("current_impulse_context_reset_grace_time", Tag::Int(0)),
-            // AttributeMap.pack: the movement_speed instance the stand's first
-            // tick makes (removeFrost), at the registry default.
-            (
-                "attributes",
-                Tag::List(if a.speed_instance {
-                    vec![Tag::compound([
-                        ("id", string(SPEED_ATTRIBUTE)),
-                        ("base", Tag::Double(0.7f64.to_bits())),
-                    ])]
-                } else {
-                    Vec::new()
-                }),
-            ),
-            (
-                "Brain",
-                Tag::compound([("memories", Tag::Compound(Compound::new()))]),
-            ),
-            ("DisabledSlots", Tag::Int(0)),
-            ("Pose", Tag::Compound(Compound::new())),
         ] {
-            map.entry(key.into()).or_insert(value);
+            map.insert(key.into(), value);
         }
+        map.remove(&"current_impulse_context_reset_grace_time".into());
+        // AttributeMap.pack: the movement_speed instance the stand's first
+        // tick makes (removeFrost), at the registry default.
+        map.entry("attributes".into()).or_insert_with(|| {
+            Tag::List(if a.speed_instance {
+                vec![Tag::compound([
+                    ("id", string(SPEED_ATTRIBUTE)),
+                    ("base", Tag::Double(0.7f64.to_bits())),
+                ])]
+            } else {
+                Vec::new()
+            })
+        });
+        map.entry("Brain".into())
+            .or_insert_with(|| Tag::compound([("memories", Tag::Compound(Compound::new()))]));
+        map.entry("DisabledSlots".into()).or_insert(Tag::Int(0));
+        map.entry("Pose".into())
+            .or_insert_with(|| Tag::Compound(Compound::new()));
     }
     tag
 }
 /// The attribute every living entity's first tick makes (`removeFrost`).
 const SPEED_ATTRIBUTE: &str = "minecraft:movement_speed";
 pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
-    let mut a = ArmorStand::new(id, position(tag)?, rotation(tag)[0]);
+    let [yaw, pitch] = rotation(tag);
+    let mut a = ArmorStand::new(id, position(tag)?, yaw);
+    a.pitch = pitch;
     // AttributeMap.load makes an instance for each saved attribute.
     a.speed_instance = matches!(tag.get("attributes"), Some(Tag::List(list))
         if list.iter().any(|attr| text(attr.get("id")).as_deref() == Some(SPEED_ATTRIBUTE)));
@@ -3392,8 +4533,16 @@ pub fn boat_to_nbt(
         fall_distance: 0.0,
     }
     .tag(raw);
-    if let (Some(items), Tag::Compound(map)) = (items, &mut tag) {
-        map.insert("Items".into(), crate::save::encode_items(items));
+    if let Tag::Compound(map) = &mut tag {
+        match items {
+            Some(items) => {
+                map.insert("Items".into(), crate::save::encode_items(items));
+            }
+            // 1.21.5 saves `Items` only for a chest boat.
+            None => {
+                map.remove(&"Items".into());
+            }
+        }
     }
     tag
 }
@@ -3442,12 +4591,19 @@ fn villager_data(m: &Mob) -> Tag {
         ("level", Tag::Int(i32::from(m.extra.variant3.max(1)))),
     ])
 }
-/// `AbstractVillager` "Offers" (`MerchantOffers.CODEC`).
+/// `AbstractVillager` "Offers" (`MerchantOffers.CODEC`): written only when
+/// the offers are made (not null); a null offers leaves no key, so the
+/// offers a loaded villager carried are not resurrected after its
+/// profession changed them away.
 fn put_offers(map: &mut Compound, m: &Mob) {
-    let Some(t) = m.extra.trade.as_ref().filter(|t| !t.unset) else {
-        return;
-    };
-    map.insert("Offers".into(), offers_to_nbt(&t.offers));
+    match m.extra.trade.as_ref().filter(|t| !t.unset) {
+        Some(t) => {
+            map.insert("Offers".into(), offers_to_nbt(&t.offers));
+        }
+        None => {
+            map.remove(&"Offers".into());
+        }
+    }
 }
 /// `ItemCost.CODEC`: id, count (always written) and the exact components.
 fn item_cost_to_nbt(stack: &crate::items::ItemStack) -> Tag {
@@ -3503,34 +4659,50 @@ pub fn offers_to_nbt(offers: &[crate::merchant::MerchantOffer]) -> Tag {
     }
     Tag::compound([("Recipes", Tag::List(recipes))])
 }
-/// The offers of a `MerchantOffers.CODEC` tag.
-pub fn offers_from_nbt(tag: &Tag) -> Vec<crate::merchant::MerchantOffer> {
+/// The offers of a `MerchantOffers.CODEC` tag, or `None` for null offers.
+/// `MerchantOffers.CODEC` is a list codec of record codecs inside an
+/// `optionalFieldOf("Recipes", [])`: DFU's list decoder always partials the
+/// recipes that decoded, so one recipe without its required `buy`/`sell`
+/// is dropped and the surviving recipes (possibly none) are the offers —
+/// a present list never reads as null. An absent or non-list `Recipes` is
+/// the field's default empty list; only a non-compound offers tag reads as
+/// absent (null offers). The other fields are lenient optionals in vanilla
+/// and keep their defaults when unreadable or absent, `buyB` included.
+pub fn offers_from_nbt(tag: &Tag) -> Option<Vec<crate::merchant::MerchantOffer>> {
     use crate::merchant::{ItemCost, MerchantOffer};
-    let Some(Tag::List(recipes)) = tag.get("Recipes") else {
-        return Vec::new();
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let Some(recipes) = tag.get("Recipes") else {
+        return Some(Vec::new());
     };
-    recipes
-        .iter()
-        .filter_map(|r| {
-            let cost = |key| {
-                r.get(key)
-                    .and_then(item_from_nbt)
-                    .map(|stack| ItemCost { stack })
-            };
-            Some(MerchantOffer {
-                base_cost_a: cost("buy")?,
-                cost_b: cost("buyB"),
-                result: r.get("sell").and_then(item_from_nbt)?,
-                uses: number(r.get("uses")).unwrap_or(0) as i32,
-                max_uses: number(r.get("maxUses")).unwrap_or(4) as i32,
-                reward_exp: number(r.get("rewardExp")).unwrap_or(1) != 0,
-                special_price_diff: number(r.get("specialPrice")).unwrap_or(0) as i32,
-                demand: number(r.get("demand")).unwrap_or(0) as i32,
-                price_multiplier: float(r.get("priceMultiplier")).unwrap_or(0.0) as f32,
-                xp: number(r.get("xp")).unwrap_or(1) as i32,
+    let Tag::List(recipes) = recipes else {
+        return Some(Vec::new());
+    };
+    Some(
+        recipes
+            .iter()
+            .filter_map(|r| {
+                let cost = |key| {
+                    r.get(key)
+                        .and_then(item_from_nbt)
+                        .map(|stack| ItemCost { stack })
+                };
+                Some(MerchantOffer {
+                    base_cost_a: cost("buy")?,
+                    cost_b: cost("buyB"),
+                    result: r.get("sell").and_then(item_from_nbt)?,
+                    uses: number(r.get("uses")).unwrap_or(0) as i32,
+                    max_uses: number(r.get("maxUses")).unwrap_or(4) as i32,
+                    reward_exp: number(r.get("rewardExp")).unwrap_or(1) != 0,
+                    special_price_diff: number(r.get("specialPrice")).unwrap_or(0) as i32,
+                    demand: number(r.get("demand")).unwrap_or(0) as i32,
+                    price_multiplier: float(r.get("priceMultiplier")).unwrap_or(0.0) as f32,
+                    xp: number(r.get("xp")).unwrap_or(1) as i32,
+                })
             })
-        })
-        .collect()
+            .collect(),
+    )
 }
 /// The villager brain's `job_site`, `home` and `meeting_point` memories.
 fn put_memories(map: &mut Compound, m: &Mob) {
@@ -3540,9 +4712,12 @@ fn put_memories(map: &mut Compound, m: &Mob) {
         ("minecraft:meeting_point", m.extra.meeting),
     ]
     .into_iter()
-    .filter_map(|(key, p)| {
+    .enumerate()
+    .filter_map(|(i, (key, p))| {
+        // `GlobalPos.CODEC`: the dimension the memory was loaded with.
+        let dimension = m.ai.villager_memory_dimensions[i].unwrap_or("minecraft:overworld");
         let pos = Tag::compound([
-            ("dimension", string("minecraft:overworld")),
+            ("dimension", string(dimension)),
             ("pos", Tag::IntArray(p?.to_vec())),
         ]);
         Some((key, Tag::compound([("value", pos)])))
@@ -3569,19 +4744,32 @@ fn read_villager(m: &mut Mob, tag: &Tag) {
             .unwrap_or(0) as u8;
         m.extra.variant3 = number(data.get("level")).unwrap_or(1).clamp(1, 5) as u8;
     }
-    let memory = |key: &str| {
-        tag.get("Brain")
+    // `GlobalPos.CODEC` memories: the dimension rides with the position.
+    let memory_keys = [
+        "minecraft:job_site",
+        "minecraft:home",
+        "minecraft:meeting_point",
+    ];
+    let mut positions: [Option<[i32; 3]>; 3] = [None; 3];
+    let mut dimensions: [Option<&'static str>; 3] = [None; 3];
+    for (i, key) in memory_keys.iter().enumerate() {
+        let value = tag
+            .get("Brain")
             .and_then(|b| b.get("memories"))
             .and_then(|b| b.get(key))
-            .and_then(|j| j.get("value"))
-            .and_then(|v| match v.get("pos") {
-                Some(Tag::IntArray(a)) if a.len() == 3 => Some([a[0], a[1], a[2]]),
-                _ => None,
-            })
-    };
-    m.extra.home = memory("minecraft:job_site");
-    m.extra.bed = memory("minecraft:home");
-    m.extra.meeting = memory("minecraft:meeting_point");
+            .and_then(|j| j.get("value"));
+        positions[i] = value.and_then(|v| match v.get("pos") {
+            Some(Tag::IntArray(a)) if a.len() == 3 => Some([a[0], a[1], a[2]]),
+            _ => None,
+        });
+        if let Some(dimension) = text(value.and_then(|v| v.get("dimension"))) {
+            dimensions[i] = Some(crate::mobs::allay::dimension_id(&dimension));
+        }
+    }
+    m.extra.home = positions[0];
+    m.extra.bed = positions[1];
+    m.extra.meeting = positions[2];
+    m.ai.villager_memory_dimensions = dimensions;
     if m.species() == crate::mobs::Species::Villager {
         crate::mobs::villager::read_nbt(m, tag);
     }
@@ -3595,19 +4783,29 @@ fn read_villager(m: &mut Mob, tag: &Tag) {
             _ => None,
         };
     }
-    let offers_tag = tag.get("Offers");
+    // `AbstractVillager.readAdditionalSaveData` reads the offers (null when
+    // the field is absent or does not decode), and `Villager` reads `Xp`,
+    // `LastRestock` and `RestocksToday` unconditionally: a save carrying
+    // only `RestocksToday` still counts its restocks for the day.
+    let offers = tag.get("Offers").and_then(offers_from_nbt);
     let xp = number(tag.get("Xp")).unwrap_or(0) as i32;
-    if offers_tag.is_none() && xp == 0 && tag.get("LastRestock").is_none() {
+    if offers.is_none()
+        && tag.get("Offers").is_none()
+        && xp == 0
+        && tag.get("LastRestock").is_none()
+        && tag.get("RestocksToday").is_none()
+    {
         return;
     }
-    let offers = offers_tag.map(offers_from_nbt).unwrap_or_default();
     m.extra.trade = Some(Box::new(Trader {
-        unset: offers_tag.is_none(),
-        xp: number(tag.get("Xp")).unwrap_or(0) as i32,
-        offers,
+        unset: offers.is_none(),
+        xp,
+        offers: offers.unwrap_or_default(),
         last_restock: number(tag.get("LastRestock")).unwrap_or(0),
         restocks_today: number(tag.get("RestocksToday")).unwrap_or(0) as i32,
         check_day: 0,
+        update_merchant_timer: 0,
+        increase_profession_level_on_update: false,
     }));
 }
 
@@ -3701,7 +4899,7 @@ mod tests {
     }
 
     #[test]
-    fn zombie_nautilus_save_omits_ignored_age_fields() {
+    fn ageable_mobs_save_age_and_forced_age_without_age_locked() {
         use crate::mobs::Species;
         for (id, species) in [
             ("minecraft:zombie_nautilus", Species::ZombieNautilus),
@@ -3723,22 +4921,36 @@ mod tests {
             ]);
             for base in [None, Some(&raw)] {
                 let saved = mob_to_nbt(&mob, [0; 4], base, None);
-                for (key, expected) in [
-                    ("Age", Tag::Int(-123)),
-                    ("ForcedAge", Tag::Int(19)),
-                    ("AgeLocked", Tag::Byte(1)),
-                ] {
-                    if species == Species::ZombieNautilus {
-                        assert!(saved.get(key).is_none(), "{id}: {key}");
-                    } else {
-                        assert_eq!(saved.get(key), Some(&expected), "{id}: {key}");
-                    }
-                }
+                assert_eq!(saved.get("Age"), Some(&Tag::Int(-123)), "{id}");
+                assert_eq!(saved.get("ForcedAge"), Some(&Tag::Int(19)), "{id}");
+                assert!(saved.get("AgeLocked").is_none(), "{id}: 26.3-only key");
                 if base.is_some() {
                     assert_eq!(saved.get("audit:unrelated"), Some(&Tag::Int(7)));
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_vindicators_johnny_flag_round_trips_through_nbt() {
+        use crate::mobs::Species;
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let ty = Arc::make_mut(&mut kind);
+        ty.id = "minecraft:vindicator".into();
+        ty.species = Species::Vindicator;
+        let types: HashMap<String, Arc<MobType>> =
+            [("minecraft:vindicator".into(), kind.clone())].into();
+        let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        mob.extra.johnny = true;
+        let saved = mob_to_nbt(&mob, [0; 4], None, None);
+        assert_eq!(saved.get("Johnny"), Some(&Tag::Byte(1)));
+        let back = mob_from_nbt(&saved, &types, 2, None).unwrap();
+        assert!(back.extra.johnny);
+        mob.extra.johnny = false;
+        let plain = mob_to_nbt(&mob, [0; 4], None, None);
+        assert!(plain.get("Johnny").is_none());
+        let back = mob_from_nbt(&plain, &types, 3, None).unwrap();
+        assert!(!back.extra.johnny);
     }
 
     /// A mount keeps its body armour and a helmet (say
@@ -4011,7 +5223,7 @@ mod tests {
         let item = ItemStack::new("minecraft:firework_rocket", 1);
         let tag = firework_rocket_to_nbt(
             &RocketSave {
-                rotation: [0.0, 0.0],
+                rotation: [25.0, -10.0],
                 position: Vec3::new(1.5, 70.0, -3.25),
                 motion: Vec3::new(0.0, 0.5, 0.0),
                 life: 7,
@@ -4020,6 +5232,7 @@ mod tests {
                 angled: true,
                 owner: None,
                 left_owner: false,
+                has_been_shot: true,
             },
             [1, 2, 3, 4],
             None,
@@ -4027,6 +5240,8 @@ mod tests {
         let r = firework_rocket_from_nbt(&tag, None).unwrap();
         assert_eq!((r.life, r.lifetime, r.angled), (7, 31, true));
         assert_eq!(r.position, Vec3::new(1.5, 70.0, -3.25));
+        assert_eq!(r.rotation, [25.0, -10.0]);
+        assert!(r.has_been_shot);
         let trident = ItemStack::new("minecraft:trident", 1);
         let tag = trident_to_nbt(
             &TridentSave {
@@ -4038,7 +5253,7 @@ mod tests {
                 life: 9,
                 shake: 3,
                 dealt_damage: true,
-                creative_only: true,
+                pickup: Pickup::CreativeOnly,
                 no_gravity: true,
                 fire_ticks: 0,
                 item: &trident,
@@ -4051,7 +5266,7 @@ mod tests {
         assert!(t.no_gravity);
         assert!(matches!(tag.get("NoGravity"), Some(Tag::Byte(1))));
         assert_eq!((t.in_ground, t.life, t.shake), (true, 9, 3));
-        assert_eq!((t.dealt_damage, t.creative_only), (true, true));
+        assert_eq!((t.dealt_damage, t.pickup), (true, Pickup::CreativeOnly));
         assert_eq!((t.yaw, t.pitch), (10.0, 20.0));
     }
 
@@ -4463,7 +5678,7 @@ mod tests {
         assert_eq!(attributes(&armor_stand_from_nbt(&saved, 1).unwrap()), speed);
     }
     #[test]
-    fn ghast_and_trident_save_their_always_present_keys() {
+    fn trident_saves_1_21_5_defaults_without_left_owner() {
         let trident = ItemStack::new("minecraft:trident", 1);
         let tag = trident_to_nbt(
             &TridentSave {
@@ -4475,7 +5690,7 @@ mod tests {
                 life: 0,
                 shake: 0,
                 dealt_damage: false,
-                creative_only: false,
+                pickup: Pickup::Allowed,
                 no_gravity: false,
                 fire_ticks: 0,
                 item: &trident,
@@ -4483,7 +5698,16 @@ mod tests {
             [0; 4],
             None,
         );
-        assert_eq!(tag.get("LeftOwner"), Some(&Tag::Byte(1)));
+        assert!(tag.get("LeftOwner").is_none());
+        assert_eq!(number(tag.get("HasBeenShot")), Some(0));
+        assert_eq!(number(tag.get("DealtDamage")), Some(0));
+        assert_eq!(float(tag.get("damage")), Some(2.0));
+        assert_eq!(number(tag.get("PierceLevel")), Some(0));
+        assert_eq!(
+            text(tag.get("SoundEvent")).as_deref(),
+            Some("minecraft:item.trident.hit_ground")
+        );
+        assert!(tag.get("Owner").is_none() && tag.get("weapon").is_none());
     }
     #[test]
     fn orbs_keep_their_count() {
@@ -4507,6 +5731,135 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].value, 7);
         assert_eq!(back[0].count, 3);
+    }
+
+    /// `Entity.load` + `Entity.saveWithoutId`: a loaded Fire, Air, Invulnerable
+    /// and PortalCooldown pass through (`Base` keeps them from the raw compound);
+    /// a raw-less save gets the defaults, and a partially loaded compound keeps
+    /// the present keys while filling the absent ones.
+    #[test]
+    fn loaded_base_entity_fields_are_preserved_and_fresh_defaults_written() {
+        let raw = Tag::compound([
+            ("id", string("minecraft:item")),
+            ("Pos", doubles(&[0.5, 64.0, 0.5])),
+            ("Fire", Tag::Short(20)),
+            ("Air", Tag::Short(123)),
+            ("Invulnerable", Tag::Byte(1)),
+            ("PortalCooldown", Tag::Int(42)),
+            (
+                "Item",
+                Tag::compound([("id", string("minecraft:stone")), ("count", Tag::Int(1))]),
+            ),
+        ]);
+        let e = item_entity_from_nbt(&raw, 1, 0.0).unwrap();
+        let saved = item_entity_to_nbt(&e, [1, 2, 3, 4], Some(&raw));
+        assert_eq!(saved.get("Fire"), Some(&Tag::Short(20)));
+        assert_eq!(saved.get("Air"), Some(&Tag::Short(123)));
+        assert_eq!(saved.get("Invulnerable"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(42)));
+
+        let cart = vehicle_to_nbt(
+            "minecraft:minecart",
+            Vec3::ZERO,
+            Vec3::ZERO,
+            [0.0, 0.0],
+            [1, 2, 3, 4],
+            None,
+        );
+        assert_eq!(cart.get("Fire"), Some(&Tag::Short(0)));
+        assert_eq!(cart.get("Air"), Some(&Tag::Short(300)));
+        assert_eq!(cart.get("Invulnerable"), Some(&Tag::Byte(0)));
+        assert_eq!(cart.get("PortalCooldown"), Some(&Tag::Int(0)));
+
+        let partial = Tag::compound([
+            ("Invulnerable", Tag::Byte(1)),
+            ("PortalCooldown", Tag::Int(9)),
+        ]);
+        let saved = vehicle_to_nbt(
+            "minecraft:minecart",
+            Vec3::ZERO,
+            Vec3::ZERO,
+            [0.0, 0.0],
+            [1; 4],
+            Some(&partial),
+        );
+        assert_eq!(saved.get("Fire"), Some(&Tag::Short(0)));
+        assert_eq!(saved.get("Air"), Some(&Tag::Short(300)));
+        assert_eq!(saved.get("Invulnerable"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(9)));
+    }
+
+    /// The loaded builders for orbs and falling blocks pass `raw` through
+    /// `Base`: a V0 orb/falling block carrying `Invulnerable:1b` keeps its
+    /// loaded base keys, while a fresh save gets the defaults.
+    #[test]
+    fn loaded_orbs_and_falling_blocks_preserve_base_keys() {
+        let orb = ExperienceOrb {
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            no_gravity: false,
+            id: 0,
+            position: Vec3::new(1.0, 2.0, 3.0),
+            previous: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            value: 7,
+            age: 3,
+            on_ground: false,
+            count: 3,
+            ticks: 0,
+            health: 5,
+        };
+        let raw = Tag::compound([
+            ("id", string("minecraft:experience_orb")),
+            ("Pos", doubles(&[1.0, 2.0, 3.0])),
+            ("Fire", Tag::Short(5)),
+            ("Air", Tag::Short(120)),
+            ("Invulnerable", Tag::Byte(1)),
+            ("PortalCooldown", Tag::Int(7)),
+        ]);
+        let saved = orb_to_nbt_loaded(&orb, [1, 2, 3, 4], Some(&raw));
+        assert_eq!(saved.get("Fire"), Some(&Tag::Short(5)));
+        assert_eq!(saved.get("Air"), Some(&Tag::Short(120)));
+        assert_eq!(saved.get("Invulnerable"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(7)));
+        assert_eq!(number(saved.get("Value")), Some(7));
+        let fresh = orb_to_nbt(&orb, [1, 2, 3, 4]);
+        assert_eq!(fresh.get("Fire"), Some(&Tag::Short(0)));
+        assert_eq!(fresh.get("Air"), Some(&Tag::Short(300)));
+        assert_eq!(fresh.get("Invulnerable"), Some(&Tag::Byte(0)));
+        assert_eq!(fresh.get("PortalCooldown"), Some(&Tag::Int(0)));
+
+        let save = FallingBlockSave {
+            state: Tag::compound([("Name", string("minecraft:sand"))]),
+            position: Vec3::new(1.5, 70.0, -2.5),
+            motion: Vec3::new(0.0, -0.5, 0.0),
+            rotation: [0.0, 0.0],
+            on_ground: false,
+            time: 12,
+            drop_item: true,
+            damage: crate::falling_block::Damage::anvil(),
+            fall_distance: 1.5,
+            tile_entity_data: None,
+            uuid: [1, 2, 3, 4],
+        };
+        let raw = Tag::compound([
+            ("id", string("minecraft:falling_block")),
+            ("Fire", Tag::Short(5)),
+            ("Air", Tag::Short(120)),
+            ("Invulnerable", Tag::Byte(1)),
+            ("PortalCooldown", Tag::Int(7)),
+        ]);
+        let saved = falling_block_to_nbt_full_loaded(&save, Some(&raw));
+        assert_eq!(saved.get("Fire"), Some(&Tag::Short(5)));
+        assert_eq!(saved.get("Air"), Some(&Tag::Short(120)));
+        assert_eq!(saved.get("Invulnerable"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(7)));
+        assert_eq!(number(saved.get("Time")), Some(12));
+        let fresh = falling_block_to_nbt_full(&save);
+        assert_eq!(fresh.get("Fire"), Some(&Tag::Short(0)));
+        assert_eq!(fresh.get("Air"), Some(&Tag::Short(300)));
+        assert_eq!(fresh.get("Invulnerable"), Some(&Tag::Byte(0)));
+        assert_eq!(fresh.get("PortalCooldown"), Some(&Tag::Int(0)));
     }
 }
 
@@ -4616,11 +5969,11 @@ fn restore_axolotl_memories(m: &mut Mob, tag: &Tag) {
     crate::mobs::animal_brain::set_hunting_cooldown(m, 0);
     if let Some(b) = m.extra.animal_brain.as_mut() {
         if let Some(entry) = memories.and_then(|v| v.get("minecraft:has_hunting_cooldown"))
-            && let Some(value) = float(entry.get("value"))
+            && let Some(value) = number(entry.get("value"))
         {
-            // NbtOps boolean numbers use doubleValue()!=0; ExpirableValue's optional TTL is lenient.
+            // NbtOps decodes the boolean through getAsByte()!=0; ExpirableValue's optional TTL is lenient.
             let ttl = number(entry.get("ttl")).unwrap_or(i64::MAX);
-            b.mem.hunting_cooldown.set_ttl(value != 0.0, ttl);
+            b.mem.hunting_cooldown.set_ttl((value as i8) != 0, ttl);
         }
         for (key, slot) in [
             ("minecraft:play_dead_ticks", &mut b.mem.play_dead_ticks),
@@ -4666,11 +6019,6 @@ pub fn bucket_data(m: &Mob) -> Tag {
         crate::mobs::Species::Axolotl | crate::mobs::Species::Tadpole
     ) {
         put(&mut data, "Age", Tag::Int(m.extra.age));
-        put(
-            &mut data,
-            "AgeLocked",
-            Tag::Byte(i8::from(m.extra.age_locked)),
-        );
     }
     for (key, on) in [
         ("NoAI", m.no_ai),
@@ -4743,9 +6091,6 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
     if let Some(data) = components.other("minecraft:bucket_entity_data") {
         if let Some(v) = number(data.get("Age")) {
             m.extra.age = v as i32;
-        }
-        if let Some(v) = number(data.get("AgeLocked")) {
-            m.extra.age_locked = v != 0;
         }
         // Keep old Horizon buckets readable; the modern component below takes precedence.
         if let Some(v) = number(data.get("Variant")) {
@@ -4837,6 +6182,10 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         // alone, so a spawn egg carrying one hatches that variant.
         crate::mobs::Species::Fox => (Some("minecraft:fox/variant"), None),
         crate::mobs::Species::Frog => (Some("minecraft:frog/variant"), None),
+        // Parrot and Rabbit.applyImplicitComponent: the enum variant names,
+        // stored as the parrot ordinal or the legacy RabbitType id.
+        crate::mobs::Species::Parrot => (Some("minecraft:parrot/variant"), None),
+        crate::mobs::Species::Rabbit => (Some("minecraft:rabbit/variant"), None),
         // Horse.applyImplicitComponent: `setVariant` sets the coat colour and
         // keeps the markings the spawn picked (`getTypeVariant() & -256`),
         // which Horizon keeps in `extra.variant2` and leaves alone here.
@@ -4873,6 +6222,27 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
     {
         m.extra.color = i as u8;
     }
+    // Shulker.applyImplicitComponents: the shell colour, a DyeColor id.
+    if species == crate::mobs::Species::Shulker
+        && let Some(name) = text(components.other("minecraft:shulker/color"))
+        && let Some(i) = crate::mobs::render::DYE_NAMES
+            .iter()
+            .position(|c| *c == name.trim_start_matches("minecraft:"))
+    {
+        m.extra.color = i as u8;
+    }
+    // ZombieVillager.applyImplicitComponents and
+    // Villager.applyImplicitComponents: the villager type registry name.
+    if matches!(
+        species,
+        crate::mobs::Species::Villager | crate::mobs::Species::ZombieVillager
+    ) && let Some(name) = text(components.other("minecraft:villager/variant"))
+        && let Some(i) = crate::mobs::render::VILLAGER_TYPES
+            .iter()
+            .position(|t| *t == name.trim_start_matches("minecraft:"))
+    {
+        m.extra.variant = i as u8;
+    }
 }
 
 #[cfg(test)]
@@ -4884,9 +6254,16 @@ mod axolotl_nbt_tests {
         for (value, expected) in [
             (Some(Tag::Byte(0)), Some(false)),
             (Some(Tag::Byte(1)), Some(true)),
-            (Some(Tag::Int(256)), Some(true)),
-            (Some(Tag::Float(0.5f32.to_bits())), Some(true)),
-            (Some(Tag::Double((-0.5f64).to_bits())), Some(true)),
+            (Some(Tag::Byte(2)), Some(true)),
+            (Some(Tag::Byte(-1)), Some(true)),
+            (Some(Tag::Short(1)), Some(true)),
+            (Some(Tag::Long(1)), Some(true)),
+            // NbtOps.FALSE/TRUE: getAsByte() != 0 truncates wider numbers and
+            // floats to a byte.
+            (Some(Tag::Int(256)), Some(false)),
+            (Some(Tag::Int(257)), Some(true)),
+            (Some(Tag::Float(0.5f32.to_bits())), Some(false)),
+            (Some(Tag::Double((-0.5f64).to_bits())), Some(false)),
             (Some(string("true")), None),
             (Some(Tag::Compound(Compound::new())), None),
             (None, None),
@@ -5041,6 +6418,11 @@ mod axolotl_nbt_tests {
             Some("blue".into())
         );
         assert!(bucket_data(&m).get("Variant").is_none());
+        assert_eq!(number(bucket_data(&m).get("Age")), Some(-24000));
+        assert!(
+            bucket_data(&m).get("AgeLocked").is_none(),
+            "26.3-only bucket key"
+        );
         let stack = item_from_nbt(&item_to_nbt(&stack)).unwrap();
         let mut restored = Mob::new(2, kind, Vec3::new(0.0, 4.0, 0.0), 0.0);
         apply_item_components(&mut restored, &stack);
@@ -5054,7 +6436,7 @@ mod axolotl_nbt_tests {
                 restored.extra.age,
                 restored.extra.age_locked
             ),
-            (4, -24000, true)
+            (4, -24000, false)
         );
         assert!(
             restored.no_ai
@@ -5215,7 +6597,9 @@ mod sheep_nbt_tests {
             assert!(!prey.extra.cannot_be_hunted);
             assert!(prey.seen(None).huntable);
             let saved = mob_to_nbt(&prey, [0; 4], Some(&raw), None);
-            assert_eq!(saved.get("CannotBeHunted"), None);
+            // 1.21.5 Hoglin.addAdditionalSaveData always saves the flag, 0 or 1
+            // (V0 hoglins carried CannotBeHunted:0b).
+            assert_eq!(saved.get("CannotBeHunted"), Some(&Tag::Byte(0)));
         }
     }
 
@@ -5324,6 +6708,7 @@ mod sheep_nbt_tests {
     /// `Mannequin.addAdditionalSaveData` and `readAdditionalSaveData`: `immovable`, and the
     /// description (the default is not written, `hide_description` hides it, a component stays).
     #[test]
+    #[ignore = "26.3-only: minecraft:mannequin is not in the 1.21.5 prepared entity-types data"]
     fn a_mannequin_keeps_its_immovable_flag_and_description() {
         use crate::mobs::MannequinDescription as D;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5437,58 +6822,73 @@ mod sheep_nbt_tests {
         assert_eq!(back.extra.effects[1].2, 2);
     }
 
+    fn sound_variant_test_mob(
+        id: &str,
+        species: crate::mobs::Species,
+    ) -> (Mob, HashMap<String, Arc<MobType>>) {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let def = Arc::make_mut(&mut kind);
+        def.id = id.into();
+        def.species = species;
+        let types: HashMap<String, Arc<MobType>> = [(id.to_owned(), kind.clone())].into();
+        (Mob::new(1, kind, Vec3::ZERO, 0.0), types)
+    }
+
+    /// 1.21.5 has a sound variant registry for wolves only: pigs, cows,
+    /// chickens and cats keep their `variant` through a save and load, but
+    /// write no `sound_variant` (even when the live mob holds one or the raw
+    /// compound carries a stale key) and ignore a stray raw one.
     #[test]
-    fn farm_animals_keep_their_variant_and_sound_variant() {
+    fn farm_animals_keep_their_variant_and_no_sound_variant() {
+        use crate::mobs::Species;
+        for (id, species) in [
+            ("minecraft:pig", Species::Pig),
+            ("minecraft:cow", Species::Cow),
+            ("minecraft:chicken", Species::Chicken),
+            ("minecraft:cat", Species::Cat),
+        ] {
+            let (mut m, types) = sound_variant_test_mob(id, species);
+            m.extra.variant = 1;
+            m.extra.sound_variant = Some(2);
+            let tag = mob_to_nbt(&m, [1, 2, 3, 4], None, None);
+            assert!(tag.get("sound_variant").is_none(), "{species:?}");
+            let variant = text(tag.get("variant")).unwrap();
+            let back = mob_from_nbt(&tag, &types, 2, None).unwrap();
+            assert_eq!(
+                (back.extra.variant, back.extra.sound_variant),
+                (1, None),
+                "{species:?}"
+            );
+            let stale = Tag::compound([
+                ("sound_variant", string("minecraft:classic")),
+                ("variant", string(&variant)),
+            ]);
+            let saved = mob_to_nbt(&m, [1, 2, 3, 4], Some(&stale), None);
+            assert!(saved.get("sound_variant").is_none(), "{species:?}");
+            assert_eq!(
+                text(saved.get("variant")).as_deref(),
+                Some(variant.as_str())
+            );
+            // Loading a raw farm animal with a stray sound_variant ignores it.
+            let raw = Tag::compound([
+                ("id", string(id)),
+                ("Pos", doubles(&[0.0, 4.0, 0.0])),
+                ("variant", string(&variant)),
+                ("sound_variant", string("minecraft:mini")),
+            ]);
+            let loaded = mob_from_nbt(&raw, &types, 3, None).unwrap();
+            assert_eq!(loaded.extra.sound_variant, None, "{species:?}");
+            assert_eq!(loaded.extra.variant, 1, "{species:?}");
+        }
+        // The finalize registries (26.3 lists for the farm animals) still match
+        // the prepared resource data when it is present.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
         if !root.join("items.json").exists() {
             return;
         }
-        let data = crate::mobs::MobTypes::load(&root).unwrap();
-        let types: HashMap<String, Arc<MobType>> = data
-            .types
-            .iter()
-            .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
-            .collect();
-        let mut m = Mob::new(
-            1,
-            types["minecraft:pig"].clone(),
-            Vec3::new(0.0, 4.0, 0.0),
-            0.0,
-        );
-        let tag = mob_to_nbt(&m, [1, 2, 3, 4], None, None);
-        assert_eq!(
-            text(tag.get("variant")).as_deref(),
-            Some("minecraft:temperate")
-        );
-        assert_eq!(
-            text(tag.get("sound_variant")).as_deref(),
-            Some("minecraft:classic")
-        );
-        // Spawned in a warm biome with the mini sounds.
-        (m.extra.variant, m.extra.sound_variant) = (1, Some(2));
-        let tag = mob_to_nbt(&m, [1, 2, 3, 4], None, None);
-        assert_eq!(text(tag.get("variant")).as_deref(), Some("minecraft:warm"));
-        assert_eq!(
-            text(tag.get("sound_variant")).as_deref(),
-            Some("minecraft:mini")
-        );
-        let back = mob_from_nbt(&tag, &types, 2, None).unwrap();
-        assert_eq!((back.extra.variant, back.extra.sound_variant), (1, Some(2)));
-        let mut hen = Mob::new(
-            3,
-            types["minecraft:chicken"].clone(),
-            Vec3::new(0.0, 4.0, 0.0),
-            0.0,
-        );
-        (hen.extra.variant, hen.extra.egg_time) = (2, 7795);
-        let tag = mob_to_nbt(&hen, [1, 2, 3, 4], None, None);
-        assert_eq!(text(tag.get("variant")).as_deref(), Some("minecraft:cold"));
-        let back = mob_from_nbt(&tag, &types, 4, None).unwrap();
-        assert_eq!((back.extra.variant, back.extra.egg_time), (2, 7795));
-        // The sound variants are indices into the registries finalizeSpawn draws from.
-        use crate::mobs::{Species, finalize};
+        use crate::mobs::finalize;
         let registries = finalize::SpawnRegistries::load(&root);
         for (species, registry) in [
             (Species::Pig, &registries.pig_sound),
@@ -5497,47 +6897,194 @@ mod sheep_nbt_tests {
             (Species::Cat, &registries.cat_sound),
             (Species::Wolf, &registries.wolf_sound),
         ] {
+            if registry.names.is_empty() {
+                continue;
+            }
             assert_eq!(
                 finalize::sound_variants(species),
                 registry.names,
                 "{species:?}"
             );
         }
+        assert_eq!(
+            finalize::sound_variants(Species::Wolf),
+            registries.wolf_sound.names
+        );
+    }
+
+    fn wolf_sound_index(name: &str) -> u8 {
+        crate::mobs::finalize::sound_variants(crate::mobs::Species::Wolf)
+            .iter()
+            .position(|n| *n == name)
+            .unwrap() as u8
+    }
+
+    /// `Wolf.addAdditionalSaveData` writes `sound_variant` unconditionally:
+    /// a default (`None`), classic-index or out-of-registry wolf saves
+    /// `minecraft:classic`, overwriting any stale raw value.
+    #[test]
+    fn a_wolf_always_saves_its_sound_variant() {
+        use crate::mobs::Species;
+        let classic = wolf_sound_index("classic");
+        for sound_variant in [None, Some(classic), Some(255)] {
+            let (mut m, _) = sound_variant_test_mob("minecraft:wolf", Species::Wolf);
+            m.extra.sound_variant = sound_variant;
+            let saved = mob_to_nbt(&m, [1, 2, 3, 4], None, None);
+            assert_eq!(
+                text(saved.get("variant")).as_deref(),
+                Some("minecraft:pale"),
+                "{sound_variant:?}"
+            );
+            assert_eq!(
+                text(saved.get("sound_variant")).as_deref(),
+                Some("minecraft:classic"),
+                "{sound_variant:?}"
+            );
+        }
+        // A fresh wolf with no variant state overrides a stale raw sound.
+        let (m, _) = sound_variant_test_mob("minecraft:wolf", Species::Wolf);
+        let stale = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[0.0, 4.0, 0.0])),
+            ("sound_variant", string("minecraft:cute")),
+        ]);
+        let saved = mob_to_nbt(&m, [1, 2, 3, 4], Some(&stale), None);
+        assert_eq!(
+            text(saved.get("sound_variant")).as_deref(),
+            Some("minecraft:classic")
+        );
+    }
+
+    /// A V0-shape wolf save (explicit `sound_variant`), a wolf save missing
+    /// the key (defaults to classic), and a wolf with a non-default sound
+    /// variant all load and resave their `variant` and `sound_variant`.
+    #[test]
+    fn a_wolf_sound_variant_round_trips_through_nbt() {
+        use crate::mobs::Species;
+        let (_, types) = sound_variant_test_mob("minecraft:wolf", Species::Wolf);
+        let v0 = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[4.5, 220.0, 4.5])),
+            ("variant", string("minecraft:pale")),
+            ("sound_variant", string("minecraft:classic")),
+        ]);
+        let m = mob_from_nbt(&v0, &types, 1, None).unwrap();
+        assert_eq!(m.extra.variant, 0);
+        assert_eq!(m.extra.sound_variant, Some(wolf_sound_index("classic")));
+        let saved = mob_to_nbt(&m, [0; 4], Some(&v0), None);
+        assert_eq!(
+            text(saved.get("variant")).as_deref(),
+            Some("minecraft:pale")
+        );
+        assert_eq!(
+            text(saved.get("sound_variant")).as_deref(),
+            Some("minecraft:classic")
+        );
+        // A raw wolf with no sound_variant loads as the default and resaves
+        // the explicit classic name.
+        let bare = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[4.5, 220.0, 4.5])),
+        ]);
+        let m = mob_from_nbt(&bare, &types, 2, None).unwrap();
+        assert_eq!(m.extra.sound_variant, None);
+        let saved = mob_to_nbt(&m, [0; 4], Some(&bare), None);
+        assert_eq!(
+            text(saved.get("sound_variant")).as_deref(),
+            Some("minecraft:classic")
+        );
+        // Non-default indexes (angry, puglin) round-trip by name.
+        for name in ["angry", "puglin"] {
+            let index = wolf_sound_index(name);
+            let expected = format!("minecraft:{name}");
+            let raw = Tag::compound([
+                ("id", string("minecraft:wolf")),
+                ("Pos", doubles(&[0.0, 4.0, 0.0])),
+                ("sound_variant", string(&expected)),
+            ]);
+            let m = mob_from_nbt(&raw, &types, 3, None).unwrap();
+            assert_eq!(m.extra.sound_variant, Some(index), "{name}");
+            let saved = mob_to_nbt(&m, [0; 4], Some(&raw), None);
+            assert_eq!(
+                text(saved.get("sound_variant")).as_deref(),
+                Some(expected.as_str()),
+                "{name}"
+            );
+            let back = mob_from_nbt(&saved, &types, 4, None).unwrap();
+            assert_eq!(back.extra.sound_variant, Some(index), "{name}");
+        }
+    }
+
+    /// An unknown or non-string raw `sound_variant` on a wolf loads as the
+    /// default and resaves `minecraft:classic`.
+    #[test]
+    fn a_wolf_ignores_an_unknown_or_non_string_sound_variant() {
+        use crate::mobs::Species;
+        let (_, types) = sound_variant_test_mob("minecraft:wolf", Species::Wolf);
+        let mut raw = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[0.0, 4.0, 0.0])),
+        ]);
+        for stray in [Some(string("minecraft:bogus")), Some(Tag::Int(3)), None] {
+            if let Tag::Compound(map) = &mut raw {
+                match &stray {
+                    Some(t) => {
+                        map.insert("sound_variant".into(), t.clone());
+                    }
+                    None => {
+                        map.remove(&"sound_variant".into());
+                    }
+                }
+            }
+            let m = mob_from_nbt(&raw, &types, 3, None).unwrap();
+            assert_eq!(m.extra.sound_variant, None, "{stray:?}");
+            let saved = mob_to_nbt(&m, [0; 4], Some(&raw), None);
+            assert_eq!(
+                text(saved.get("sound_variant")).as_deref(),
+                Some("minecraft:classic"),
+                "{stray:?}"
+            );
+        }
     }
 
     #[test]
-    fn parrots_omit_raw_age_and_pigs_keep_modeled_age() {
+    fn ageable_parrots_frogs_and_pigs_keep_modeled_age() {
         use crate::mobs::Species;
-        for species in [Species::Parrot, Species::Pig] {
+        for (species, id) in [
+            (Species::Parrot, "minecraft:parrot"),
+            (Species::Frog, "minecraft:frog"),
+            (Species::Pig, "minecraft:pig"),
+        ] {
             let mut kind = crate::mobs::sensor_scan_tests::kind();
             let ty = Arc::make_mut(&mut kind);
             ty.species = species;
-            ty.id = if species == Species::Parrot {
-                "minecraft:parrot"
-            } else {
-                "minecraft:pig"
-            }
-            .into();
+            ty.id = id.into();
             let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
-            let expected = if species == Species::Pig {
-                mob.extra.age = -37;
-                Some(Tag::Int(-37))
-            } else {
-                None
-            };
+            mob.extra.age = -37;
+            mob.extra.forced_age = 12;
             for raw in [
                 None,
                 Some(Tag::Compound(Default::default())),
                 Some(Tag::compound([("Age", Tag::Int(0))])),
                 Some(Tag::compound([("Age", Tag::Int(-100))])),
                 Some(Tag::compound([("Age", Tag::Int(100))])),
+                Some(Tag::compound([(
+                    "AgeLocked",
+                    Tag::Byte(1),
+                )])),
             ] {
                 let saved = mob_to_nbt(&mob, [0; 4], raw.as_ref(), None);
                 assert_eq!(
                     saved.get("Age"),
-                    expected.as_ref(),
+                    Some(&Tag::Int(-37)),
                     "{species:?}, raw={raw:?}"
                 );
+                assert_eq!(
+                    saved.get("ForcedAge"),
+                    Some(&Tag::Int(12)),
+                    "{species:?}, raw={raw:?}"
+                );
+                assert!(saved.get("AgeLocked").is_none(), "{species:?}");
             }
         }
     }
@@ -5565,7 +7112,7 @@ mod sheep_nbt_tests {
         assert_eq!(m.extra.age, -21359);
         let tag = mob_to_nbt(&m, [1, 2, 3, 4], None, None);
         assert_eq!(number(tag.get("Age")), Some(-21359));
-        assert_eq!(number(tag.get("AgeLocked")), Some(0));
+        assert!(tag.get("AgeLocked").is_none());
     }
 
     /// `Dolphin.addAdditionalSaveData`: a fed dolphin stays fed and a wet one
@@ -5821,41 +7368,71 @@ mod sheep_nbt_tests {
         // tags, -1 for a counter that is not running, and both come back into
         // the counters the tick uses.
         let mut zombie = new("minecraft:zombie");
-        // Positive affliction counters represent a zombie with immersed eyes.
-        zombie.fluids.eye_in_water = true;
+        // 1.21.5 Zombie saves InWaterTime from `isInWater()` (the cached
+        // wasTouchingWater, `fluids.in_water`), not eye immersion.
+        zombie.fluids.in_water = true;
+        zombie.fluids.eye_in_water = false;
         zombie.extra.counter = 300;
         let (back, tag) = round_trip(&zombie);
         assert_eq!(number(tag.get("InWaterTime")), Some(300));
         assert_eq!(number(tag.get("DrownedConversionTime")), Some(-1));
         assert_eq!((back.extra.counter, back.extra.counter2), (300, 0));
-        (zombie.extra.counter, zombie.extra.counter2) = (600, 300);
+        (zombie.extra.counter, zombie.extra.counter2) = (600, 301);
         let (back, tag) = round_trip(&zombie);
         assert_eq!(number(tag.get("InWaterTime")), Some(600));
-        assert_eq!(number(tag.get("DrownedConversionTime")), Some(299));
-        assert_eq!((back.extra.counter, back.extra.counter2), (600, 300));
+        // counter2 = 301 means the conversion time saved is 300 (counter2 - 1).
+        assert_eq!(number(tag.get("DrownedConversionTime")), Some(300));
+        assert_eq!((back.extra.counter, back.extra.counter2), (600, 301));
+        // An eye-immersed zombie that is not in water saves -1, and one in
+        // water with dry eyes saves its affliction counter.
+        let mut out_of_water = new("minecraft:zombie");
+        out_of_water.fluids.in_water = false;
+        out_of_water.fluids.eye_in_water = true;
+        out_of_water.extra.counter = 75;
+        let (_, tag) = round_trip(&out_of_water);
+        assert_eq!(number(tag.get("InWaterTime")), Some(-1));
+        let mut in_water = new("minecraft:zombie");
+        in_water.fluids.in_water = true;
+        in_water.fluids.eye_in_water = false;
+        in_water.extra.counter = 90;
+        let (_, tag) = round_trip(&in_water);
+        assert_eq!(number(tag.get("InWaterTime")), Some(90));
         let mut skeleton = new("minecraft:skeleton");
         skeleton.extra.counter = 70;
         let (back, tag) = round_trip(&skeleton);
-        assert_eq!(number(tag.get("FreezingTime")), Some(70));
+        // 1.21.5 Skeleton saves only StrayConversionTime; FreezingTime is a
+        // later version's key (V0 vanilla skeleton had none) and is ignored.
+        assert!(tag.get("FreezingTime").is_none());
         assert_eq!(number(tag.get("StrayConversionTime")), Some(-1));
-        assert_eq!((back.extra.counter, back.extra.counter2), (70, 0));
+        assert_eq!((back.extra.counter, back.extra.counter2), (0, 0));
         (skeleton.extra.counter, skeleton.extra.counter2) = (140, 301);
         let (back, tag) = round_trip(&skeleton);
-        assert_eq!(number(tag.get("FreezingTime")), Some(140));
+        assert!(tag.get("FreezingTime").is_none());
         assert_eq!(number(tag.get("StrayConversionTime")), Some(300));
-        assert_eq!((back.extra.counter, back.extra.counter2), (140, 301));
-        // Not converting: -1 in both tags, and nothing starts on load.
+        assert_eq!((back.extra.counter, back.extra.counter2), (0, 301));
+        // Not converting: -1 in the conversion tag, and nothing starts on load.
         for (kind, affliction, conversion) in [
-            ("minecraft:zombie", "InWaterTime", "DrownedConversionTime"),
-            ("minecraft:skeleton", "FreezingTime", "StrayConversionTime"),
+            ("minecraft:zombie", Some("InWaterTime"), "DrownedConversionTime"),
+            ("minecraft:skeleton", None, "StrayConversionTime"),
         ] {
             let mut m = new(kind);
             (m.extra.counter, m.extra.counter2) = (-1, 0);
             let (back, tag) = round_trip(&m);
-            assert_eq!(number(tag.get(affliction)), Some(-1));
+            match affliction {
+                Some(key) => assert_eq!(number(tag.get(key)), Some(-1)),
+                None => assert!(tag.get("FreezingTime").is_none()),
+            }
             assert_eq!(number(tag.get(conversion)), Some(-1));
-            assert_eq!((back.extra.counter, back.extra.counter2), (-1, 0));
+            let expected_counter = if kind == "minecraft:zombie" { -1 } else { 0 };
+            assert_eq!(
+                (back.extra.counter, back.extra.counter2),
+                (expected_counter, 0)
+            );
         }
+        // A stale FreezingTime on a skeleton save is cleared.
+        let stale = Tag::compound([("FreezingTime", Tag::Int(50))]);
+        let saved = mob_to_nbt(&new("minecraft:skeleton"), [1; 4], Some(&stale), None);
+        assert!(saved.get("FreezingTime").is_none());
         // A saved conversion time starts one: `startConversion`.
         let saved = Tag::compound([
             ("id", string("minecraft:zombie")),
@@ -5919,16 +7496,40 @@ mod item_component_tests {
         let mut sheep = spawn("minecraft:sheep", 2);
         apply_item_components(&mut sheep, &egg);
         assert_eq!(sheep.extra.color, 5, "lime, not the white it started as");
+        // Shulker.applyImplicitComponents: the egg's colour over undyed.
+        let mut egg = crate::items::ItemStack::new("minecraft:shulker_spawn_egg", 1);
+        egg.data_mut()
+            .set_other("minecraft:shulker/color", Some(string("red")));
+        let mut shulker = spawn("minecraft:shulker", 4);
+        apply_item_components(&mut shulker, &egg);
+        assert_eq!(shulker.extra.color, 14, "red, not undyed");
+        // Villager.applyImplicitComponents and
+        // ZombieVillager.applyImplicitComponents: the variant component
+        // overrides the type a command or egg horizon picked.
+        for kind in ["minecraft:villager", "minecraft:zombie_villager"] {
+            let mut m = spawn(kind, 5);
+            assert_eq!(m.extra.variant, 0);
+            let mut egg = crate::items::ItemStack::new(&format!("{kind}_spawn_egg"), 1);
+            egg.data_mut().set_other(
+                "minecraft:villager/variant",
+                Some(string("minecraft:taiga")),
+            );
+            apply_item_components(&mut m, &egg);
+            assert_eq!(m.extra.variant, 6, "{kind}: taiga type, not plains");
+        }
         // ZombieNautilus.applyImplicitComponents: the egg carries the coral
-        // variant over the temperate one the biome picked.
-        let mut egg = crate::items::ItemStack::new("minecraft:zombie_nautilus_spawn_egg", 1);
-        egg.data_mut().set_other(
-            "minecraft:zombie_nautilus/variant",
-            Some(string("minecraft:warm")),
-        );
-        let mut nautilus = spawn("minecraft:zombie_nautilus", 4);
-        apply_item_components(&mut nautilus, &egg);
-        assert_eq!(nautilus.extra.variant, 1, "minecraft:warm, not temperate");
+        // variant over the temperate one the biome picked. Zombie nautiluses
+        // are 26.3-only and absent from the 1.21.5 prepared data.
+        if data.types.contains_key("minecraft:zombie_nautilus") {
+            let mut egg = crate::items::ItemStack::new("minecraft:zombie_nautilus_spawn_egg", 1);
+            egg.data_mut().set_other(
+                "minecraft:zombie_nautilus/variant",
+                Some(string("minecraft:warm")),
+            );
+            let mut nautilus = spawn("minecraft:zombie_nautilus", 4);
+            apply_item_components(&mut nautilus, &egg);
+            assert_eq!(nautilus.extra.variant, 1, "minecraft:warm, not temperate");
+        }
     }
 
     /// `Fox.applyImplicitComponent` and `Frog.applyImplicitComponent`: the
@@ -5972,6 +7573,68 @@ mod item_component_tests {
             .set_other("minecraft:fox/variant", Some(string("minecraft:temperate")));
         apply_item_components(&mut fox, &egg);
         assert_eq!(fox.extra.variant, 0, "unknown names read as red");
+    }
+
+    /// `Parrot.applyImplicitComponent` and `Rabbit.applyImplicitComponent`:
+    /// the spawn egg's variant component sets `extra.variant`, a parrot
+    /// ordinal or the legacy RabbitType id (99 for the killer bunny).
+    #[test]
+    fn a_parrot_or_rabbit_spawn_egg_picks_its_variant_component() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("items.json").exists() {
+            return;
+        }
+        let data = crate::mobs::MobTypes::load(&root).unwrap();
+        let spawn = |kind: &str, id: u32| {
+            Mob::new(
+                id,
+                Arc::new(data.types[kind].clone()),
+                Vec3::new(0.0, 4.0, 0.0),
+                0.0,
+            )
+        };
+        // A red and blue parrot, the first variant finalizeSpawn picks.
+        let mut parrot = spawn("minecraft:parrot", 1);
+        assert_eq!(parrot.extra.variant, 0);
+        let mut egg = crate::items::ItemStack::new("minecraft:parrot_spawn_egg", 1);
+        egg.data_mut()
+            .set_other("minecraft:parrot/variant", Some(string("minecraft:gray")));
+        apply_item_components(&mut parrot, &egg);
+        assert_eq!(parrot.extra.variant, 4, "Parrot.Variant.GRAY");
+        // An unknown name reads as the enum's default, red_blue.
+        let mut egg = crate::items::ItemStack::new("minecraft:parrot_spawn_egg", 1);
+        egg.data_mut().set_other(
+            "minecraft:parrot/variant",
+            Some(string("minecraft:temperate")),
+        );
+        apply_item_components(&mut parrot, &egg);
+        assert_eq!(parrot.extra.variant, 0, "unknown names read as red_blue");
+        // A brown rabbit, the default coat.
+        let mut rabbit = spawn("minecraft:rabbit", 2);
+        assert_eq!(rabbit.extra.variant, 0);
+        let mut egg = crate::items::ItemStack::new("minecraft:rabbit_spawn_egg", 1);
+        egg.data_mut().set_other(
+            "minecraft:rabbit/variant",
+            Some(string("minecraft:white_splotched")),
+        );
+        apply_item_components(&mut rabbit, &egg);
+        assert_eq!(rabbit.extra.variant, 3, "Rabbit.Variant.WHITE_SPLOTCHED");
+        // The killer bunny keeps its legacy id, 99.
+        let mut egg = crate::items::ItemStack::new("minecraft:rabbit_spawn_egg", 1);
+        egg.data_mut()
+            .set_other("minecraft:rabbit/variant", Some(string("minecraft:evil")));
+        apply_item_components(&mut rabbit, &egg);
+        assert_eq!(rabbit.extra.variant, 99, "Rabbit.Variant.EVIL");
+        // An unknown name reads as the legacy codec's default, brown.
+        let mut egg = crate::items::ItemStack::new("minecraft:rabbit_spawn_egg", 1);
+        egg.data_mut().set_other(
+            "minecraft:rabbit/variant",
+            Some(string("minecraft:temperate")),
+        );
+        apply_item_components(&mut rabbit, &egg);
+        assert_eq!(rabbit.extra.variant, 0, "unknown names read as brown");
     }
 
     /// `Horse.applyImplicitComponent` and `Llama.applyImplicitComponent`: the
@@ -6391,12 +8054,121 @@ mod fireball_nbt_tests {
                     p.age = age;
                     let tag = throwable_to_nbt(&p, [1, 2, 3, 4], None, Some(&raw))
                         .or_else(|| fireball_to_nbt(&p, [1, 2, 3, 4], None, Some(&raw)))
-                        .or_else(|| spit_or_bullet_to_nbt(&p, [1, 2, 3, 4], None, Some(&raw)))
+                        .or_else(|| spit_or_bullet_to_nbt(&p, [1, 2, 3, 4], None, None, Some(&raw)))
                         .unwrap();
                     assert_eq!(number(tag.get("HasBeenShot")), Some(i64::from(shot)));
                 }
             }
         }
+    }
+
+    #[test]
+    fn shulker_bullet_round_trips_its_target_direction_steps_and_motion() {
+        let player = [5, 6, 7, 8];
+        let target = [9, 10, 11, 12];
+        let mut p = Projectile::new(
+            ProjectileKind::ShulkerBullet {
+                target: Some(Who::Mob(42)),
+                dir: Some(3),
+                steps: 27,
+                delta: [0.15, -0.03, 0.06],
+                seed: 0,
+            },
+            Vec3::new(1.5, 70.0, -2.5),
+            Some(Who::Mob(7)),
+        );
+        p.velocity = Vec3::new(0.1, 0.2, 0.3);
+        (p.left_owner, p.has_been_shot) = (true, true);
+        p.owner_uuid = Some([1, 2, 3, 4]);
+        assert!(saved_with_chunk(&p), "a bullet with a target saves");
+        let tag = spit_or_bullet_to_nbt(
+            &p,
+            [1, 2, 3, 4],
+            Some([1, 2, 3, 4]),
+            Some(target),
+            None,
+        )
+        .unwrap();
+        assert_eq!(kind(&tag).as_deref(), Some("minecraft:shulker_bullet"));
+        assert_eq!(uuid_from_tag(tag.get("Target")), Some(target));
+        assert_eq!(tag.get("Dir"), Some(&Tag::Byte(3)));
+        assert_eq!(number(tag.get("Steps")), Some(27));
+        assert_eq!(float(tag.get("TXD")), Some(0.15));
+        assert_eq!(float(tag.get("TYD")), Some(-0.03));
+        assert_eq!(float(tag.get("TZD")), Some(0.06));
+        assert_eq!(uuid_from_tag(tag.get("Owner")), Some([1, 2, 3, 4]));
+        let back = spit_or_bullet_from_nbt_with(&tag, Some(player), |u| {
+            (u == target).then_some(42)
+        })
+        .unwrap();
+        let ProjectileKind::ShulkerBullet {
+            target: got_target,
+            dir,
+            steps,
+            delta,
+            ..
+        } = back.kind
+        else {
+            panic!("not a bullet");
+        };
+        assert_eq!((got_target, dir, steps), (Some(Who::Mob(42)), Some(3), 27));
+        assert_eq!(delta, [0.15, -0.03, 0.06]);
+        assert_eq!(back.owner_uuid, Some([1, 2, 3, 4]));
+        assert!(back.left_owner && back.has_been_shot);
+        assert_eq!(back.velocity, Vec3::new(0.1, 0.2, 0.3));
+
+        // A player Target resolves without a mob resolver.
+        let mut player_raw = Tag::compound([
+            ("id", string("minecraft:shulker_bullet")),
+            ("Pos", doubles(&[0.5, 70.0, 0.5])),
+            ("Target", Tag::IntArray(player.to_vec())),
+        ]);
+        let back = spit_or_bullet_from_nbt(&player_raw, Some(player)).unwrap();
+        assert!(matches!(
+            back.kind,
+            ProjectileKind::ShulkerBullet {
+                target: Some(Who::Player),
+                dir: None,
+                steps: 0,
+                ..
+            }
+        ));
+        // `Direction.LEGACY_ID_CODEC` wraps a byte by abs(value % 6).
+        for (byte, want) in [(6i8, 0u8), (-1, 1), (7, 1)] {
+            put(
+                &mut player_raw,
+                "Dir",
+                Tag::Byte(byte),
+            );
+            let back = spit_or_bullet_from_nbt(&player_raw, None).unwrap();
+            assert!(matches!(
+                back.kind,
+                ProjectileKind::ShulkerBullet { dir: Some(d), .. } if d == want
+            ));
+        }
+        // Saving without a target or direction removes them (and a target-less
+        // bullet still saves).
+        let tag = spit_or_bullet_to_nbt(
+            &Projectile::new(
+                ProjectileKind::ShulkerBullet {
+                    target: None,
+                    dir: None,
+                    steps: 0,
+                    delta: [0.0; 3],
+                    seed: 0,
+                },
+                Vec3::ZERO,
+                None,
+            ),
+            [1; 4],
+            None,
+            None,
+            Some(&player_raw),
+        )
+        .unwrap();
+        assert!(tag.get("Target").is_none());
+        assert!(tag.get("Dir").is_none());
+        assert_eq!(number(tag.get("Steps")), Some(0));
     }
 
     #[test]
@@ -6433,13 +8205,14 @@ mod fireball_nbt_tests {
             let resaved = throwable_to_nbt(&away, [1; 4], away.owner_uuid, None).unwrap();
             assert_eq!(uuid_from_tag(resaved.get("Owner")), player);
         }
-        // the chunk saves arrows, fireballs, wind charges and these, and so takes them with it.
+        // the chunk saves arrows, fireballs, wind charges, tridents and these,
+        // and so takes them with it.
         let kinds = [
             (ProjectileKind::SmallFireball, true),
             (ProjectileKind::Snowball, true),
             (ProjectileKind::WindCharge, true),
             (ProjectileKind::BreezeWindCharge, true),
-            (ProjectileKind::Trident, false),
+            (ProjectileKind::Trident, true),
         ];
         for (kind, saved) in kinds {
             let p = Projectile::new(kind, Vec3::ZERO, None);
@@ -6478,6 +8251,313 @@ mod fireball_nbt_tests {
                 .get("NoGravity")
                 .is_none()
         );
+    }
+    /// `WitherSkull`: Entity + Projectile + `acceleration_power` +
+    /// `dangerous`; no `Item` or `ExplosionPower` (it is no `Fireball`).
+    #[test]
+    fn a_wither_skull_round_trips_dangerous_and_hurting_projectile_fields() {
+        for dangerous in [false, true] {
+            let raw = Tag::compound([
+                ("id", string("minecraft:wither_skull")),
+                ("Pos", doubles(&[1.0, 70.0, -2.5])),
+                ("Motion", doubles(&[0.2, 0.0, -0.1])),
+                ("dangerous", Tag::Byte(i8::from(dangerous))),
+                ("acceleration_power", Tag::Double(0.25_f64.to_bits())),
+                ("Owner", Tag::IntArray(vec![5, 6, 7, 8])),
+                ("LeftOwner", Tag::Byte(1)),
+                ("HasBeenShot", Tag::Byte(1)),
+            ]);
+            let p = fireball_from_nbt(&raw, None).unwrap();
+            assert_eq!(p.kind, ProjectileKind::WitherSkull { dangerous });
+            assert_eq!(p.acceleration, 0.25);
+            assert!(p.item.is_none() && p.arrow.is_none());
+            assert!(saved_with_chunk(&p));
+            let tag =
+                fireball_to_nbt(&p, [1, 2, 3, 4], Some([5, 6, 7, 8]), Some(&raw)).unwrap();
+            assert_eq!(kind(&tag).as_deref(), Some("minecraft:wither_skull"));
+            assert_eq!(tag.get("dangerous"), Some(&Tag::Byte(i8::from(dangerous))));
+            assert_eq!(float(tag.get("acceleration_power")), Some(0.25));
+            assert_eq!(tag.get("Owner"), Some(&Tag::IntArray(vec![5, 6, 7, 8])));
+            assert_eq!(tag.get("LeftOwner"), Some(&Tag::Byte(1)));
+            assert_eq!(number(tag.get("HasBeenShot")), Some(1));
+            assert!(tag.get("Item").is_none());
+            assert!(tag.get("ExplosionPower").is_none());
+            let back = fireball_from_nbt(&tag, None).unwrap();
+            assert_eq!(back.kind, ProjectileKind::WitherSkull { dangerous });
+            assert_eq!(back.acceleration, 0.25);
+            assert_eq!(back.owner_uuid, Some([5, 6, 7, 8]));
+            assert!(back.left_owner && back.has_been_shot);
+        }
+        // A summoned/fresh skull saves `dangerous:0b` and the default 0.1.
+        let plain = fireball_from_nbt(
+            &Tag::compound([
+                ("id", string("minecraft:wither_skull")),
+                ("Pos", doubles(&[0.0, 64.0, 0.0])),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plain.kind, ProjectileKind::WitherSkull { dangerous: false });
+        assert_eq!(plain.acceleration, 0.1);
+        let tag = fireball_to_nbt(&plain, [1, 2, 3, 4], None, None).unwrap();
+        assert_eq!(tag.get("dangerous"), Some(&Tag::Byte(0)));
+        assert_eq!(float(tag.get("acceleration_power")), Some(0.1));
+        assert!(tag.get("Owner").is_none() && tag.get("LeftOwner").is_none());
+        assert_eq!(number(tag.get("HasBeenShot")), Some(0));
+        assert!(tag.get("Item").is_none() && tag.get("ExplosionPower").is_none());
+    }
+
+    /// A loaded small fireball keeps `Fire:20s` and `Invulnerable:1b` on save
+    /// even though `p.age` is 0: `Base` preserves the loaded raw values.
+    #[test]
+    fn a_small_fireball_keeps_loaded_fire_and_invulnerable_when_saved() {
+        let raw = Tag::compound([
+            ("id", string("minecraft:small_fireball")),
+            ("Pos", doubles(&[1.0, 70.0, -2.5])),
+            ("Fire", Tag::Short(20)),
+            ("Invulnerable", Tag::Byte(1)),
+        ]);
+        let p = fireball_from_nbt(&raw, None).unwrap();
+        assert_eq!(p.age, 0);
+        let tag = fireball_to_nbt(&p, [1, 2, 3, 4], None, Some(&raw)).unwrap();
+        assert_eq!(kind(&tag).as_deref(), Some("minecraft:small_fireball"));
+        assert_eq!(number(tag.get("Fire")), Some(20));
+        assert_eq!(number(tag.get("Invulnerable")), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod villager_codec_tests {
+    use super::*;
+
+    fn villager_types() -> HashMap<String, Arc<MobType>> {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let def = Arc::make_mut(&mut kind);
+        def.id = "minecraft:villager".into();
+        def.species = crate::mobs::Species::Villager;
+        [("minecraft:villager".into(), kind)].into()
+    }
+
+    fn load_villager(snbt: &str, id: u32) -> Mob {
+        let tag = horizon_world::nbt::parse_snbt(snbt).unwrap().0;
+        mob_from_nbt(&tag, &villager_types(), id, None).unwrap()
+    }
+
+    /// `Entity.load` clamps a saved position to the world's limits (#18360).
+    #[test]
+    fn loaded_positions_are_clamped_to_the_world_limits() {
+        let tag = Tag::compound([("Pos", doubles(&[40_000_000.0, -30_000_000.0, 3.0000512e7]))]);
+        assert_eq!(
+            position(&tag),
+            Some(Vec3::new(30_000_512.0, -20_000_000.0, 30_000_512.0))
+        );
+        assert_eq!(
+            clamp_loaded_position([-40_000_000.0, 30_000_000.0, 0.0]),
+            [-30_000_512.0, 20_000_000.0, 0.0]
+        );
+    }
+
+    /// `Villager.readAdditionalSaveData` reads `RestocksToday` unconditionally:
+    /// a save carrying only that field keeps the day's restock count (#23332).
+    #[test]
+    fn a_lone_restocks_today_survives_a_load() {
+        let mob = load_villager(
+            r#"{id:"minecraft:villager",Pos:[0.0d,64.0d,0.0d],RestocksToday:5}"#,
+            7,
+        );
+        let trade = mob.extra.trade.as_ref().expect("trade from RestocksToday");
+        assert_eq!(trade.restocks_today, 5);
+        assert!(trade.unset);
+        let saved = mob_to_nbt(&mob, [0; 4], None, None);
+        assert_eq!(saved.get("RestocksToday"), Some(&Tag::Int(5)));
+    }
+
+    /// `AbstractVillager.addAdditionalSaveData` writes `Offers` only when the
+    /// offers are not null: a loaded compound's stale `Offers` is removed when
+    /// the offers became unset.
+    #[test]
+    fn cleared_offers_leave_no_offers_key_on_save() {
+        let loaded = horizon_world::nbt::parse_snbt(
+            r#"{id:"minecraft:villager",Pos:[0.0d,64.0d,0.0d],
+                Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:4},sell:{id:"minecraft:glass",count:3}}]}}"#,
+        )
+        .unwrap()
+        .0;
+        let mut mob = mob_from_nbt(&loaded, &villager_types(), 7, None).unwrap();
+        let trade = mob.extra.trade.as_mut().unwrap();
+        assert!(!trade.unset && trade.offers.len() == 1);
+        trade.offers.clear();
+        trade.unset = true;
+        let saved = mob_to_nbt(&mob, [0; 4], Some(&loaded), None);
+        assert_eq!(saved.get("Offers"), None, "{saved:?}");
+    }
+
+    /// `MerchantOffers.CODEC`: a malformed recipe is dropped, the good ones
+    /// survive; a non-list or absent `Recipes` is the empty list; only a
+    /// non-compound offers tag is null.
+    #[test]
+    fn a_malformed_recipe_is_dropped_from_the_offers_list() {
+        let valid = r#"{buy:{id:"minecraft:emerald",count:4},sell:{id:"minecraft:glass",count:3}}"#;
+        let bad = r#"{buy:{id:"minecraft:emerald",count:4}}"#;
+        let load = |recipes: &str| {
+            load_villager(
+                &format!(
+                    r#"{{id:"minecraft:villager",Pos:[0.0d,64.0d,0.0d],Offers:{{Recipes:[{recipes}]}}}}"#
+                ),
+                7,
+            )
+        };
+        let mob = load(&format!("{valid},{bad},{valid}"));
+        let trade = mob.extra.trade.as_ref().expect("trade");
+        assert!(!trade.unset, "{trade:?}");
+        assert_eq!(trade.offers.len(), 2);
+
+        let mob = load(bad);
+        let trade = mob.extra.trade.as_ref().expect("trade");
+        assert!(!trade.unset && trade.offers.is_empty(), "{trade:?}");
+        let saved = mob_to_nbt(&mob, [0; 4], None, None);
+        assert_eq!(
+            saved.get("Offers"),
+            Some(&Tag::Compound(Default::default()))
+        );
+
+        for tag in [
+            r#"{id:"minecraft:villager",Pos:[0.0d,64.0d,0.0d],Offers:{Recipes:"many"}}"#,
+            r#"{id:"minecraft:villager",Pos:[0.0d,64.0d,0.0d],Offers:{}}"#,
+        ] {
+            let mob = load_villager(tag, 7);
+            let trade = mob.extra.trade.as_ref().expect("trade");
+            assert!(!trade.unset && trade.offers.is_empty(), "{trade:?}");
+        }
+
+        let mob = load_villager(
+            r#"{id:"minecraft:villager",Pos:[0.0d,64.0d,0.0d],Offers:3}"#,
+            7,
+        );
+        assert!(mob.extra.trade.as_ref().unwrap().unset);
+    }
+
+    /// `GlobalPos.CODEC` saves the dimension with the position: a job site in
+    /// the nether is written back with its own dimension, not the overworld.
+    #[test]
+    fn brain_memory_dimensions_round_trip() {
+        let global_pos = |dimension: &str, pos: [i32; 3]| {
+            Tag::compound([(
+                "value",
+                Tag::compound([
+                    ("dimension", string(dimension)),
+                    ("pos", Tag::IntArray(pos.to_vec())),
+                ]),
+            )])
+        };
+        let tag = Tag::compound([
+            ("id", string("minecraft:villager")),
+            ("Pos", doubles(&[0.0, 64.0, 0.0])),
+            (
+                "Brain",
+                Tag::compound([(
+                    "memories",
+                    Tag::compound([(
+                        "minecraft:job_site",
+                        global_pos("minecraft:the_nether", [1, 2, 3]),
+                    )]),
+                )]),
+            ),
+        ]);
+        let mob = mob_from_nbt(&tag, &villager_types(), 7, None).unwrap();
+        assert_eq!(mob.extra.home, Some([1, 2, 3]));
+        let saved = mob_to_nbt(&mob, [0; 4], None, None);
+        let memories = saved.get("Brain").and_then(|b| b.get("memories")).unwrap();
+        let value = memories
+            .get("minecraft:job_site")
+            .and_then(|j| j.get("value"))
+            .unwrap();
+        assert_eq!(
+            value
+                .get("dimension")
+                .and_then(|d| text(Some(d)))
+                .as_deref(),
+            Some("minecraft:the_nether")
+        );
+        assert_eq!(value.get("pos"), Some(&Tag::IntArray(vec![1, 2, 3])));
+    }
+
+    /// A saved `angry_at` naming a UUID other than the single player is kept
+    /// as an entity reference beside the `Who::Mob(0)` sentinel and written
+    /// back unchanged; the single player's UUID reads as `Who::Player`.
+    #[test]
+    fn a_saved_neutral_target_uuid_round_trips() {
+        let kinds = villager_types();
+        let mut wolf_kind = crate::mobs::sensor_scan_tests::kind();
+        let def = Arc::make_mut(&mut wolf_kind);
+        def.id = "minecraft:wolf".into();
+        def.species = crate::mobs::Species::Wolf;
+        let mut kinds = kinds;
+        kinds.insert("minecraft:wolf".into(), wolf_kind);
+
+        let guest = [1, 2, 3, 4];
+        let tag = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[0.0, 64.0, 0.0])),
+            ("anger_end_time", Tag::Long(500)),
+            ("angry_at", Tag::IntArray(guest.to_vec())),
+        ]);
+        let mob = mob_from_nbt(&tag, &kinds, 7, None).unwrap();
+        assert_eq!(mob.extra.angry_at, Some(Who::Mob(0)));
+        assert_eq!(mob.ai.angry_at_ref, Some(guest));
+        let saved = mob_to_nbt(&mob, [0; 4], Some(&tag), None);
+        assert_eq!(saved.get("angry_at"), Some(&Tag::IntArray(guest.to_vec())));
+
+        let single = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[0.0, 64.0, 0.0])),
+            ("angry_at", Tag::IntArray(player_uuid().to_vec())),
+        ]);
+        let mob = mob_from_nbt(&single, &kinds, 8, None).unwrap();
+        assert_eq!(mob.extra.angry_at, Some(Who::Player));
+        assert_eq!(mob.ai.angry_at_ref, None);
+
+        let mut rewritten = Tag::compound([("angry_at", Tag::IntArray(player_uuid().to_vec()))]);
+        set_angry_at_uuid(&mut rewritten, guest);
+        assert_eq!(
+            rewritten.get("angry_at"),
+            Some(&Tag::IntArray(guest.to_vec()))
+        );
+    }
+
+    /// Made attributes are inserted in `Attr::ALL` order (`movement_speed`
+    /// before `armor`), as `AttributeMap.pack` lists them.
+    #[test]
+    fn made_attributes_are_packed_in_attribute_order() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let def = Arc::make_mut(&mut kind);
+        def.id = "minecraft:zombie".into();
+        def.species = crate::mobs::Species::Zombie;
+        let mut types = HashMap::new();
+        types.insert("minecraft:zombie".to_string(), kind.clone());
+        let mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        let raw = Tag::compound([(
+            "attributes",
+            Tag::List(vec![Tag::compound([
+                ("id", string("minecraft:armor")),
+                ("base", Tag::Double(2.0f64.to_bits())),
+            ])]),
+        )]);
+        let saved = mob_to_nbt(&mob, [0; 4], Some(&raw), None);
+        let ids: Vec<String> = match saved.get("attributes") {
+            Some(Tag::List(list)) => list.iter().filter_map(|t| text(t.get("id"))).collect(),
+            _ => Vec::new(),
+        };
+        let movement = ids
+            .iter()
+            .position(|id| id == "minecraft:movement_speed")
+            .expect("movement_speed saved");
+        let armor = ids
+            .iter()
+            .position(|id| id == "minecraft:armor")
+            .expect("armor saved");
+        assert!(movement < armor, "{ids:?}");
+        let _ = types;
     }
 }
 
@@ -6524,6 +8604,94 @@ mod neutral_anger_tests {
         // The anger that is left when the mob comes back.
         assert_eq!(crate::mobs::anger_left(3000, 1000), 2000);
         assert_eq!(crate::mobs::anger_left(3000, 4000), 0);
+    }
+
+    /// 1.21.5 `NeutralMob.addPersistentAngerSaveData` writes nothing for a calm
+    /// mob: V0 passive wolves, endermen and iron golems had no anger_end_time
+    /// or angry_at. Active anger still saves both.
+    #[test]
+    fn a_calm_neutral_mob_omits_anger_keys_and_clears_stale_ones() {
+        use crate::mobs::Species;
+        for (species, id) in [
+            (Species::Wolf, "minecraft:wolf"),
+            (Species::Enderman, "minecraft:enderman"),
+            (Species::IronGolem, "minecraft:iron_golem"),
+            (Species::PolarBear, "minecraft:polar_bear"),
+            (Species::ZombifiedPiglin, "minecraft:zombified_piglin"),
+        ] {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let ty = Arc::make_mut(&mut kind);
+            ty.species = species;
+            ty.id = id.into();
+            let fresh = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+            let stale = Tag::compound([
+                ("anger_end_time", Tag::Long(-1)),
+                ("angry_at", Tag::IntArray(vec![1, 2, 3, 4])),
+            ]);
+            for raw in [None, Some(&stale)] {
+                let saved = mob_to_nbt(&fresh, [1, 2, 3, 4], raw, None);
+                assert!(saved.get("anger_end_time").is_none(), "{id}");
+                assert!(saved.get("angry_at").is_none(), "{id}");
+            }
+            let loaded = Tag::compound([
+                ("id", string(id)),
+                ("Pos", doubles(&[0.0, 64.0, 0.0])),
+                ("anger_end_time", Tag::Long(-1)),
+            ]);
+            let types: HashMap<String, Arc<MobType>> = [(id.to_owned(), kind.clone())].into();
+            let m = mob_from_nbt(&loaded, &types, 2, None).unwrap();
+            let saved = mob_to_nbt(&m, [1, 2, 3, 4], Some(&loaded), None);
+            assert!(saved.get("anger_end_time").is_none(), "{id}");
+            assert!(saved.get("angry_at").is_none(), "{id}");
+            let mut angry = Mob::new(3, kind, Vec3::ZERO, 0.0);
+            angry.extra.anger = 400;
+            angry.extra.anger_end = 900;
+            angry.extra.angry_at = Some(Who::Player);
+            let saved = mob_to_nbt(&angry, [1, 2, 3, 4], None, None);
+            assert_eq!(number(saved.get("anger_end_time")), Some(900), "{id}");
+            assert_eq!(
+                uuid_from_tag(saved.get("angry_at")),
+                Some(player_uuid()),
+                "{id}"
+            );
+        }
+    }
+
+    /// `Bee.addAdditionalSaveData` through `NeutralMob`: a calm bee saves
+    /// neither anger key (V0 bees had no anger_end_time); an angry one saves
+    /// its end time and target.
+    #[test]
+    fn a_calm_bee_omits_anger_keys_and_an_angry_bee_saves_them() {
+        use crate::mobs::Species;
+        use crate::mobs::bee::Bee;
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let ty = Arc::make_mut(&mut kind);
+        ty.species = Species::Bee;
+        ty.id = "minecraft:bee".into();
+        let fresh = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+        let stale = Tag::compound([
+            ("anger_end_time", Tag::Long(-1)),
+            ("angry_at", Tag::IntArray(vec![1, 2, 3, 4])),
+        ]);
+        for raw in [None, Some(&stale)] {
+            let saved = mob_to_nbt(&fresh, [1, 2, 3, 4], raw, None);
+            assert!(saved.get("anger_end_time").is_none());
+            assert!(saved.get("angry_at").is_none());
+        }
+        let mut angry = Mob::new(2, kind.clone(), Vec3::ZERO, 0.0);
+        angry.extra.bee = Some(Box::new(Bee {
+            anger_end: 1200,
+            angry_at: Some(Who::Player),
+            ..Default::default()
+        }));
+        let saved = mob_to_nbt(&angry, [1, 2, 3, 4], None, None);
+        assert_eq!(number(saved.get("anger_end_time")), Some(1200));
+        assert_eq!(uuid_from_tag(saved.get("angry_at")), Some(player_uuid()));
+        let types: HashMap<String, Arc<MobType>> = [("minecraft:bee".to_owned(), kind)].into();
+        let back = mob_from_nbt(&saved, &types, 3, None).unwrap();
+        let bee = back.extra.bee.as_ref().unwrap();
+        assert_eq!(bee.anger_end, 1200);
+        assert_eq!(bee.angry_at, Some(Who::Player));
     }
 }
 
@@ -6673,9 +8841,10 @@ mod mod_thrown_nbt_tests {
         .unwrap()
         .0;
         assert!(held.no_gravity);
-        // ...and it is saved as the entity type it is.
+        // ...and it is saved as the entity type it is, with the default Duration.
         let saved = arrow_to_nbt(&arrow, [1; 4], None, None, None).unwrap();
         assert_eq!(kind(&saved).as_deref(), Some("minecraft:spectral_arrow"));
+        assert_eq!(number(saved.get("Duration")), Some(200));
         let plain = arrow_from_nbt(&summoned("minecraft:arrow", &[]), None, |_| None)
             .unwrap()
             .0;
@@ -6694,7 +8863,7 @@ mod mod_thrown_nbt_tests {
         // a spit and a target-less bullet are saved and selectable (`/data`, `@e`).
         let spit = spit_or_bullet_from_nbt(&summoned("minecraft:llama_spit", &[]), None).unwrap();
         assert!(saved_with_chunk(&spit));
-        let saved = spit_or_bullet_to_nbt(&spit, [1; 4], None, None).unwrap();
+        let saved = spit_or_bullet_to_nbt(&spit, [1; 4], None, None, None).unwrap();
         assert_eq!(kind(&saved).as_deref(), Some("minecraft:llama_spit"));
 
         // A summoned experience bottle flies as the bottle item, with a bottle's gravity.
@@ -6800,123 +8969,1509 @@ mod generic_home_nbt_tests {
     }
 
     #[test]
-    fn generic_home_output_uses_model_and_removes_stale_raw_fields() {
+    fn generic_mobs_save_no_home_and_clear_stale_raw_fields() {
         let mut m = mob(Species::Pig, "minecraft:pig");
         let raw = stale();
         for raw in [None, Some(&raw)] {
-            for radius in [0, 5, -2, -1] {
-                m.ai.home = Some(([4, 5, 6], radius));
+            for home in [
+                None,
+                Some(([4, 5, 6], 0)),
+                Some(([4, 5, 6], 5)),
+                Some(([4, 5, 6], -2)),
+                Some(([4, 5, 6], -1)),
+            ] {
+                m.ai.home = home;
                 let saved = mob_to_nbt(&m, [0; 4], raw, None);
-                if radius == -1 {
-                    assert!(saved.get("home_radius").is_none());
-                    assert!(saved.get("home_pos").is_none());
-                } else {
-                    assert_eq!(saved.get("home_radius"), Some(&Tag::Int(radius)));
-                    assert_eq!(saved.get("home_pos"), Some(&Tag::IntArray(vec![4, 5, 6])));
+                assert!(saved.get("home_radius").is_none());
+                assert!(saved.get("home_pos").is_none());
+                if raw.is_some() {
+                    assert_eq!(saved.get("audit:unrelated"), Some(&Tag::Int(7)));
                 }
-            }
-            m.ai.home = None;
-            let saved = mob_to_nbt(&m, [0; 4], raw, None);
-            assert!(saved.get("home_radius").is_none());
-            assert!(saved.get("home_pos").is_none());
-            if raw.is_some() {
-                assert_eq!(saved.get("audit:unrelated"), Some(&Tag::Int(7)));
             }
         }
     }
 
     #[test]
-    fn negative_home_updates_retain_position_without_replacing_runtime_ai() {
+    fn generic_load_and_read_mob_home_ignore_home_keys_and_keep_runtime_ai() {
         let mut m = mob(Species::Pig, "minecraft:pig");
         m.ai.home = Some(([4, 5, 6], 5));
         m.ai.jump = true;
         m.ai.speed = 0.37;
         m.ai.no_action_time = 29;
-        for radius in [-2, -1, -2] {
-            read_mob_home(&mut m, &Tag::compound([("home_radius", Tag::Int(radius))]));
-            assert_eq!(m.ai.home, (radius != -1).then_some(([4, 5, 6], radius)));
-            assert_eq!(m.ai.home_position(), [4, 5, 6]);
-            assert!(m.ai.jump);
-            assert_eq!((m.ai.speed, m.ai.no_action_time), (0.37, 29));
-        }
-        // Runtime setters still assign ai.home directly. clearHome must retain
-        // that latest live position, rather than a previous load's position.
-        m.ai.home = Some(([7, 8, 9], 5));
-        m.ai.clear_home();
-        assert!(m.ai.home.is_none());
-        read_mob_home(&mut m, &Tag::compound([("home_radius", Tag::Int(-2))]));
-        assert_eq!(m.ai.home, Some(([7, 8, 9], -2)));
-    }
-
-    #[test]
-    fn fresh_home_loads_apply_radius_and_position_codec_defaults() {
-        let m = mob(Species::Pig, "minecraft:pig");
-        let types = [(m.kind.id.clone(), m.kind.clone())].into();
-        for radius in [0, 5, -1, -2] {
-            for pos in [
-                None,
-                Some(Tag::IntArray(vec![4, 5, 6])),
-                Some(Tag::IntArray(vec![4, 5])),
-            ] {
-                let mut raw = Tag::compound([
-                    ("id", string("minecraft:pig")),
-                    ("Pos", doubles(&[3.5, 201.0, 0.5])),
-                    ("home_radius", Tag::Int(radius)),
-                ]);
-                if let Some(pos) = pos.clone() {
-                    put(&mut raw, "home_pos", pos);
-                }
-                let loaded = mob_from_nbt(&raw, &types, 1, None).unwrap();
-                let expected_pos = if radius >= 0 && pos == Some(Tag::IntArray(vec![4, 5, 6])) {
-                    [4, 5, 6]
-                } else {
-                    [0; 3]
-                };
-                assert_eq!(
-                    loaded.ai.home,
-                    (radius != -1).then_some((expected_pos, radius))
-                );
-            }
-        }
-        let mut loaded = m;
+        // 1.21.5 reads no home fields: a merged compound leaves the live
+        // restriction untouched (Mob.readAdditionalSaveData never touches it).
         read_mob_home(
-            &mut loaded,
+            &mut m,
             &Tag::compound([
-                ("home_radius", Tag::Float((-2.5_f32).to_bits())),
-                ("home_pos", Tag::IntArray(vec![4, 5, 6])),
+                ("home_radius", Tag::Int(-2)),
+                ("home_pos", Tag::IntArray(vec![9, 9, 9])),
             ]),
         );
-        assert_eq!(loaded.ai.home, Some(([0; 3], -3)));
-        read_mob_home(
-            &mut loaded,
-            &Tag::compound([
+        assert_eq!(m.ai.home, Some(([4, 5, 6], 5)));
+        assert_eq!(m.ai.home_position(), [4, 5, 6]);
+        assert!(m.ai.jump);
+        assert_eq!((m.ai.speed, m.ai.no_action_time), (0.37, 29));
+
+        let fresh = mob(Species::Pig, "minecraft:pig");
+        let types = [(fresh.kind.id.clone(), fresh.kind.clone())].into();
+        for pos in [
+            None,
+            Some(Tag::IntArray(vec![4, 5, 6])),
+            Some(Tag::IntArray(vec![4, 5])),
+        ] {
+            let mut raw = Tag::compound([
+                ("id", string("minecraft:pig")),
+                ("Pos", doubles(&[3.5, 201.0, 0.5])),
                 ("home_radius", Tag::Int(5)),
-                ("home_pos", doubles(&[-2.5, 5.5, 6.5])),
-            ]),
-        );
-        assert_eq!(loaded.ai.home, Some(([-2, 5, 6], 5)));
+            ]);
+            if let Some(pos) = pos {
+                put(&mut raw, "home_pos", pos);
+            }
+            let loaded = mob_from_nbt(&raw, &types, 1, None).unwrap();
+            assert_eq!(loaded.ai.home, None);
+        }
     }
 
     #[test]
-    fn turtle_and_creaking_keep_their_own_home_position_writer() {
-        let raw = stale();
+    fn turtle_and_creaking_keep_their_own_home_position_writer_and_reader() {
         for (species, id) in [
             (Species::Turtle, "minecraft:turtle"),
             (Species::Creaking, "minecraft:creaking"),
         ] {
             let mut m = mob(species, id);
             m.extra.home = Some([4, 5, 6]);
-            for raw in [None, Some(&raw)] {
+            for raw in [None, Some(&stale())] {
                 for home in [None, Some(([7, 8, 9], 5))] {
                     m.ai.home = home;
                     let saved = mob_to_nbt(&m, [0; 4], raw, None);
                     assert_eq!(saved.get("home_pos"), Some(&Tag::IntArray(vec![4, 5, 6])));
-                    assert_eq!(
-                        saved.get("home_radius"),
-                        home.map(|(_, r)| Tag::Int(r)).as_ref()
-                    );
+                    assert_eq!(saved.get("home_radius"), None);
                 }
             }
+            // Creaking writes home_pos only while bound; Turtle always writes
+            // it, its current block when it has no saved home.
+            m.extra.home = None;
+            let saved = mob_to_nbt(&m, [0; 4], Some(&stale()), None);
+            assert!(saved.get("home_radius").is_none());
+            if species == Species::Turtle {
+                assert_eq!(saved.get("home_pos"), Some(&Tag::IntArray(vec![3, 201, 0])));
+            } else {
+                assert!(saved.get("home_pos").is_none());
+            }
+            let types = [(id.to_string(), m.kind.clone())].into();
+            let raw = Tag::compound([
+                ("id", string(id)),
+                ("Pos", doubles(&[3.5, 201.0, 0.5])),
+                ("home_pos", Tag::IntArray(vec![4, 5, 6])),
+            ]);
+            let loaded = mob_from_nbt(&raw, &types, 1, None).unwrap();
+            assert_eq!(loaded.extra.home, Some([4, 5, 6]));
+            let bare = Tag::compound([
+                ("id", string(id)),
+                ("Pos", doubles(&[3.5, 201.0, 0.5])),
+            ]);
+            let loaded = mob_from_nbt(&bare, &types, 1, None).unwrap();
+            if species == Species::Turtle {
+                assert_eq!(loaded.extra.home, Some([3, 201, 0]));
+            } else {
+                assert_eq!(loaded.extra.home, None);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_1_21_5_nbt_tests {
+    use super::*;
+    use crate::items::ItemStack;
+    use crate::mobs::Species;
+
+    fn kind_for(id: &str, species: Species) -> Arc<MobType> {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let ty = Arc::make_mut(&mut kind);
+        ty.id = id.into();
+        ty.species = species;
+        kind
+    }
+
+    fn types_for(kind: Arc<MobType>) -> HashMap<String, Arc<MobType>> {
+        [(kind.id.clone(), kind)].into()
+    }
+
+    #[test]
+    fn mob_base_keys_refresh_live_state_and_clear_26_3_and_absent_keys() {
+        let kind = kind_for("minecraft:pig", Species::Pig);
+        let types = types_for(kind.clone());
+        let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        m.extra.age = -37;
+        m.extra.forced_age = 12;
+        m.air = 300;
+        m.fire_ticks = 0;
+        m.invulnerable_flag = false;
+        m.on_ground = false;
+        m.fall_distance = 0.0;
+        m.ai.last_hurt_by_time = 12;
+        m.extra.pick_up_loot = false;
+        m.extra.age_locked = true;
+        let raw = Tag::compound([
+            ("Fire", Tag::Short(100)),
+            ("Air", Tag::Short(10)),
+            ("Invulnerable", Tag::Byte(1)),
+            ("PortalCooldown", Tag::Int(40)),
+            ("OnGround", Tag::Byte(1)),
+            ("fall_distance", Tag::Double(12.5f64.to_bits())),
+            ("HurtByTimestamp", Tag::Int(999)),
+            ("CanPickUpLoot", Tag::Byte(1)),
+            ("current_impulse_context_reset_grace_time", Tag::Int(40)),
+            ("AgeLocked", Tag::Byte(1)),
+            ("Age", Tag::Int(3)),
+            ("ForcedAge", Tag::Int(4)),
+            ("NoGravity", Tag::Byte(1)),
+            ("Silent", Tag::Byte(1)),
+            ("Glowing", Tag::Byte(1)),
+            ("CustomName", string("stale")),
+            ("CustomNameVisible", Tag::Byte(1)),
+            ("DeathLootTable", string("stale:table")),
+            ("DeathLootTableSeed", Tag::Long(7)),
+            ("LoveCause", Tag::IntArray(vec![1, 2, 3, 4])),
+            ("InLove", Tag::Int(0)),
+            ("last_hurt_by_mob", Tag::IntArray(vec![9, 9, 9, 9])),
+            ("ticks_since_last_hurt_by_mob", Tag::Int(0)),
+            ("last_hurt_by_player", Tag::IntArray(vec![8, 8, 8, 8])),
+            ("last_hurt_by_player_memory_time", Tag::Int(50)),
+        ]);
+        let saved = mob_to_nbt(&m, [0; 4], Some(&raw), None);
+        assert_eq!(saved.get("Fire"), Some(&Tag::Short(0)));
+        assert_eq!(saved.get("Air"), Some(&Tag::Short(300)));
+        assert_eq!(saved.get("Invulnerable"), Some(&Tag::Byte(0)));
+        // Base preserves a loaded PortalCooldown (Entity.load reads it and
+        // saveWithoutId writes it back); the test mob's live field is absent.
+        assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(40)));
+        assert_eq!(saved.get("OnGround"), Some(&Tag::Byte(0)));
+        assert_eq!(float(saved.get("fall_distance")), Some(0.0));
+        assert_eq!(saved.get("HurtByTimestamp"), Some(&Tag::Int(12)));
+        assert_eq!(saved.get("CanPickUpLoot"), Some(&Tag::Byte(0)));
+        assert_eq!(saved.get("Age"), Some(&Tag::Int(-37)));
+        assert_eq!(saved.get("ForcedAge"), Some(&Tag::Int(12)));
+        for key in [
+            "current_impulse_context_reset_grace_time",
+            "AgeLocked",
+            "NoGravity",
+            "Silent",
+            "Glowing",
+            "CustomName",
+            "CustomNameVisible",
+            "DeathLootTable",
+            "DeathLootTableSeed",
+            "LoveCause",
+            "last_hurt_by_mob",
+            "ticks_since_last_hurt_by_mob",
+            "last_hurt_by_player",
+            "last_hurt_by_player_memory_time",
+        ] {
+            assert!(saved.get(key).is_none(), "{key} must be cleared");
+        }
+        let back = mob_from_nbt(&saved, &types, 2, None).unwrap();
+        assert_eq!(
+            (
+                back.extra.age,
+                back.extra.forced_age,
+                back.extra.pick_up_loot,
+                back.extra.death_loot_table.is_none(),
+                back.extra.death_loot_seed,
+                back.extra.love_cause
+            ),
+            (-37, 12, false, true, 0, None)
+        );
+        assert_eq!(back.ai.last_hurt_by_time, 12);
+
+        // Live values win when set.
+        m.no_gravity = true;
+        m.silent = true;
+        m.glowing = true;
+        m.custom_name = Some("Ada".into());
+        m.name_visible = true;
+        m.extra.death_loot_table = Some("mymod:entities/boss".into());
+        m.extra.death_loot_seed = 42;
+        m.extra.love_cause = Some([4, 3, 2, 1]);
+        m.extra.pick_up_loot = true;
+        m.fire_ticks = 20;
+        m.air = 120;
+        m.invulnerable_flag = true;
+        m.on_ground = true;
+        m.fall_distance = 4.5;
+        let saved = mob_to_nbt(&m, [0; 4], None, None);
+        assert_eq!(saved.get("Fire"), Some(&Tag::Short(20)));
+        assert_eq!(saved.get("Air"), Some(&Tag::Short(120)));
+        assert_eq!(saved.get("Invulnerable"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("OnGround"), Some(&Tag::Byte(1)));
+        assert_eq!(float(saved.get("fall_distance")), Some(4.5));
+        assert_eq!(saved.get("NoGravity"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("Silent"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("Glowing"), Some(&Tag::Byte(1)));
+        assert_eq!(text(saved.get("CustomName")).as_deref(), Some("Ada"));
+        assert_eq!(saved.get("CustomNameVisible"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("CanPickUpLoot"), Some(&Tag::Byte(1)));
+        assert_eq!(text(saved.get("DeathLootTable")).as_deref(), Some("mymod:entities/boss"));
+        assert_eq!(number(saved.get("DeathLootTableSeed")), Some(42));
+        assert_eq!(saved.get("LoveCause"), Some(&Tag::IntArray(vec![4, 3, 2, 1])));
+    }
+
+    #[test]
+    fn last_hurt_by_keys_round_trip_and_clear_when_unset() {
+        let kind = kind_for("minecraft:pig", Species::Pig);
+        let types = types_for(kind);
+        let raw = Tag::compound([
+            ("id", string("minecraft:pig")),
+            ("Pos", doubles(&[0.5, 64.0, 0.5])),
+            ("HurtByTimestamp", Tag::Int(50)),
+            ("last_hurt_by_mob", Tag::IntArray(vec![1, 2, 3, 4])),
+            ("ticks_since_last_hurt_by_mob", Tag::Int(7)),
+        ]);
+        let mut m = mob_from_nbt(&raw, &types, 1, None).unwrap();
+        assert_eq!(m.ai.last_hurt_by, Some(Who::Mob(0)));
+        assert_eq!(m.ai.last_hurt_by_time, -7);
+        assert_eq!(m.ai.last_hurt_by_player, 0);
+        let saved = mob_to_nbt(&m, [0; 4], Some(&raw), None);
+        assert_eq!(
+            uuid_from_tag(saved.get("last_hurt_by_mob")),
+            Some([1, 2, 3, 4])
+        );
+        assert_eq!(number(saved.get("ticks_since_last_hurt_by_mob")), Some(7));
+        assert!(saved.get("last_hurt_by_player").is_none());
+
+        // A player hit writes the player memory and clears the mob keys.
+        m.ai.last_hurt_by = Some(Who::Player);
+        m.ai.last_hurt_by_time = 3;
+        m.ai.last_hurt_by_player = 100;
+        let saved = mob_to_nbt(&m, [0; 4], Some(&saved), None);
+        assert_eq!(
+            uuid_from_tag(saved.get("last_hurt_by_player")),
+            Some(player_uuid())
+        );
+        assert_eq!(
+            number(saved.get("last_hurt_by_player_memory_time")),
+            Some(100)
+        );
+        assert!(saved.get("last_hurt_by_mob").is_none());
+        assert!(saved.get("ticks_since_last_hurt_by_mob").is_none());
+        let back = mob_from_nbt(&saved, &types, 2, None).unwrap();
+        assert_eq!(back.ai.last_hurt_by, Some(Who::Player));
+        assert_eq!(back.ai.last_hurt_by_player, 100);
+
+        // Forgotten last-hurt-by state clears the raw memory.
+        m.ai.last_hurt_by = None;
+        m.ai.last_hurt_by_player = 0;
+        let cleared = mob_to_nbt(&m, [0; 4], Some(&saved), None);
+        for key in [
+            "last_hurt_by_mob",
+            "ticks_since_last_hurt_by_mob",
+            "last_hurt_by_player",
+            "last_hurt_by_player_memory_time",
+        ] {
+            assert!(cleared.get(key).is_none(), "{key}");
+        }
+        let back = mob_from_nbt(&cleared, &types, 3, None).unwrap();
+        assert_eq!(back.ai.last_hurt_by, None);
+        assert_eq!(back.ai.last_hurt_by_player, 0);
+    }
+
+    #[test]
+    fn sleeping_pos_saves_loads_and_clears_for_villagers_and_traders() {
+        let villager = kind_for("minecraft:villager", Species::Villager);
+        let types = types_for(villager.clone());
+        let mut m = Mob::new(1, villager, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        let bed = [3, 64, -7];
+        crate::mobs::villager::ext_mut(&mut m).sleeping_pos = Some(bed);
+        m.extra.ints[1] = crate::mobs::villager::bed_facing_code(None);
+        let raw = Tag::compound([("sleeping_pos", Tag::IntArray(vec![9, 90, 9]))]);
+        let saved = mob_to_nbt(&m, [0; 4], Some(&raw), None);
+        assert_eq!(saved.get("sleeping_pos"), Some(&Tag::IntArray(bed.to_vec())));
+        let back = mob_from_nbt(&saved, &types, 2, None).unwrap();
+        assert_eq!(crate::mobs::villager::sleeping_pos(&back), Some(bed));
+
+        m.extra.villager.as_mut().unwrap().sleeping_pos = None;
+        m.extra.ints[1] = 0;
+        let cleared = mob_to_nbt(&m, [0; 4], Some(&saved), None);
+        assert!(cleared.get("sleeping_pos").is_none());
+        let back = mob_from_nbt(&cleared, &types, 3, None).unwrap();
+        assert_eq!(crate::mobs::villager::sleeping_pos(&back), None);
+
+        let trader = kind_for("minecraft:wandering_trader", Species::WanderingTrader);
+        let trader_types = types_for(trader);
+        let raw = Tag::compound([
+            ("id", string("minecraft:wandering_trader")),
+            ("Pos", doubles(&[0.5, 64.0, 0.5])),
+            ("sleeping_pos", Tag::IntArray(bed.to_vec())),
+        ]);
+        let trader = mob_from_nbt(&raw, &trader_types, 4, None).unwrap();
+        assert_eq!(crate::mobs::villager::sleeping_pos(&trader), Some(bed));
+        let saved = mob_to_nbt(&trader, [0; 4], Some(&raw), None);
+        assert_eq!(saved.get("sleeping_pos"), Some(&Tag::IntArray(bed.to_vec())));
+    }
+
+    #[test]
+    fn trident_saves_and_loads_all_1_21_5_fields_and_clears_stale_ones() {
+        let trident = ItemStack::new("minecraft:trident", 1);
+        let weapon = ItemStack::new("minecraft:iron_sword", 1);
+        let save = TridentSave {
+            position: Vec3::new(2.0, 64.0, 2.0),
+            motion: Vec3::new(0.0, -0.25, 0.0),
+            yaw: 10.0,
+            pitch: 20.0,
+            in_ground: true,
+            life: 9,
+            shake: 3,
+            dealt_damage: true,
+            pickup: Pickup::CreativeOnly,
+            no_gravity: true,
+            fire_ticks: 20,
+            item: &trident,
+        };
+        let extra = TridentSaveExtra {
+            owner: Some([4, 3, 2, 1]),
+            damage: 4.5,
+            critical: true,
+            pierce_level: 2,
+            weapon: Some(&weapon),
+            sound_event: Some("minecraft:custom.hit"),
+            has_been_shot: true,
+            left_owner: true,
+        };
+        let raw = Tag::compound([
+            ("Owner", Tag::IntArray(vec![9, 9, 9, 9])),
+            ("LeftOwner", Tag::Byte(0)),
+            ("weapon", item_to_nbt(&ItemStack::new("minecraft:stick", 1))),
+        ]);
+        let tag = trident_to_nbt_full(&save, &extra, [1, 2, 3, 4], Some(&raw));
+        assert_eq!(uuid_from_tag(tag.get("Owner")), Some([4, 3, 2, 1]));
+        assert_eq!(tag.get("LeftOwner"), Some(&Tag::Byte(1)));
+        assert_eq!(float(tag.get("damage")), Some(4.5));
+        assert_eq!(number(tag.get("crit")), Some(1));
+        assert_eq!(number(tag.get("PierceLevel")), Some(2));
+        assert_eq!(
+            text(tag.get("SoundEvent")).as_deref(),
+            Some("minecraft:custom.hit")
+        );
+        assert_eq!(
+            tag.get("weapon").and_then(|w| text(w.get("id"))).as_deref(),
+            Some("minecraft:iron_sword")
+        );
+        assert_eq!(number(tag.get("HasBeenShot")), Some(1));
+        assert_eq!(number(tag.get("DealtDamage")), Some(1));
+        assert_eq!(number(tag.get("NoGravity")), Some(1));
+        assert_eq!(number(tag.get("Fire")), Some(20));
+        let n = trident_from_nbt(&tag).unwrap();
+        assert_eq!(n.owner, Some([4, 3, 2, 1]));
+        assert_eq!(n.damage, 4.5);
+        assert!(n.critical && n.has_been_shot && n.left_owner && n.dealt_damage);
+        assert_eq!(n.pierce_level, 2);
+        assert_eq!(n.sound_event, "minecraft:custom.hit");
+        assert_eq!(
+            &*n.weapon.as_ref().unwrap().item,
+            "minecraft:iron_sword"
+        );
+        assert_eq!((n.life, n.in_ground, n.shake), (9, true, 3));
+
+        // Defaults clear every optional stale raw key.
+        let plain = trident_to_nbt(&save, [1, 2, 3, 4], Some(&tag));
+        assert!(plain.get("Owner").is_none());
+        assert!(plain.get("weapon").is_none());
+        assert!(plain.get("LeftOwner").is_none());
+        assert_eq!(number(plain.get("HasBeenShot")), Some(0));
+        assert_eq!(number(plain.get("crit")), Some(0));
+        assert_eq!(number(plain.get("PierceLevel")), Some(0));
+        assert_eq!(float(plain.get("damage")), Some(2.0));
+        assert_eq!(
+            text(plain.get("SoundEvent")).as_deref(),
+            Some("minecraft:item.trident.hit_ground")
+        );
+    }
+
+    #[test]
+    fn trident_shake_reads_the_unsigned_byte() {
+        let tag = |shake: Tag| {
+            Tag::compound([
+                ("Pos", doubles(&[0.0, 64.0, 0.0])),
+                ("shake", shake),
+            ])
+        };
+        // NBT stores the byte signed (-1 is 0xff); vanilla reads it unsigned.
+        assert_eq!(trident_from_nbt(&tag(Tag::Byte(-1))).unwrap().shake, 255);
+        assert_eq!(trident_from_nbt(&tag(Tag::Byte(7))).unwrap().shake, 7);
+        assert_eq!(trident_from_nbt(&tag(Tag::Int(0xff))).unwrap().shake, 255);
+    }
+
+    #[test]
+    fn spectral_arrow_duration_and_stale_projectile_keys() {
+        let raw = Tag::compound([
+            ("id", string("minecraft:spectral_arrow")),
+            ("Pos", doubles(&[0.0, 64.0, 0.0])),
+            ("Duration", Tag::Int(77)),
+            ("Owner", Tag::IntArray(vec![5, 6, 7, 8])),
+            ("LeftOwner", Tag::Byte(0)),
+            ("NoGravity", Tag::Byte(1)),
+            ("HasBeenShot", Tag::Byte(1)),
+            ("DealtDamage", Tag::Byte(1)),
+            ("pickup", Tag::Byte(1)),
+        ]);
+        let (mut p, _) = arrow_from_nbt(&raw, None, |_| None).unwrap();
+        assert!(p.is_spectral_arrow() && p.no_gravity);
+        assert_eq!(p.owner_uuid, Some([5, 6, 7, 8]));
+        // The loaded Duration becomes the live SpectralArrow duration and its
+        // Glowing effect, whatever the caller's tipper closure returns.
+        assert_eq!(p.arrow.as_ref().unwrap().duration, 77);
+        match &p.kind {
+            ProjectileKind::Arrow { effect, .. } => {
+                assert_eq!(*effect, Some(("minecraft:glowing", 77)));
+            }
+            other => panic!("expected an arrow, got {other:?}"),
+        }
+        let overridden = arrow_from_nbt(&raw, None, |_| Some(("minecraft:poison", 100)))
+            .unwrap()
+            .0;
+        match &overridden.kind {
+            ProjectileKind::Arrow { effect, .. } => {
+                assert_eq!(*effect, Some(("minecraft:glowing", 77)));
+            }
+            other => panic!("expected an arrow, got {other:?}"),
+        }
+        let tag = arrow_to_nbt(&p, [1, 2, 3, 4], Some([5, 6, 7, 8]), None, Some(&raw)).unwrap();
+        assert_eq!(kind(&tag).as_deref(), Some("minecraft:spectral_arrow"));
+        assert_eq!(number(tag.get("Duration")), Some(77));
+        assert_eq!(number(tag.get("HasBeenShot")), Some(1));
+        assert_eq!(uuid_from_tag(tag.get("Owner")), Some([5, 6, 7, 8]));
+        assert!(tag.get("LeftOwner").is_none());
+        assert!(tag.get("DealtDamage").is_none());
+
+        p.owner_uuid = None;
+        p.no_gravity = false;
+        // The live Duration is authoritative over any raw compound value.
+        p.arrow.as_mut().unwrap().duration = 55;
+        let tag = arrow_to_nbt(&p, [1, 2, 3, 4], None, None, Some(&tag)).unwrap();
+        assert!(tag.get("Owner").is_none());
+        assert!(tag.get("NoGravity").is_none());
+        assert_eq!(number(tag.get("Duration")), Some(55));
+
+        let normal_raw = Tag::compound([
+            ("id", string("minecraft:arrow")),
+            ("Pos", doubles(&[0.0, 64.0, 0.0])),
+            ("Duration", Tag::Int(55)),
+            ("DealtDamage", Tag::Byte(1)),
+        ]);
+        let normal = arrow_from_nbt(&normal_raw, None, |_| None).unwrap().0;
+        assert_eq!(normal.arrow.as_ref().unwrap().duration, 200);
+        let tag = arrow_to_nbt(&normal, [1, 2, 3, 4], None, None, Some(&normal_raw)).unwrap();
+        assert_eq!(kind(&tag).as_deref(), Some("minecraft:arrow"));
+        assert!(tag.get("Duration").is_none());
+        assert!(tag.get("DealtDamage").is_none());
+
+        // A normal arrow keeps its caller's effect (tipped/stray) and still
+        // never saves a Duration.
+        let tipped = arrow_from_nbt(&normal_raw, None, |_| Some(("minecraft:poison", 100)))
+            .unwrap()
+            .0;
+        match &tipped.kind {
+            ProjectileKind::Arrow { effect, .. } => {
+                assert_eq!(*effect, Some(("minecraft:poison", 100)));
+            }
+            other => panic!("expected an arrow, got {other:?}"),
+        }
+        let tag = arrow_to_nbt(&tipped, [1, 2, 3, 4], None, None, Some(&normal_raw)).unwrap();
+        assert!(tag.get("Duration").is_none());
+    }
+
+    #[test]
+    fn firework_rocket_writes_1_21_5_projectile_keys_for_any_owner() {
+        let item = ItemStack::new("minecraft:firework_rocket", 1);
+        let owner = [7, 7, 7, 7];
+        let raw = Tag::compound([
+            ("Owner", Tag::IntArray(vec![1, 1, 1, 1])),
+            ("LeftOwner", Tag::Byte(1)),
+            ("HasBeenShot", Tag::Byte(1)),
+            ("AttachedToEntity", Tag::IntArray(vec![2, 2, 2, 2])),
+        ]);
+        let save = RocketSave {
+            rotation: [0.0, 0.0],
+            position: Vec3::new(1.0, 64.0, 1.0),
+            motion: Vec3::ZERO,
+            life: 0,
+            lifetime: 40,
+            item: &item,
+            angled: true,
+            owner: Some(owner),
+            left_owner: false,
+            has_been_shot: false,
+        };
+        let tag = firework_rocket_to_nbt(&save, [1, 2, 3, 4], Some(&raw));
+        assert_eq!(number(tag.get("Life")), Some(0));
+        assert_eq!(number(tag.get("LifeTime")), Some(40));
+        assert_eq!(number(tag.get("ShotAtAngle")), Some(1));
+        assert_eq!(number(tag.get("HasBeenShot")), Some(0));
+        assert_eq!(uuid_from_tag(tag.get("Owner")), Some(owner));
+        assert!(tag.get("LeftOwner").is_none());
+        assert!(tag.get("AttachedToEntity").is_none());
+        let loaded = firework_rocket_from_nbt(&tag, Some(owner)).unwrap();
+        assert_eq!(loaded.owner, Some(Who::Player));
+        assert_eq!(loaded.owner_uuid, Some(owner));
+        assert!(!loaded.has_been_shot);
+        assert!(loaded.angled);
+        let loaded_other = firework_rocket_from_nbt(&tag, Some([9; 4])).unwrap();
+        assert_eq!(loaded_other.owner, None);
+        assert_eq!(loaded_other.owner_uuid, Some(owner));
+
+        let flying = RocketSave {
+            rotation: [0.0, 0.0],
+            position: Vec3::new(1.0, 64.0, 1.0),
+            motion: Vec3::ZERO,
+            life: 7,
+            lifetime: 40,
+            item: &item,
+            angled: false,
+            owner: None,
+            left_owner: true,
+            has_been_shot: true,
+        };
+        let tag = firework_rocket_to_nbt(&flying, [1, 2, 3, 4], Some(&tag));
+        assert_eq!(number(tag.get("HasBeenShot")), Some(1));
+        assert_eq!(number(tag.get("LeftOwner")), Some(1));
+        assert!(tag.get("Owner").is_none());
+        assert!(tag.get("AttachedToEntity").is_none());
+    }
+
+    #[test]
+    fn tnt_power_reads_any_numeric_tag_and_defaults_to_4() {
+        let tag = |v: Tag| Tag::compound([("explosion_power", v)]);
+        assert_eq!(tnt_power(&tag(Tag::Int(10))), 10.0);
+        assert_eq!(tnt_power(&tag(Tag::Short(5))), 5.0);
+        assert_eq!(tnt_power(&tag(Tag::Double(6.5f64.to_bits()))), 6.5);
+        assert_eq!(tnt_power(&tag(Tag::Byte(-1))), 0.0);
+        assert_eq!(tnt_power(&tag(Tag::Float(200.0f32.to_bits()))), 128.0);
+        assert_eq!(tnt_power(&tag(Tag::String("x".into()))), 4.0);
+        assert_eq!(tnt_power(&Tag::Compound(Compound::new())), 4.0);
+    }
+
+    #[test]
+    fn eye_of_ender_preserves_its_item_and_painting_defaults_kebab() {
+        let custom = ItemStack {
+            item: Arc::from("minecraft:ender_eye"),
+            count: 3,
+            damage: 0,
+            extra: None,
+        };
+        let raw = Tag::compound([("Item", item_to_nbt(&custom))]);
+        let tag = eye_of_ender_to_nbt(Vec3::ZERO, Vec3::ZERO, [0.0; 2], [1; 4], Some(&raw));
+        assert_eq!(eye_of_ender_item(&tag).count, 3);
+        let plain = eye_of_ender_to_nbt(Vec3::ZERO, Vec3::ZERO, [0.0; 2], [1; 4], None);
+        let item = eye_of_ender_item(&plain);
+        assert_eq!((&*item.item, item.count), ("minecraft:ender_eye", 1));
+
+        let painting = Tag::compound([
+            ("Pos", doubles(&[28.5, 80.0, 6.5])),
+            ("facing", Tag::Byte(3)),
+        ]);
+        assert_eq!(
+            painting_from_nbt(&painting),
+            Some(([28, 80, 6], 3, "minecraft:kebab".to_string()))
+        );
+    }
+
+    #[test]
+    fn cloud_builder_writes_base_owner_particle_and_potion_contents() {
+        let particle = Tag::compound([("type", string("minecraft:dragon_breath"))]);
+        let potion = Tag::compound([("potion", string("minecraft:healing"))]);
+        let raw = Tag::compound([
+            ("custom_particle", particle.clone()),
+            ("Owner", Tag::IntArray(vec![9, 9, 9, 9])),
+            ("Particle", string("minecraft:old_string_particle")),
+            ("Fire", Tag::Short(9)),
+        ]);
+        let save = CloudSave {
+            position: Vec3::new(1.0, 64.0, 2.0),
+            motion: Vec3::new(0.0, 0.1, 0.0),
+            rotation: [10.0, 20.0],
+            on_ground: true,
+            fall_distance: 2.5,
+            uuid: [1, 2, 3, 4],
+            owner: Some([5, 6, 7, 8]),
+            particle: Some(&particle),
+            potion_contents: Some(&potion),
+        };
+        let tag = area_effect_cloud_to_nbt(&save, Some(&raw));
+        assert_eq!(kind(&tag).as_deref(), Some("minecraft:area_effect_cloud"));
+        assert_eq!(uuid(&tag), Some([1, 2, 3, 4]));
+        assert_eq!(rotation(&tag), [10.0, 20.0]);
+        assert_eq!(number(tag.get("OnGround")), Some(1));
+        assert_eq!(float(tag.get("fall_distance")), Some(2.5));
+        // A loaded Fire passes through; a fresh cloud saves Fire:-1s.
+        assert_eq!(number(tag.get("Fire")), Some(9));
+        assert_eq!(number(tag.get("Air")), Some(300));
+        assert_eq!(number(tag.get("Invulnerable")), Some(0));
+        assert_eq!(number(tag.get("PortalCooldown")), Some(0));
+        assert_eq!(number(tag.get("Age")), Some(0));
+        assert_eq!(number(tag.get("Duration")), Some(-1));
+        assert_eq!(number(tag.get("WaitTime")), Some(20));
+        assert_eq!(number(tag.get("ReapplicationDelay")), Some(20));
+        assert_eq!(number(tag.get("DurationOnUse")), Some(0));
+        assert_eq!(float(tag.get("Radius")), Some(3.0));
+        assert_eq!(float(tag.get("RadiusPerTick")), Some(0.0));
+        assert_eq!(float(tag.get("RadiusOnUse")), Some(0.0));
+        assert_eq!(uuid_from_tag(tag.get("Owner")), Some([5, 6, 7, 8]));
+        assert_eq!(tag.get("Particle"), Some(&particle));
+        assert_eq!(tag.get("potion_contents"), Some(&potion));
+        assert!(tag.get("custom_particle").is_none());
+        let back = area_effect_cloud_from_nbt(&tag).unwrap();
+        assert_eq!(back.position, save.position);
+        assert_eq!(back.motion, save.motion);
+        assert_eq!(back.rotation, save.rotation);
+        assert!(back.on_ground);
+        assert_eq!(back.fall_distance, 2.5);
+        assert_eq!(back.owner, Some([5, 6, 7, 8]));
+        assert_eq!(back.particle, Some(particle.clone()));
+        assert_eq!(back.potion_contents, Some(potion.clone()));
+
+        let cleared = CloudSave {
+            position: save.position,
+            motion: save.motion,
+            rotation: save.rotation,
+            on_ground: false,
+            fall_distance: 0.0,
+            uuid: save.uuid,
+            owner: None,
+            particle: None,
+            potion_contents: None,
+        };
+        let tag = area_effect_cloud_to_nbt(&cleared, Some(&tag));
+        assert_eq!(number(tag.get("OnGround")), Some(0));
+        assert_eq!(float(tag.get("fall_distance")), Some(0.0));
+        assert!(tag.get("Owner").is_none());
+        assert!(tag.get("potion_contents").is_none());
+        assert!(tag.get("custom_particle").is_none());
+        assert_eq!(
+            tag.get("Particle").and_then(|p| text(p.get("type"))).as_deref(),
+            Some("minecraft:entity_effect")
+        );
+        assert_eq!(number(tag.get("Fire")), Some(9));
+
+        // A fresh cloud (no loaded compound) has the 1.21.5 defaults: Fire:-1s,
+        // Air 300, Duration -1, and the default entity_effect particle -1.
+        let fresh = area_effect_cloud_to_nbt(&cleared, None);
+        assert_eq!(number(fresh.get("Fire")), Some(-1));
+        assert_eq!(number(fresh.get("Air")), Some(300));
+        assert_eq!(number(fresh.get("Invulnerable")), Some(0));
+        assert_eq!(number(fresh.get("PortalCooldown")), Some(0));
+        assert_eq!(number(fresh.get("Duration")), Some(-1));
+        assert!(fresh.get("Owner").is_none());
+        assert!(fresh.get("potion_contents").is_none());
+        assert_eq!(
+            fresh.get("Particle"),
+            Some(&Tag::compound([
+                ("type", string("minecraft:entity_effect")),
+                ("color", Tag::Int(-1)),
+            ]))
+        );
+    }
+
+    #[test]
+    fn cloud_reader_defaults_missing_position_and_wraps_bare_potion_ids() {
+        let bare = Tag::compound([("potion_contents", string("minecraft:poison"))]);
+        let back = area_effect_cloud_from_nbt(&bare).unwrap();
+        assert_eq!(back.position, Vec3::ZERO);
+        assert_eq!(
+            back.potion_contents,
+            Some(Tag::compound([("potion", string("minecraft:poison"))]))
+        );
+        assert!(back.particle.is_none());
+        assert!(back.owner.is_none());
+    }
+
+    #[test]
+    fn falling_block_full_round_trip_keeps_rotation_on_ground_and_tile_entity_data() {
+        let tile = Tag::compound([
+            ("id", string("minecraft:chest")),
+            ("LootTable", string("minecraft:chests/simple_dungeon")),
+        ]);
+        let save = FallingBlockSave {
+            state: Tag::compound([("Name", string("minecraft:chest"))]),
+            position: Vec3::new(1.5, 70.0, -2.5),
+            motion: Vec3::new(0.0, -0.5, 0.0),
+            rotation: [45.0, 15.0],
+            on_ground: true,
+            time: 12,
+            drop_item: false,
+            damage: crate::falling_block::Damage::anvil(),
+            fall_distance: 3.5,
+            tile_entity_data: Some(&tile),
+            uuid: [1, 2, 3, 4],
+        };
+        let tag = falling_block_to_nbt_full(&save);
+        assert_eq!(rotation(&tag), [45.0, 15.0]);
+        assert_eq!(number(tag.get("OnGround")), Some(1));
+        assert_eq!(tag.get("TileEntityData"), Some(&tile));
+        assert_eq!(number(tag.get("Time")), Some(12));
+        assert_eq!(number(tag.get("DropItem")), Some(0));
+        assert_eq!(uuid(&tag), Some([1, 2, 3, 4]));
+        let back = falling_block_from_nbt_full(&tag).unwrap();
+        assert_eq!(back.state, save.state);
+        assert_eq!(back.position, save.position);
+        assert_eq!(back.motion, save.motion);
+        assert_eq!(back.rotation, [45.0, 15.0]);
+        assert!(back.on_ground);
+        assert_eq!((back.time, back.fall_distance), (12, 3.5));
+        assert!(!back.drop_item);
+        assert_eq!(back.tile_entity_data, Some(tile));
+        let mut cleaned = tag.clone();
+        falling_block_set_tile_entity_data(&mut cleaned, None);
+        assert!(cleaned.get("TileEntityData").is_none());
+    }
+
+    #[test]
+    fn falling_block_defaults_a_missing_block_state_to_sand() {
+        let tag = Tag::compound([
+            ("Pos", doubles(&[1.5, 70.0, -2.5])),
+            ("Time", Tag::Int(4)),
+        ]);
+        let back = falling_block_from_nbt_full(&tag).unwrap();
+        assert_eq!(
+            back.state,
+            Tag::compound([("Name", string("minecraft:sand"))])
+        );
+        assert_eq!(back.position, Vec3::new(1.5, 70.0, -2.5));
+        assert_eq!(back.time, 4);
+
+        // A saved BlockState loads as-is.
+        let raw = Tag::compound([
+            ("Pos", doubles(&[1.5, 70.0, -2.5])),
+            ("BlockState", Tag::compound([("Name", string("minecraft:gravel"))])),
+        ]);
+        let back = falling_block_from_nbt_full(&raw).unwrap();
+        assert_eq!(
+            back.state,
+            Tag::compound([("Name", string("minecraft:gravel"))])
+        );
+
+        // Position is still required.
+        assert!(
+            falling_block_from_nbt_full(&Tag::compound([("Time", Tag::Int(1))])).is_none()
+        );
+    }
+
+    #[test]
+    fn other_entity_base_keys_and_interaction_display_defaults() {
+        let raw = Tag::compound([("Pos", doubles(&[1.5, 64.0, 2.5]))]);
+        let tag = other_entity_to_nbt(
+            "minecraft:interaction",
+            Vec3::new(1.5, 64.0, 2.5),
+            [10.0, 20.0],
+            [1, 2, 3, 4],
+            Some(&raw),
+        );
+        assert_eq!(kind(&tag).as_deref(), Some("minecraft:interaction"));
+        assert_eq!(uuid(&tag), Some([1, 2, 3, 4]));
+        assert_eq!(rotation(&tag), [10.0, 20.0]);
+        assert_eq!(float(tag.get("width")), Some(1.0));
+        assert_eq!(float(tag.get("height")), Some(1.0));
+        assert_eq!(number(tag.get("response")), Some(0));
+        // A fresh 1.21.5 entity saves Fire:-1s; loaded values pass through
+        // (checked in `other_entity_fresh_displays_and_loaded_base_keys`).
+        assert_eq!(number(tag.get("Fire")), Some(-1));
+        assert_eq!(number(tag.get("Air")), Some(300));
+        assert_eq!(number(tag.get("Invulnerable")), Some(0));
+        assert_eq!(number(tag.get("PortalCooldown")), Some(0));
+
+        let display = other_entity_to_nbt(
+            "minecraft:text_display",
+            Vec3::ZERO,
+            [0.0, 0.0],
+            [1; 4],
+            None,
+        );
+        assert_eq!(text(display.get("billboard")).as_deref(), Some("fixed"));
+        assert_eq!(float(display.get("width")), Some(0.0));
+        assert_eq!(float(display.get("view_range")), Some(1.0));
+        assert_eq!(number(display.get("line_width")), Some(200));
+        assert_eq!(number(display.get("background")), Some(0x4000_0000));
+        assert_eq!(number(display.get("text_opacity")), Some(-1));
+        assert_eq!(text(display.get("alignment")).as_deref(), Some("center"));
+        assert_eq!(
+            display.get("transformation"),
+            Some(&Tag::compound([
+                ("left_rotation", floats(&[0.0_f32, 0.0, 0.0, 1.0])),
+                ("right_rotation", floats(&[0.0_f32, 0.0, 0.0, 1.0])),
+                ("scale", floats(&[1.0_f32, 1.0, 1.0])),
+                ("translation", floats(&[0.0_f32, 0.0, 0.0])),
+            ]))
+        );
+        assert_eq!(number(display.get("teleport_duration")), Some(0));
+        // Display.Brightness is nullable: absent unless the raw tag set it.
+        assert!(display.get("brightness").is_none());
+        let brightness = Tag::compound([
+            ("block", Tag::Int(5)),
+            ("sky", Tag::Int(10)),
+        ]);
+        let raw = Tag::compound([("brightness", brightness.clone())]);
+        let display = other_entity_to_nbt(
+            "minecraft:block_display",
+            Vec3::ZERO,
+            [0.0, 0.0],
+            [1; 4],
+            Some(&raw),
+        );
+        assert_eq!(display.get("brightness"), Some(&brightness));
+        assert_eq!(
+            display.get("block_state"),
+            Some(&Tag::compound([("Name", string("minecraft:air"))]))
+        );
+        assert_eq!(
+            display.get("transformation"),
+            Some(&Tag::compound([
+                ("left_rotation", floats(&[0.0_f32, 0.0, 0.0, 1.0])),
+                ("right_rotation", floats(&[0.0_f32, 0.0, 0.0, 1.0])),
+                ("scale", floats(&[1.0_f32, 1.0, 1.0])),
+                ("translation", floats(&[0.0_f32, 0.0, 0.0])),
+            ]))
+        );
+    }
+
+    #[test]
+    fn other_entity_fresh_displays_and_loaded_base_keys() {
+        let identity = Tag::compound([
+            ("left_rotation", floats(&[0.0_f32, 0.0, 0.0, 1.0])),
+            ("right_rotation", floats(&[0.0_f32, 0.0, 0.0, 1.0])),
+            ("scale", floats(&[1.0_f32, 1.0, 1.0])),
+            ("translation", floats(&[0.0_f32, 0.0, 0.0])),
+        ]);
+        for (id, key, value) in [
+            ("minecraft:item_display", "item_display", string("none")),
+            (
+                "minecraft:block_display",
+                "block_state",
+                Tag::compound([("Name", string("minecraft:air"))]),
+            ),
+            ("minecraft:text_display", "alignment", string("center")),
+        ] {
+            let tag = other_entity_to_nbt(id, Vec3::ZERO, [0.0, 0.0], [1; 4], None);
+            assert_eq!(tag.get("Fire"), Some(&Tag::Short(-1)), "{id}");
+            assert_eq!(tag.get("Air"), Some(&Tag::Short(300)), "{id}");
+            assert_eq!(tag.get("Invulnerable"), Some(&Tag::Byte(0)), "{id}");
+            assert_eq!(tag.get("PortalCooldown"), Some(&Tag::Int(0)), "{id}");
+            assert_eq!(tag.get("OnGround"), Some(&Tag::Byte(0)), "{id}");
+            assert_eq!(float(tag.get("fall_distance")), Some(0.0), "{id}");
+            assert_eq!(tag.get("transformation"), Some(&identity), "{id}");
+            assert_eq!(tag.get(key), Some(&value), "{id}");
+            assert_eq!(number(tag.get("teleport_duration")), Some(0), "{id}");
+        }
+        // A marker gets the base defaults and no display fields.
+        let marker = other_entity_to_nbt(
+            "minecraft:marker",
+            Vec3::new(1.0, 2.0, 3.0),
+            [5.0, 6.0],
+            [1; 4],
+            None,
+        );
+        assert_eq!(marker.get("Fire"), Some(&Tag::Short(-1)));
+        assert_eq!(marker.get("transformation"), None);
+        assert!(
+            marker.get("item_display").is_none()
+                && marker.get("block_state").is_none()
+                && marker.get("alignment").is_none()
+        );
+
+        // A loaded compound's base values and custom keys survive; the
+        // display's teleport_duration is clamped to 0..=59.
+        let raw = Tag::compound([
+            ("Fire", Tag::Short(5)),
+            ("Air", Tag::Short(40)),
+            ("Invulnerable", Tag::Byte(1)),
+            ("PortalCooldown", Tag::Int(12)),
+            ("teleport_duration", Tag::Int(100)),
+            ("block_state", Tag::compound([("Name", string("minecraft:stone"))])),
+            ("custom:key", Tag::Int(7)),
+        ]);
+        let tag = other_entity_to_nbt(
+            "minecraft:block_display",
+            Vec3::ZERO,
+            [0.0, 0.0],
+            [1; 4],
+            Some(&raw),
+        );
+        assert_eq!(tag.get("Fire"), Some(&Tag::Short(5)));
+        assert_eq!(tag.get("Air"), Some(&Tag::Short(40)));
+        assert_eq!(tag.get("Invulnerable"), Some(&Tag::Byte(1)));
+        assert_eq!(tag.get("PortalCooldown"), Some(&Tag::Int(12)));
+        assert_eq!(tag.get("teleport_duration"), Some(&Tag::Int(59)));
+        assert_eq!(
+            tag.get("block_state"),
+            Some(&Tag::compound([("Name", string("minecraft:stone"))]))
+        );
+        assert_eq!(tag.get("custom:key"), Some(&Tag::Int(7)));
+        let raw = Tag::compound([("teleport_duration", Tag::Int(-5))]);
+        let tag = other_entity_to_nbt(
+            "minecraft:text_display",
+            Vec3::ZERO,
+            [0.0, 0.0],
+            [1; 4],
+            Some(&raw),
+        );
+        assert_eq!(tag.get("teleport_duration"), Some(&Tag::Int(0)));
+        let raw = Tag::compound([("teleport_duration", Tag::Byte(7))]);
+        let tag = other_entity_to_nbt(
+            "minecraft:item_display",
+            Vec3::ZERO,
+            [0.0, 0.0],
+            [1; 4],
+            Some(&raw),
+        );
+        assert_eq!(tag.get("teleport_duration"), Some(&Tag::Int(7)));
+    }
+
+    #[test]
+    fn armor_stand_loads_and_saves_its_full_rotation() {
+        let tag = Tag::compound([
+            ("Pos", doubles(&[0.0, 64.0, 0.0])),
+            ("Rotation", floats(&[30.0, -15.0])),
+        ]);
+        let stand = armor_stand_from_nbt(&tag, 7).unwrap();
+        assert_eq!((stand.yaw, stand.pitch), (30.0, -15.0));
+        let saved = armor_stand_to_nbt(&stand, [0; 4], Some(&tag));
+        assert_eq!(rotation(&saved), [30.0, -15.0]);
+        let back = armor_stand_from_nbt(&saved, 7).unwrap();
+        assert_eq!((back.yaw, back.pitch), (30.0, -15.0));
+    }
+
+    #[test]
+    fn armor_stand_clears_absent_optional_keys() {
+        let stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        let raw = Tag::compound([
+            ("CustomName", string("Old")),
+            ("current_impulse_context_reset_grace_time", Tag::Int(40)),
+            ("Silent", Tag::Byte(1)),
+        ]);
+        let saved = armor_stand_to_nbt(&stand, [0; 4], Some(&raw));
+        assert!(saved.get("CustomName").is_none());
+        assert!(saved.get("current_impulse_context_reset_grace_time").is_none());
+        // Unmodelled raw fields still survive.
+        assert_eq!(saved.get("Silent"), Some(&Tag::Byte(1)));
+    }
+
+    /// `LivingEntity.addAdditionalSaveData` always writes `HurtByTimestamp`;
+    /// an armor stand keeps a loaded value and defaults to zero.
+    #[test]
+    fn armor_stand_saves_hurt_by_timestamp() {
+        let stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
+        let fresh = armor_stand_to_nbt(&stand, [0; 4], None);
+        assert_eq!(fresh.get("HurtByTimestamp"), Some(&Tag::Int(0)));
+        let raw = Tag::compound([("HurtByTimestamp", Tag::Int(99))]);
+        let saved = armor_stand_to_nbt(&stand, [0; 4], Some(&raw));
+        assert_eq!(saved.get("HurtByTimestamp"), Some(&Tag::Int(99)));
+    }
+}
+
+#[cfg(test)]
+mod item_frame_and_painting_nbt_tests {
+    use super::*;
+
+    #[test]
+    fn item_frame_facing_uses_the_3d_legacy_byte_codec() {
+        let frame = |facing: Option<Tag>| {
+            let mut fields = vec![
+                ("id", string("minecraft:item_frame")),
+                ("Pos", doubles(&[0.5, 64.0, 0.5])),
+            ];
+            if let Some(f) = facing {
+                fields.push(("Facing", f));
+            }
+            item_frame_from_nbt(&Tag::compound(fields), 1).unwrap()
+        };
+        assert_eq!(frame(None).facing, 0, "missing Facing is DOWN");
+        assert_eq!(frame(Some(Tag::Byte(-1))).facing, 1, "-1 wraps to UP");
+        assert_eq!(frame(Some(Tag::Byte(7))).facing, 1);
+        assert_eq!(frame(Some(Tag::Int(300))).facing, 2, "Int 300 -> byte 44 -> 2");
+        assert_eq!(frame(Some(Tag::Byte(6))).facing, 0);
+        assert_eq!(frame(Some(Tag::Byte(3))).facing, 3);
+        assert_eq!(frame(Some(Tag::Int(-1))).facing, 1);
+        // Saving writes the live 3D direction as a byte.
+        let loaded = frame(Some(Tag::Int(300)));
+        let saved = item_frame_to_nbt(&loaded, [1; 4], None);
+        assert_eq!(saved.get("Facing"), Some(&Tag::Byte(2)));
+    }
+
+    #[test]
+    fn item_frame_rotation_follows_its_facing() {
+        for (facing, yaw) in [
+            (0u8, 0.0_f32),
+            (1, 0.0),
+            (2, 180.0),
+            (3, 0.0),
+            (4, 90.0),
+            (5, 270.0),
+        ] {
+            for id in ["minecraft:item_frame", "minecraft:glow_item_frame"] {
+                let raw = Tag::compound([
+                    ("id", string(id)),
+                    ("Pos", doubles(&[0.5, 64.0, 0.5])),
+                    ("Facing", Tag::Byte(facing as i8)),
+                ]);
+                let frame = item_frame_from_nbt(&raw, 1).unwrap();
+                let saved = item_frame_to_nbt(&frame, [1; 4], Some(&raw));
+                assert_eq!(rotation(&saved), [yaw, 0.0], "{id} facing={facing}");
+                assert_eq!(saved.get("Facing"), Some(&Tag::Byte(facing as i8)));
+            }
+        }
+        // A V0 glow item frame with Facing:2b and Rotation:[180,0] stays
+        // canonical, and keeps its loaded Invulnerable.
+        let raw = Tag::compound([
+            ("id", string("minecraft:glow_item_frame")),
+            ("Pos", doubles(&[0.5, 64.0, 0.5])),
+            ("Facing", Tag::Byte(2)),
+            ("Rotation", floats(&[180.0, 0.0])),
+            ("Invulnerable", Tag::Byte(1)),
+        ]);
+        let frame = item_frame_from_nbt(&raw, 1).unwrap();
+        let saved = item_frame_to_nbt(&frame, [1; 4], Some(&raw));
+        assert_eq!(rotation(&saved), [180.0, 0.0]);
+        assert_eq!(saved.get("Invulnerable"), Some(&Tag::Byte(1)));
+    }
+
+    #[test]
+    fn painting_facing_uses_the_2d_legacy_byte_codec() {
+        let painting = |facing: Option<Tag>| {
+            let mut fields = vec![("Pos", doubles(&[28.5, 80.0, 6.5]))];
+            if let Some(f) = facing {
+                fields.push(("facing", f));
+            }
+            painting_from_nbt(&Tag::compound(fields)).unwrap().1
+        };
+        assert_eq!(painting(None), 0, "missing facing is SOUTH");
+        assert_eq!(painting(Some(Tag::Byte(-1))), 1, "-1 wraps to WEST");
+        assert_eq!(painting(Some(Tag::Int(255))), 1);
+        assert_eq!(painting(Some(Tag::Byte(2))), 2);
+        assert_eq!(painting(Some(Tag::Byte(4))), 0);
+        assert_eq!(painting(Some(Tag::Int(6))), 2);
+    }
+
+    #[test]
+    fn attached_block_pos_is_strictly_under_sixteen_blocks_from_pos() {
+        let frame_pos = |block_pos: Option<Tag>, pos: Option<Tag>| {
+            let mut fields = vec![("id", string("minecraft:item_frame"))];
+            if let Some(p) = pos {
+                fields.push(("Pos", p));
+            }
+            if let Some(b) = block_pos {
+                fields.push(("block_pos", b));
+            }
+            item_frame_from_nbt(&Tag::compound(fields), 1).unwrap().pos
+        };
+        let pos = || doubles(&[0.5, 64.5, 0.5]);
+        // The block position derives from floor(Pos): [0, 64, 0].
+        assert_eq!(
+            frame_pos(Some(Tag::IntArray(vec![15, 64, 0])), Some(pos())),
+            [15, 64, 0]
+        );
+        assert_eq!(
+            frame_pos(Some(Tag::IntArray(vec![16, 64, 0])), Some(pos())),
+            [0, 64, 0]
+        );
+        assert_eq!(
+            frame_pos(Some(Tag::IntArray(vec![0, 64, -16])), Some(pos())),
+            [0, 64, 0]
+        );
+        assert_eq!(
+            frame_pos(Some(Tag::IntArray(vec![0, 80, 0])), Some(pos())),
+            [0, 64, 0],
+            "16 vertically is not closer"
+        );
+        assert_eq!(
+            frame_pos(Some(Tag::IntArray(vec![0, 79, 0])), Some(pos())),
+            [0, 79, 0]
+        );
+        assert_eq!(
+            frame_pos(Some(Tag::IntArray(vec![1, 2])), Some(pos())),
+            [0, 64, 0],
+            "malformed block_pos"
+        );
+        assert_eq!(
+            frame_pos(Some(string("far")), Some(pos())),
+            [0, 64, 0]
+        );
+        assert_eq!(frame_pos(None, Some(pos())), [0, 64, 0]);
+        // Missing Pos defaults to Vec3.ZERO, so the derived block is [0, 0, 0].
+        assert_eq!(frame_pos(None, None), [0, 0, 0]);
+        assert_eq!(
+            frame_pos(Some(Tag::IntArray(vec![1, 2, 3])), None),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            frame_pos(Some(Tag::IntArray(vec![16, 0, 0])), None),
+            [0, 0, 0]
+        );
+        // A painting applies the same validation.
+        let painting = Tag::compound([
+            ("Pos", doubles(&[0.5, 64.5, 0.5])),
+            ("block_pos", Tag::IntArray(vec![20, 64, 0])),
+            ("variant", string("minecraft:kebab")),
+        ]);
+        assert_eq!(painting_from_nbt(&painting).unwrap().0, [0, 64, 0]);
+    }
+
+    #[test]
+    fn a_frames_item_is_kept_at_count_one() {
+        let raw = Tag::compound([
+            ("id", string("minecraft:item_frame")),
+            ("Pos", doubles(&[0.5, 64.0, 0.5])),
+            (
+                "Item",
+                Tag::compound([
+                    ("id", string("minecraft:stone")),
+                    ("count", Tag::Int(3)),
+                ]),
+            ),
+        ]);
+        let frame = item_frame_from_nbt(&raw, 1).unwrap();
+        assert_eq!(frame.item.as_ref().unwrap().count, 1);
+        let saved = item_frame_to_nbt(&frame, [1; 4], Some(&raw));
+        assert_eq!(
+            number(saved.get("Item").unwrap().get("count")),
+            Some(1)
+        );
+    }
+}
+
+#[cfg(test)]
+mod active_effect_codec_tests {
+    use super::*;
+    use crate::mobs::Species;
+
+    fn pig() -> (Mob, HashMap<String, Arc<MobType>>) {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let ty = Arc::make_mut(&mut kind);
+        ty.id = "minecraft:pig".into();
+        ty.species = Species::Pig;
+        let types: HashMap<String, Arc<MobType>> = [(kind.id.clone(), kind.clone())].into();
+        (Mob::new(1, kind, Vec3::ZERO, 0.0), types)
+    }
+
+    #[test]
+    fn active_effects_omit_zero_duration_and_amplifier_and_always_write_show_icon() {
+        let (mut m, _) = pig();
+        m.extra.effects = vec![
+            ("minecraft:speed", 0, 0),
+            ("minecraft:slowness", 200, 2),
+            ("minecraft:poison", 100, 0),
+        ];
+        m.extra.ambient_effects = vec!["minecraft:poison"];
+        m.extra.hidden_effects = vec!["minecraft:slowness"];
+        let tag = mob_to_nbt(&m, [0; 4], None, None);
+        let Some(Tag::List(effects)) = tag.get("active_effects") else {
+            panic!("no active_effects");
+        };
+        assert_eq!(effects.len(), 3);
+        // speed: duration 0 and amplifier 0 are both omitted; show_icon is 1b.
+        assert_eq!(
+            text(effects[0].get("id")).as_deref(),
+            Some("minecraft:speed")
+        );
+        assert!(effects[0].get("duration").is_none());
+        assert!(effects[0].get("amplifier").is_none());
+        assert_eq!(effects[0].get("show_icon"), Some(&Tag::Byte(1)));
+        assert!(effects[0].get("show_particles").is_none());
+        // slowness: duration/amplifier written with a Byte amplifier, hidden.
+        assert_eq!(number(effects[1].get("duration")), Some(200));
+        assert_eq!(effects[1].get("amplifier"), Some(&Tag::Byte(2)));
+        assert_eq!(effects[1].get("show_particles"), Some(&Tag::Byte(0)));
+        assert_eq!(effects[1].get("show_icon"), Some(&Tag::Byte(0)));
+        // poison: duration 100, amplifier omitted, ambient true, icon shown.
+        assert_eq!(number(effects[2].get("duration")), Some(100));
+        assert!(effects[2].get("amplifier").is_none());
+        assert_eq!(effects[2].get("ambient"), Some(&Tag::Byte(1)));
+        assert_eq!(effects[2].get("show_icon"), Some(&Tag::Byte(1)));
+    }
+
+    #[test]
+    fn active_effect_defaults_and_byte_amplifier_load() {
+        let (_, types) = pig();
+        let raw = Tag::compound([
+            ("id", string("minecraft:pig")),
+            ("Pos", doubles(&[0.5, 64.0, 0.5])),
+            (
+                "active_effects",
+                Tag::List(vec![
+                    Tag::compound([("id", string("minecraft:speed"))]),
+                    Tag::compound([
+                        ("id", string("minecraft:slowness")),
+                        ("show_particles", Tag::Byte(0)),
+                    ]),
+                    Tag::compound([
+                        ("id", string("minecraft:poison")),
+                        ("show_icon", Tag::Byte(0)),
+                    ]),
+                    Tag::compound([
+                        ("id", string("minecraft:regeneration")),
+                        ("amplifier", Tag::Byte(-1)),
+                        ("duration", Tag::Int(50)),
+                    ]),
+                    Tag::compound([
+                        ("id", string("minecraft:haste")),
+                        ("show_particles", Tag::Byte(0)),
+                        ("show_icon", Tag::Byte(1)),
+                    ]),
+                ]),
+            ),
+        ]);
+        let loaded = mob_from_nbt(&raw, &types, 1, None).unwrap();
+        assert_eq!(
+            loaded.extra.effects,
+            vec![
+                ("minecraft:speed", 0, 0),
+                ("minecraft:slowness", 0, 0),
+                ("minecraft:poison", 0, 0),
+                ("minecraft:regeneration", 50, 255),
+                ("minecraft:haste", 0, 0),
+            ]
+        );
+        assert!(!loaded.extra.hidden_effects.contains(&"minecraft:speed"));
+        assert!(loaded.extra.hidden_effects.contains(&"minecraft:slowness"));
+        // Explicit show_icon:0b with show_particles defaulting true is modelled
+        // as hidden too (the single flag also hides particles on re-save).
+        assert!(loaded.extra.hidden_effects.contains(&"minecraft:poison"));
+        assert!(!loaded.extra.hidden_effects.contains(&"minecraft:regeneration"));
+        // Explicit show_particles:0b wins even with show_icon:1b.
+        assert!(loaded.extra.hidden_effects.contains(&"minecraft:haste"));
+    }
+}
+
+#[cfg(test)]
+mod arrow_effect_component_tests {
+    use super::*;
+    use crate::items::ItemStack;
+
+    fn arrow(effect: Option<(&'static str, i32)>) -> Projectile {
+        Projectile::new(
+            ProjectileKind::Arrow {
+                base_damage: 2.0,
+                critical: false,
+                effect,
+            },
+            Vec3::new(0.5, 64.0, 0.5),
+            Some(Who::Mob(7)),
+        )
+    }
+
+    #[test]
+    fn stray_and_bogged_arrows_save_the_effect_in_potion_contents() {
+        for (effect, duration) in [("minecraft:slowness", 600), ("minecraft:poison", 100)] {
+            let mut p = arrow(Some((effect, duration)));
+            {
+                let a = p.arrow.as_mut().unwrap();
+                a.pickup_item = ItemStack::new("minecraft:arrow", 1);
+                a.pickup_item.data_mut().set_other(
+                    "minecraft:custom_name",
+                    Some(Tag::String("Fletched".into())),
+                );
+            }
+            let tag = arrow_to_nbt(&p, [1, 2, 3, 4], Some([5, 6, 7, 8]), None, None).unwrap();
+            assert_eq!(kind(&tag).as_deref(), Some("minecraft:arrow"));
+            let item = tag.get("item").unwrap();
+            assert_eq!(text(item.get("id")).as_deref(), Some("minecraft:arrow"));
+            assert_eq!(number(item.get("count")), Some(1));
+            let components = item.get("components").unwrap();
+            assert_eq!(
+                components.get("minecraft:custom_name"),
+                Some(&string("Fletched"))
+            );
+            let potion = components.get("minecraft:potion_contents").unwrap();
+            assert_eq!(potion, &custom_effect_potion_contents(effect, duration));
+            let Some(Tag::List(effects)) = potion.get("custom_effects") else {
+                panic!("custom_effects");
+            };
+            assert_eq!(effects.len(), 1);
+            assert_eq!(text(effects[0].get("id")).as_deref(), Some(effect));
+            assert_eq!(
+                number(effects[0].get("duration")),
+                Some(i64::from(duration))
+            );
+            assert_eq!(effects[0].get("amplifier"), None);
+            assert_eq!(effects[0].get("show_icon"), Some(&Tag::Byte(1)));
+            assert_eq!(effects[0].get("show_particles"), None);
+            // Loading reads the first custom effect back even without a
+            // caller-supplied tipper closure.
+            let (back, _) = arrow_from_nbt(&tag, None, |_| None).unwrap();
+            match &back.kind {
+                ProjectileKind::Arrow {
+                    effect: loaded, ..
+                } => {
+                    assert_eq!(*loaded, Some((effect, duration)));
+                }
+                other => panic!("expected an arrow, got {other:?}"),
+            }
+            let back_item = &back.arrow.as_ref().unwrap().pickup_item;
+            assert_eq!(
+                back_item.custom_potion_effects(),
+                vec![(effect.to_string(), duration, 0)]
+            );
+            let resaved =
+                arrow_to_nbt(&back, [1, 2, 3, 4], None, None, Some(&tag)).unwrap();
+            assert_eq!(
+                resaved
+                    .get("item")
+                    .and_then(|i| i.get("components"))
+                    .and_then(|c| c.get("minecraft:potion_contents")),
+                Some(&custom_effect_potion_contents(effect, duration))
+            );
+        }
+    }
+
+    #[test]
+    fn arrow_to_nbt_keeps_existing_potion_contents() {
+        let mut p = arrow(Some(("minecraft:slowness", 600)));
+        let mut tipped = ItemStack::new("minecraft:tipped_arrow", 1).with_potion("minecraft:poison");
+        tipped
+            .data_mut()
+            .set_other("minecraft:custom_name", Some(Tag::String("Tipped".into())));
+        p.arrow.as_mut().unwrap().pickup_item = tipped;
+        let tag = arrow_to_nbt(&p, [1; 4], None, None, None).unwrap();
+        let item = tag.get("item").and_then(item_from_nbt).unwrap();
+        assert_eq!(&*item.item, "minecraft:tipped_arrow");
+        assert_eq!(item.potion(), Some("minecraft:poison"));
+        assert!(item.custom_potion_effects().is_empty());
+        assert_eq!(item.custom_name().as_deref(), Some("Tipped"));
+    }
+
+    #[test]
+    fn arrow_effect_from_item_scales_tipped_arrows_and_components() {
+        let plain = ItemStack::new("minecraft:arrow", 1);
+        assert_eq!(item_arrow_effect(&plain), None);
+        let mut stray = plain.clone();
+        set_item_custom_effect(&mut stray, "minecraft:slowness", 600);
+        assert_eq!(
+            item_arrow_effect(&stray),
+            Some(("minecraft:slowness", 600))
+        );
+        let tipped =
+            ItemStack::new("minecraft:tipped_arrow", 1).with_potion("minecraft:long_poison");
+        assert_eq!(item_arrow_effect(&tipped), Some(("minecraft:poison", 225)));
+        let mut custom_tipped = ItemStack::new("minecraft:tipped_arrow", 1);
+        set_item_custom_effect(&mut custom_tipped, "minecraft:poison", 600);
+        assert_eq!(
+            item_arrow_effect(&custom_tipped),
+            Some(("minecraft:poison", 75))
+        );
+        custom_tipped.data_mut().set_other(
+            "minecraft:potion_duration_scale",
+            Some(Tag::Float(0.5f32.to_bits())),
+        );
+        assert_eq!(
+            item_arrow_effect(&custom_tipped),
+            Some(("minecraft:poison", 300))
+        );
+        // Instant-only effects yield no lasting arrow effect.
+        let healing = ItemStack::new("minecraft:tipped_arrow", 1).with_potion("minecraft:healing");
+        assert_eq!(item_arrow_effect(&healing), None);
+        // A saved tipped arrow still loads its potion's effect at an eighth.
+        let item = ItemStack::new("minecraft:tipped_arrow", 1).with_potion("minecraft:poison");
+        let tag = Tag::compound([
+            ("id", string("minecraft:arrow")),
+            ("Pos", doubles(&[0.5, 64.0, 0.5])),
+            ("item", item_to_nbt(&item)),
+        ]);
+        let (back, _) = arrow_from_nbt(&tag, None, |_| None).unwrap();
+        match &back.kind {
+            ProjectileKind::Arrow { effect, .. } => {
+                assert_eq!(*effect, Some(("minecraft:poison", 112)));
+            }
+            other => panic!("expected an arrow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn arrow_potion_color_reads_custom_effects_and_custom_color() {
+        let mut state = crate::arrows::ArrowState::new(horizon_core::random::LegacyRandom::new(1));
+        assert_eq!(state.potion_color(), None);
+        set_item_custom_effect(&mut state.pickup_item, "minecraft:slowness", 600);
+        assert_eq!(
+            state.potion_color(),
+            Some(crate::brewing::effect("slowness").unwrap().color)
+        );
+        state.pickup_item = ItemStack::new("minecraft:arrow", 1);
+        set_item_custom_effect(&mut state.pickup_item, "minecraft:slowness", 600);
+        // A custom colour on the potion contents wins over the effects' mix.
+        state.pickup_item.data_mut().potion_extra.push((
+            "custom_color".to_owned(),
+            Tag::Int(0x123456),
+        ));
+        assert_eq!(state.potion_color(), Some(0x123456));
+        state.pickup_item = ItemStack::new("minecraft:arrow", 1);
+        assert_eq!(state.potion_color(), None);
+    }
+
+    #[test]
+    fn drowned_trident_projectile_saves_and_round_trips_disallowed_pickup() {
+        let start = Vec3::new(1.5, 64.0, 2.5);
+        let mut p = Projectile::new(ProjectileKind::Trident, start, Some(Who::Mob(7)));
+        let trident = ItemStack::new("minecraft:trident", 1);
+        {
+            let a = p.arrow.as_mut().unwrap();
+            a.set_item(&trident);
+            assert_eq!(a.pickup, Pickup::Disallowed);
+        }
+        p.velocity = Vec3::new(0.2, 0.1, -0.3);
+        p.left_owner = true;
+        p.arrow.as_mut().unwrap().dealt_damage = true;
+        p.arrow.as_mut().unwrap().has_been_shot = true;
+        assert!(saved_with_chunk(&p));
+        let tag = arrow_to_nbt(&p, [1, 2, 3, 4], Some([5, 6, 7, 8]), None, None).unwrap();
+        assert_eq!(kind(&tag).as_deref(), Some("minecraft:trident"));
+        assert_eq!(tag.get("pickup"), Some(&Tag::Byte(0)));
+        assert_eq!(tag.get("DealtDamage"), Some(&Tag::Byte(1)));
+        assert_eq!(tag.get("LeftOwner"), Some(&Tag::Byte(1)));
+        assert_eq!(number(tag.get("HasBeenShot")), Some(1));
+        assert_eq!(uuid_from_tag(tag.get("Owner")), Some([5, 6, 7, 8]));
+        assert_eq!(float(tag.get("damage")), Some(2.0));
+        assert_eq!(number(tag.get("crit")), Some(0));
+        assert_eq!(number(tag.get("PierceLevel")), Some(0));
+        assert_eq!(
+            text(tag.get("SoundEvent")).as_deref(),
+            Some("minecraft:item.trident.hit_ground")
+        );
+        assert_eq!(
+            text(tag.get("item").unwrap().get("id")).as_deref(),
+            Some("minecraft:trident")
+        );
+        assert!(tag.get("NoGravity").is_none());
+        let n = trident_from_nbt(&tag).unwrap();
+        assert_eq!(n.pickup, Pickup::Disallowed);
+        assert_eq!(&*n.item.item, "minecraft:trident");
+        assert!(n.dealt_damage && n.has_been_shot && n.left_owner);
+        for (pickup, byte) in [
+            (Pickup::Disallowed, 0_i8),
+            (Pickup::Allowed, 1),
+            (Pickup::CreativeOnly, 2),
+        ] {
+            let saved = trident_to_nbt(
+                &TridentSave {
+                    position: start,
+                    motion: p.velocity,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    in_ground: false,
+                    life: 0,
+                    shake: 0,
+                    dealt_damage: true,
+                    pickup,
+                    no_gravity: false,
+                    fire_ticks: 0,
+                    item: &trident,
+                },
+                [1, 2, 3, 4],
+                None,
+            );
+            assert_eq!(saved.get("pickup"), Some(&Tag::Byte(byte)));
+            assert_eq!(trident_from_nbt(&saved).unwrap().pickup, pickup);
+        }
+        let mut bare = Projectile::new(ProjectileKind::Trident, Vec3::ZERO, None);
+        assert!(saved_with_chunk(&bare));
+        bare.arrow = None;
+        assert!(!saved_with_chunk(&bare));
+        assert!(arrow_to_nbt(&bare, [1; 4], None, None, None).is_none());
     }
 }

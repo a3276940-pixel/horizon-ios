@@ -1368,6 +1368,21 @@ impl BlockEntityRenderer {
         }
         Ok(renderer)
     }
+    /// The block-entity renderers rebuilt for a resource `root`
+    /// (`BlockEntityRenderDispatcher.onResourceManagerReload`): the root's
+    /// `entity-models.json` over `registry`, the packs' `.jem` models and pot
+    /// patterns, culling with the root's face `visibility`, and the mod
+    /// blocks' sign kinds.
+    pub fn reload(
+        root: &Path,
+        registry: &BlockRegistry,
+        visibility: FaceVisibility,
+        facts: &crate::blocks::BlockFacts,
+    ) -> Result<Self> {
+        let mut renderer = Self::load_with_visibility(root, registry, visibility)?;
+        renderer.add_mod_signs(facts, registry);
+        Ok(renderer)
+    }
     fn new(models: HashMap<&'static str, ModelPart>, registry: &BlockRegistry) -> Self {
         let vanilla = Arc::new(BlockEntityShapes::new(models, HashMap::new()));
         let kinds = (0..registry.len() as u32)
@@ -4401,6 +4416,138 @@ mod tests {
             shapes.texture("chest", "entity/chest/normal", &HashMap::new()),
             "entity/chest/normal"
         );
+    }
+
+    /// A pack changing `entity-models.json` changes the models
+    /// `BlockEntityRenderer::reload` builds for the reloaded resources
+    /// (`BlockEntityRenderDispatcher.onResourceManagerReload`).
+    #[test]
+    fn reloading_reads_the_roots_entity_models_again() {
+        use crate::blocks::{BlockFacts, Fluid, RenderShape, Sounds, StateFacts};
+        use horizon_world::{DATA_VERSION, nbt::Tag};
+        let root = std::env::temp_dir().join(format!("horizon-be-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            (
+                "states",
+                Tag::List(vec![Tag::compound([(
+                    "id",
+                    Tag::String("minecraft:chest".into()),
+                )])]),
+            ),
+            ("defaults", Tag::compound([("minecraft:chest", Tag::Int(0))])),
+        ]))
+        .unwrap();
+        let facts = BlockFacts {
+            states: vec![StateFacts {
+                name: "minecraft:chest".into(),
+                emission: 0,
+                dampening: 0,
+                skylight_down: false,
+                shape_occlusion: false,
+                can_occlude: false,
+                solid_render: true,
+                hardness: 0.0,
+                requires_tool: false,
+                replaceable: false,
+                random_ticks: false,
+                block_entity: true,
+                render_shape: RenderShape::Model,
+                full_collision: true,
+                friction: 0.0,
+                explosion_resistance: 0.0,
+                item: "minecraft:chest".into(),
+                sounds: Sounds {
+                    volume: 1.0,
+                    pitch: 1.0,
+                    break_sound: "".into(),
+                    step: "".into(),
+                    place: "".into(),
+                    hit: "".into(),
+                    fall: "".into(),
+                },
+                fluid: Fluid::None,
+                fluid_level: 0,
+                fluid_falling: false,
+                waterlogged: false,
+                random_offset: false,
+                outline_offset: false,
+                legacy_solid: true,
+                sturdy_full: 0,
+                classes: Vec::new().into(),
+                outline: Vec::new().into(),
+                outline_edges: Vec::new().into(),
+                map_color: 0,
+            }],
+            air: BlockStateId(0),
+            woods: HashMap::new(),
+        };
+        let world = World::new(BlockStateId(0), 1);
+        let sprites: HashMap<String, Rect> = [(
+            "entity/chest/normal".to_owned(),
+            Rect {
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                w: 16,
+                h: 16,
+            },
+        )]
+        .into();
+        let scene = Scene {
+            camera: DVec3::ZERO,
+            orientation: Quat::IDENTITY,
+            anim: &|_| BlockAnim::default(),
+            texts: None,
+            partial: 0.0,
+            game_time: 0,
+            max_y: 320,
+            world: &world,
+            sprites: &sprites,
+            emissive: &Default::default(),
+            translucent_sprites: &HashSet::new(),
+            atlas_revision: 1,
+            nether: false,
+            lid: &|_| 0.0,
+            sign: &|_| None,
+            banner: &|_| Vec::new(),
+            skull: &|_| None,
+            glyph: &|_| Glyph::default(),
+            glyphs: 0,
+            dynamic_visible: None,
+        };
+        let draw = |renderer: &BlockEntityRenderer| {
+            let mut out = Vec::new();
+            renderer.render_block(&scene, [0; 3], 0, Mat4::IDENTITY, 0xF0, &mut out);
+            out.len()
+        };
+        let poly = r#"[[0,0,0,0,0],[1,0,0,1,0],[1,1,0,1,1],[0,1,0,0,1]]"#;
+        let write = |polygons: &str| {
+            std::fs::write(
+                root.join("entity-models.json"),
+                format!(r#"{{"minecraft:chest#main": {{"polygons": [{polygons}]}}}}"#),
+            )
+            .unwrap();
+        };
+        write(poly);
+        let renderer =
+            BlockEntityRenderer::reload(&root, &registry, FaceVisibility::empty(), &facts)
+                .unwrap();
+        assert_eq!(draw(&renderer), 4, "one polygon");
+        // The pack replaces the chest model: the same root reloads its new polygons.
+        write(&format!("{poly},{poly}"));
+        let reloaded =
+            BlockEntityRenderer::reload(&root, &registry, FaceVisibility::empty(), &facts)
+                .unwrap();
+        assert_eq!(
+            draw(&reloaded),
+            8,
+            "two polygons after the pack changed the model"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

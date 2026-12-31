@@ -225,6 +225,46 @@ fn wind_charge_hitboxes(
         .collect()
 }
 
+/// `AbstractWindCharge.canHitEntity`: a wind charge passes through end
+/// crystals (the reserved crystal ids from `CRYSTAL_IDS` up); other wind
+/// charges are not in the projectile target list at all, so the
+/// `instanceof AbstractWindCharge` refusal holds too.
+fn wind_charge_can_hit_target(who: Who) -> bool {
+    !matches!(who, Who::Mob(id) if id >= super::dragon::CRYSTAL_IDS)
+}
+
+/// `ThrowableProjectile.handleFirstTickBubbleColumn`: on its first tick a
+/// thrown item (`ThrowableItemProjectile`: snowball, egg, ender pearl, potion,
+/// experience bottle or a content mod's throw, not a llama's spit) takes the
+/// push of every bubble column its box touches, before its gravity and move.
+fn throwable_first_tick_bubble_column(
+    w: &MobWorld<'_>,
+    p: &mut Projectile,
+    surface: &mut impl FnMut(BlockPos),
+) {
+    let throwable = matches!(
+        p.kind,
+        ProjectileKind::Snowball
+            | ProjectileKind::Egg
+            | ProjectileKind::EnderPearl
+            | ProjectileKind::Potion(..)
+            | ProjectileKind::ExperienceBottle
+            | ProjectileKind::Thrown(_)
+    );
+    if !throwable || p.age != 0 {
+        return;
+    }
+    let _ = horizon_client::motion::bubble_column_push_over(
+        w.world,
+        w.registry,
+        w.facts,
+        w.collision,
+        p.bounds(),
+        &mut p.velocity,
+        surface,
+    );
+}
+
 /// `FlameFeatureRenderer`: fire quads stacked up a burning entity's box,
 /// turned to the camera around Y, at full block light. `at` is the entity's
 /// feet relative to the camera.
@@ -464,7 +504,12 @@ impl Game<'_> {
         let t = self.res.mob_types().get(&kind).cloned()?;
         self.next_entity += 1;
         let yaw = self.world.random.next_float() * 360.0;
-        let mut mob = Mob::new(self.next_entity, t, Vec3::new(at[0], at[1], at[2]), yaw);
+        let mut mob = Mob::new(
+            self.next_entity.get(),
+            t,
+            Vec3::new(at[0], at[1], at[2]),
+            yaw,
+        );
         mob.persistent = persistent;
         let facts = self.biome_facts(
             at[0].floor() as i32,
@@ -472,14 +517,30 @@ impl Game<'_> {
             at[2].floor() as i32,
         );
         let difficulty = self.local_difficulty(at);
-        spawning::finalize(&mut mob, &facts, &difficulty);
+        let spawn_reason = if !natural && !persistent {
+            horizon_client::mobs::finalize::Reason::Reinforcement
+        } else if persistent {
+            // Commands, spawn eggs, dispensers and other place-and-finalize
+            // spawns (all reasons whose villager type comes from the biome).
+            horizon_client::mobs::finalize::Reason::Command
+        } else {
+            horizon_client::mobs::finalize::Reason::Natural
+        };
+        let _ = spawning::finalize_with_randoms(
+            &mut mob,
+            &facts,
+            &difficulty,
+            &mut self.world.random,
+            spawn_reason,
+            None,
+        );
         if !scripted {
             let reason = if persistent {
                 horizon_client::mobs::raider::Reason::Other
             } else {
                 horizon_client::mobs::raider::Reason::Natural
             };
-            horizon_client::mobs::raider::finalize(&mut mob, reason);
+            horizon_client::mobs::raider::finalize_with(&mut mob, reason, &mut self.world.random);
         }
         let id = mob.id;
         self.mobs.push(mob);
@@ -647,7 +708,14 @@ impl Game<'_> {
         );
         let difficulty = self.local_difficulty([at.x, at.y, at.z]);
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
-            spawning::finalize(m, &facts, &difficulty);
+            let _ = spawning::finalize_with_randoms(
+                m,
+                &facts,
+                &difficulty,
+                &mut self.world.random,
+                horizon_client::mobs::finalize::Reason::Conversion,
+                None,
+            );
             m.persistent = true;
         }
     }
@@ -664,10 +732,15 @@ impl Game<'_> {
         params: horizon_client::mobs::conversion::Params,
     ) -> Option<u32> {
         let t = self.res.mob_types().get(kind).cloned()?;
+        // Lifetime tracker conversion reasons: the old mob is converted to
+        // `kind`, and the new one came from the old mob's kind.
+        let from_id = from.id;
+        let from_kind = super::native_hooks::mob_kind(from);
+        let from_kind_id = from.kind.id.clone();
+        let from_pos = [from.position.x, from.position.y, from.position.z];
         // LivingConversionEvent.Pre: the caller already marked the mob removed,
         // so a canceled conversion puts it back as it was.
         let mut cancel = false;
-        let from_kind = super::native_hooks::mob_kind(from);
         self.native_living_conversion_pre(from.id, &from_kind, kind, &mut cancel);
         if cancel {
             match self.mobs.iter_mut().find(|m| m.id == from.id) {
@@ -681,7 +754,7 @@ impl Game<'_> {
             return None;
         }
         self.next_entity += 1;
-        let mut mob = Mob::new(self.next_entity, t, from.position, from.yaw);
+        let mut mob = Mob::new(self.next_entity.get(), t, from.position, from.yaw);
         horizon_client::mobs::conversion::single(from, &mut mob, params);
         if matches!(from.species(), Species::Zombie | Species::Husk) {
             let at = [from.position.x, from.position.y, from.position.z];
@@ -693,6 +766,7 @@ impl Game<'_> {
             );
         }
         let id = mob.id;
+        let new_kind = mob.kind.id.clone();
         // ConversionType.SINGLE: the passengers get off and board the new mob.
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(from.id) {
@@ -701,6 +775,19 @@ impl Game<'_> {
         }
         self.mobs.push(mob);
         self.native_mobs_joined(self.mobs.len() - 1, false);
+        super::server_mods::lifetime::on_remove(
+            from_id,
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::RemovalReason::MobConversion(new_kind.clone()),
+            Some(from_pos),
+        );
+        super::server_mods::lifetime::on_spawn(
+            id,
+            &new_kind,
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::SpawnReason::MobConversion(from_kind_id),
+            Some(from_pos),
+        );
         let transformed_kind = self
             .mobs
             .last()
@@ -967,15 +1054,15 @@ impl Game<'_> {
         self.combat.exploded.clear();
         // LivingEntity.baseTick: a tick that finds `lastHurtByPlayerMemoryTime`
         // already at 0 clears `lastHurtByPlayer`, so a mob that dies long after
-        // a player's hit (or to lava) has no kill credit (#16760).
+        // a player's hit (or to lava) has no kill credit (#16760). A dead body
+        // still in the world keeps its credit until this or body removal.
         if !self.last_hurt_by_player.is_empty() {
             let ticking = self.entity_ticking_area();
             let expired: Vec<u32> = self
                 .mobs
                 .iter()
                 .filter(|m| {
-                    m.alive()
-                        && m.ai.last_hurt_by_player <= 0
+                    m.ai.last_hurt_by_player <= 0
                         && ticking(m.position.x.floor() as i32, m.position.z.floor() as i32)
                 })
                 .map(|m| m.id)
@@ -1041,6 +1128,8 @@ impl Game<'_> {
             .split_off(0);
         // The mobs whose bodies go this tick: (id, feet, width, height).
         let mut gone = Vec::new();
+        // Mobs removed from the world this tick whose player kill credit goes too.
+        let mut credit_gone: Vec<u32> = Vec::new();
         let level_random;
         {
             // The level random, lent to the mobs (brain behaviours draw from
@@ -1089,7 +1178,17 @@ impl Game<'_> {
                     conn
                 };
                 if !base.world.loaded(bx, bz) {
-                    keep.push(!m.hostile() || m.persistent);
+                    let kept = !m.hostile() || m.persistent;
+                    if !kept {
+                        credit_gone.push(m.id);
+                        super::server_mods::lifetime_on_remove(
+                            m.id,
+                            self.dim.id(),
+                            horizon_server_mods::tis_lifetime::RemovalReason::DespawnImmediately,
+                            Some([m.position.x, m.position.y, m.position.z]),
+                        );
+                    }
+                    keep.push(kept);
                     continue;
                 }
                 let nearest_player = nearest
@@ -1140,7 +1239,14 @@ impl Game<'_> {
                     }
                     if !kept {
                         died.remove(&m.id);
+                        credit_gone.push(m.id);
                         snapshot[i].alive = false;
+                        super::server_mods::lifetime_on_remove(
+                            m.id,
+                            self.dim.id(),
+                            horizon_server_mods::tis_lifetime::RemovalReason::DespawnRandomly,
+                            Some([m.position.x, m.position.y, m.position.z]),
+                        );
                     }
                     keep.push(kept);
                     continue;
@@ -1222,11 +1328,29 @@ impl Game<'_> {
                     }
                 }
                 // Killed during its own tick (drowning, burning, falling...).
-                if !m.alive() && !m.removed && died.insert(m.id) {
+                let died_now = !m.alive() && !m.removed && died.insert(m.id);
+                if died_now {
                     dead.push(m.clone());
                 }
                 if !kept {
                     died.remove(&m.id);
+                    // A body removed before its tick (bucket capture,
+                    // conversion, despawn) drops its player kill credit; one
+                    // killed this tick keeps it until `mob_died` has run.
+                    if !died_now {
+                        credit_gone.push(m.id);
+                        let converting = events.iter().any(
+                            |e| matches!(e, MobEvent::Convert { from, .. } if from.id == m.id),
+                        );
+                        if m.alive() && !converting {
+                            super::server_mods::lifetime_on_remove(
+                                m.id,
+                                self.dim.id(),
+                                horizon_server_mods::tis_lifetime::RemovalReason::Other,
+                                Some([m.position.x, m.position.y, m.position.z]),
+                            );
+                        }
+                    }
                 }
                 keep.push(kept);
                 // ServerLevel ticks entities one after another: the ones
@@ -1244,6 +1368,9 @@ impl Game<'_> {
             level_random = scratch;
         }
         self.world.random = level_random;
+        for id in credit_gone {
+            self.last_hurt_by_player.remove(&id);
+        }
         if let Some(host) = self.lan.as_mut()
             && !guests.is_empty()
         {
@@ -1266,6 +1393,8 @@ impl Game<'_> {
         self.native_tick_post_batch(round);
         // ... and entity event 60 goes out as it is: the poof.
         for (id, at, width, height) in gone {
+            // The body left the world: its kill credit leaves with it.
+            self.last_hurt_by_player.remove(&id);
             let at = [at.x, at.y, at.z];
             self.lan_entity_event(id as i32, 60, at);
             self.death_poof(at, width, height);
@@ -1275,11 +1404,24 @@ impl Game<'_> {
         self.tick_skeleton_traps();
         self.tick_apparition();
         self.guardian_bubbles();
+        self.resolve_angry_at_refs();
         self.villager_reputation_tick();
         self.villager_item_sense();
         self.villager_pickups();
+        // A set, as for the bindings above: a scan of every mob for each dead
+        // one is quadratic on mass death. `mob_died` can add or remove mobs,
+        // so rebuild when its callback changes the list.
+        let mut live: horizon_client::fast_hash::FxHashSet<u32> =
+            self.mobs.iter().map(|m| m.id).collect();
         for m in dead {
+            let before = self.mobs.len();
             self.mob_died(&m);
+            if self.mobs.len() != before {
+                live = self.mobs.iter().map(|m| m.id).collect();
+            }
+            if !live.contains(&m.id) {
+                self.last_hurt_by_player.remove(&m.id);
+            }
         }
         for mut m in corpses {
             let names: Vec<&'static str> = m
@@ -1370,13 +1512,21 @@ impl Game<'_> {
         if self.mob_death_canceled(m) {
             return;
         }
+        super::server_mods::lifetime_on_remove(
+            m.id,
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::RemovalReason::Death(None),
+            Some([m.position.x, m.position.y, m.position.z]),
+        );
         // LivingEntity.die: a sleeper gets up, and its bed is free again.
         if let Some(bed) = horizon_client::mobs::villager::sleeping_pos(m) {
             self.wake_villager(m.id);
             // The body may be gone already.
             self.set_bed_occupied(bed, false);
         }
-        let killer = self.last_hurt_by_player.remove(&m.id);
+        // LivingEntity.die leaves `lastHurtByPlayer` intact while the body
+        // stays in the world; it expires with the memory timer or body removal.
+        let killer = self.last_hurt_by_player.get(&m.id).copied();
         // TamableAnimal.die, before the rest of LivingEntity.die.
         self.tell_owner_pet_died(m, killer);
         self.love_cause.remove(&m.id);
@@ -1459,7 +1609,14 @@ impl Game<'_> {
         // > 0`, not the credited reference `getKillCredit` reads (which
         // `baseTick` clears only a tick after the timer has run out).
         let loot_by_player = by_player && m.ai.last_hurt_by_player > 0;
-        self.drop_death_loot(&mut dying, player, loot_by_player, killer_entity, consumed, pos);
+        self.drop_death_loot(
+            &mut dying,
+            player,
+            loot_by_player,
+            killer_entity,
+            consumed,
+            pos,
+        );
         self.create_wither_rose(m);
         if m.species() == Species::CopperGolem {
             // CopperGolem.dropEquipment: the preserved equipment too.
@@ -1574,6 +1731,13 @@ impl Game<'_> {
     fn killer_loot_entity(&mut self, guest: Option<u32>) -> horizon_world::loot::LootEntity {
         let own = |g: &Self| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
+            let name = if g.lan_acting.is_some() {
+                g.acting_player_name().to_owned()
+            } else {
+                g.options.player_name()
+            };
+            e.score_holder = Some(name.clone());
+            e.profile = Some(serde_json::json!({"name": name}));
             let slots = [
                 ("mainhand", g.stack_in(g.selected)),
                 ("offhand", g.stack_in(super::shield::OFFHAND_SLOT)),
@@ -1637,21 +1801,23 @@ impl Game<'_> {
         let damage = m.last_damage.map(|(d, _)| {
             let source = match d.attacker {
                 Some(Who::Player) => Some(player()),
-                Some(Who::Mob(id)) => self
-                    .mobs
-                    .iter()
-                    .find(|o| o.id == id)
-                    .map(|o| drops::loot_entity(o, None))
+                Some(Who::Mob(id)) => {
+                    let holder = self.mob_score_holder(id);
+                    let mut source = self.mobs.iter().find(|o| o.id == id).map(|o| {
+                        let mut e = drops::loot_entity(o, None);
+                        e.score_holder = holder.clone();
+                        e
+                    });
                     // A charged creeper's blast kills after the creeper left the list.
-                    .or_else(|| {
-                        self.combat
-                            .charged_exploders
-                            .contains(&id)
-                            .then(|| LootEntity {
-                                powered: true,
-                                ..LootEntity::new("minecraft:creeper")
-                            })
-                    }),
+                    if source.is_none() && self.combat.charged_exploders.contains(&id) {
+                        source = Some(LootEntity {
+                            powered: true,
+                            score_holder: holder,
+                            ..LootEntity::new("minecraft:creeper")
+                        });
+                    }
+                    source
+                }
                 None => None,
             };
             let direct = match d.kind {
@@ -1684,6 +1850,7 @@ impl Game<'_> {
             .mount
             .and_then(|id| self.mobs.iter().find(|o| o.id == id))
             .map(|o| LootEntity::new(&o.kind.id));
+        let this_score_holder = self.mob_score_holder(m.id);
         let death = drops::Death {
             loot: &loot,
             damage,
@@ -1692,6 +1859,7 @@ impl Game<'_> {
             vehicle,
             mob_drops: self.ui.rules.bool("mob_drops"),
             world_seed: self.level.seed,
+            this_score_holder,
         };
         // LootContextParams.ORIGIN of a death: the mob's position.
         let place = self.loot_place_at([m.position.x, m.position.y, m.position.z], None);
@@ -1894,11 +2062,12 @@ impl Game<'_> {
             &self.options.resources,
             &self.pack_files(),
         );
-        let this = self
-            .mobs
-            .iter()
-            .find(|m| m.id == mob)
-            .map(|m| drops::loot_entity(m, None));
+        let holder = self.mob_score_holder(mob);
+        let this = self.mobs.iter().find(|m| m.id == mob).map(|m| {
+            let mut e = drops::loot_entity(m, None);
+            e.score_holder = holder;
+            e
+        });
         let stacks = match (loot, this) {
             (Some(loot), Some(this)) if loot.has_table(table) => {
                 let params = EntityLootParams {
@@ -1936,7 +2105,7 @@ impl Game<'_> {
     pub(super) fn add_projectile(&mut self, mut p: horizon_client::projectiles::Projectile) {
         if p.id == 0 {
             self.next_entity += 1;
-            p.id = self.next_entity;
+            p.id = self.next_entity.get();
         }
         // Projectile.setOwner: the acting player's or the mob's UUID, which
         // its save keeps even once the owner is gone.
@@ -2012,7 +2181,7 @@ impl Game<'_> {
     /// A mob's projectile enters the level.
     fn launch_mob_projectile(&mut self, mut p: Projectile) {
         self.next_entity += 1;
-        p.id = self.next_entity;
+        p.id = self.next_entity.get();
         let (owner, at) = (p.owner, [p.position.x, p.position.y, p.position.z]);
         // LlamaSpit.recreateFromPacket: the spit's burst on the client.
         if p.kind == ProjectileKind::LlamaSpit {
@@ -2188,7 +2357,7 @@ impl Game<'_> {
                 MobEvent::DamagePlayer { amount, from, kind } => {
                     self.mob_hits_player(amount, from, kind);
                 }
-                MobEvent::ElderCurse { at, silent } => self.elder_curse(at, silent),
+                MobEvent::ElderCurse { mob, at, silent } => self.elder_curse(mob, at, silent),
                 MobEvent::SetVelocity { target, velocity } => {
                     let v = Vec3::new(velocity[0], velocity[1], velocity[2]);
                     match target {
@@ -2615,7 +2784,7 @@ impl Game<'_> {
                 }
                 MobEvent::Spawn(mut m) => {
                     self.next_entity += 1;
-                    m.id = self.next_entity;
+                    m.id = self.next_entity.get();
                     self.mobs.push(*m);
                     self.native_mobs_joined(self.mobs.len() - 1, false);
                 }
@@ -3006,9 +3175,10 @@ impl Game<'_> {
                     parent,
                     partner,
                     llama,
+                    egg_velocity,
                 } => {
                     let mob_count = self.mobs.len();
-                    self.breed(parent, partner, llama);
+                    self.breed(parent, partner, llama, egg_velocity);
                     let child = self.mobs.get(mob_count).map(|m| m.id);
                     self.native_entity_breed(parent, partner, child);
                 }
@@ -3027,6 +3197,7 @@ impl Game<'_> {
                         horizon_client::mobs::piglin::receive_retreat(m, from, at);
                     }
                 }
+                MobEvent::UniversalAnger { .. } => {}
                 MobEvent::StartRiding { rider, vehicle } => {
                     if horizon_client::mobs::riders::start_riding(&mut self.mobs, rider, vehicle) {
                         // sendEventAndTriggers: the server players already on it.
@@ -3072,6 +3243,7 @@ impl Game<'_> {
                         self.ensure_offers(i);
                     }
                 }
+                MobEvent::VillagerRestock { mob } => self.merchant_restock_offers(mob),
                 MobEvent::VillagerBirth {
                     parent,
                     partner,
@@ -3278,6 +3450,7 @@ impl Game<'_> {
         parent: u32,
         partner: u32,
         llama: Option<Box<horizon_client::mobs::llama::Offspring>>,
+        egg_velocity: Option<[f64; 3]>,
     ) {
         let Some(p) = self.mobs.iter().find(|m| m.id == parent).cloned() else {
             return;
@@ -3366,7 +3539,7 @@ impl Game<'_> {
         self.mob_event_particles(parent, 18);
         // Sniffer.spawnChildFromBreeding: an egg instead of a baby.
         if p.species() == Species::Sniffer {
-            self.lay_sniffer_egg(&p);
+            self.lay_sniffer_egg(&p, egg_velocity);
             return;
         }
         // TurtleBreedGoal.breed: the goal gave the mother her egg; only the
@@ -3428,7 +3601,16 @@ impl Game<'_> {
             }
             _ => p.kind.id.clone(),
         };
-        if let Some(id) = self.spawn_mob(&kind, [p.position.x, p.position.y, p.position.z], true)
+        let bred = self.spawn_mob(&kind, [p.position.x, p.position.y, p.position.z], true);
+        if let Some(id) = bred {
+            super::server_mods::lifetime::on_spawned_mob(
+                self,
+                id,
+                horizon_server_mods::tis_lifetime::SpawnReason::Breeding,
+                None,
+            );
+        }
+        if let Some(id) = bred
             && let Some(child) = self.mobs.iter_mut().find(|m| m.id == id)
         {
             child.extra.age = -24000;
@@ -3610,10 +3792,10 @@ impl Game<'_> {
     /// `MobEffectUtil.addEffectToPlayersAround` for an elder guardian:
     /// mining fatigue III for five minutes unless a stronger or longer one
     /// is on, with the curse sound and the elder's apparition.
-    fn elder_curse(&mut self, at: [f64; 3], silent: bool) {
+    fn elder_curse(&mut self, mob: u32, at: [f64; 3], silent: bool) {
         let mut cursed = Vec::new();
         self.for_each_player(|g| {
-            if g.elder_curse_player(at, silent) {
+            if g.elder_curse_player(mob, at, silent) {
                 cursed.push(g.lan_acting);
             }
         });
@@ -3635,8 +3817,15 @@ impl Game<'_> {
         }
     }
     /// The curse on the player in place; whether it took.
-    fn elder_curse_player(&mut self, at: [f64; 3], silent: bool) -> bool {
-        if self.creative || self.spectator() {
+    /// `MobEffectUtil.addEffectToPlayersAround` curses players whose game
+    /// mode `isSurvival()` — survival or adventure — and never one allied
+    /// to the source (`!source.isAlliedTo(player)`).
+    fn elder_curse_player(&mut self, mob: u32, at: [f64; 3], silent: bool) -> bool {
+        use horizon_client::command::args::GameMode;
+        if !matches!(self.mode, GameMode::Survival | GameMode::Adventure) {
+            return false;
+        }
+        if horizon_client::scoreboard::teams_allied(self.mob_team(mob), self.player_team()) {
             return false;
         }
         let Some(p) = self.player.as_ref() else {
@@ -3972,6 +4161,9 @@ impl Game<'_> {
                     pitch,
                 );
                 picked.push(shot.clone());
+                // Carpet's `projectiles` logger finishes the trajectory of a
+                // picked arrow.
+                super::server_mods::loggers::projectile_finish(shot.id);
             }
             !taken
         });
@@ -4044,6 +4236,16 @@ impl Game<'_> {
                 Vec::new()
             };
             let border = Some(self.border.bounds());
+            let wind_targets: Vec<(Who, Aabb)> = targets
+                .iter()
+                .copied()
+                .filter(|(who, _)| wind_charge_can_hit_target(*who))
+                .collect();
+            let wind_targets_guests: Vec<(Who, Aabb)> = targets_guests
+                .iter()
+                .copied()
+                .filter(|(who, _)| wind_charge_can_hit_target(*who))
+                .collect();
             let pw = ProjWorld {
                 w: &w,
                 targets,
@@ -4052,6 +4254,16 @@ impl Game<'_> {
             let pw_guests = ProjWorld {
                 w: &w,
                 targets: targets_guests,
+                border,
+            };
+            let pw_wind = ProjWorld {
+                w: &w,
+                targets: wind_targets,
+                border,
+            };
+            let pw_wind_guests = ProjWorld {
+                w: &w,
+                targets: wind_targets_guests,
                 border,
             };
             // Every guest, not only the ones a projectile can hit: a dead or
@@ -4079,13 +4291,29 @@ impl Game<'_> {
                 } else {
                     Vec::new()
                 };
+                throwable_first_tick_bubble_column(&w, &mut projectiles[i], &mut |pos| {
+                    bubble_tops.push(pos)
+                });
                 let p = &mut projectiles[i];
+                // Every projectile kind is logged, `LlamaSpit` included: a
+                // phase-4 extension over Carpet 1.4.169, whose `projectiles`
+                // logger skipped it. Arrows, thrown items, tridents (player-
+                // thrown ones tick separately in `trident.rs`), hurting
+                // projectiles (fireballs, wither skulls), wind charges, shulker
+                // bullets and llama spit all reach the trajectory logger.
+                let logged_id = p.id;
+                super::server_mods::loggers::projectile_tick(
+                    logged_id,
+                    [p.position.x, p.position.y, p.position.z],
+                    [p.velocity.x, p.velocity.y, p.velocity.z],
+                );
                 if vanish
                     && matches!(p.kind, ProjectileKind::EnderPearl)
                     && p.owner == Some(Who::Player)
                     && p.guest.map_or(host_dead, |c| dead_guests.contains(&c))
                 {
                     keep_flags[i] = false;
+                    super::server_mods::loggers::projectile_finish(logged_id);
                     continue;
                 }
                 // The projectile as it was, to fly on if a mod cancels its impact.
@@ -4118,8 +4346,26 @@ impl Game<'_> {
                         targets.extend(winds);
                         horizon_client::arrows::tick(p, &scene, &targets)
                     }
-                    (false, false, true) => p.tick(&pw),
-                    (false, true, true) => p.tick(&pw_guests),
+                    (false, false, true) => p.tick(
+                        if matches!(
+                            p.kind,
+                            ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
+                        ) {
+                            &pw_wind
+                        } else {
+                            &pw
+                        },
+                    ),
+                    (false, true, true) => p.tick(
+                        if matches!(
+                            p.kind,
+                            ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
+                        ) {
+                            &pw_wind_guests
+                        } else {
+                            &pw_guests
+                        },
+                    ),
                     (false, pvp_shot, false) => {
                         let mut targets = if pvp_shot {
                             pw_guests.targets.clone()
@@ -4208,6 +4454,7 @@ impl Game<'_> {
                         },
                     ));
                     keep_flags[i] = false;
+                    super::server_mods::loggers::projectile_finish(logged_id);
                     continue;
                 }
                 if hit != Hit::None {
@@ -4223,6 +4470,9 @@ impl Game<'_> {
                     hits.push((p.clone(), hit));
                 }
                 keep_flags[i] = keep;
+                if !keep || hit != Hit::None {
+                    super::server_mods::loggers::projectile_finish(logged_id);
+                }
                 // Projectile.onHit: the wind charge it hit turns before its own tick.
                 if let Hit::Entity {
                     who: Who::Mob(id), ..
@@ -4360,6 +4610,8 @@ impl Game<'_> {
     fn player_hurt_mob(&mut self, p: &Projectile, id: u32) {
         if p.owner == Some(Who::Player) {
             self.last_hurt_by_player.insert(id, self.lan_acting);
+            let uuid = self.acting_uuid();
+            self.stamp_villager_hurt_by_player(id, uuid);
         }
     }
     /// `LivingEntity.hurtServer` for a snowball, egg or pearl (`kind`) that hurt the mob `id`,
@@ -4989,6 +5241,8 @@ impl Game<'_> {
                             });
                         if p.owner == Some(Who::Player) {
                             self.last_hurt_by_player.insert(id, self.lan_acting);
+                            let uuid = self.acting_uuid();
+                            self.stamp_villager_hurt_by_player(id, uuid);
                             if hurt && let Some(m) = self.mobs.iter().find(|m| m.id == id) {
                                 // LivingEntity.hurtServer: PLAYER_HURT_ENTITY.
                                 let victim = self.mob_entity(m);
@@ -6292,6 +6546,8 @@ impl Game<'_> {
                 // The feeder gets the kill, as for a normal player attack.
                 if hurt {
                     self.last_hurt_by_player.insert(id, self.lan_acting);
+                    let uuid = self.acting_uuid();
+                    self.stamp_villager_hurt_by_player(id, uuid);
                 }
             }
             // Parrot.mobInteract: parrot food may tame a wild one (one time in
@@ -6764,7 +7020,7 @@ impl Game<'_> {
             // constructed, then setBaby(true), without finalizeSpawn. Giving
             // it adult spawn gear first leaves the baby holding a weapon.
             self.next_entity += 1;
-            let id = self.next_entity;
+            let id = self.next_entity.get();
             self.mobs
                 .push(Mob::new(id, mob_type, Vec3::new(at[0], at[1], at[2]), 0.0));
             id
@@ -6774,6 +7030,12 @@ impl Game<'_> {
             };
             id
         };
+        super::server_mods::lifetime::on_spawned_mob(
+            self,
+            id,
+            horizon_server_mods::tis_lifetime::SpawnReason::Item,
+            None,
+        );
         if let Some(child) = self.mobs.iter_mut().find(|m| m.id == id) {
             horizon_client::mobs::finalize::spawn_egg_offspring(child, species, variant, color);
         }
@@ -6802,16 +7064,6 @@ impl Game<'_> {
         )
         .then_some(hit)
     }
-    /// Shared peaceful-mode eligibility for spawn eggs.
-    pub(super) fn spawn_egg_allowed(&self, item: &str) -> bool {
-        let kind = item.trim_end_matches("_spawn_egg");
-        self.ui.difficulty != 0
-            || self
-                .res
-                .mob_types()
-                .get(kind)
-                .is_none_or(|t| horizon_client::mobs::spawn_rules::allowed_in_peaceful(t.species))
-    }
     /// `SpawnEggItem.useOn` for a block, or `use` for a fluid source.
     fn use_spawn_egg(&mut self, stack: &ItemStack) -> Result<bool> {
         let fluid = matches!(self.guest_use, Some(super::GuestUse::Item(_)));
@@ -6822,11 +7074,10 @@ impl Game<'_> {
         }) else {
             return Ok(false);
         };
+        // SpawnEggItem.use/useOn spawns and consumes the egg whatever the
+        // difficulty: in peaceful, the monster exists until its next tick,
+        // when Mob.checkDespawn discards it.
         let kind = stack.item.trim_end_matches("_spawn_egg").to_owned();
-        if !self.spawn_egg_allowed(&stack.item) {
-            self.use_failed = true;
-            return Ok(true);
-        }
         if fluid
             && !self.may_build()
             && !self.can_place_on_in_adventure([
@@ -6870,6 +7121,12 @@ impl Game<'_> {
         let Some(id) = self.spawn_mob_spawned(&kind, at) else {
             return Ok(false);
         };
+        super::server_mods::lifetime::on_spawned_mob(
+            self,
+            id,
+            horizon_server_mods::tis_lifetime::SpawnReason::Item,
+            None,
+        );
         // SpawnEggItem.spawnMob: `EntityType.create` finalizes the mob, then
         // `PostSpawnProcessor` puts the egg's components on it.
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
@@ -7695,8 +7952,11 @@ fn thrown_item_axes(
     yaw: f32,
     pitch: f32,
 ) -> (glam::Vec3, glam::Vec3) {
-    let orientation = super::camera_rotation(camera_type, yaw, pitch);
-    (orientation * glam::Vec3::X, orientation * glam::Vec3::Y)
+    let orientation = super::camera_rotation_joml(camera_type, yaw, pitch);
+    (
+        glam::Vec3::from_array(orientation.transform([1.0, 0.0, 0.0])),
+        glam::Vec3::from_array(orientation.transform([0.0, 1.0, 0.0])),
+    )
 }
 /// The four corners of the item billboard, in the order its UVs are laid out.
 /// `ThrownItemRenderer` only scales and billboards it; the lift is
@@ -8071,6 +8331,147 @@ mod tests {
         let (right, _) = thrown_item_axes(CameraType::ThirdPersonBack, 0.0, 0.0);
         assert!(right.abs_diff_eq(glam::Vec3::NEG_X, 1e-5), "{right}");
     }
+
+    /// `MobEffectUtil.addEffectToPlayersAround` around an elder guardian's
+    /// curse: survival-class players only (`GameType.isSurvival`: survival or
+    /// adventure), and never a player allied to the elder.
+    #[test]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    fn the_elder_curse_spares_non_survival_class_and_allied_players() {
+        use crate::game::native_machines::tests::server_game;
+        use horizon_client::command::args::GameMode;
+        use horizon_client::mobs::Mob;
+        use horizon_client::motion::PlayerMotion;
+        use horizon_client::save::uuid_text;
+        use horizon_core::geometry::Vec3;
+
+        const ELDER_UUID: [i32; 4] = [10, 20, 30, 40];
+        const PLAYER_NAME: &str = "ElderTester";
+
+        let mut game = server_game();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        game.lan_acting_name = Some(PLAYER_NAME.into());
+        game.set_game_mode(GameMode::Survival);
+        let elder = game
+            .res
+            .mob_types()
+            .get("minecraft:elder_guardian")
+            .unwrap()
+            .clone();
+        game.mobs.push(Mob::new(9, elder, Vec3::ZERO, 0.0));
+        game.persist.uuids.insert(9, ELDER_UUID);
+        let cursed =
+            |g: &mut crate::game::Game<'_>| g.elder_curse_player(9, [0.0, 0.0, 0.0], false);
+
+        // Survival, no teams: cursed (mining fatigue III).
+        assert!(cursed(&mut game), "survival enemy is cursed");
+        assert!(game.potions.effects.get("mining_fatigue").is_some());
+
+        // Adventure is survival-class (`GameType.isSurvival`): still cursed.
+        game.potions.effects.clear();
+        game.set_game_mode(GameMode::Adventure);
+        assert!(cursed(&mut game), "adventure enemy is cursed");
+        assert!(game.potions.effects.get("mining_fatigue").is_some());
+
+        // Creative and spectator are not survival-class: spared.
+        for mode in [GameMode::Creative, GameMode::Spectator] {
+            game.potions.effects.clear();
+            game.set_game_mode(mode);
+            assert!(!cursed(&mut game), "{mode:?} player is not cursed");
+            assert!(game.potions.effects.get("mining_fatigue").is_none());
+        }
+
+        // Survival on the elder's team: `!isAlliedTo` spares the player.
+        game.set_game_mode(GameMode::Survival);
+        game.score.board.add_team("red");
+        game.score.board.add_to_team(PLAYER_NAME, "red");
+        game.score.board.add_to_team(&uuid_text(ELDER_UUID), "red");
+        assert!(!cursed(&mut game), "same-team player is not cursed");
+        assert!(game.potions.effects.get("mining_fatigue").is_none());
+
+        // Survival on an enemy team: cursed again.
+        game.score.board.add_team("blue");
+        game.score.board.add_to_team(&uuid_text(ELDER_UUID), "blue");
+        assert!(cursed(&mut game), "enemy-team player is cursed");
+        assert!(game.potions.effects.get("mining_fatigue").is_some());
+    }
+
+    /// `LivingEntity.die` keeps `lastHurtByPlayer` while the dead body is in
+    /// the world: it clears with the hurt-by-player memory timer, with the
+    /// body leaving at the end of its death animation, or on removal.
+    #[test]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    fn dead_mob_keeps_player_kill_credit_until_memory_expires_or_body_leaves() {
+        use crate::game::native_machines::tests::server_game;
+        use horizon_client::mobs::{Damage, Mob};
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::geometry::Vec3;
+
+        let mut game = server_game();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        game.lan_acting_name = Some("KillTester".into());
+        let pig_type = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+
+        // Case 1: hurt by a player, then killed by a non-player source.
+        let mut expiring = Mob::new(100, pig_type.clone(), Vec3::ZERO, 0.0);
+        expiring.no_gravity = true;
+        expiring.on_ground = true;
+        expiring.ai.last_hurt_by_player = 5;
+        expiring.health = 0.0;
+        expiring.last_damage = Some((Damage::fall(), 0));
+        game.mobs.push(expiring);
+        game.last_hurt_by_player.insert(100, None);
+
+        game.tick_creature_entities().unwrap();
+        assert!(game.died.contains(&100));
+        assert!(
+            game.last_hurt_by_player.contains_key(&100),
+            "dead mob keeps player kill credit after mob_died"
+        );
+        for _ in 0..5 {
+            game.tick_creature_entities().unwrap();
+        }
+        assert!(
+            game.mobs.iter().any(|m| m.id == 100),
+            "body is still present before 20 death ticks"
+        );
+        assert!(
+            !game.last_hurt_by_player.contains_key(&100),
+            "credit clears once hurt-by-player memory expires"
+        );
+
+        // Case 2: dead body leaves the world before its 100-tick memory expires.
+        let mut departing = Mob::new(101, pig_type, Vec3::ZERO, 0.0);
+        departing.no_gravity = true;
+        departing.on_ground = true;
+        departing.ai.last_hurt_by_player = 100;
+        departing.health = 0.0;
+        departing.last_damage = Some((Damage::fall(), 0));
+        game.mobs.push(departing);
+        game.last_hurt_by_player.insert(101, None);
+
+        game.tick_creature_entities().unwrap();
+        assert!(game.last_hurt_by_player.contains_key(&101));
+        for _ in 0..20 {
+            game.tick_creature_entities().unwrap();
+        }
+        assert!(
+            !game.mobs.iter().any(|m| m.id == 101),
+            "dead body is removed after 20 ticks"
+        );
+        assert!(
+            !game.last_hurt_by_player.contains_key(&101),
+            "departed body drops its player kill credit"
+        );
+
+        // Case 3: forced removal / dimension travel drops the entry too.
+        game.last_hurt_by_player.insert(102, None);
+        game.forget_entity(102);
+        assert!(!game.last_hurt_by_player.contains_key(&102));
+        game.last_hurt_by_player.insert(103, None);
+        game.detach_entity(103);
+        assert!(!game.last_hurt_by_player.contains_key(&103));
+    }
 }
 
 /// Whether the killing blow's causing entity (`DamageSource.getEntity`) was a
@@ -8379,6 +8780,142 @@ mod pearl_tests {
             (p.velocity.y - (-0.03 * air - 0.03) * 0.8).abs() < 1e-9,
             "the second tick under water has the water drag: {p:?}"
         );
+    }
+
+    /// `ThrowableProjectile.handleFirstTickBubbleColumn`: a thrown item
+    /// spawned in a bubble column's box takes the column's push (and surface
+    /// particles when the column is at the surface) on its first tick, before
+    /// gravity and its move; a llama's spit, a hurting projectile, and a
+    /// projectile that has already ticked do not.
+    #[test]
+    fn a_thrown_item_takes_a_bubble_column_on_its_first_tick_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("entity-types.json").exists()
+            || !root.join("movement-properties.nbt").exists()
+        {
+            return;
+        }
+        let assets = horizon_client::assets::Assets::load(&root).unwrap();
+        let render = assets.reload(&root).unwrap();
+        let registry = assets.registry;
+        let facts = horizon_client::blocks::BlockFacts::load(&root, registry).unwrap();
+        let motion = horizon_client::motion::MotionResources::load(&root, &assets).unwrap();
+        let data = horizon_client::mobs::MobData::load(&root, &facts);
+        let biomes = horizon_client::biome::Biomes::load(&root).unwrap();
+        let items = horizon_client::items::Items::load(
+            &root,
+            registry,
+            &facts,
+            &horizon_world::loot::PackOverlay::NONE,
+        )
+        .unwrap();
+        let collision =
+            std::sync::Arc::new(horizon_client::collisions::load(&root, registry).unwrap());
+        let suffocation =
+            horizon_client::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation)
+                .unwrap();
+        let mut world = horizon_client::world::World::test_scene(&assets, &render, 3).unwrap();
+        let column = registry.default_state("minecraft:bubble_column").unwrap();
+        let state_with = |drag: &str| {
+            let mut state = registry.state(column).unwrap().clone();
+            state.properties.insert("drag".into(), drag.to_owned());
+            registry.id(&state).unwrap()
+        };
+        let (rising, falling) = (state_with("false"), state_with("true"));
+        world.set(25, 4, 1, rising).unwrap();
+        world.set(26, 4, 1, falling).unwrap();
+        let lid_openers = std::collections::HashMap::new();
+        let w = MobWorld {
+            teams: Default::default(),
+            world: &world,
+            registry,
+            facts: &facts,
+            fluid_tables: &motion.fluids,
+            movement: &motion.blocks,
+            collision: &collision,
+            suffocation: &suffocation,
+            data: &data,
+            player: None,
+            controlling_player_movement: None,
+            nearest_player: None,
+            others: &[],
+            dragon: None,
+            leash_boats: &[],
+            others_grid: None,
+            others_index: None,
+            others_villagers: None,
+            daylight: true,
+            monsters_burn: false,
+            game_time: 1000,
+            day_time: 1000,
+            raining: false,
+            thundering: false,
+            nether: false,
+            block_tags: &items.block_tags,
+            landing: &motion.landing,
+            biomes: &biomes,
+            mob_griefing: true,
+            universal_anger: false,
+            mob_drops: true,
+            max_entity_cramming: 24,
+            difficulty: spawning::LocalDifficulty::new(2, 1000, 0, 0.0),
+            end: false,
+            world_seed: 0,
+            sea_level: 63,
+            items: Some(&items),
+            lid_openers: &lid_openers,
+            mod_effects: None,
+            border: None,
+        };
+        let at = Vec3::new(25.5, 4.0, 1.5);
+        let thrown = |kind| Projectile::new(kind, at, None);
+        let mut p = thrown(ProjectileKind::Snowball);
+        let mut surfaces = Vec::new();
+        throwable_first_tick_bubble_column(&w, &mut p, &mut |pos| surfaces.push(pos));
+        assert_eq!(p.velocity.y, 0.1, "surface column rises a throwable");
+        assert_eq!(surfaces, [BlockPos::new(25, 4, 1)]);
+        // Already ticked: no first-tick push.
+        let mut p = thrown(ProjectileKind::Egg);
+        p.age = 1;
+        let mut surfaces = Vec::new();
+        throwable_first_tick_bubble_column(&w, &mut p, &mut |pos| surfaces.push(pos));
+        assert_eq!(p.velocity.y, 0.0);
+        assert!(surfaces.is_empty());
+        // A llama's spit is a Projectile, not a ThrowableProjectile in 1.21.5.
+        let mut p = thrown(ProjectileKind::LlamaSpit);
+        throwable_first_tick_bubble_column(&w, &mut p, &mut |_| {});
+        assert_eq!(p.velocity.y, 0.0);
+        // A hurting projectile does not handle the first-tick column either.
+        let mut p = thrown(ProjectileKind::SmallFireball);
+        throwable_first_tick_bubble_column(&w, &mut p, &mut |_| {});
+        assert_eq!(p.velocity.y, 0.0);
+        // Drag down at the surface: max(-0.9, y - 0.03).
+        let mut down = Projectile::new(
+            ProjectileKind::ExperienceBottle,
+            Vec3::new(26.5, 4.0, 1.5),
+            None,
+        );
+        throwable_first_tick_bubble_column(&w, &mut down, &mut |_| {});
+        assert_eq!(down.velocity.y, -0.03);
+    }
+
+    #[test]
+    fn wind_charges_skip_end_crystals_and_keep_dragon_parts() {
+        use super::super::dragon::{CRYSTAL_IDS, SPECIAL};
+        let targets = [
+            Who::Player,
+            Who::Mob(7),
+            Who::Mob(SPECIAL),
+            Who::Mob(CRYSTAL_IDS),
+            Who::Mob(CRYSTAL_IDS + 1),
+        ];
+        let kept: Vec<Who> = targets
+            .into_iter()
+            .filter(|who| wind_charge_can_hit_target(*who))
+            .collect();
+        assert_eq!(kept, [Who::Player, Who::Mob(7), Who::Mob(SPECIAL)]);
     }
 }
 

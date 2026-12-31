@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no net.minecraft.client.resources.model.sprite/geometry/cuboid packages, StrictJsonParser, ItemOwner, DiscardableLoader, 26.3 BakedQuad, BakingContext or SubmitNodeCollector; its item-model pipeline uses older ItemModel/ModelBakery/sprite types.
+ * 1.21.5 replacement plan: Retire the 463-line 26.3 pipeline oracle; rebuild targeted 1.21.5 item-model decode/resolve/bake oracles using the real 1.21.5 BlockModel/FaceBakery helpers already used by the pass-2 model oracles and 1.21.5 ItemStackRenderState APIs.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
@@ -34,7 +39,6 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.util.StrictJsonParser;
 import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.ItemOwner;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.decoration.ArmorStand;
@@ -213,7 +217,7 @@ public final class VanillaItemModelOracle {
 
     // --- Scripted owner ---
     static final class Actor extends ArmorStand {
-        boolean using; int remaining; ItemStack stack = ItemStack.EMPTY; HumanoidArm arm = HumanoidArm.RIGHT; EntityType<?> kind = EntityTypes.PLAYER;
+        boolean using; int remaining; ItemStack stack = ItemStack.EMPTY; HumanoidArm arm = HumanoidArm.RIGHT; EntityType<?> kind = EntityType.PLAYER;
         Actor() { super(null, null); }
         @Override public boolean isUsingItem() { return using; }
         @Override public ItemStack getUseItem() { return using ? stack : ItemStack.EMPTY; }
@@ -326,7 +330,7 @@ public final class VanillaItemModelOracle {
             var json = defaults.get(BuiltInRegistries.ITEM.getKey(item).toString());
             var map = json == null ? net.minecraft.core.component.DataComponentMap.EMPTY
                 : net.minecraft.core.component.DataComponentMap.CODEC.parse(ops, json).getOrThrow();
-            item.builtInRegistryHolder().bindComponents(map);
+            Compat1215.setItemComponents(item, map);
         }
 
         // Grass colour map for the grass tint.

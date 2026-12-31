@@ -9,6 +9,7 @@ use super::{
     goals::{Cx, Float, Goal, LOOK, MOVE, goal_clone},
     nav::NavKind,
 };
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::RandomSource,
@@ -271,7 +272,6 @@ fn traversal_possible(
 /// timeout, face what it looks at, else face its motion
 /// (`Ghast.faceMovementDirection`).
 pub fn look_control(m: &mut Mob) {
-    use horizon_core::geometry::trig;
     let to_deg = 180.0_f32 / std::f32::consts::PI;
     if on_still_timeout(m) {
         // Mth.wrapDegrees90
@@ -510,8 +510,9 @@ pub fn ridden(m: &mut Mob) {
     m.ai.nav.stop();
     let (mut forward, mut up) = (0.0, 0.0);
     if r.forward != 0.0 {
-        let mut f = r.pitch.to_radians().cos();
-        let mut u = -r.pitch.to_radians().sin();
+        let pitch = r.pitch * trig::DEG_TO_RAD;
+        let mut f = pitch.mcos();
+        let mut u = -pitch.msin();
         if r.forward < 0.0 {
             f *= -0.5;
             u *= -0.5;

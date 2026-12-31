@@ -6,7 +6,7 @@
 //! acknowledges (LastSeenMessagesValidator) and the cache a connection packs
 //! signatures against (MessageSignatureCache).
 use crate::{
-    packets::play::LastSeenUpdate,
+    packets::play::{FilterMask, LastSeenUpdate},
     rsa::{RsaPrivateKey, RsaPublicKey, SignatureHash},
 };
 use std::collections::{HashSet, VecDeque};
@@ -248,7 +248,7 @@ pub struct Incoming<'a> {
     /// The server's replacement for the content, and the filter mask: part of the record
     /// `PlayerChatMessage.equals` compares.
     pub unsigned_content: Option<&'a horizon_world::nbt::Tag>,
-    pub filter: &'a (i32, Vec<i64>),
+    pub filter: &'a FilterMask,
 }
 
 /// The record `PlayerChatMessage.equals` compares, kept for the last accepted message.
@@ -263,7 +263,7 @@ pub struct Accepted {
     salt: i64,
     last_seen: Vec<Signature>,
     unsigned_content: Option<horizon_world::nbt::Tag>,
-    filter: (i32, Vec<i64>),
+    filter: FilterMask,
 }
 
 /// What a validator made of a message.
@@ -1002,7 +1002,7 @@ mod tests {
         salt: i64,
         timestamp: i64,
         content: &'a str,
-        filter: &'a (i32, Vec<i64>),
+        filter: &'a FilterMask,
     ) -> Incoming<'a> {
         Incoming {
             sender: 1,
@@ -1024,7 +1024,7 @@ mod tests {
     /// an expired key ends the chain.
     #[test]
     fn a_keyed_validator_follows_the_chain() {
-        let filter = (0, Vec::new());
+        let filter = FilterMask::PASS_THROUGH;
         let (s0, s1, old) = (
             signature_of(SIG_0),
             signature_of(SIG_1),
@@ -1053,7 +1053,7 @@ mod tests {
 
     #[test]
     fn a_keyed_validator_rejects_a_bad_signature_a_missing_one_and_an_expired_key() {
-        let filter = (0, Vec::new());
+        let filter = FilterMask::PASS_THROUGH;
         let s0 = signature_of(SIG_0);
         // The signature of "hello" is not the one of "hellO".
         let tampered = incoming(Some(&s0), 0, 7, 1_700_000_000_000, "hellO", &filter);
@@ -1081,7 +1081,7 @@ mod tests {
     /// or refused when the server enforces secure chat.
     #[test]
     fn the_fallback_validator_accepts_unsigned_or_rejects_all() {
-        let filter = (0, Vec::new());
+        let filter = FilterMask::PASS_THROUGH;
         let s0 = signature_of(SIG_0);
         let m0 = incoming(Some(&s0), 0, 7, 1_700_000_000_000, "hello", &filter);
         assert_eq!(

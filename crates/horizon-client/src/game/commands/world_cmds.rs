@@ -48,56 +48,49 @@ fn java_double_text(v: f64) -> Text {
 impl Game<'_> {
     // ---- /recipe -----------------------------------------------------------
 
-    /// Non-special recipes, as resolved by `ResourceKeyArgument.getRecipe` and `/recipe *`.
+    /// Every recipe, as resolved by `ResourceKeyArgument.getRecipe` and `/recipe *`.
     pub(super) fn learnable_recipes(&self) -> Vec<String> {
         let index = &self.stations().recipe_index;
-        index
-            .ids()
-            .filter(|id| !index.special(id))
-            .cloned()
-            .collect()
+        index.ids().cloned().collect()
     }
     pub(super) fn cmd_recipe(&mut self, id: &str, ctx: &Context) -> R<i32> {
         let targets = self.entities(ctx, "targets", true)?;
         let give = id == "recipe.give";
         let recipes: Vec<String> = match ctx.get("recipe") {
             Some(Arg::Resource(r)) => {
-                if !self.learnable_recipes().contains(r) {
+                if !self.stations().recipe_index.contains(r) {
                     return Err(err("recipe.notFound", &[r]));
                 }
                 vec![r.clone()]
             }
             _ => self.learnable_recipes(),
         };
-        let mut tracker = Tracker::default();
+        let mut total = 0;
         for &t in &targets {
-            let h = holder(self.target_name(t));
             // ServerPlayer.awardRecipes / resetRecipes on the target's own
             // ServerRecipeBook: a guest's is swapped in for the call, and the
             // packets go to its client.
-            let n = self
+            total += self
                 .for_player(t, |g| g.change_recipes(give, &recipes))
                 .unwrap_or(0);
-            tracker.track(&h, n);
         }
         let verb = if give { "give" } else { "take" };
-        let (message, total) = tracker.message(
-            false,
-            Some(err(&format!("commands.recipe.{verb}.failed"), &[])),
-            |h, total| {
-                Text::translate(
-                    &format!("commands.recipe.{verb}.success.single"),
-                    &[num(total), h.text.clone()],
-                )
-            },
-            |count, total| {
-                Text::translate(
-                    &format!("commands.recipe.{verb}.success.multiple"),
-                    &[num(total), num(count)],
-                )
-            },
-        )?;
-        self.feedback(message);
+        if total == 0 {
+            return Err(err(&format!("commands.recipe.{verb}.failed"), &[]));
+        }
+        let count = recipes.len();
+        if targets.len() == 1 {
+            let name = self.target_name(targets[0]);
+            self.feedback(Text::translate(
+                &format!("commands.recipe.{verb}.success.single"),
+                &[num(count), name],
+            ));
+        } else {
+            self.feedback(Text::translate(
+                &format!("commands.recipe.{verb}.success.multiple"),
+                &[num(count), num(targets.len())],
+            ));
+        }
         Ok(total)
     }
 
@@ -371,6 +364,13 @@ impl Game<'_> {
         self.post_game_event("minecraft:entity_damage", [at.x, at.y, at.z], context);
         if self.dropped[index].health <= 0 {
             let contents = self.dropped[index].hurt(0).unwrap_or_default();
+            let dim = self.dim.id().to_owned();
+            super::super::server_mods::lifetime_on_remove(
+                id,
+                &dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::Other,
+                Some([at.x, at.y, at.z]),
+            );
             self.dropped.remove(index);
             self.spawn_destroyed_contents(contents.into_iter().map(|stack| (stack, at)).collect());
         }
@@ -1472,8 +1472,7 @@ impl Game<'_> {
         // `RideCommand.mount` forces the ride (`startRiding(vehicle, true, true)`),
         // which skips `canRide` and `canAddPassenger`: a boat under water still
         // takes the rider. Horizon's boats seat at most `max_passengers`, so a
-        // full boat still refuses. Minecarts carry only players here: Horizon's
-        // carts have no mob passengers yet.
+        // full boat still refuses. A minecart takes its one passenger, a mob too.
         match vehicle {
             Target::Boat(id) => {
                 let Some(i) = self.boats.iter().position(|b| b.id == id) else {
@@ -1509,13 +1508,19 @@ impl Game<'_> {
                 return Ok(1);
             }
             Target::Cart(id) => {
-                if target != Target::Player
-                    || self.ridden_by_guest(id)
-                    || !self.native_may_board(id)
-                {
+                if !self.carts.iter().any(|c| c.id == id) {
                     return Err(generic());
                 }
-                self.start_riding(id);
+                if let Some(rider) = rider {
+                    if !self.try_mount_mob(rider, id) {
+                        return Err(generic());
+                    }
+                } else {
+                    if self.ridden_by_guest(id) || !self.native_may_board(id) {
+                        return Err(generic());
+                    }
+                    self.start_riding(id);
+                }
                 self.feedback(Text::translate(
                     "commands.ride.mount.success",
                     &[name, vehicle_name],
@@ -1856,21 +1861,8 @@ impl Game<'_> {
         let (x, z) = (p[0].floor() as i32, p[1].floor() as i32);
         let name = self.res.facts().get(self.world.block(x, y, z)).name.clone();
         let liquid = matches!(&*name, "minecraft:water" | "minecraft:lava");
-        let teleportable = self
-            .res
-            .items()
-            .block_tags
-            .get("entities_can_teleport_to")
-            .or_else(|| {
-                self.res
-                    .items()
-                    .block_tags
-                    .get("minecraft:entities_can_teleport_to")
-            })
-            .is_some_and(|set| {
-                set.contains(&*name) || set.contains(name.trim_start_matches("minecraft:"))
-            });
-        y < max_y && !liquid && teleportable
+        let fire = self.res.items().block_in_tag("minecraft:fire", &name);
+        y < max_y && !liquid && !fire
     }
 }
 

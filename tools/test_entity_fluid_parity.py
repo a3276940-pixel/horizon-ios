@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare EntityFluidInteraction immersion and current accumulation with vanilla."""
+"""Compare 1.21.5 Entity fluid immersion, eyes and current pushing with vanilla."""
 import argparse
 import json
 import os
@@ -28,7 +28,7 @@ def corpus():
         for k in ['bounds','velocity','after_velocity']:
             if v[k] is not None:v[k]=[bits(n) for n in v[k]]
         return v
-    def row(ops,player=False,order=(0,1,2)):return dict(ops=ops,player=player,order=order)
+    def row(ops,player=False,order=(0,1,2),**kw):return dict(ops=ops,player=player,order=order,**kw)
     # Dropped items: the 0.25-wide box is deflated by Entity before scanning.
     # Cover surface grazing, buoyancy depth, cell boundaries and repeated pushes.
     for x in [.5, 1.0, 15.99]:
@@ -62,6 +62,31 @@ def corpus():
         for axis in range(3):
             bounds=[0.,0.,0.,1.,1.,1.];bounds[axis]=lo;bounds[axis+3]=hi
             yield row([op(bounds=bounds,fail=2)])
+    # 1.21.5 pushing gates, tick composition, entry effects and callback mutations.
+    for player in [False,True]:
+        for ignore in [False,True]:
+            for pushed in [[True],[False],[False,True],[True,False]]:
+                yield row([op(mode='update',ignore=ignore,pushed=pushed,default=cell(2,8/9,(1,0,.25)),tags=[6,24,30,0]),
+                           op(mode='apply',pushed=pushed,default=cell(2,8/9,(1,0,.25)),speed=.014),
+                           op(mode='update',ignore=ignore,default=cell(2,8/9,(1,0,.25)))],player)
+    for player in [False,True]:
+        for touch in [False,True]:
+            for first in [False,True]:
+                for fast_lava in [False,True]:
+                    for kind,height,flow in [(2,8/9,(1,0,.25)),(4,.5,(0,0,1)),(0,0,(0,0,0)),(1,.2,(-1,0,1))]:
+                        for bounds in [[0,0,0,1,1,1],None]:
+                            for missing in [[],['0 0']]:
+                                yield row([op(mode='tick',bounds=bounds,default=cell(kind,height,flow),fast_lava=fast_lava,pushed=[True,True],tags=[6,24,30,0],missing=missing),
+                                           op(mode='tick',bounds=bounds,default=cell(kind,height,flow),fast_lava=fast_lava,pushed=[False,True],tags=[6,24,30,0],missing=missing)],player,
+                                          tick_initial=dict(touch=touch,first=first,fall=bits(-3.5)))
+    for fail in range(-1,26):
+        yield row([op(mode='tick',fail=fail,pushed=[True,True],default=cell(2,8/9,(1,0,0)))],False,
+                  tick_initial=dict(touch=False,first=False,fall=bits(5)))
+    for mutate in [-1,0,4,5,10,11,15]:
+        for after_touch in [False,True]:
+            yield row([op(mode='tick',mutate_at=mutate,after_touch=after_touch,after_first=after_touch,after_fall=bits(-7),
+                            after_velocity=[.02,0,0],pushed=[True,True],default=cell(2,8/9,(1,0,0)))],False,
+                      tick_initial=dict(touch=True,first=False,fall=bits(5)))
     rng=random.Random(0x454e54464c554944)
     for _ in range(3000):
         ops=[]
@@ -88,16 +113,16 @@ def main():
         run(['java','-Xmx512M','-cp',os.pathsep.join([str(classes),str(jars[side]),dependency_path]),'dev.horizonlab.parity.VanillaEntityFluidOracle',mode,path],side+'-'+mode)
     fixtures=list(corpus());inputs=build/'inputs.txt';inputs.write_text(''.join(json.dumps(value,separators=(',',':'))+'\n' for value in fixtures),encoding='utf-8')
     fixture_paths=[inputs];tested_fixtures=base.source_hashes(fixture_paths)
-    run(['cargo','build','--release','-p','horizon-world','--example','world_probe'],'compile-rust')
+    run(['cargo','build','--profile','fast','-p','horizon-world','--example','world_probe'],'compile-rust')
     metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True))
-    binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
+    binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
     run([binary,'entity_fluid_fixture',build],'rust');references=[]
     for side,jar in jars.items():
         java(side,side,build);reference=build/f'{side}.txt';matched=base.compare(reference,build/'rust.txt')
         references.append({'side':side,'jar_sha256':lab.digest(jar,'sha256'),'output_sha256':lab.digest(reference,'sha256'),'matched_output_lines':matched})
         print(f'{side}: {matched:,} entity-fluid output lines match Rust',flush=True)
     base.ensure_sources_unchanged(sources,tested_sources);base.ensure_sources_unchanged(fixture_paths,tested_fixtures)
-    report={'schema':1,'minecraft':lock['minecraft']['version'],'manifest_sha1':lock['minecraft']['manifest_sha1'],'platform':platform.platform(),'java':subprocess.check_output(['java','--version'],text=True).splitlines()[0],'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),'fixtures':len(fixtures),'sources_sha256':tested_sources,'fixtures_sha256':tested_fixtures,'rust_output_sha256':lab.digest(build/'rust.txt','sha256'),'references':references,'scope':'Actual EntityFluidInteraction update, tracker pruning, body/eye depth, loaded-chunk preflight, overlapping/reloaded tags, ordered current accumulation and native Entity.addDeltaMovement. Controlled fluid height/flow and camera-support cells, real ProtoChunk section fluid flags, player versus nonplayer classes, callback mutations and injected failures. Live fluid flow/propagation and full entity/world integration remain pending.'}
+    report={'schema':1,'minecraft':lock['minecraft']['version'],'manifest_sha1':lock['minecraft']['manifest_sha1'],'platform':platform.platform(),'java':subprocess.check_output(['java','--version'],text=True).splitlines()[0],'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),'fixtures':len(fixtures),'sources_sha256':tested_sources,'fixtures_sha256':tested_fixtures,'rust_output_sha256':lab.digest(build/'rust.txt','sha256'),'references':references,'scope':'Actual 1.21.5 Entity.updateFluidHeightAndDoFluidPushing(tag,speed), updateInWaterStateAndDoFluidPushing and updateFluidOnEyes: per-tag fluidHeight map, fluidOnEyes set, pushing at once inside update calls, loaded-chunk preflight via Level.hasChunksAt, bounded-box deflation, eye cell (float Y + height), floating point edge values, player versus nonplayer classes, fixture tag bindings, callback mutations and injected failures. Live fluid flow/propagation and full entity/world integration remain pending.'}
     lab.write_json(report_path,report);print(f'Scoped entity fluid parity passed: {report_path}')
 
 

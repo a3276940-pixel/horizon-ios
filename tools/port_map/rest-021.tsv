@@ -28,8 +28,8 @@ CrudeIncrementalIntIdentityHashBiMap.copy	skip:java		identity bimap over registr
 Crypt.generateKeyPair	port	crates/horizon-protocol/src/rsa.rs::RsaPrivateKey::generate	RSA key pair with the bit size passed in; vanilla passes 1024
 Crypt.digestData	port	crates/horizon-protocol/src/crypto.rs::server_hash	returns the signed hex string; vanilla returns bytes and the caller converts them
 Crypt.rsaStringToKey	port	crates/horizon-client-render/src/auth.rs::pem_der	the PEM armour around the services' keys
-Crypt.rsaPublicKeyToString	missing		the writer half of the key-pair codec Crypt's static initialiser builds (its only caller); Horizon reads a PEM key pair (auth.rs::pem_der, parse_certificates) and writes none
-Crypt.pemRsaPrivateKeyToString	missing		the writer half of the key-pair codec Crypt's static initialiser builds (its only caller); Horizon reads a PEM key pair (auth.rs::pem_der, parse_certificates) and writes none
+Crypt.rsaPublicKeyToString	skip:debug		public-key encoder of Crypt.PUBLIC_KEY_CODEC; in 1.21.5 its only encode caller is AccountProfileKeyPairManager.writeProfileKeyPair, which returns unless SharedConstants.IS_RUNNING_IN_IDE (Horizon keeps the key pair in memory and writes no profilekeys file; auth.rs)
+Crypt.pemRsaPrivateKeyToString	skip:debug		private-key encoder of Crypt.PRIVATE_KEY_CODEC; 1.21.5's only encode caller is AccountProfileKeyPairManager.writeProfileKeyPair, which returns unless SharedConstants.IS_RUNNING_IN_IDE (Horizon keeps the key pair in memory and writes no profilekeys file; auth.rs)
 Crypt.byteToPrivateKey	port	crates/horizon-protocol/src/rsa.rs::RsaPrivateKey::from_der	the account chat key pair's PEM key is decoded and read as PKCS8EncodedKeySpec (a bare PKCS#1 key too) in auth.rs::parse_certificates
 Crypt.byteToPublicKey	port	crates/horizon-protocol/src/rsa.rs::RsaPublicKey::from_der	X.509 SubjectPublicKeyInfo decode
 Crypt.decryptByteToSecretKey	port	crates/horizon-protocol/src/rsa.rs::RsaPrivateKey::decrypt	RSA PKCS#1 v1.5 decrypt of the shared secret; the bytes are used as the AES key as given
@@ -63,17 +63,17 @@ DependencySorter.addDependencyIfNotCyclic	inline	crates/horizon-world/src/worldg
 DependencySorter.orderByDependencies	inline	crates/horizon-world/src/worldgen/tags.rs::TagDefinitions::build	required edges first, then optional ones, then the visit order
 DirectoryLock.create	port	crates/horizon-client/src/save.rs::SessionLock::acquire	exclusive file lock on session.lock with the two-byte snowman content
 DirectoryLock.isLocked	port	crates/horizon-client/src/save.rs::SessionLock::is_locked	trying for the world's session.lock tells a locked world; title.rs uses it to flag the entry
-Ease.inBack	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.inElastic	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.inExpo	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.inOutBounce	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.inOutCirc	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.inOutQuad	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.inOutQuart	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.inOutQuint	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.outBounce	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.outElastic	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
-Ease.outExpo	missing		a named easing only a datapack's timeline can reach: the four shipped timelines ask for constant, cubic_bezier or no ease, and environment.rs::Environment::load_dimension reads those two
+Ease.inBack	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.inElastic	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.inExpo	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.inOutBounce	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.inOutCirc	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.inOutQuad	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.inOutQuart	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.inOutQuint	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.outBounce	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.outElastic	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
+Ease.outExpo	skip:java		26.3-only: Ease is absent from the 1.21.5 named client/server-game jars (present only in 26.3); 1.21.5 has no timeline system, and environment.rs computes the sky from DimensionType/ClientLevel formulas
 EasingType.cubicBezier	inline	crates/horizon-client-render/src/environment.rs::Environment::load_dimension	reads the four control points of a cubic_bezier ease; gap: minor: no range check, see CubicBezierControls.validate
 EasingType.CubicBezier.curveFromControls	inline	crates/horizon-client-render/src/environment.rs::Easing::apply	the curve coefficients closure
 EasingType.CubicBezier.solveT	inline	crates/horizon-client-render/src/environment.rs::Easing::apply	Newton steps with the 1e-5 tolerance
@@ -82,7 +82,7 @@ EasingType.CubicBezier.equals	skip:java		value equality
 EasingType.CubicBezier.toString	skip:debug		debug string
 EasingType.CubicBezier.CubicCurve.sample	inline	crates/horizon-client-render/src/environment.rs::Easing::apply	the sample closure
 EasingType.CubicBezier.CubicCurve.sampleGradient	inline	crates/horizon-client-render/src/environment.rs::Easing::apply	the gradient closure
-EasingType.CubicBezierControls.validate	missing		vanilla rejects control points outside [0;1] when a timeline loads; environment.rs::Environment::load_dimension takes the four numbers as given
+EasingType.CubicBezierControls.validate	skip:java		26.3-only: EasingType and its CubicBezierControls are absent from the 1.21.5 named client/server-game jars; 1.21.5 has no timeline easing, and environment.rs::Environment::load_dimension's cubic_bezier branch is never reached on 1.21.5 resources (the 1.21.5 sky uses the Legacy formulas)
 EncoderCache.Key.equals	skip:java		cache key equality
 EncoderCache.Key.hashCode	skip:java		cache key hashing
 ExceptionCollector.add	skip:java		suppressed exception collector

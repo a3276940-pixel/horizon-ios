@@ -27,6 +27,7 @@ pub mod hub;
 mod io_pool;
 pub mod menu;
 pub mod playerdata;
+pub mod plugin_channels;
 pub mod prediction;
 pub mod recipes;
 pub mod scoreboard;
@@ -41,7 +42,7 @@ use horizon_protocol::{
     text::translatable,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -55,6 +56,155 @@ use std::{
 
 /// IntegratedServer.MAX_PLAYERS.
 pub const MAX_PLAYERS: usize = 8;
+
+/// Play packets received from clients since the last [`take_packet_counts`]
+/// (the Carpet `packets` HUD logger's incoming total).
+static PACKETS_IN: AtomicU64 = AtomicU64::new(0);
+/// Server-to-client packets counted since the last [`take_packet_counts`]
+/// (the Carpet `packets` HUD logger's outgoing total): every `PlayerSender`
+/// send and disconnect, play keep-alives (`PlayConn::tick`) and disconnect
+/// kicks (`Verdict::Kick` bodies built in `conn.rs`), configuration
+/// keep-alives (`wait_alive`), and login/configuration disconnect packets
+/// sent directly on the connection.
+static PACKETS_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one play packet received from a client.
+pub fn count_packet_in() {
+    PACKETS_IN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one counted server-to-client packet (see `PACKETS_OUT`).
+pub fn count_packet_out() {
+    PACKETS_OUT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Takes the packet counts since the last call, resetting both to zero.
+pub fn take_packet_counts() -> (u64, u64) {
+    (
+        PACKETS_IN.swap(0, Ordering::Relaxed),
+        PACKETS_OUT.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Resets both packet counts (world load/close).
+pub fn reset_packet_counts() {
+    PACKETS_IN.store(0, Ordering::Relaxed);
+    PACKETS_OUT.store(0, Ordering::Relaxed);
+}
+
+/// One `createPath` result recorded in `mobs/nav.rs` for the Carpet
+/// `pathfinding` chat logger's particle visualizer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathfindingEvent {
+    pub elapsed_ms: f64,
+    pub successful: bool,
+    pub entity_pos: [f64; 3],
+    pub target_pos: [f64; 3],
+}
+
+/// Cap on queued pathfinding events: a full queue drops its oldest.
+const MAX_PATHFINDING_EVENTS: usize = 256;
+static PATHFINDING_EVENTS: Mutex<Vec<PathfindingEvent>> = Mutex::new(Vec::new());
+/// Whether any online player is subscribed to `pathfinding`; off, `mobs/nav.rs`
+/// pays only one relaxed atomic load per pathfinding request.
+static PATHFINDING_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// Switches the pathfinding event queue on or off (whether the `pathfinding`
+/// chat logger has an online subscriber).
+pub fn set_pathfinding_hook(active: bool) {
+    PATHFINDING_HOOK.store(active, Ordering::Relaxed);
+}
+
+/// Records one `createPath` timing for the `pathfinding` logger. Dropped when
+/// no subscriber is online.
+pub fn push_pathfinding_event(
+    elapsed_ms: f64,
+    successful: bool,
+    entity_pos: [f64; 3],
+    target_pos: [f64; 3],
+) {
+    if !PATHFINDING_HOOK.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut events = PATHFINDING_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if events.len() >= MAX_PATHFINDING_EVENTS {
+        events.remove(0);
+    }
+    events.push(PathfindingEvent {
+        elapsed_ms,
+        successful,
+        entity_pos,
+        target_pos,
+    });
+}
+
+/// Drains the queued pathfinding results, oldest first.
+pub fn take_pathfinding_events() -> Vec<PathfindingEvent> {
+    std::mem::take(&mut *PATHFINDING_EVENTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// One vanilla `minecraft:debug/*` payload queued for relay to Servux debug-service
+/// subscribers (`servux::debug`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugRelayEvent {
+    pub dimension: String,
+    pub channel: &'static str,
+    pub data: Vec<u8>,
+}
+
+/// Cap on queued debug relay events per dimension: a full queue drops its oldest.
+const MAX_DEBUG_RELAY_EVENTS: usize = 4096;
+/// Whether any debug-service subscriber is registered; off, the relay hooks pay only one
+/// relaxed atomic load.
+static DEBUG_RELAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DEBUG_RELAY_EVENTS: std::sync::LazyLock<Mutex<HashMap<String, VecDeque<DebugRelayEvent>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Switches the debug relay queue on or off (whether the Servux debug service has a
+/// registered subscriber with `debug_data` enabled). Turning it off drops pending events
+/// so a later subscriber never receives payloads queued for an earlier one.
+pub fn set_debug_relay_active(active: bool) {
+    let was_active = DEBUG_RELAY_ACTIVE.swap(active, Ordering::Relaxed);
+    if was_active && !active {
+        DEBUG_RELAY_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// Whether debug relay events are being recorded (one relaxed atomic load).
+pub fn debug_relay_active() -> bool {
+    DEBUG_RELAY_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Queues one encoded `minecraft:debug/*` payload for `dimension`. Dropped while no debug
+/// subscriber is active; a full queue keeps the newest events.
+pub fn push_debug_relay_event(dimension: &str, channel: &'static str, data: Vec<u8>) {
+    if !debug_relay_active() {
+        return;
+    }
+    let mut queues = DEBUG_RELAY_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let queue = queues.entry(dimension.to_owned()).or_default();
+    if queue.len() >= MAX_DEBUG_RELAY_EVENTS {
+        queue.pop_front();
+    }
+    queue.push_back(DebugRelayEvent {
+        dimension: dimension.to_owned(),
+        channel,
+        data,
+    });
+}
+
+/// Drains the queued debug relay events of one dimension, oldest first, leaving other
+/// dimensions' queues untouched.
+pub fn take_debug_relay_events(dimension: &str) -> Vec<DebugRelayEvent> {
+    let mut queues = DEBUG_RELAY_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    queues
+        .get_mut(dimension)
+        .map(|queue| queue.drain(..).collect::<Vec<_>>())
+        .unwrap_or_default()
+}
 
 /// Messages from the connection threads to the game thread.
 pub enum NetEvent {
@@ -613,6 +763,44 @@ impl Lan {
         }
         Ok(lan)
     }
+    /// A detached network state for one level worker's hub replica
+    /// (`game/level_threads.rs`): no listener, no pinger, no connections, and
+    /// an event channel nobody polls. Packets the replica sends still go out
+    /// through the moved guests' own [`PlayerSender`]s.
+    pub fn detached(sync: Arc<data::SyncData>) -> Self {
+        let (tx, events) = channel();
+        let mut config = NetConfig::lan(0, String::new(), 0);
+        config.listen = false;
+        config.announce = false;
+        let shared = Arc::new(Shared {
+            sync: Mutex::new(sync),
+            events: tx,
+            motd: Mutex::new(String::new()),
+            max_players: AtomicUsize::new(0),
+            hide_online_players: AtomicBool::new(false),
+            enable_status: AtomicBool::new(false),
+            accepts_transfers: AtomicBool::new(false),
+            online: Mutex::new(Vec::new()),
+            next: AtomicU32::new(1),
+            stop: AtomicBool::new(false),
+            random: Mutex::new(1),
+            connections: AtomicUsize::new(0),
+            by_address: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(Vec::new()),
+            next_connection: AtomicU64::new(0),
+            closing: AtomicUsize::new(0),
+            turned_away: Mutex::new((0, None)),
+            config,
+        });
+        Self {
+            shared,
+            events,
+            port: 0,
+            listener: None,
+            listener_stop: Arc::new(AtomicBool::new(false)),
+            _pinger: None,
+        }
+    }
     /// Start accepting connections on `port` (0 picks a free one), and
     /// announce the world on the local network when `announce`
     /// (`IntegratedServer.publishServer`'s LanServerPinger). Returns the port.
@@ -1079,5 +1267,127 @@ mod tests {
         assert!(shared.waiting.lock().unwrap().is_empty());
         drop((held, newcomer));
         assert_eq!(shared.connections.load(Ordering::Acquire), 0);
+    }
+
+    /// The pathfinding event queue keeps the newest 256 events, drops the oldest past
+    /// that, and drops everything while the hook is off.
+    #[test]
+    fn pathfinding_event_queue_is_capped_and_gated() {
+        let _ = take_pathfinding_events();
+        set_pathfinding_hook(true);
+        for i in 0..(MAX_PATHFINDING_EVENTS + 5) {
+            push_pathfinding_event(i as f64, i % 2 == 0, [i as f64, 0.0, 0.0], [0.0; 3]);
+        }
+        let events = take_pathfinding_events();
+        assert_eq!(events.len(), MAX_PATHFINDING_EVENTS);
+        assert_eq!(events.first().unwrap().elapsed_ms, 5.0);
+        assert!(!events.first().unwrap().successful);
+        assert_eq!(
+            events.last().unwrap().elapsed_ms,
+            (MAX_PATHFINDING_EVENTS + 4) as f64
+        );
+        assert!(events.last().unwrap().successful);
+        assert!(take_pathfinding_events().is_empty());
+        set_pathfinding_hook(false);
+        push_pathfinding_event(1.0, true, [0.0; 3], [1.0; 3]);
+        assert!(take_pathfinding_events().is_empty());
+    }
+
+    static DEBUG_RELAY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_debug_relay() {
+        set_debug_relay_active(false);
+        DEBUG_RELAY_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    #[test]
+    fn debug_relay_queue_drops_events_while_inactive_and_accepts_them_when_active() {
+        let _guard = DEBUG_RELAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_debug_relay();
+        push_debug_relay_event("minecraft:overworld", "minecraft:debug/raids", vec![0x00]);
+        assert!(take_debug_relay_events("minecraft:overworld").is_empty());
+
+        set_debug_relay_active(true);
+        push_debug_relay_event(
+            "minecraft:overworld",
+            "minecraft:debug/raids",
+            vec![0x01, 0x02],
+        );
+        let events = take_debug_relay_events("minecraft:overworld");
+        assert_eq!(
+            events,
+            vec![DebugRelayEvent {
+                dimension: "minecraft:overworld".to_owned(),
+                channel: "minecraft:debug/raids",
+                data: vec![0x01, 0x02],
+            }]
+        );
+        assert!(take_debug_relay_events("minecraft:overworld").is_empty());
+        reset_debug_relay();
+    }
+
+    #[test]
+    fn debug_relay_queue_keeps_dimensions_separate() {
+        let _guard = DEBUG_RELAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_debug_relay();
+        set_debug_relay_active(true);
+        push_debug_relay_event(
+            "minecraft:overworld",
+            "minecraft:debug/game_event",
+            vec![0x01],
+        );
+        push_debug_relay_event(
+            "minecraft:the_nether",
+            "minecraft:debug/game_event",
+            vec![0x02],
+        );
+        push_debug_relay_event(
+            "minecraft:overworld",
+            "minecraft:debug/game_event",
+            vec![0x03],
+        );
+        let overworld = take_debug_relay_events("minecraft:overworld");
+        assert_eq!(overworld.len(), 2);
+        assert_eq!(overworld[0].data, vec![0x01]);
+        assert_eq!(overworld[0].dimension, "minecraft:overworld");
+        assert_eq!(overworld[1].data, vec![0x03]);
+        assert!(take_debug_relay_events("minecraft:overworld").is_empty());
+        let nether = take_debug_relay_events("minecraft:the_nether");
+        assert_eq!(nether.len(), 1);
+        assert_eq!(nether[0].data, vec![0x02]);
+        assert_eq!(nether[0].dimension, "minecraft:the_nether");
+        assert!(take_debug_relay_events("minecraft:the_end").is_empty());
+        reset_debug_relay();
+    }
+
+    #[test]
+    fn debug_relay_queue_cap_keeps_the_newest_events() {
+        let _guard = DEBUG_RELAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_debug_relay();
+        set_debug_relay_active(true);
+        for i in 0..(MAX_DEBUG_RELAY_EVENTS + 3) {
+            push_debug_relay_event(
+                "minecraft:overworld",
+                "minecraft:debug/neighbors_update",
+                i.to_be_bytes().to_vec(),
+            );
+        }
+        let events = take_debug_relay_events("minecraft:overworld");
+        assert_eq!(events.len(), MAX_DEBUG_RELAY_EVENTS);
+        assert_eq!(events[0].data, 3usize.to_be_bytes());
+        assert_eq!(
+            events.last().unwrap().data,
+            (MAX_DEBUG_RELAY_EVENTS + 2).to_be_bytes()
+        );
+        reset_debug_relay();
     }
 }

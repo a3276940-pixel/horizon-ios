@@ -41,7 +41,7 @@ public final class VanillaMarkerParticlesOracle {
     static String bits(double v) { return String.format("%016x", Double.doubleToLongBits(v)); }
     public static final class Player extends LocalPlayer {
         ItemStack main, off;
-        Player() { super(null, null, null, null, null, null, false, null, null); }
+        Player() { super(null, null, null, null, null, false, false); }
         @Override public ItemStack getMainHandItem() { return main; }
         @Override public ItemStack getItemInHand(InteractionHand hand) {
             return hand == InteractionHand.MAIN_HAND ? main : off;
@@ -99,15 +99,11 @@ public final class VanillaMarkerParticlesOracle {
         BlockState state = Blocks.AIR.defaultBlockState();
         java.util.List<String> particles;
         java.util.List<String> sounds;
-        net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
         TickLevel() { super(null, null, null, null, 0, 0, null, false, 0L, 0); }
         @Override public BlockState getBlockState(BlockPos pos) { return state; }
         @Override public FluidState getFluidState(BlockPos pos) { return Fluids.EMPTY.defaultFluidState(); }
         /** Dry weather, as the probe's stand-in world reports it. */
         @Override public boolean isRainingAt(BlockPos pos) { return false; }
-        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() {
-            return attributes;
-        }
         @Override public void addParticle(ParticleOptions options, double x, double y, double z,
                                           double dx, double dy, double dz) {
             particles.add(BuiltInRegistries.PARTICLE_TYPE.getKey(options.getType()).getPath()
@@ -128,7 +124,7 @@ public final class VanillaMarkerParticlesOracle {
     static BlockState parseState(String spec) {
         int bracket = spec.indexOf('[');
         var name = bracket < 0 ? spec : spec.substring(0, bracket);
-        Block block = BuiltInRegistries.BLOCK.getValue(Identifier.parse(name));
+        Block block = BuiltInRegistries.BLOCK.getValue(ResourceLocation.parse(name));
         var state = block.defaultBlockState();
         if (bracket < 0) return state;
         for (var pair : spec.substring(bracket + 1, spec.length() - 1).split(",")) {
@@ -142,9 +138,6 @@ public final class VanillaMarkerParticlesOracle {
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
-        for (var item : BuiltInRegistries.ITEM) {
-            item.builtInRegistryHolder().bindComponents(net.minecraft.core.component.DataComponentMap.EMPTY);
-        }
         var allocator = Class.forName("sun.misc.Unsafe");
         var unsafe = field(allocator, "theUnsafe").get(null);
         var allocate = allocator.getMethod("allocateInstance", Class.class);
@@ -157,7 +150,6 @@ public final class VanillaMarkerParticlesOracle {
         field(ClientLevel.class, "minecraft").set(level, mc);
         field(ClientLevel.class, "minecraft").set(campfireLevel, mc);
         field(ClientLevel.class, "minecraft").set(tickLevel, mc);
-        tickLevel.attributes = net.minecraft.world.attribute.EnvironmentAttributeSystem.builder().build();
         tickLevel.particles = new java.util.ArrayList<>();
         tickLevel.sounds = new java.util.ArrayList<>();
         mc.player = player;

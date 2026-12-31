@@ -17,7 +17,9 @@ use super::{
     brain::Timed,
     goals::Cx,
     path::Path,
-    villager_brain::{Slot, Tracker, Visible, WalkTarget, compute_path, reached},
+    villager_brain::{
+        Slot, Tracker, Visible, WalkTarget, compute_path, is_walk_target_spectator, reached,
+    },
     warden::{self, Pose},
 };
 use horizon_core::{
@@ -587,7 +589,7 @@ fn tracker_visible(m: &mut Mob, w: &MobWorld, t: Tracker) -> bool {
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
+        (Some(a), Some(b)) => a.same_as(Some(b)) && a.target == b.target,
         _ => false,
     }
 }
@@ -1006,8 +1008,7 @@ impl B {
                     && mem(m).walk_target.value().is_some_and(|walk| {
                         !m.ai.nav.is_done()
                             && !reached(m, cx.w, &walk)
-                            && !matches!(walk.target, Tracker::Entity(Who::Player, _)
-                                if cx.w.player.as_ref().is_some_and(|p| p.spectator))
+                            && !is_walk_target_spectator(cx.w, &walk)
                     });
                 if now > t.end || !still {
                     self.do_stop(m, cx);

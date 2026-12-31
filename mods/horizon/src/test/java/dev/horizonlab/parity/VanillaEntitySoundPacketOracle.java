@@ -14,7 +14,7 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundSoundPacket;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -23,7 +23,7 @@ import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.entity.vehicle.minecart.Minecart;
+import net.minecraft.world.entity.vehicle.Minecart;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
@@ -40,7 +40,7 @@ public final class VanillaEntitySoundPacketOracle {
     static float f(String hex) { return Float.intBitsToFloat(Integer.parseUnsignedInt(hex, 16)); }
     static double d(String hex) { return Double.longBitsToDouble(Long.parseUnsignedLong(hex, 16)); }
     static final class StubPlayers extends PlayerList {
-        StubPlayers() { super(null, null, null, (net.minecraft.server.notifications.NotificationService) null); }
+        StubPlayers() { super(null, null, null, 0); }
         @Override public void broadcast(Player except, double x, double y, double z, double range,
                                         ResourceKey<Level> dimension, Packet<?> packet) {
             var bytes = new RegistryFriendlyByteBuf(Unpooled.buffer(),
@@ -59,28 +59,27 @@ public final class VanillaEntitySoundPacketOracle {
     }
     static final class StubServer extends MinecraftServer {
         StubServer() {
-            super(null, null, null, null, null, null, null, null, null, false, null);
+            super(null, null, null, null, null, null, null, null);
         }
 
         @Override public PlayerList getPlayerList() { return stubPlayers; }
         @Override public CommandSourceStack createCommandSourceStack() { return null; }
         @Override public void onTickRateChanged() { }
         @Override protected boolean initServer() { return false; }
-        @Override public net.minecraft.server.permissions.LevelBasedPermissionSet operatorUserPermissions() { return null; }
-        @Override public net.minecraft.server.permissions.PermissionSet getFunctionCompilationPermissions() { return null; }
+        @Override public int getOperatorUserPermissionLevel() { return 0; }
+        @Override public int getFunctionCompilationLevel() { return 0; }
         @Override public boolean shouldRconBroadcast() { return false; }
         @Override protected net.minecraft.util.debugchart.SampleLogger getTickTimeLogger() { return null; }
         @Override public boolean isTickTimeLoggingEnabled() { return false; }
         @Override public net.minecraft.SystemReport fillServerSystemReport(net.minecraft.SystemReport r) { return r; }
         @Override public boolean isDedicatedServer() { return false; }
         @Override public int getRateLimitPacketsPerSecond() { return 0; }
-        @Override public int getCommandSpamThresholdSeconds() { return 0; }
-        @Override public int getChatSpamThresholdSeconds() { return 0; }
-        @Override public boolean useNativeTransport() { return false; }
+        @Override public boolean isCommandBlockEnabled() { return false; }
+        @Override public boolean isEpollEnabled() { return false; }
         @Override public boolean isPublished() { return false; }
         @Override public int getMaxPlayers() { return 0; }
         @Override public boolean shouldInformAdmins() { return false; }
-        @Override public boolean isSingleplayerOwner(net.minecraft.server.players.NameAndId id) { return false; }
+        @Override public boolean isSingleplayerOwner(com.mojang.authlib.GameProfile id) { return false; }
     }
 
 
@@ -102,7 +101,7 @@ public final class VanillaEntitySoundPacketOracle {
                 set(emitter, Entity.class, "position", new Vec3(x, y, z));
                 Holder<SoundEvent> event;
                 if (c.get("sound_id").isJsonNull()) {
-                    event = Holder.direct(SoundEvent.createVariableRangeEvent(Identifier.parse("fixture:bound")));
+                    event = Holder.direct(SoundEvent.createVariableRangeEvent(ResourceLocation.parse("fixture:bound")));
                 } else { event = BuiltInRegistries.SOUND_EVENT.get(c.get("sound_id").getAsInt()).orElseThrow(); }
                 if (event.value().fixedRange().isPresent()) { throw new AssertionError("fixture requires a variable-range event"); }
                 var source = SoundSource.values()[c.get("source").getAsInt()];

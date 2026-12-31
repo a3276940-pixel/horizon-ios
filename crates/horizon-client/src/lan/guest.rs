@@ -338,6 +338,10 @@ pub struct Guest {
     pub death_time: u32,
     /// The join packets were sent (PlayerList.placeNewPlayer ran).
     pub placed: bool,
+    /// Carpet `EntityPlayerMPFake.allowsListing`: whether the player list
+    /// shows this guest. A hidden fake player stays in the world and its
+    /// player data stays sent; only its tab-list entry is unlisted.
+    pub listed: bool,
     /// The hand-over a proxy started by exporting it with `freeze`
     /// (`arrivals::Handover`): while it lasts, what it sends other than its
     /// acknowledgements is not acted on, and every export answers with the
@@ -520,6 +524,7 @@ impl Guest {
             dead: false,
             death_time: 0,
             placed: false,
+            listed: true,
             handover: None,
             expected: j.expected,
             hidden_commands: Vec::new(),
@@ -1164,18 +1169,17 @@ fn network_stack(
                 })
                 .collect();
             // The saved list names only the filled slots; the codec counts them
-            // all, from the first to the last that holds one.
+            // all, from the first to the last that holds one. 1.21.5's
+            // `ItemContainerContents.STREAM_CODEC` is a list of
+            // `ItemStack.OPTIONAL_STREAM_CODEC`: a count (0 for an empty slot,
+            // otherwise count/item/patch as `Template` writes) per slot.
             let size = slots.iter().map(|(slot, _)| slot + 1).max().unwrap_or(0);
             let mut w = horizon_protocol::buf::Writer::new();
             w.varint(size);
             for slot in 0..size {
-                let stack = slots.iter().find(|(at, _)| *at == slot).map(|(_, s)| s);
-                w.bool(stack.is_some());
-                if let Some(stack) = stack {
-                    <horizon_protocol::item::Template as horizon_protocol::buf::Codec<Stack>>::write(
-                        stack,
-                        &mut w,
-                    );
+                match slots.iter().find(|(at, _)| *at == slot).map(|(_, s)| s) {
+                    Some(stack) => <horizon_protocol::item::Template as horizon_protocol::buf::Codec<Stack>>::write(stack, &mut w),
+                    None => w.varint(0),
                 }
             }
             stack.added.push((
@@ -1221,7 +1225,7 @@ fn network_stack(
                                 .map(|p| horizon_protocol::text::literal(p))
                                 .collect()
                         },
-                        resolved: true,
+                        resolved: w.resolved,
                         ..Default::default()
                     },
                 ),
@@ -1340,6 +1344,7 @@ fn network_stack(
             custom_model_data(t),
         ));
     }
+    crate::shulker_stack::encode_client_shulker_sync(s, &mut stack);
     Some(stack)
 }
 
@@ -1623,11 +1628,10 @@ mod tests {
         let Some(Component::Raw(bytes)) = received.component(component::CONTAINER) else {
             panic!("the stack carried no container component");
         };
-        // ItemContainerContents.STREAM_CODEC: the slot count, then one
-        // optional template per slot.
+        // ItemContainerContents.STREAM_CODEC (1.21.5): the slot count, then
+        // each slot as an optional stack (count 0 empty, else count/item/patch).
         let mut r = Reader::new(bytes);
         assert_eq!(r.count(256).unwrap(), 1);
-        assert!(r.bool().unwrap());
         let template = horizon_protocol::item::Template::read(&mut r).unwrap();
         assert_eq!(r.remaining(), 0);
         assert_eq!((template.item, template.count), (22, 2));

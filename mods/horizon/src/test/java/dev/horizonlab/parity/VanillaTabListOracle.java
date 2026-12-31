@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: authlib 6.0.58 has no com.mojang.authlib.services/response.discovery types; 1.21.5 has no renderpearl/GuiGraphicsExtractor/Hud, world.scores.TeamColor (1.21.5 client.color.item.TeamColor) and PlayerTabOverlay renders through GuiGraphics.
+ * 1.21.5 replacement plan: Retire; rebuild a smaller 1.21.5 oracle around PlayerTabOverlay.getNameForDisplay/render(GuiGraphics,...) and PlayerInfo/PlayerSkin without authlib discovery services if player-list parity is required, and update tab_list_fixture/skin_image_fixture.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

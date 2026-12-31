@@ -153,6 +153,9 @@ public final class VanillaCommandParseOracle {
         // empty command storage, stopwatches, boss bars, random sequences and
         // scheduled functions, the world clocks, the vanilla data pack (repository,
         // advancements, functions, structure templates) and an overworld level.
+        // 1.21.5 keeps the random sequences on the ServerLevel and the scheduled
+        // events on the overworld's ServerLevelData (populated after the level is
+        // allocated below).
         put(server, MinecraftServer.class, "registries", loaded.layers());
         Class<?> reloadable = Class.forName("net.minecraft.server.MinecraftServer$ReloadableResources");
         var reloadableCtor = reloadable.getDeclaredConstructor(net.minecraft.server.packs.resources.CloseableResourceManager.class, net.minecraft.server.ReloadableServerResources.class);
@@ -162,8 +165,29 @@ public final class VanillaCommandParseOracle {
         put(server, MinecraftServer.class, "packRepository", repo);
         put(server, MinecraftServer.class, "commandStorage", new net.minecraft.world.level.storage.CommandStorage(null));
         put(server, MinecraftServer.class, "customBossEvents", new net.minecraft.server.bossevents.CustomBossEvents());
-        put(server, MinecraftServer.class, "randomSequences", new net.minecraft.world.RandomSequences(0L));
-        put(server, MinecraftServer.class, "scheduledEvents", new net.minecraft.world.level.timers.TimerQueue<MinecraftServer>(net.minecraft.world.level.timers.TimerCallbacks.SERVER_CALLBACKS));
+        // 1.21.5 keeps the world's random sequences on each ServerLevel and the
+        // scheduled events on WorldData.overworldData().getScheduledEvents(),
+        // not directly on MinecraftServer.
+        var scheduledEvents = new net.minecraft.world.level.timers.TimerQueue<MinecraftServer>(net.minecraft.world.level.timers.TimerCallbacks.SERVER_CALLBACKS);
+        var worldData = (net.minecraft.world.level.storage.WorldData) java.lang.reflect.Proxy.newProxyInstance(
+            VanillaCommandParseOracle.class.getClassLoader(),
+            new Class<?>[]{net.minecraft.world.level.storage.WorldData.class, net.minecraft.world.level.storage.ServerLevelData.class},
+            (proxy, method, arguments) -> {
+                String name = method.getName();
+                if (name.equals("overworldData")) return proxy;
+                if (name.equals("getScheduledEvents")) return scheduledEvents;
+                Class<?> type = method.getReturnType();
+                if (type == boolean.class) return false;
+                if (type == byte.class) return (byte) 0;
+                if (type == short.class) return (short) 0;
+                if (type == char.class) return (char) 0;
+                if (type == int.class) return 0;
+                if (type == long.class) return 0L;
+                if (type == float.class) return 0f;
+                if (type == double.class) return 0d;
+                return null;
+            });
+        put(server, MinecraftServer.class, "worldData", worldData);
         var templates = (net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager) unsafe.allocateInstance(
             net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class);
         put(templates, net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class, "sources", List.of(templateSource(resources)));
@@ -174,6 +198,9 @@ public final class VanillaCommandParseOracle {
         put(level, Level.class, "dimensionTypeRegistration",
             access.lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD));
         put(level, net.minecraft.server.level.ServerLevel.class, "server", server);
+        put(level, net.minecraft.server.level.ServerLevel.class, "randomSequences", new net.minecraft.world.RandomSequences(0L));
+        put(level, Level.class, "levelData", worldData);
+        put(level, net.minecraft.server.level.ServerLevel.class, "serverLevelData", worldData);
         PlayerList playerList = (PlayerList) unsafe.allocateInstance(net.minecraft.server.dedicated.DedicatedPlayerList.class);
         put(playerList, PlayerList.class, "players", new ArrayList<>());
         put(server, MinecraftServer.class, "playerList", playerList);

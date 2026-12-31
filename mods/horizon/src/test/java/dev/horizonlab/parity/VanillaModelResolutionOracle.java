@@ -4,19 +4,17 @@ import com.google.gson.*;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
+import net.minecraft.client.renderer.block.model.*;
 import net.minecraft.client.resources.model.*;
-import net.minecraft.client.resources.model.cuboid.*;
-import net.minecraft.client.resources.model.geometry.UnbakedGeometry;
-import net.minecraft.client.resources.model.sprite.Material;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemDisplayContext;
 import static dev.horizonlab.parity.VanillaCuboidModelOracle.*;
 
-/** Exercises actual ModelDiscovery, ResolvedModel and TextureSlots resolution. */
+/** Exercises actual 1.21.5 ModelDiscovery, ResolvedModel and TextureSlots resolution. */
 public final class VanillaModelResolutionOracle {
     private static final Gson JSON = new GsonBuilder().serializeNulls().create();
     private static Object material(Material value) {
-        return value == null ? null : map("sprite", value.sprite().toString(), "translucent", value.forceTranslucent());
+        return value == null ? null : map("sprite", value.texture().toString(), "translucent", false);
     }
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
@@ -27,11 +25,11 @@ public final class VanillaModelResolutionOracle {
                 var models=new HashMap<ResourceLocation, UnbakedModel>();
                 var slots=new TreeSet<String>(); slots.add("missingno"); slots.add("particle");
                 for (var entry:row.getAsJsonObject("models").entrySet()) {
-                    var model=CuboidModel.fromStream(new StringReader(entry.getValue().getAsString()));
+                    var model=BlockModel.fromStream(new StringReader(entry.getValue().getAsString()));
                     models.put(ResourceLocation.parse(entry.getKey()),model);
                     slots.addAll(model.textureSlots().values().keySet());
                 }
-                var discovery=new ModelDiscovery(models,MissingCuboidModel.missingModel());
+                var discovery=new ModelDiscovery(models,MissingBlockModel.missingModel());
                 discovery.addRoot(resolver -> {for(var root:row.getAsJsonArray("roots")) resolver.markDependency(ResourceLocation.parse(root.getAsString()));});
                 var resolved=discovery.resolve();
                 for (var root:row.getAsJsonArray("roots")) {
@@ -40,7 +38,7 @@ public final class VanillaModelResolutionOracle {
                     if(model==null) {output.write(JSON.toJson(map("case",index,"name",name,"error",true)));output.newLine();continue;}
                     var geometry=model.getTopGeometry();
                     var elements=new ArrayList<Object>();
-                    if(geometry!=UnbakedGeometry.EMPTY) for(var e:((UnbakedCuboidGeometry)geometry).elements()) elements.add(element(e));
+                    if(geometry!=UnbakedGeometry.EMPTY) for(var e:((SimpleUnbakedGeometry)geometry).elements()) elements.add(element(e));
                     var display=new TreeMap<String,Object>();
                     var transforms=model.getTopTransforms();
                     for(var context:ItemDisplayContext.values()) if(context!=ItemDisplayContext.NONE) display.put(context.getSerializedName(),transform(transforms.getTransform(context)));

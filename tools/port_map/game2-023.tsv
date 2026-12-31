@@ -34,7 +34,7 @@ pathfinder/Node.createDebugStreamCodec	skip:debug	-	stream codec for the debug p
 pathfinder/Node.cloneAndMove	inline	crates/horizon-client/src/mobs/path.rs::Path::raise_cauldron_nodes	the copy-and-move is written in place: PathNode is Copy, so the cauldron trim writes the raised y
 pathfinder/Node.createHash	skip:java	-	Java map key; Horizon indexes nodes inside Finder
 pathfinder/Node.distanceTo	port	crates/horizon-client/src/mobs/path.rs::Node::distance	both overloads: node to node and node to block position
-pathfinder/Node.distanceToXZ	missing	-	minor: only the Warden path finder uses horizontal distance as its cost; Horizon costs use 3D distance everywhere (Finder::find)
+pathfinder/Node.distanceToXZ	port	crates/horizon-client/src/mobs/path.rs::Node::distance_to_xz	the Warden path finder (PathMob::warden_horizontal, set for Species::Warden in nav.rs::path_mob) uses it for step costs via PathMob::path_distance; getBestH and the max-path-length check call Node.distanceTo directly, as in vanilla
 pathfinder/Node.distanceToSqr	skip:other	-	no vanilla caller in pathfinding or navigation; Horizon has no squared node distance
 pathfinder/Node.distanceManhattan	port	crates/horizon-client/src/mobs/path.rs::Node::manhattan	-
 pathfinder/Node.asVec3	skip:debug	-	only the pathfinding debug renderer calls it
@@ -99,7 +99,7 @@ EnchantRandomlyFunction.Builder.build	skip:java	-	builder
 EnchantWithLevelsFunction.run	inline	crates/horizon-items/src/items.rs::LootContext::modifiers	gap: minor: no ADDITIONAL_TRADE_COST component when the parameter is present
 EnchantWithLevelsFunction.Builder.withOptions	skip:java	-	builder
 EnchantWithLevelsFunction.Builder.build	skip:java	-	builder
-ExplorationMapFunction.claimStructureAt	missing	-	minor: no structure reference is added for the explored structure when the map is filled; Horizon keeps chunk references only (vanillagen.rs)
+ExplorationMapFunction.claimStructureAt	skip:java	-	26.3-only: absent in 1.21.5, which adds map decoration only; Horizon keeps chunk references only (vanillagen.rs)
 ExplorationMapFunction.Builder.build	skip:java	-	builder
 ListOperation.codec	skip:data	-	codec
 ListOperation.Append.apply	inline	crates/horizon-client/src/game/commands/items.rs::list_operation	gap: minor: an append over 256 entries is truncated to 256, vanilla logs an error and keeps the original list

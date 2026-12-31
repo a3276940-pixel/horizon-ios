@@ -19,36 +19,62 @@ except ImportError:
 
 
 def corpus(resources):
+    """1.21.5 NoiseParameters codec corpus plus deterministic seeded probes."""
     rng = random.Random(0x484f52495a4f4e4a534f4e)
-    seeds = [0,1,-1,-2**63,2**63-1,0x123456789abcdef]
+    seeds = [0, 1, -1, -2**63, 2**63 - 1, 0x123456789abcdef]
     for text in resources.values():
         compact = " ".join(text.splitlines())
         for seed in seeds:
-            for legacy,nether in [(0,0),(1,0),(0,1),(1,1)]:
+            for legacy, nether in [(0, 0), (1, 0), (0, 1), (1, 1)]:
                 yield f"noise {seed} {legacy} {nether} {compact}"
-    fields = {
-        "base_octave": ["-33","-32","0","32","33","4294967295","4294967296","-4294967297.9","1.9999999999999999999","12e1","123e-1","-123e-3","123e99","null","true",'"-7"'],
-        "octave_count": ["0","1","32","33","-1","null","false","1.9999999999999999999","4294967297"],
-        "base_amplitude": ["0","0.000009999999747378751","0.000009999999747378752","1","1000000","1000000.0000000001","null","true"],
-        "normalize": ["true","false",'"legacy"',"0","1","0.5","4294967296","null",'"true"','"LEGACY"',"{}"],
-        "amplitude_modifiers": ["[]","[0]","[-0]","[-0.0]","[1]","[1000000]","[1000001]","[-1]","[null]","null","[1,2]","{}"],
-    }
-    for name,values in fields.items():
-        for value in values:
-            text = '{"base_octave":-7,"'+name+'":'+value+'}' if name != "base_octave" else '{"base_octave":'+value+'}'
-            yield f"noise 0 0 0 {text}"
-    for text in ['{}','[]','null','42','true','{"base_octave":-7,"unknown":{}}','{"base_octave":-7,"base_octave":-8}']:
+    first_octave_tokens = [
+        "-2147483649", "-2147483648", "-33", "-32", "0", "32", "33",
+        "2147483647", "2147483648", "4294967295", "4294967296",
+        "-4294967297.9", "1.9999999999999999999", "12e1", "123e-1",
+        "-123e-3", "123e99", "null", "true", '"-7"', "[]", "{}",
+    ]
+    for token in first_octave_tokens:
+        # Extreme firstOctave values use modern NormalNoise creation only;
+        # legacy Nether creation with an overflowing -firstOctave loop is a
+        # Java-side 2^31 iteration hang.
+        legacy = 0 if token in ("-2147483649", "-2147483648", "2147483647", "2147483648", "4294967296", "-4294967297.9") else 1
+        yield f'noise 0 {legacy} 0 {{"firstOctave":{token},"amplitudes":[1.0]}}'
+    amplitude_tokens = [
+        "[]", "[0]", "[-0]", "[-0.0]", "[1]", "[1000000]", "[1000001]",
+        "[-1]", "[null]", "null", "[1,2]", "{}", "[1.9999999999999999999]",
+        "[1e999]", "[-1e999]", "[1e-999]", "[-0.0,0.0]", "[0.5,-0.5,1.0]",
+        "[true]", '["1"]', "[[1]]",
+    ]
+    for token in amplitude_tokens:
+        yield f'noise 0 0 0 {{"firstOctave":-7,"amplitudes":{token}}}'
+    # 1.21.5 has no octave-count or amplitude-modifier bounds; unused 26.3 keys
+    # are ignored by RecordCodecBuilder and must not affect decoding.
+    for text in [
+        '{}', '[]', 'null', '42', 'true',
+        '{"firstOctave":-7,"unknown":{}}',
+        '{"firstOctave":-7,"amplitudes":[1.0],"base_octave":-3,"octave_count":9,"base_amplitude":2.0,"amplitude_modifiers":[0.5],"normalize":"legacy"}',
+        '{"firstOctave":-7,"firstOctave":-8,"amplitudes":[1.0]}',
+        '{"firstOctave":-7,"amplitudes":[1.0],"amplitudes":[2.0]}',
+        '{"firstOctave":-7,"amplitudes":[1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0,24.0,25.0,26.0,27.0,28.0,29.0,30.0,31.0,32.0,33.0]}',
+        '{"amplitudes":[1.0]}',
+        '{"firstOctave":-7}',
+        '{"firstOctave":null,"amplitudes":[1.0]}',
+        '{"firstOctave":-7,"amplitudes":null}',
+    ]:
         yield f"noise 0 0 0 {text}"
     for scenario in range(512):
         count = 1 + scenario % 8
-        parameters = {"base_octave":rng.randrange(-16,1),"octave_count":count}
-        if scenario % 3:
-            parameters["base_amplitude"] = rng.choice([.00001,.125,1.,1e6,rng.uniform(.00001,1e6)])
-        if scenario % 4:
-            parameters["normalize"] = [True,False,"legacy"][scenario % 3]
-        if scenario % 5:
-            parameters["amplitude_modifiers"] = [rng.choice([0.,.125,1.,1e6,rng.uniform(0,1e6)]) for _ in range(count)]
-        yield f"noise {rng.randrange(-2**63,2**63)} {(scenario//2)%2} {scenario%2} "+json.dumps(parameters,separators=(",",":"))
+        parameters = {
+            "firstOctave": rng.randrange(-16, 1),
+            "amplitudes": [
+                rng.choice([0.0, 0.5, 1.0, -1.0, rng.uniform(-2.0, 2.0)])
+                for _ in range(count)
+            ],
+        }
+        yield (
+            f"noise {rng.randrange(-2**63, 2**63)} {(scenario//2)%2} {scenario%2} "
+            + json.dumps(parameters, separators=(",", ":"))
+        )
 
 
 def registry_resources(jar, kind):
@@ -134,22 +160,325 @@ def climate_codec_corpus():
     yield 'climate_point {"temperature":0,"humidity":0,"continentalness":0,"erosion":0,"depth":0,"weirdness":0,"offset":0,"offset":1}'
 
 
+def synthetic_noises():
+    return {
+        "horizon:syn_a": json.dumps({"firstOctave": -3, "amplitudes": [1.0, 0.5, 0.0]}, separators=(",", ":")),
+        "horizon:syn_b": json.dumps({"firstOctave": -7, "amplitudes": [1.0, 1.0]}, separators=(",", ":")),
+    }
+
+
+def synthetic_densities():
+    """Native 1.21.5 density types not all present in the 35 vanilla resources."""
+    def dump(value):
+        return json.dumps(value, separators=(",", ":"))
+
+    noise = {"type": "noise", "noise": "horizon:syn_a", "xz_scale": 0.5, "y_scale": 0.25}
+    noise2 = {"type": "noise", "noise": "horizon:syn_b", "xz_scale": 0.25, "y_scale": 0.0}
+    entries = {
+        "horizon:synthetic/constant_number": "2.5",
+        "horizon:synthetic/constant_negzero": "-0.0",
+        "horizon:synthetic/constant_argument": dump({"type": "constant", "argument": 1.25}),
+        "horizon:synthetic/constant_low": dump({"type": "constant", "argument": -1000000}),
+        "horizon:synthetic/abs": dump({"type": "abs", "argument": noise}),
+        "horizon:synthetic/square": dump({"type": "square", "argument": noise2}),
+        "horizon:synthetic/cube": dump({"type": "cube", "argument": noise}),
+        "horizon:synthetic/half_negative": dump({"type": "half_negative", "argument": noise2}),
+        "horizon:synthetic/quarter_negative": dump({"type": "quarter_negative", "argument": noise}),
+        "horizon:synthetic/squeeze": dump({"type": "squeeze", "argument": noise2}),
+        "horizon:synthetic/add": dump({"type": "add", "argument1": 0.37, "argument2": noise}),
+        "horizon:synthetic/mul": dump({"type": "mul", "argument1": noise2, "argument2": -0.025}),
+        "horizon:synthetic/min": dump({"type": "min", "argument1": noise, "argument2": noise2}),
+        "horizon:synthetic/max": dump({"type": "max", "argument1": {"type": "abs", "argument": noise}, "argument2": 0.25}),
+        "horizon:synthetic/clamp": dump({"type": "clamp", "input": noise, "min": -0.75, "max": 0.75}),
+        "horizon:synthetic/clamp_constant": dump({"type": "clamp", "input": 2.0, "min": -1.0, "max": 1.0}),
+        "horizon:synthetic/y_gradient": dump({"type": "y_clamped_gradient", "from_y": -64, "to_y": 320, "from_value": 1.5, "to_value": -1.5}),
+        "horizon:synthetic/y_gradient_equal": dump({"type": "y_clamped_gradient", "from_y": 0, "to_y": 0, "from_value": -1.0, "to_value": 1.0}),
+        "horizon:synthetic/choice": dump({"type": "range_choice", "input": noise, "min_inclusive": -0.3, "max_exclusive": 0.4, "when_in_range": {"type": "constant", "argument": 64.0}, "when_out_of_range": noise2}),
+        "horizon:synthetic/noise": dump(noise),
+        "horizon:synthetic/noise_y_only": dump({"type": "noise", "noise": "minecraft:erosion", "xz_scale": 0.0, "y_scale": 1.0}),
+        "horizon:synthetic/noise_constant": dump({"type": "noise", "noise": "minecraft:erosion", "xz_scale": 0.0, "y_scale": 0.0}),
+        "horizon:synthetic/shift": dump({"type": "shift", "argument": "minecraft:offset"}),
+        "horizon:synthetic/shift_a": dump({"type": "shift_a", "argument": "minecraft:offset"}),
+        "horizon:synthetic/shift_b": dump({"type": "shift_b", "argument": "horizon:syn_b"}),
+        "horizon:synthetic/shifted_noise": dump({"type": "shifted_noise", "shift_x": "minecraft:shift_x", "shift_y": 0.0, "shift_z": "minecraft:shift_z", "xz_scale": 0.25, "y_scale": 0.0, "noise": "minecraft:continentalness"}),
+        "horizon:synthetic/shifted_noise_constant": dump({"type": "shifted_noise", "shift_x": 0.0, "shift_y": 0.0, "shift_z": 0.0, "xz_scale": 0.0, "y_scale": 0.0, "noise": "horizon:syn_b"}),
+        "horizon:synthetic/weird_type_1": dump({"type": "weird_scaled_sampler", "input": {"type": "noise", "noise": "minecraft:spaghetti_3d_rarity", "xz_scale": 2.0, "y_scale": 1.0}, "noise": "minecraft:spaghetti_3d_1", "rarity_value_mapper": "type_1"}),
+        "horizon:synthetic/weird_type_2": dump({"type": "weird_scaled_sampler", "input": {"type": "noise", "noise": "minecraft:spaghetti_2d_modulator", "xz_scale": 2.0, "y_scale": 1.0}, "noise": "minecraft:spaghetti_2d", "rarity_value_mapper": "type_2"}),
+        "horizon:synthetic/weird_constant_input": dump({"type": "weird_scaled_sampler", "input": 0.4, "noise": "minecraft:spaghetti_2d", "rarity_value_mapper": "type_2"}),
+        "horizon:synthetic/end_islands": dump({"type": "end_islands"}),
+        "horizon:synthetic/old_blended_noise": dump({"type": "old_blended_noise", "xz_scale": 0.5, "y_scale": 1.0, "xz_factor": 2.0, "y_factor": 3.0, "smear_scale_multiplier": 4.0}),
+        "horizon:synthetic/blend_alpha": dump({"type": "blend_alpha"}),
+        "horizon:synthetic/blend_offset": dump({"type": "blend_offset"}),
+        "horizon:synthetic/beardifier": dump({"type": "beardifier"}),
+        "horizon:synthetic/blend_density": dump({"type": "blend_density", "argument": {"type": "add", "argument1": 0.5, "argument2": noise2}}),
+        "horizon:synthetic/interpolated": dump({"type": "interpolated", "argument": noise}),
+        "horizon:synthetic/flat_cache": dump({"type": "flat_cache", "argument": noise}),
+        "horizon:synthetic/cache_2d": dump({"type": "cache_2d", "argument": noise}),
+        "horizon:synthetic/cache_once": dump({"type": "cache_once", "argument": noise}),
+        "horizon:synthetic/cache_all_in_cell": dump({"type": "cache_all_in_cell", "argument": noise}),
+        "horizon:synthetic/markers_nested": dump({"type": "add", "argument1": {"type": "cache_once", "argument": noise}, "argument2": {"type": "flat_cache", "argument": {"type": "cache_2d", "argument": noise}}}),
+        "horizon:synthetic/markers_duplicate": dump({"type": "add", "argument1": {"type": "cache_once", "argument": noise}, "argument2": {"type": "cache_once", "argument": noise}}),
+        "horizon:synthetic/spline_constant": dump({"type": "spline", "spline": 0.75}),
+        "horizon:synthetic/spline_nested": dump({"type": "spline", "spline": {"coordinate": noise, "points": [{"location": -0.5, "derivative": 0.0, "value": 0.25}, {"location": 0.5, "derivative": 0.0, "value": {"coordinate": noise2, "points": [{"location": -1.0, "derivative": 0.0, "value": 1.0}, {"location": 1.0, "derivative": 0.0, "value": 2.0}]}}]}}),
+    }
+    return entries
+
+
+def density_fixture():
+    def dump(value):
+        return json.dumps(value, separators=(",", ":"))
+    return {
+        "noises": {
+            "minecraft:a": dump({"firstOctave": -3, "amplitudes": [1.0, 0.5, 0.0]}),
+            "minecraft:b": dump({"firstOctave": -7, "amplitudes": [1.0, 1.0]}),
+            "minecraft:c": dump({"firstOctave": 0, "amplitudes": [0.25, 0.0, 1.5]}),
+        },
+        "densities": {
+            "minecraft:ref": dump({"type": "cache_once", "argument": {"type": "constant", "argument": 1.25}}),
+            "minecraft:ref2": dump({"type": "shifted_noise", "shift_x": "minecraft:ref", "shift_y": 0.0, "shift_z": "minecraft:ref", "xz_scale": 0.25, "y_scale": 0.0, "noise": "minecraft:b"}),
+        },
+    }
+
+
+def density_codec_corpus():
+    """Native 1.21.5 DensityFunctions.DIRECT_CODEC boundary/malformed cases."""
+    def d(value):
+        return json.dumps(value, separators=(",", ":"))
+
+    def obj(**fields):
+        return d(fields)
+
+    cases = [
+        "[]", "null", "true", "false", '"minecraft:ref"', '"minecraft:missing"',
+        '"123"', "{}", '{"type":null}', '{"type":true}', '{"type":1}',
+        '{"type":[]}', '{"type":{}}', '{"type":"minecraft:missing"}',
+        '{"type":"minecraft:missing","argument":1}',
+        '{"unknown":1}',
+        "-1000000", "-1000000.0000001", "-1000001", "-0", "-0.0", "0", "1",
+        "1.5", "1000000", "1000000.0000001", "1000001", "1e999", "-1e999",
+        "null", "true", '"1"', "[]", "{}",
+        '{"type":"constant","argument":-1000000}',
+        '{"type":"constant","argument":1000000}',
+        '{"type":"constant","argument":-0.0}',
+        '{"type":"constant","argument":1.0000000596046447753906250000000001}',
+        '{"type":"constant","argument":-1000000.0000001}',
+        '{"type":"constant","argument":1000000.0000001}',
+        '{"type":"constant","argument":null}',
+        '{"type":"constant","argument":true}',
+        '{"type":"constant","argument":"1"}',
+        '{"type":"constant","argument":[]}',
+        '{"type":"constant"}',
+        '{"type":"constant","argument":1,"argument":2}',
+        '{"type":"constant","argument":1,"unknown":{}}',
+    ]
+    # Mapped unary functions.
+    for kind in ["abs", "square", "cube", "half_negative", "quarter_negative", "squeeze"]:
+        cases.extend([
+            obj(type="minecraft:" + kind, argument=1.0),
+            obj(type="minecraft:" + kind, argument="minecraft:ref"),
+            obj(type="minecraft:" + kind, argument={"type": "noise", "noise": "minecraft:a", "xz_scale": 1.0, "y_scale": 1.0}),
+            d({"type": "minecraft:" + kind}),
+            d({"type": "minecraft:" + kind, "argument": None}),
+            d({"type": "minecraft:" + kind, "argument": True}),
+            d({"type": "minecraft:" + kind, "argument": []}),
+            d({"type": "minecraft:" + kind, "argument": "minecraft:missing"}),
+            d({"type": "minecraft:" + kind, "argument": 1.0, "unknown": 2}),
+        ])
+    # Two-argument functions.
+    for kind in ["add", "mul", "min", "max"]:
+        cases.extend([
+            obj(type="minecraft:" + kind, argument1=1.0, argument2=2.0),
+            obj(type="minecraft:" + kind, argument1="minecraft:ref", argument2="minecraft:ref2"),
+            d({"type": "minecraft:" + kind, "argument1": 1.0}),
+            d({"type": "minecraft:" + kind, "argument2": 1.0}),
+            d({"type": "minecraft:" + kind, "argument1": 1.0, "argument2": None}),
+            d({"type": "minecraft:" + kind, "argument1": 1.0, "argument2": True}),
+            d({"type": "minecraft:" + kind, "argument1": "minecraft:missing", "argument2": 1.0}),
+            d({"type": "minecraft:" + kind, "argument1": 1.0, "argument2": 1000001}),
+        ])
+    # clamp uses DIRECT_CODEC for input (string references rejected).
+    cases.extend([
+        obj(type="minecraft:clamp", input=0.0, min=-1.0, max=1.0),
+        obj(type="minecraft:clamp", input={"type": "constant", "argument": 2.0}, min=-1.0, max=1.0),
+        obj(type="minecraft:clamp", input={"type": "abs", "argument": "minecraft:ref"}, min=-1.0, max=1.0),
+        obj(type="minecraft:clamp", input="minecraft:ref", min=-1.0, max=1.0),
+        obj(type="minecraft:clamp", input=0.0, min=1.0, max=-1.0),
+        d({"type": "minecraft:clamp", "input": 0.0, "min": 1.0}),
+        d({"type": "minecraft:clamp", "min": -1.0, "max": 1.0}),
+        d({"type": "minecraft:clamp", "input": 0.0, "min": None, "max": 1.0}),
+        d({"type": "minecraft:clamp", "input": 0.0, "min": -1000001, "max": 1.0}),
+        d({"type": "minecraft:clamp", "input": 0.0, "min": -1.0, "max": 1000001}),
+        d({"type": "minecraft:clamp", "input": True, "min": -1.0, "max": 1.0}),
+    ])
+    # range_choice uses HOLDER_HELPER for all three density fields.
+    cases.extend([
+        obj(type="minecraft:range_choice", input=0.0, min_inclusive=-1.0, max_exclusive=1.0, when_in_range=1.0, when_out_of_range=2.0),
+        obj(type="minecraft:range_choice", input="minecraft:ref", min_inclusive=-1.0, max_exclusive=1.0, when_in_range="minecraft:ref2", when_out_of_range=2.0),
+        d({"type": "minecraft:range_choice", "input": 0.0, "min_inclusive": -1.0, "max_exclusive": 1.0, "when_in_range": 1.0}),
+        d({"type": "minecraft:range_choice", "input": 0.0, "min_inclusive": -1.0, "max_exclusive": 1.0, "when_in_range": 1.0, "when_out_of_range": None}),
+        d({"type": "minecraft:range_choice", "input": 0.0, "min_inclusive": None, "max_exclusive": 1.0, "when_in_range": 1.0, "when_out_of_range": 2.0}),
+        d({"type": "minecraft:range_choice", "input": 0.0, "min_inclusive": -1000001, "max_exclusive": 1.0, "when_in_range": 1.0, "when_out_of_range": 2.0}),
+        d({"type": "minecraft:range_choice", "input": 0.0, "min_inclusive": -1.0, "max_exclusive": 1000001, "when_in_range": 1.0, "when_out_of_range": 2.0}),
+    ])
+    # noise and shifted_noise.
+    cases.extend([
+        obj(type="minecraft:noise", noise="minecraft:a", xz_scale=1.0, y_scale=1.0),
+        obj(type="minecraft:noise", noise="minecraft:a", xz_scale=0.0, y_scale=0.25),
+        d({"type": "minecraft:noise", "noise": {"firstOctave": -3, "amplitudes": [1.0, 0.5]}, "xz_scale": 1.0, "y_scale": 1.0}),
+        d({"type": "minecraft:noise", "noise": {"firstOctave": -3}, "xz_scale": 1.0, "y_scale": 1.0}),
+        d({"type": "minecraft:noise", "noise": "minecraft:missing", "xz_scale": 1.0, "y_scale": 1.0}),
+        d({"type": "minecraft:noise", "noise": 1, "xz_scale": 1.0, "y_scale": 1.0}),
+        d({"type": "minecraft:noise", "noise": None, "xz_scale": 1.0, "y_scale": 1.0}),
+        d({"type": "minecraft:noise", "noise": "minecraft:a", "xz_scale": "1", "y_scale": 1.0}),
+        d({"type": "minecraft:noise", "noise": "minecraft:a", "xz_scale": 1.0}),
+        d({"type": "minecraft:noise", "noise": "minecraft:a", "y_scale": 1.0}),
+        obj(type="minecraft:shifted_noise", shift_x="minecraft:ref", shift_y=0.0, shift_z="minecraft:ref2", xz_scale=0.25, y_scale=0.0, noise="minecraft:b"),
+        obj(type="minecraft:shifted_noise", shift_x=0.0, shift_y={"type": "constant", "argument": 1.0}, shift_z=0.0, xz_scale=0.0, y_scale=1.0, noise="minecraft:a"),
+        d({"type": "minecraft:shifted_noise", "shift_x": 0.0, "shift_y": 0.0, "shift_z": 0.0, "xz_scale": 0.0, "y_scale": 0.0}),
+        d({"type": "minecraft:shifted_noise", "shift_x": 0.0, "shift_y": 0.0, "shift_z": 0.0, "xz_scale": 0.0, "y_scale": 0.0, "noise": "minecraft:missing"}),
+        d({"type": "minecraft:shifted_noise", "shift_x": None, "shift_y": 0.0, "shift_z": 0.0, "xz_scale": 0.0, "y_scale": 0.0, "noise": "minecraft:a"}),
+        d({"type": "minecraft:shifted_noise", "shift_x": 0.0, "shift_y": "minecraft:missing", "shift_z": 0.0, "xz_scale": 0.0, "y_scale": 0.0, "noise": "minecraft:a"}),
+    ])
+    # Shift noise holders accept strings or inline NoiseParameters.
+    for kind in ["shift", "shift_a", "shift_b"]:
+        cases.extend([
+            obj(type="minecraft:" + kind, argument="minecraft:a"),
+            d({"type": "minecraft:" + kind, "argument": {"firstOctave": -3, "amplitudes": [1.0]}}),
+            d({"type": "minecraft:" + kind}),
+            d({"type": "minecraft:" + kind, "argument": None}),
+            d({"type": "minecraft:" + kind, "argument": 1}),
+            d({"type": "minecraft:" + kind, "argument": "minecraft:missing"}),
+            d({"type": "minecraft:" + kind, "argument": {"firstOctave": -3}}),
+        ])
+    # weird_scaled_sampler.
+    cases.extend([
+        obj(type="minecraft:weird_scaled_sampler", input="minecraft:ref", noise="minecraft:a", rarity_value_mapper="type_1"),
+        obj(type="minecraft:weird_scaled_sampler", input=0.25, noise="minecraft:b", rarity_value_mapper="type_2"),
+        d({"type": "minecraft:weird_scaled_sampler", "input": 0.25, "noise": {"firstOctave": -3, "amplitudes": [1.0]}, "rarity_value_mapper": "type_1"}),
+        d({"type": "minecraft:weird_scaled_sampler", "input": 0.25, "noise": "minecraft:a", "rarity_value_mapper": "type_3"}),
+        d({"type": "minecraft:weird_scaled_sampler", "input": 0.25, "noise": "minecraft:a", "rarity_value_mapper": "TYPE1"}),
+        d({"type": "minecraft:weird_scaled_sampler", "input": 0.25, "noise": "minecraft:a", "rarity_value_mapper": 1}),
+        d({"type": "minecraft:weird_scaled_sampler", "input": 0.25, "noise": "minecraft:a", "rarity_value_mapper": None}),
+        d({"type": "minecraft:weird_scaled_sampler", "input": 0.25, "noise": "minecraft:a"}),
+        d({"type": "minecraft:weird_scaled_sampler", "input": None, "noise": "minecraft:a", "rarity_value_mapper": "type_1"}),
+        d({"type": "minecraft:weird_scaled_sampler", "input": 0.25, "noise": "minecraft:missing", "rarity_value_mapper": "type_1"}),
+    ])
+    # old_blended_noise ranges (scales 0.001..1000, smear 1..8).
+    for scale in ["0.001", "0.000999999999", "1", "1000", "1000.0000001", "1e999", "null", "true", '"1"']:
+        cases.append(
+            '{"type":"minecraft:old_blended_noise","xz_scale":' + scale
+            + ',"y_scale":1.0,"xz_factor":1.0,"y_factor":1.0,"smear_scale_multiplier":2.0}'
+        )
+    for smear in ["1", "0.999999999", "8", "8.000000001", "1e999", "null", "true", '"-1"']:
+        cases.append(
+            '{"type":"minecraft:old_blended_noise","xz_scale":1.0,"y_scale":1.0,'
+            '"xz_factor":1.0,"y_factor":1.0,"smear_scale_multiplier":' + smear + "}"
+        )
+    cases.extend([
+        d({"type": "minecraft:old_blended_noise", "xz_scale": 1.0, "y_scale": 1.0, "xz_factor": 1.0, "y_factor": 1.0}),
+        d({"type": "minecraft:old_blended_noise", "xz_scale": 1.0, "y_scale": 1.0, "xz_factor": 1.0, "y_factor": 1.0, "smear_scale_multiplier": 2.0, "unknown": 5}),
+    ])
+    # y_clamped_gradient integer bounds and values.
+    for token in ["-4065", "-4064", "4062", "4063", "null", "true", '"0"', "4294967296", "-4294967296", "16.9", "1e2", "1e999", "12e1", "123e-1"]:
+        cases.append(
+            '{"type":"minecraft:y_clamped_gradient","from_y":' + token
+            + ',"to_y":10,"from_value":1.5,"to_value":-1.5}'
+        )
+        cases.append(
+            '{"type":"minecraft:y_clamped_gradient","from_y":0,"to_y":' + token
+            + ',"from_value":1.5,"to_value":-1.5}'
+        )
+    cases.extend([
+        obj(type="minecraft:y_clamped_gradient", from_y=-4064, to_y=4062, from_value=1.5, to_value=-1.5),
+        obj(type="minecraft:y_clamped_gradient", from_y=0, to_y=0, from_value=-1.0, to_value=1.0),
+        d({"type": "minecraft:y_clamped_gradient", "from_y": 0, "to_y": 10, "from_value": None, "to_value": 1.0}),
+        d({"type": "minecraft:y_clamped_gradient", "from_y": 0, "to_y": 10, "from_value": 1000001, "to_value": 1.0}),
+        d({"type": "minecraft:y_clamped_gradient", "from_y": 0, "to_y": 10, "from_value": 1.0, "to_value": -1000001}),
+    ])
+    # spline nested/constant/empty/field validation.
+    cases.extend([
+        '{"type":"minecraft:spline","spline":0.5}',
+        '{"type":"minecraft:spline","spline":1e999}',
+        '{"type":"minecraft:spline","spline":-0.0}',
+        obj(type="minecraft:spline", spline={"coordinate": "minecraft:ref", "points": [{"location": 0.0, "derivative": 0.0, "value": 0.5}]}),
+        obj(type="minecraft:spline", spline={"coordinate": 0.0, "points": [{"location": 1.0, "derivative": 0.5, "value": 0.5}, {"location": 0.0, "derivative": -0.5, "value": {"coordinate": "minecraft:ref2", "points": [{"location": 0.5, "derivative": 0.0, "value": 1.0}]}}]}),
+        d({"type": "minecraft:spline", "spline": {"coordinate": 0.0, "points": []}}),
+        d({"type": "minecraft:spline", "spline": {"coordinate": 0.0}}),
+        d({"type": "minecraft:spline", "spline": {"points": [{"location": 0.0, "derivative": 0.0, "value": 0.5}]}}),
+        d({"type": "minecraft:spline", "spline": {"coordinate": 0.0, "points": [{"location": 0.0, "derivative": 0.0}]}}),
+        d({"type": "minecraft:spline", "spline": {"coordinate": 0.0, "points": [{"location": 0.0, "value": 0.5}]}}),
+        d({"type": "minecraft:spline", "spline": {"coordinate": 0.0, "points": [{"derivative": 0.0, "value": 0.5}]}}),
+        d({"type": "minecraft:spline", "spline": {"coordinate": "minecraft:missing", "points": [{"location": 0.0, "derivative": 0.0, "value": 0.5}]}}),
+        d({"type": "minecraft:spline", "spline": [{"coordinate": 0.0, "points": []}]}),
+        d({"type": "minecraft:spline"}),
+    ])
+    # Marker types and stream/constant markers.
+    for kind in ["interpolated", "flat_cache", "cache_2d", "cache_once", "cache_all_in_cell"]:
+        cases.extend([
+            obj(type="minecraft:" + kind, argument=1.0),
+            obj(type="minecraft:" + kind, argument="minecraft:ref"),
+            obj(type="minecraft:" + kind, argument={"type": "constant", "argument": 1.25}),
+            d({"type": "minecraft:" + kind}),
+            d({"type": "minecraft:" + kind, "argument": None}),
+            d({"type": "minecraft:" + kind, "argument": True}),
+            d({"type": "minecraft:" + kind, "argument": []}),
+            d({"type": "minecraft:" + kind, "argument": "minecraft:missing"}),
+            d({"type": "minecraft:" + kind, "argument": 1.0, "unknown": 2}),
+        ])
+    for kind in ["end_islands", "blend_alpha", "blend_offset", "beardifier"]:
+        cases.extend([
+            obj(type="minecraft:" + kind),
+            obj(type="minecraft:" + kind, unknown=1),
+            d({"type": "minecraft:" + kind, "argument": 1.0}),
+        ])
+    cases.extend([
+        obj(type="minecraft:blend_density", argument=1.0),
+        obj(type="minecraft:blend_density", argument="minecraft:ref"),
+        d({"type": "minecraft:blend_density"}),
+        d({"type": "minecraft:blend_density", "argument": None}),
+        d({"type": "minecraft:blend_density", "argument": True}),
+        d({"type": "minecraft:blend_density", "argument": "minecraft:missing"}),
+        '{"type":"minecraft:end_islands","type":"minecraft:blend_alpha"}',
+        '{"type":"minecraft:add","type":"minecraft:mul","argument1":1.0,"argument2":2.0}',
+    ])
+    return cases
+
+
 def settings_corpus(resources):
     for text in resources.values():
-        # The noise member contains integers in bundled resources. Keep all
-        # synthetic numeric tokens below raw for Gson integer conversion cases.
-        yield "noise_settings "+json.dumps(json.loads(text)["noise"],separators=(",",":"))
-    minima = [-2**31,-2033,-2032,-2031,-65,-64,-16,-1,0,1,16,2031,2032,2**31-1]
-    heights = [-2**31,-16,-1,0,1,15,16,128,384,4063,4064,4065,2**31-1]
+        yield "noise_settings " + json.dumps(json.loads(text)["noise"], separators=(",", ":"))
+    minima = [-2**31, -2033, -2032, -2031, -65, -64, -16, -1, 0, 1, 16, 2031, 2032, 2**31 - 1]
+    heights = [-2**31, -16, -1, 0, 1, 15, 16, 128, 384, 4063, 4064, 4065, 2**31 - 1]
     for minimum in minima:
         for height in heights:
-            yield f'noise_settings {{"min_y":{minimum},"height":{height}}}'
+            yield f'noise_settings {{"min_y":{minimum},"height":{height},"size_horizontal":1,"size_vertical":2}}'
             yield f"settings_create {minimum} {height}"
-    for field in ["min_y","height"]:
-        for value in ["null","true",'"16"',"4294967296","4294967312","-4294967312.999999999999","15.9999999999999999999","16.9999999999999999999","16e0","16e-1","16e99"]:
-            yield 'noise_settings {"'+field+'":'+value+','+('"height":16' if field == "min_y" else '"min_y":0')+'}'
-    for text in ['{}','[]','null','{"min_y":0}','{"height":0}','{"min_y":0,"height":16,"height":32,"ignored":0}']:
-        yield "noise_settings "+text
+    fields = ["min_y", "height", "size_horizontal", "size_vertical"]
+    tokens = [
+        "null", "true", '"16"', "4294967296", "4294967312",
+        "-4294967312.999999999999", "15.9999999999999999999",
+        "16.9999999999999999999", "16e0", "16e-1", "16e99",
+        "1.9999999999999999999", "4294967297", "0", "1", "4", "5",
+    ]
+    for field in fields:
+        for value in tokens:
+            fixed = {"min_y": "0", "height": "16", "size_horizontal": "1", "size_vertical": "2"}
+            fixed[field] = value
+            yield "noise_settings {" + ",".join(f'"{k}":{v}' for k, v in fixed.items()) + "}"
+    for text in [
+        '{}', '[]', 'null', '{"min_y":0}',
+        '{"height":0,"size_horizontal":1,"size_vertical":2}',
+        '{"min_y":0,"height":16}',
+        '{"min_y":0,"height":16,"size_horizontal":1}',
+        '{"min_y":0,"height":16,"size_vertical":2}',
+        '{"min_y":0,"height":16,"size_horizontal":1,"size_vertical":2}',
+        '{"min_y":0,"height":16,"size_horizontal":1,"size_vertical":2,"ignored":0}',
+        '{"min_y":0,"height":16,"height":32,"size_horizontal":1,"size_vertical":2}',
+        '{"min_y":0,"height":16,"size_horizontal":1,"size_vertical":2,"size_horizontal":3}',
+        '{"min_y":0,"height":16,"size_horizontal":null,"size_vertical":2}',
+        '{"min_y":0,"height":16,"size_horizontal":1,"size_vertical":null}',
+    ]:
+        yield "noise_settings " + text
 
 
 def aquifer_corpus():
@@ -187,7 +516,11 @@ def noise_aquifer_corpus(bundle, resources):
     def gradient(axis, low, high, start, end):
         return {"type":"gradient","axis":axis,"from_coordinate":low,"to_coordinate":high,"from_value":start,"to_value":end}
     base={"barrier":0,"fluid_level_floodedness":gradient("x",-96,96,-1,1),"fluid_level_spread":gradient("y",-4,4,-1,1),"lava":gradient("z",-4,4,-1,1),"exclusion":0,"surface_level":96}
-    origins=[[0,-64,0],[-16,-80,32],[33554416,-64,-33554432],[2147483600,-64,-2147483600]]
+    # 1.21.5's Aquifer builds a chunk-scoped grid and packs locations into
+# BlockPos's signed 26-bit coordinates; use chunk-aligned world-border
+# extremes here (the old 26.3 fixture used 33554416/2147483600, outside
+# 1.21.5's valid BlockPos coordinate range and world border).
+    origins=[[0,-64,0],[-16,-80,32],[30000000,-64,-30000000],[-30000000,-64,30000000]]
     float_bits=["00000000","80000000","00000001","80000001","3f800000","bf800000","3f19999a","3f4ccccd","7f800000","ff800000","7fc00000","7f800001","7f7fffff","ff7fffff"]
     for scenario in range(160):
         f=fixture(origins[scenario%len(origins)],count=192)
@@ -225,8 +558,10 @@ def noise_aquifer_corpus(bundle, resources):
             f["config"]=json.dumps(config,separators=(",",":"));f["fail"]=[field,occurrence]
             f["queries"]=[[x,y,z,"bfb999999999999a"] for x in range(16) for y in [-40,-30,-20,-10,0] for z in [0,7,15]]
             if field==0:
-                f["sizes"]=[32,96,32]
-                f["queries"]=[[x,y,z,"bfb999999999999a"] for x in range(32) for y in [-40,-30,-20,-10,0,10,20,30] for z in range(0,32,3)]
+                # 1.21.5 Aquifer grids are one 16x16 chunk column; keep the
+                # taller 96-block volume and cover its full chunk footprint.
+                f["sizes"]=[16,96,16]
+                f["queries"]=[[x,y,z,"bfb999999999999a"] for x in range(16) for y in range(-40,41,2) for z in range(0,16,2)]
             f["queries"] += f["queries"][:64]
             yield emit(0,field%2,"minecraft:overworld",f)
     # Required-field codecs and malformed roots are validated before binding.
@@ -246,14 +581,17 @@ def index_corpus():
         return f"index {branching} "+json.dumps({"entries":entries,"targets":targets},separators=(",",":"))
     def entry(coordinates, offset=0):
         return {"coordinates":coordinates,"offset":offset}
+    # 1.21.5 Climate.ParameterList builds a fixed six-child RTree; the command
+    # keeps a branching slot (always 6) for transport compatibility with the
+    # bounded Rust API while testing only native 1.21.5 tree construction.
+    branching = 6
     # Warm ties deliberately differ from a fresh index and brute list order.
     ties = [entry([[x,x]]+[[0,0]]*5) for x in [-10,10]]
-    yield command(19,ties,[[x]+[0]*5 for x in [10,0,-10,0,10,0]])
-    for branching in [2,19,32]:
-        yield command(branching,[entry([[0,0]]*6) for _ in range(40)],[[0]*6,[1]*6,[0]*6])
-    yield command(19,[],[[0]*6])
-    for branching in range(2,33):
-        counts = sorted({1,branching-1,branching,branching+1,branching**2-1,branching**2,branching**2+1})
+    yield command(branching,ties,[[x]+[0]*5 for x in [10,0,-10,0,10,0]])
+    yield command(branching,[entry([[0,0]]*6) for _ in range(40)],[[0]*6,[1]*6,[0]*6])
+    yield command(branching,[],[[0]*6])
+    for scale in range(2,33):
+        counts = sorted({1,scale-1,scale,scale+1,scale**2-1,scale**2,scale**2+1})
         for count in counts:
             entries = []
             for i in range(count):
@@ -268,13 +606,16 @@ def index_corpus():
             targets = [[rng.randrange(-30000,30001) for _ in range(6)] for _ in range(32)]
             targets += targets[:8]
             yield command(branching,entries,targets)
+    for count in [5,6,7,35,36,37,215,216,217,1295,1296,1297,7775,7776,7777,46655,46656,46657]:
+        entries = [entry([[i%17-8,i%17-8]]*6,i%3) for i in range(count)]
+        yield command(branching,entries,[[x]*6 for x in [-10,0,10,0]])
     for count in [6858,6859,6860,65536]:
         entries = [entry([[0,0]]*6) if count == 65536 else entry([[i%17-8,i%17-8]]*6,i%3) for i in range(count)]
-        yield command(19,entries,[[x]*6 for x in [-10,0,10,0]])
+        yield command(branching,entries,[[x]*6 for x in [-10,0,10,0]])
     extremes = [-2**63,-2**63+1,-2**31,-1,0,1,2**31-1,2**63-2,2**63-1]
-    for count in [1,2,19,20,362]:
+    for count in [1,2,6,7,362]:
         entries = [entry([[rng.choice(extremes),rng.choice(extremes)] for _ in range(6)],rng.choice(extremes)) for _ in range(count)]
-        yield command(19,entries,[[rng.choice(extremes) for _ in range(6)] for _ in range(128)])
+        yield command(branching,entries,[[rng.choice(extremes) for _ in range(6)] for _ in range(128)])
 
 
 def main():
@@ -304,6 +645,14 @@ def main():
         return {"minecraft:"+name[len(prefix):-5]:text for name,text in resources.items()}
     bundle = build/"registries.json"
     named_settings = named(settings,"noise_settings")
+    synthetic_noise_entries = synthetic_noises()
+    synthetic_density_entries = synthetic_densities()
+    bundle_noises = dict(named(resources,"noise"))
+    bundle_noises.update(synthetic_noise_entries)
+    bundle_densities = dict(named(densities,"density_function"))
+    bundle_densities.update(synthetic_density_entries)
+    density_fixture_path = build/"density-fixture.json"
+    density_fixture_path.write_text(json.dumps(density_fixture(),separators=(",",":")),encoding="utf-8")
     source = lab.ROOT/"mods/horizon/src/test/java/dev/horizonlab/parity/VanillaWorldgenOracle.java"
     exporter = source.with_name("VanillaBiomeExport.java")
     tag_exporter = source.with_name("VanillaTagExport.java")
@@ -335,8 +684,9 @@ def main():
         if block_elements is not None and elements != block_elements: raise ValueError("client/server block identifiers differ")
         block_elements = elements
         tag_export_files[side] = exported
-    bundle.write_text(json.dumps({"tags":tags,"block_elements":block_elements,"noises":named(resources,"noise"),"densities":named(densities,"density_function"),"settings":named_settings,"presets":preset_tables},separators=(",",":")),encoding="utf-8")
+    bundle.write_text(json.dumps({"tags":tags,"block_elements":block_elements,"noises":bundle_noises,"densities":bundle_densities,"settings":named_settings,"presets":preset_tables},separators=(",",":")),encoding="utf-8")
     commands = list(corpus(resources))
+    commands.extend(f"density_function {density_fixture_path} {text}" for text in density_codec_corpus())
     commands.extend(climate_corpus())
     commands.extend(index_corpus())
     commands.extend(climate_codec_corpus())
@@ -353,11 +703,12 @@ def main():
                     commands.append(f"router {seed} {legacy} {optimized} {bundle} {name}")
     inputs = build/"inputs.txt"
     inputs.write_text("\n".join(commands)+"\n",encoding="utf-8")
-    fixture_paths = [bundle,inputs,*preset_files.values(),*tag_export_files.values()]
+    fixture_paths = [bundle,inputs,density_fixture_path,*preset_files.values(),*tag_export_files.values()]
     tested_fixtures = base.source_hashes(fixture_paths)
-    base.run(["cargo","build","--release","--bin","horizon-worldgen-parity"])
+    # The fast profile is optimized without thin LTO; never --release.
+    base.run(["cargo","build","--profile","fast","--bin","horizon-worldgen-parity"])
     metadata = json.loads(subprocess.check_output(["cargo","metadata","--no-deps","--format-version","1"],cwd=lab.ROOT,text=True))
-    binary = Path(metadata["target_directory"])/"release"/("horizon-worldgen-parity.exe" if os.name == "nt" else "horizon-worldgen-parity")
+    binary = Path(metadata["target_directory"])/"fast"/("horizon-worldgen-parity.exe" if os.name == "nt" else "horizon-worldgen-parity")
     candidate = build/"rust.txt"
     with inputs.open("rb") as stdin,candidate.open("wb") as stdout: base.run([str(binary)],stdin=stdin,stdout=stdout)
     injected_failures = Counter()
@@ -379,13 +730,14 @@ def main():
     base.ensure_sources_unchanged(fixture_paths,tested_fixtures)
     report = {"schema":1,"minecraft":lock["minecraft"]["version"],"platform":platform.platform(),
               "java":subprocess.check_output(["java","--version"],text=True).splitlines()[0],"rustc":subprocess.check_output(["rustc","--version"],text=True).strip(),
-              "manifest_sha1":lock["minecraft"]["manifest_sha1"],"commands":len(commands),"command_counts":dict(Counter(line.split()[0] for line in commands)),"noise_aquifer_injected_failures":dict(injected_failures),"noise_aquifer_outcomes":dict(aquifer_outcomes),"block_tag_entries":len(tags),"block_identifier_entries":len(block_elements),"block_tag_resources_sha256":{name:hashlib.sha256(text.encode("utf-8")).hexdigest() for name,text in tags.items()},"noise_registry_entries":len(resources),"density_registry_entries":len(densities),"noise_settings_entries":len(settings),"biome_parameter_entries":{name:len(json.loads(text)) for name,text in preset_tables.items()},
+              "manifest_sha1":lock["minecraft"]["manifest_sha1"],"commands":len(commands),"command_counts":dict(Counter(line.split()[0] for line in commands)),"noise_aquifer_injected_failures":dict(injected_failures),"noise_aquifer_outcomes":dict(aquifer_outcomes),"block_tag_entries":len(tags),"block_identifier_entries":len(block_elements),"block_tag_resources_sha256":{name:hashlib.sha256(text.encode("utf-8")).hexdigest() for name,text in tags.items()},"noise_registry_entries":len(resources),"synthetic_noise_entries":len(synthetic_noise_entries),"density_registry_entries":len(densities),"synthetic_density_entries":len(synthetic_density_entries),"noise_settings_entries":len(settings),"biome_parameter_entries":{name:len(json.loads(text)) for name,text in preset_tables.items()},
               "biome_tables_sha256":{name:hashlib.sha256(text.encode("utf-8")).hexdigest() for name,text in preset_tables.items()},"fixtures_sha256":tested_fixtures,
               "noise_resources_sha256":{name:hashlib.sha256(text.encode("utf-8")).hexdigest() for name,text in resources.items()},
               "density_resources_sha256":{name:hashlib.sha256(text.encode("utf-8")).hexdigest() for name,text in densities.items()},
+              "synthetic_density_resources_sha256":{name:hashlib.sha256(text.encode("utf-8")).hexdigest() for name,text in synthetic_density_entries.items()},
               "noise_settings_resources_sha256":{name:hashlib.sha256(text.encode("utf-8")).hexdigest() for name,text in settings.items()},
               "inputs_sha256":lab.digest(inputs,"sha256"),"rust_output_sha256":lab.digest(candidate,"sha256"),"sources_sha256":tested_sources,"references":references,
-              "scope":"Direct normal-noise JSON decoding using the actual pinned vanilla CODEC. Every bundled noise registry resource, explicit/default parameters, empty and full amplitude modifiers, normalization modes, inclusive field bounds with signed-zero comparator ordering, malformed types, null fields, duplicate and ignored keys, decimal/exponent integer truncation and wrapping, signed zero, seeded modern/legacy and Nether construction, octave metadata, range and normalization bits, scalar noise values and parent random state. JSON resource contents stay private. Strict JSON parsing; no claim for Gson's permissive non-JSON syntax. Bundled density registries are also decoded with actual vanilla registry-aware CODECs: named forward references, all bundled function kinds, declared range/axes, raw compilation errors, seeded optimized roots, cache allocation, scalar values, strided bulk values, repeated cache hits and surface-volume errors are compared using RandomState's actual compile context. All seven bundled noise-setting resources contribute their actual eight-field NoiseRouter.CODEC objects to RandomState. Router fields are compiled in declaration order with a shared compiler/context; cache allocation, raw/optimized scalar and repeated strided volume values, successful single-layer surface volumes and invalid surface-volume shapes are compared. Actual RandomState climate sampler binding and quart-to-block coordinate wrapping are checked at ordinary and extreme positions. Float-to-long climate quantization and long-to-float conversion include subnormals, signed zeros, NaNs, infinities, cast saturation and seeded random bit patterns. Actual vanilla Climate.Parameter and ParameterPoint JSON codecs compare scalar, two-element list and min/max object intervals, float endpoint bounds/ordering, required coordinate/offset fields, negative zero, precision-sensitive float parsing, malformed types and duplicate keys. Climate parameter distances, wrapping squared fitness, stable search-tree leaf order and nearest lookup are compared across every supported branching value 2..32, sizes around branch powers, the 65536-entry API bound, duplicates, warm ties, fresh lookups, brute-force lookup and extreme signed-long endpoints/targets. The Rust tree is immutable with per-worker search state instead of hidden thread locals; invalid or degenerate searches return typed errors. Inline arbitrary distance metrics and behavior outside the bounded API are not covered. Built-in Overworld and Nether quantized biome parameter tables are exported independently by each authenticated JAR and required to agree before Rust consumes them. The Rust multi-noise resolver and actual vanilla MultiNoiseBiomeSource compare biome identities through scalar climate queries and prepared bulk quart volumes, including forward/reverse/repeated query order, wrapped extreme origins and shared previous-result state. Biome holder keys in the reference are registration placeholders; no biome property or gameplay behavior is evaluated. The Rust loader reads a Horizon quantized table format, not the vanilla biome codec, and the preset builders themselves have not been ported. Source and private fixture mutations during validation invalidate the report. The two-field 26.3 NoiseSettings codec, create helper and LevelHeightAccessor clamping are also compared across bundled noise members, dimension/alignment bounds, zero/negative runtime heights, disjoint ranges, wrapped integer arithmetic and decimal/exponent integer conversion. Global fluid cutoff selection and the actual disabled Aquifer implementation are compared with original default block-state identities, extreme sea levels/coordinates, signed-zero/subnormal/nonfinite density and counted picker calls; developer fluid-disable behavior is outside the regular-mode corpus. The actual noise-based Aquifer.Config codec and runtime are compared across bundled aquifer settings, modern/legacy world-seeded aquifer factories, synthetic density roots, nondefault water/lava states, cave/void air, nonfinite sampler overrides, strided volume extents, wrapped coordinates, repeated and reversed queries, counted picker calls, sampler call order/values, injected failures and retry state, scheduling flags, populated location/status caches and sorted surface-cache entries. Oversized or wrapped-invalid grid allocations and developer fluid-disable behavior are outside the bounded regular-mode API. Terrain filling is not yet validated. Router, vertical noise and optional aquifer members are decoded from each noise-setting resource; complete NoiseGeneratorSettings, material rules, nonempty world fields, biome registry/codecs and complete chunk biome assignment, generated chunks, gameplay and rendering remain pending. TagEntry and TagFile codecs, ordered resource-stack replacement, first-occurrence member deduplication, required/optional dependency cycle pruning, lookup order and flags, missing-reference partial results and all bundled block tag members are also compared with actual vanilla TagLoader. Block identifier tables are exported independently by authenticated client/server JARs and required to agree. The bounded tag API supports at most 8192 tags, dependency depth 256 and Java hash buckets without tree nodes; hash-tree ordering and pathological self-cycle failures remain pending. No heightmap or complete terrain integration follows from tag resolution. Inline noise holders and general codec behavior beyond the covered fixtures remain pending."}
+              "scope":"Minecraft 1.21.5 world-generation JSON codec parity against the pinned named vanilla JARs. Noise: native `NoiseParameters.DIRECT_CODEC` (`firstOctave` int conversion/truncation/wrapping, required `amplitudes` list, zero/negative/finite-boundary/overflow-to-infinity values, no length or finiteness bound, null/malformed types, duplicate and ignored keys, unused legacy 26.3 keys ignored), NormalNoise definition valueFactor/range metadata and nonzero octave metadata with f64 bit output, modern/legacy and Nether construction, scalar samples and parent RNG state. Density codecs: native 1.21.5 `DensityFunctions.DIRECT_CODEC` boundary/malformed cases against a deterministic fixture registry covering every registered 1.21.5 type and field codec (including constant range, DIRECT_CODEC-only clamp input, HOLDER_HELPER references, inline NoiseParameters holders, shifted_noise, weird_scaled_sampler type_1/type_2, old_blended_noise scale bounds, y_clamped_gradient int bounds, splines, markers, unit markers, enum and malformed/duplicate keys). The fixture is decoded by both sides; inline noise holders parse but are not wired/evaluated because 1.21.5 RandomState rejects keyless holders. Registry/router: all 35 bundled density functions plus deterministic synthetic entries covering every native 1.21.5 density type absent from the resources; named forward references; declared f64 min/max matching DensityFunction.minValue/maxValue including legacy Nether/SHIFT noise substitution, clamp bounds, BlendDensity infinities, WorldField markers and full 1.21.5 EndIslands; semantic X/Y/Z axes; per-root distinct Marker compile counts (optimized cumulative counts and raw pass-through evaluation); full f64 scalar values and repeated strided volumes including single-layer surface volumes; the 15-field native noise_router selecting the same eight fields as the oracle (initial_density_without_jaggedness relabeled chunk_surface_level), RandomState-style wiring and climate sampler binding; biome identities at scalar and prepared bulk quart positions. Settings: four-field 1.21.5 NoiseSettings.CODEC bounds/alignment, create helper, LevelHeightAccessor clamping and malformed types. Climate parameter/index codecs, quantization, biome presets, TagEntry/TagFile/TagLoader, DisabledAquifer and noise-based Aquifer fixtures are compared with all double density/noise events in canonical unsigned f64 bits; the climate index corpus uses the fixed six-child 1.21.5 RTree, and the noise-aquifer fixtures use 1.21.5 chunk-scoped 16x16 grids, chunk-aligned world-border extremes, the oracle constructor surface-volume/cache/skip adapter and per-field injected-failure call counters (the old 32x32 multi-chunk grid, >world-border 26-bit BlockPos coordinates and shared failure counter were 26.3-only test transport). Dual-shape acceptance: Rust also accepts prepared 26.3 noise/density/settings forms (`base_octave`/`amplitude_modifiers`, `input`/`left`/`right`/`from_coordinate`, legacy cache/interpolated/end_outer_islands/gradient, eight-field chunk_surface_level routers) so existing game bundles keep loading; those legacy aliases are intentionally broader than the strict 1.21.5 codec and are not expected to be rejected by the Rust parser. Not covered: Gson permissive non-JSON syntax; inline noise holders reaching RandomState/seeded compilation; complete NoiseGeneratorSettings/surface-rule codecs, material rules, terrain/aquifer equivalence beyond the existing fixtures, biome property codecs, chunk generation, gameplay and rendering. Source and private fixture mutations during validation invalidate the report."}
     lab.write_json(report_path,report)
     print(f"Scoped world-generation codec parity passed: {report_path}")
 

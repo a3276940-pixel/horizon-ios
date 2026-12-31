@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no AtlasGlyphProvider, GlyphSource, TextRenderable, EffectGlyph, BakedSheetGlyph, Font.Provider, GlyphInfo.simple or inline-object component/contents API; inline objects are a 26.3 feature.
+ * 1.21.5 replacement plan: Retire from the 1.21.5 gate; keep a Rust-only unit test if Horizon implements inline objects, otherwise drop the feature test.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

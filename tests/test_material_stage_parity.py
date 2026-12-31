@@ -44,9 +44,14 @@ class MaterialStageCorpusTests(unittest.TestCase):
         self.assertEqual({f['legacy'] for f in generated}, {False, True})
         self.assertTrue(any(abs(f['cx']) > 1_000_000 for f in generated))
         for f in generated:
-            self.assertEqual(f['preliminary'], f['router']['chunk_surface_level'])
+            self.assertEqual(f['preliminary'], 0)
+            self.assertEqual(f['rule'], 'minecraft:overworld')
+            self.assertEqual(f['rust_router'], f['router'])
+            self.assertEqual(f['noise_size_horizontal'], 1)
+            self.assertEqual(f['noise_size_vertical'], 2)
             self.assertEqual(f['initial'], [])
             self.assertEqual(f['aquifers'], {'barrier': 0})
+            self.assertIsNone(f['possible'])
             self.assertTrue(f['biome_zoom'])
 
     def test_carving_masks_have_disjoint_runs_and_surface_restoration_inputs(self):
@@ -72,7 +77,7 @@ class MaterialStageCorpusTests(unittest.TestCase):
         self.assertTrue(any(q[0] == -16 and q[2] == 30000000 for q in queries))
         self.assertTrue(any(q[0] == -1 and q[2] == 30000015 for q in queries))
 
-    def test_generated_neighborhood_uses_preset_possible_biomes(self):
+    def test_generated_neighborhood_uses_end_source_without_possible_biomes(self):
         names = ['stone', 'water', 'air', 'cave_air', 'void_air', 'oak_log', 'oak_leaves', 'netherrack', 'end_stone']
         facts = {'defaults': {'minecraft:' + name: i for i, name in enumerate(names)}}
         setting = {'noise': {'min_y': 0, 'height': 128}, 'sea_level': 63,
@@ -82,13 +87,10 @@ class MaterialStageCorpusTests(unittest.TestCase):
         fixtures = list(stage.corpus(facts, {'minecraft:plains': ''}, {'minecraft:end': json.dumps(setting)}, presets))
         generated = [f for f in fixtures if 'biome_source' in f]
         self.assertEqual(len(generated), 6)
-        self.assertTrue(all(f['biome_source'] == 'end' for f in generated))
         for f in generated:
-            if f['legacy']:
-                self.assertEqual(len(f['possible']), 5)
-                self.assertIn('minecraft:small_end_islands', f['possible'])
-            else:
-                self.assertIsNone(f['possible'])
+            self.assertEqual(f['biome_source'], 'end')
+            self.assertEqual(f['biome_preset'], 'minecraft:overworld')
+            self.assertIsNone(f['possible'])
 
 
 if __name__ == '__main__':

@@ -103,7 +103,7 @@ ChunkTrackingView.Positioned.squareIntersects	skip:java		optimisation that picks
 ChunkTrackingView.Positioned.contains	port	crates/horizon-client/src/lan/hub.rs::tracked	
 ChunkTrackingView.Positioned.forEach	inline	crates/horizon-client/src/lan/hub.rs::requeue	loops the view's square around the centre
 ColumnPos.asLong	skip:java		key packing
-DemoMode	missing		minor: no demo mode: no demo timer, intro hints or five day limit (the dedicated server's --demo argument is accepted and ignored)
+DemoMode	missing		kept missing: Horizon has no demo mode (no demo timer, intro hints or five-day limit, no ClientboundGameEventPacket demo event 5 handling; the HUD demo flag is always false); the dedicated server's --demo argument is accepted and ignored (game/dedicated.rs)
 DistanceManager.runAllUpdates	port	crates/horizon-client/src/ticket_levels.rs::ChunkTickets::update	levels rebuilt when sources change
 DistanceManager.addPlayer	inline	crates/horizon-client/src/game.rs::Game::update_chunk_tickets	players are tickets sources each tick
 DistanceManager.removePlayer	inline	crates/horizon-client/src/game.rs::Game::update_chunk_tickets	a player gone from the level drops out of the sources

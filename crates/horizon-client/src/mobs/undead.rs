@@ -127,11 +127,10 @@ pub fn register(m: &mut Mob) {
                 )
                 .interval(10),
             );
-            // DrownedMoveControl, AmphibiousPathNavigation, no water malus.
+            // DrownedMoveControl, switching between GroundPathNavigation
+            // and WaterBoundPathNavigation (`updateSwimming`), no water malus.
             m.ai.mov.kind = super::control::MoveKind::Custom;
-            m.ai.nav.kind = super::nav::NavKind::Amphibious {
-                prefers_shallow: false,
-            };
+            m.ai.nav.kind = super::nav::NavKind::Ground;
             m.ai.nav.can_float = false;
             m.set_malus(super::path::PathType::Water, 0.0);
         }
@@ -201,10 +200,17 @@ pub fn drowned_wants_to_swim(m: &Mob, w: &super::MobWorld) -> bool {
     m.extra.flag2 || m.target_info(w).is_some_and(|t| in_water_at(w, t.position))
 }
 /// `Drowned.updateSwimming`: swimming under water while it wants to. `flag`
-/// holds `isSwimming`, which clients take from the entity's shared flags.
+/// holds `isSwimming`, which clients take from the entity's shared flags;
+/// on land the ground navigation paths, under water the water navigation.
 pub fn drowned_update_swimming(m: &mut Mob, w: &super::MobWorld) {
-    m.extra.flag =
+    let swimming =
         !m.no_ai && m.was_eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w);
+    m.extra.flag = swimming;
+    m.ai.nav.kind = if swimming {
+        super::nav::NavKind::Water { breach: false }
+    } else {
+        super::nav::NavKind::Ground
+    };
 }
 /// A drowned on a client: `LivingEntity.updateSwimAmount` follows the
 /// swimming flag (`Drowned.isVisuallySwimming`).
@@ -465,7 +471,9 @@ fn drowned_close_to_next_pos(m: &Mob) -> bool {
         m.distance_sqr(Vec3::new(f64::from(t[0]), f64::from(t[1]), f64::from(t[2]))) < 4.0
     })
 }
-/// Zombie drowning conversion (Zombie.DrowningTracker) and husk -> zombie.
+/// Zombie.drowningTracker: `Zombie.tick` under-water conversion and husk ->
+/// zombie (1.21.5: a started conversion keeps counting down; leaving water
+/// only resets the non-converting `inWaterTime` timer).
 /// `ZombifiedPiglin.customServerAiStep`: faster and loud while angry,
 /// forgetting the player when the anger runs out, rallying the others.
 fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
@@ -565,17 +573,20 @@ fn skeleton_freezing(m: &mut Mob, cx: &mut Cx) {
         if m.extra.counter2 == 0 {
             // ConversionTracker.doConversion: convertTo(STRAY,
             // ConversionParams.single(this, true, true)).
+            let pos = [
+                m.position.x.floor() as i32,
+                m.position.y.floor() as i32,
+                m.position.z.floor() as i32,
+            ];
             convert(m, "minecraft:stray", cx);
             // levelEvent 1048: the conversion sound at the stray, unless it
             // is silent.
             if !m.silent {
-                let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
-                cx.events.push(MobEvent::Sound(
-                    "entity.skeleton.converted_to_stray",
-                    m.center(),
-                    2.0,
-                    pitch,
-                ));
+                cx.events.push(MobEvent::LevelEvent {
+                    id: 1048,
+                    pos,
+                    data: 0,
+                });
             }
         }
     } else {
@@ -604,31 +615,43 @@ pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         return zombified_piglin_step(m, cx);
     }
     if matches!(m.species(), Species::Zombie | Species::Husk) && m.alive() {
-        if m.extra.counter2 > 0 && !m.fluids.eye_in_water {
-            // ConversionTracker.tick: leaving the water ends a started
-            // conversion too.
-            m.extra.counter = -1;
-            m.extra.counter2 = 0;
-        } else if m.extra.counter2 > 0 {
+        if m.extra.counter2 > 0 {
+            // Zombie.tick: under-water conversion keeps counting down even
+            // when the mob leaves the water or its eyes are no longer in it.
             m.extra.counter2 -= 1;
             if m.extra.counter2 == 0 {
-                let (kind, sound) = if m.species() == Species::Husk {
-                    ("minecraft:zombie", "entity.husk.converted_to_zombie")
+                let (kind, event) = if m.species() == Species::Husk {
+                    ("minecraft:zombie", 1041)
                 } else {
-                    ("minecraft:drowned", "entity.zombie.converted_to_drowned")
+                    ("minecraft:drowned", 1040)
                 };
+                let (pos, silent) = (
+                    [
+                        m.position.x.floor() as i32,
+                        m.position.y.floor() as i32,
+                        m.position.z.floor() as i32,
+                    ],
+                    m.silent,
+                );
                 // ConversionTracker.doConversion: convertTo(type,
                 // ConversionParams.single(this, true, true)); levelEvent
                 // 1040 or 1041 unless the new mob is silent.
                 convert(m, kind, cx);
-                if !m.silent {
-                    cx.events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
+                if !silent {
+                    cx.events.push(MobEvent::LevelEvent {
+                        id: event,
+                        pos,
+                        data: 0,
+                    });
                 }
             }
         } else if m.fluids.eye_in_water {
             m.extra.counter += 1;
             if m.extra.counter >= 600 {
-                m.extra.counter2 = 300;
+                // Zombie.startUnderWaterConversion(300): conversionTime is
+                // 300, and it converts only once a decrement reaches -1;
+                // counter2 is conversionTime plus one.
+                m.extra.counter2 = 301;
             }
         } else {
             m.extra.counter = -1;
@@ -898,6 +921,14 @@ pub fn perform_ranged_attack(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
         start,
         Some(Who::Mob(m.id)),
     );
+    // 1.21.5 carries the arrow's effect in its pickup item's
+    // `minecraft:potion_contents` (`custom_effects`); the live arrow and its
+    // save both carry the component (a plain `minecraft:arrow`, scale 1).
+    if let Some((effect_id, effect_duration)) = effect
+        && let Some(a) = p.arrow.as_mut()
+    {
+        crate::entity_nbt::set_item_custom_effect(&mut a.pickup_item, effect_id, effect_duration);
+    }
     p.set_bonus(super::gear::arrow_bonus(m));
     ignite_for_wither_skeleton(m, &mut p);
     p.shoot(
@@ -1388,6 +1419,92 @@ mod conversion_tests {
         assert_eq!(z.custom_name.as_deref(), Some("Dusty"));
         assert!(z.silent && z.is_baby() && z.extra.left_handed);
         assert_eq!(z.extra.feet.as_deref(), Some("minecraft:golden_boots"));
+    }
+
+    /// 1.21.5 `Zombie.tick`: once the under-water conversion has started
+    /// (`conversionTime` is set), it counts down every tick whether or not
+    /// the zombie is still in water. Leaving the water only resets the
+    /// non-converting `inWaterTime` timer; it no longer cancels a started
+    /// conversion (the old `ConversionTracker` cancel branch did).
+    #[test]
+    fn a_converting_zombie_keeps_converting_out_of_water() {
+        with_test_world(&[], |w, types| {
+            let mut m = Mob::new(
+                1,
+                Arc::new(types.types["minecraft:zombie"].clone()),
+                Vec3::new(0.5, 64.0, 0.5),
+                30.0,
+            );
+            m.fluids.eye_in_water = false;
+            m.extra.counter = 600;
+            m.extra.counter2 = 3;
+            let mut lr = horizon_core::random::LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            custom_server_ai_step(&mut m, &mut cx);
+            assert_eq!((m.extra.counter, m.extra.counter2), (600, 2));
+            assert!(!m.removed, "not converted after one tick");
+            custom_server_ai_step(&mut m, &mut cx);
+            assert_eq!((m.extra.counter, m.extra.counter2), (600, 1));
+            assert!(!m.removed);
+            custom_server_ai_step(&mut m, &mut cx);
+            assert_eq!(m.extra.counter2, 0);
+            assert!(m.removed, "the last conversion tick discards the zombie");
+            assert!(events.iter().any(|e| matches!(
+                e,
+                MobEvent::Convert {
+                    kind: "minecraft:drowned",
+                    ..
+                }
+            )));
+        });
+    }
+
+    /// 1.21.5 `Zombie.startUnderWaterConversion(300)` saves
+    /// `DrownedConversionTime = 300` and converts only after the decrement
+    /// that reaches -1: 301 ticks. Horizon stores `counter2` as
+    /// `conversionTime + 1`, so the start value is 301 and the save's
+    /// `conversion_time(m)` is `counter2 - 1`.
+    #[test]
+    fn water_conversion_starts_at_300_and_converts_after_301_ticks() {
+        with_test_world(&[], |w, types| {
+            let mut m = Mob::new(
+                1,
+                Arc::new(types.types["minecraft:zombie"].clone()),
+                Vec3::new(0.5, 64.0, 0.5),
+                30.0,
+            );
+            m.fluids.eye_in_water = true;
+            m.extra.counter = 599;
+            let mut lr = horizon_core::random::LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            // 600 eye-in-water ticks start the conversion at 300, saved as
+            // counter2 - 1 = 300 (not 299).
+            custom_server_ai_step(&mut m, &mut cx);
+            assert_eq!((m.extra.counter, m.extra.counter2), (600, 301));
+            assert_eq!(m.extra.counter2 - 1, 300);
+            assert!(!m.removed);
+            // The next 300 ticks take conversionTime 300 -> 0.
+            for tick in 1..=300 {
+                custom_server_ai_step(&mut m, &mut cx);
+                assert!(!m.removed, "converted before tick 301 ({tick})");
+            }
+            assert_eq!(m.extra.counter2, 1);
+            assert_eq!(m.extra.counter2 - 1, 0);
+            // The 301st tick reaches -1 in vanilla and converts.
+            custom_server_ai_step(&mut m, &mut cx);
+            assert_eq!(m.extra.counter2, 0);
+            assert!(m.removed, "converts on the 301st decrement");
+        });
     }
 }
 

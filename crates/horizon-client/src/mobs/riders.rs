@@ -192,6 +192,7 @@ pub fn link(mobs: &mut [Mob], rider: u32, vehicle: u32) {
         super::shulker::on_start_riding(m);
         m.extra.mount = Some(vehicle);
         m.extra.passenger = true;
+        m.extra.vehicle_body_yaw = None;
     }
     if let Some(m) = mobs.iter_mut().find(|m| m.id == vehicle) {
         m.extra.rider = Some(rider);
@@ -261,19 +262,19 @@ pub fn stop_riding(m: &mut Mob, at: Option<Vec3>) {
         return;
     }
     m.extra.passenger = false;
+    m.extra.vehicle_body_yaw = None;
     m.extra.boarding_cooldown = BOARDING_COOLDOWN;
     if let Some(at) = at {
         m.position = at;
         m.previous = at;
     }
 }
-/// `Animal.getDismountLocationForPassenger` for a standing passenger of
-/// `width` by `height`: on the floor of the first block around the
-/// vehicle's, going right, left, behind right, behind left, ahead right,
+/// `getDismountLocationForPassenger` for a standing passenger of `width` by
+/// `height`: `Pig` puts the passenger on the floor of the first block around
+/// the pig's, going right, left, behind right, behind left, ahead right,
 /// ahead left, behind and ahead of its facing, where the passenger's box
-/// fits (`DismountHelper.canDismountTo`, without the world border); else on
-/// top of the vehicle. A piglin is no `Animal`: it keeps
-/// `Entity.getDismountLocationForPassenger`, on top of it.
+/// fits (`DismountHelper.canDismountTo`, without the world border); every
+/// other mob inherits `Entity.getDismountLocationForPassenger`, on top of it.
 pub fn dismount_location(w: &MobWorld, vehicle: &Seen, width: f32, height: f32) -> Vec3 {
     // `Entity.getDismountLocationForPassenger`.
     let on_top = Vec3::new(
@@ -281,7 +282,7 @@ pub fn dismount_location(w: &MobWorld, vehicle: &Seen, width: f32, height: f32) 
         vehicle.bounds.max_position().y,
         vehicle.position.z,
     );
-    if vehicle.species == Species::Piglin {
+    if vehicle.species != Species::Pig {
         return on_top;
     }
     let (bx, by, bz) = (
@@ -389,7 +390,7 @@ pub fn drive(m: &mut Mob, w: &MobWorld) {
     if close {
         m.nav_stop();
     } else if m.ai.nav.is_done() || (m.age + m.id).is_multiple_of(10) {
-        m.nav_move_to_entity(w, [t.position.x, t.position.y, t.position.z], 0, 1.0);
+        m.nav_move_to_entity(w, [t.position.x, t.position.y, t.position.z], 1, 1.0);
     }
 }
 pub fn mob_controlled(m: &Mob, w: &MobWorld) -> bool {
@@ -591,6 +592,47 @@ mod tests {
             big.extra.model_scale = 2.0;
             assert!(close(vehicle_attachment(&big, chicken), 0.4375));
         });
+    }
+
+    /// 1.21.5's `getDismountLocationForPassenger`: only `Pig` looks beside
+    /// the vehicle; a hoglin inherits `Entity`'s rule, on top of its box.
+    #[test]
+    fn a_pig_searches_beside_it_while_a_hoglin_keeps_its_rider_on_top() {
+        let _ = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                for cx in -2..2 {
+                    for cz in -2..2 {
+                        world.chunks.insert(
+                            (cx, cz),
+                            std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                        );
+                    }
+                }
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for x in -4..5 {
+                    for z in -4..5 {
+                        world.set(x, 0, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, types| {
+                let kind = |name: &str| std::sync::Arc::new(types.types[name].clone());
+                let hoglin = Mob::new(1, kind("minecraft:hoglin"), Vec3::new(0.5, 1.0, 0.5), 0.0);
+                let at = hoglin.position;
+                let on_top = Vec3::new(at.x, hoglin.bounds().max_position().y, at.z);
+                let seen = hoglin.seen(None);
+                assert_eq!(dismount_location(w, &seen, 0.6, 1.8), on_top);
+                // A pig searches its eight neighbours: facing south (+z), the
+                // first offset is right, west (-x), block (-1, 1, 0).
+                let pig = Mob::new(2, kind("minecraft:pig"), Vec3::new(0.5, 1.0, 0.5), 0.0);
+                let seen = pig.seen(None);
+                assert_eq!(
+                    dismount_location(w, &seen, 0.6, 1.8),
+                    Vec3::new(-0.5, 1.0, 0.5)
+                );
+            },
+        );
     }
 
     /// `Shulker.startRiding`: `setAttachFace(Direction.DOWN)` runs before

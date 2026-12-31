@@ -148,7 +148,7 @@ impl Game<'_> {
         let t = self.res.mob_types().get(kind).cloned()?;
         self.next_entity += 1;
         let mut mob = horizon_client::mobs::Mob::new(
-            self.next_entity,
+            self.next_entity.get(),
             t,
             horizon_core::geometry::Vec3::new(at[0], at[1], at[2]),
             yaw,

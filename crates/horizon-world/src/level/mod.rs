@@ -62,7 +62,7 @@
 //!
 //! let registry = level::data::load_registry(&resources)?;
 //! let behaviours = Behaviours::load(&registry, &resources)?;
-//! let mut ticks = Ticks::new(seed as i32);
+//! let mut ticks = Ticks::unseeded(); // Level.randValue = RandomSource.create().nextInt()
 //! ticks.add_empty_chunk(chunk_pos)?;          // when a chunk loads (remove_chunk on unload)
 //!
 //! // Every server tick:
@@ -566,6 +566,12 @@ pub trait LevelAccess {
     fn alternate_current(&self) -> Option<horizon_server_mods::active::AcUpdateOrder> {
         None
     }
+    /// Carpet's `fastRedstoneDust` rule: redstone wire power is then calculated by
+    /// `redstone::wire_turbo` (`RedstoneWireTurbo`) instead of the vanilla evaluator.
+    /// Off (the default) is vanilla.
+    fn fast_redstone_dust(&self) -> bool {
+        false
+    }
     /// Carpet TIS Addition `dustTrapdoorReintroduced` (1): `RedStoneWireBlock.getConnectingSide`
     /// stops treating a trapdoor as a block wire can climb onto.
     fn wire_ignores_trapdoors(&self) -> bool {
@@ -894,6 +900,14 @@ impl Behaviours {
     pub fn is_solid(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::SOLID)
     }
+    /// `BlockStateBase.blocksMotion()`: legacy solidity, except cobweb and
+    /// bamboo sapling, which never block motion.
+    pub fn blocks_motion(&self, state: BlockStateId) -> bool {
+        let block = self.block(state);
+        block != self.named.cobweb
+            && block != self.named.bamboo_sapling
+            && self.is_solid(state)
+    }
     pub fn is_replaceable(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::REPLACEABLE)
     }
@@ -977,7 +991,23 @@ impl Behaviours {
         correct_tool: bool,
     ) -> bool {
         self.sim(level, ticks)
-            .player_destroy(pos, creative, correct_tool)
+            .player_destroy(pos, None, creative, correct_tool)
+    }
+    /// [`Self::player_destroy_block`] after the caller ran a block's own `playerWillDestroy`
+    /// steps: `will_destroy` is the state they hand on to `Block.playerWillDestroy` (the original
+    /// tripwire that shears disarmed in the world, a decorated pot cracked), which its particles
+    /// and `block_destroy` game event carry instead of the block now in the world.
+    pub fn player_destroy_block_as<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        will_destroy: BlockStateId,
+        creative: bool,
+        correct_tool: bool,
+    ) -> bool {
+        self.sim(level, ticks)
+            .player_destroy(pos, Some(will_destroy), creative, correct_tool)
     }
     /// `IceBlock.playerDestroy` after the drops: mined ice melts into water
     /// unless the tool prevents ice melting (silk touch). `destroyed` is the
@@ -1062,6 +1092,20 @@ impl Behaviours {
     ) -> BlockStateId {
         self.sim(level, ticks)
             .update_from_neighbour_shapes(state, pos)
+    }
+    /// `BlockStateBase.updateNeighbourShapes`: notify the six neighbours that
+    /// the shape of `state` at `pos` changed, with `update_flags` and `limit`.
+    pub fn update_neighbour_shapes<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        state: BlockStateId,
+        pos: BlockPos,
+        update_flags: i32,
+        limit: i32,
+    ) {
+        self.sim(level, ticks)
+            .update_neighbour_shapes(state, pos, update_flags, limit);
     }
     /// `Level.updateNeighborsAt(pos, block)`: notify the six neighbours.
     pub fn update_neighbors_at<L: LevelAccess + ?Sized>(

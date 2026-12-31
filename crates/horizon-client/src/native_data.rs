@@ -53,7 +53,16 @@ mod tests {
             assert!(super::built(id).is_some(), "expected built path: {id:?}");
         }
 
-        for id in ["", "UPPER", "has-hyphen", "../escape", "a/b", "a\\b", "é", &"x".repeat(65)] {
+        for id in [
+            "",
+            "UPPER",
+            "has-hyphen",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "é",
+            &"x".repeat(65),
+        ] {
             assert!(!super::valid_mod_id(id), "expected invalid id: {id:?}");
             assert_eq!(super::built(id), None, "expected rejection: {id:?}");
         }

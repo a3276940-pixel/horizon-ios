@@ -138,6 +138,7 @@ fn draw(
                 ]
             }),
             foil_uv: poly.map(|v| [v[3], v[4]]),
+            foil_decal_uv: None,
             gui_glint_uv: None,
             normal,
             color,
@@ -531,7 +532,16 @@ pub(super) fn submit(
             let sprite = mapped("bed", texture);
             for (layer, foot) in [("bed_head", false), ("bed_foot", true)] {
                 if let (Some(p), Some(r)) = (renderer.part(layer), sprites.get(&sprite).copied()) {
-                    draw(p, "root", pose * bed_piece(foot), &none, r, white, Foil::None, sink);
+                    draw(
+                        p,
+                        "root",
+                        pose * bed_piece(foot),
+                        &none,
+                        r,
+                        white,
+                        Foil::None,
+                        sink,
+                    );
                 }
             }
         }

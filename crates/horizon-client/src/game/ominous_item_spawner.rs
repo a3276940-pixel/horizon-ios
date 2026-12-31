@@ -70,7 +70,7 @@ impl Game<'_> {
     ) {
         self.next_entity += 1;
         self.ominous_spawners.push(OminousItemSpawner {
-            id: self.next_entity,
+            id: self.next_entity.get(),
             item,
             position,
             spawn_item_after: i64::from(delay),
@@ -88,7 +88,7 @@ impl Game<'_> {
             return;
         };
         self.next_entity += 1;
-        let id = self.next_entity;
+        let id = self.next_entity.get();
         let saved = horizon_client::entity_nbt::uuid(&tag);
         // Its saved UUID and the attachments saved under it (#7398).
         self.remember_uuid(id, saved, &tag);
@@ -176,7 +176,10 @@ impl Game<'_> {
                 let from = Vec3::new(p[0], p[1], p[2]);
                 self.shoot_projectile_item(from, [0.0, -1.0, 0.0], &s.item, power, uncertainty);
             }
-            None => self.spawn_item(s.item.clone(), p, super::dispenser::new_item_motion(), 0),
+            None => {
+                let motion = super::dispenser::item_motion(&mut self.world.random);
+                self.spawn_item(s.item.clone(), p, motion, 0)
+            }
         }
         self.level_event_at(3021, at, 1);
         self.post_block_game_event("minecraft:entity_place", at, None, None);

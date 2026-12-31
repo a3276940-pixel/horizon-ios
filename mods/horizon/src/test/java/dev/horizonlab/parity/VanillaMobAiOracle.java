@@ -307,6 +307,31 @@ public final class VanillaMobAiOracle {
 
     static Object get(Object o, String name) throws Exception { return field(o.getClass(), name).get(o); }
 
+    static java.util.concurrent.atomic.AtomicInteger entityCounter() throws Exception {
+        for (Class<?> owner : new Class<?>[] {ServerLevel.class, Entity.class}) {
+            try {
+                return (java.util.concurrent.atomic.AtomicInteger) field(owner, "ENTITY_COUNTER").get(null);
+            } catch (NoSuchFieldException ignored) {
+                // 26.x kept it on ServerLevel, 1.21.5 declares it on Entity.
+            }
+        }
+        throw new NoSuchFieldException("ENTITY_COUNTER");
+    }
+
+    /** A refreshed brain replaces its sensors: keep the deterministic startup phases. */
+    @SuppressWarnings("unchecked")
+    static void preserveSensorPhases(Brain<?> old, Brain<?> neu) throws Exception {
+        Map<Object, Sensor<?>> oldSensors = (Map<Object, Sensor<?>>) get(old, "sensors");
+        Map<Object, Sensor<?>> newSensors = (Map<Object, Sensor<?>>) get(neu, "sensors");
+        for (Map.Entry<Object, Sensor<?>> entry : newSensors.entrySet()) {
+            Sensor<?> prev = oldSensors.get(entry.getKey());
+            if (prev != null) {
+                field(Sensor.class, "timeToTick").setLong(
+                    entry.getValue(), field(Sensor.class, "timeToTick").getLong(prev));
+            }
+        }
+    }
+
     static final class Server extends MinecraftServer {
         static final FeatureFlagSet FEATURES = FeatureFlags.REGISTRY
             .allFlags()
@@ -528,6 +553,8 @@ public final class VanillaMobAiOracle {
                     // hurt it would depend on the scenario order.
                     player.connection.handleAcceptPlayerLoad(new net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket());
                 }
+                // A deterministic voice-pitch random for the never-ticked player (the probe mirrors this).
+                player.getRandom().setSeed(0L);
                 player.setGameMode(s.creative ? GameType.CREATIVE : GameType.SURVIVAL);
                 player.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, s.hand == null ? net.minecraft.world.item.ItemStack.EMPTY
                     : new net.minecraft.world.item.ItemStack(BuiltInRegistries.ITEM.getValue(net.minecraft.resources.ResourceLocation.parse(s.hand))));
@@ -569,6 +596,13 @@ public final class VanillaMobAiOracle {
                 mob.snapTo(spec.x, spec.y, spec.z, spec.yaw, 0.0F);
                 mob.setYHeadRot(spec.yaw);
                 mob.setYBodyRot(spec.yaw);
+                if (mob instanceof net.minecraft.world.entity.monster.Slime slime) {
+                    // SlimeMoveControl captures yRot = 180 * getYRot() / PI at construction, before
+                    // snapTo, from LivingEntity's random initial yRot. Re-sync it to the snapped yaw
+                    // as the probe's cube register does from its spawn yaw.
+                    Object move = field(slime.getClass(), "moveControl").get(slime);
+                    field(move.getClass(), "yRot").setFloat(move, 180.0F * slime.getYRot() / (float) Math.PI);
+                }
                 if (spec.baby) {
                     if (mob instanceof AgeableMob a) a.setBaby(true);
                     else mob.setBaby(true);
@@ -766,10 +800,12 @@ public final class VanillaMobAiOracle {
                 TracingRandom.on = tracing(s) && t >= traceFrom() && t <= traceTo();
                 SOUNDS.clear();
                 for (int i = 0; i < ENTS.size(); i++) {
-                    // Villager.refreshBrain builds a new brain with new gates: seed those too.
+                    // Villager.refreshBrain builds a new brain with new gates and sensors: seed those too.
                     if (ENTS.get(i) instanceof Mob m && m.getBrain() != brains.get(i)) {
+                        Brain<?> oldBrain = brains.get(i);
                         brains.set(i, m.getBrain());
                         seedGates(brains.get(i), seeds.get(i));
+                        preserveSensorPhases(oldBrain, brains.get(i));
                     }
                 }
                 for (int[] hurt : s.hurts) {
@@ -796,7 +832,7 @@ public final class VanillaMobAiOracle {
                 if (s.blocks.stream().anyMatch(Server::isHive)) {
                     // A bee leaving its hive takes the id the probe gives it, 100000 + its index
                     // (goals run in full on ticks where tickCount + id is even).
-                    ((java.util.concurrent.atomic.AtomicInteger) field(ServerLevel.class, "ENTITY_COUNTER").get(null)).set(100000 + ENTS.size() - 1);
+                    entityCounter().set(100000 + ENTS.size() - 1);
                     method(net.minecraft.world.level.Level.class, "tickBlockEntities").invoke(level);
                 } else if (!heartPositions.isEmpty()) method(net.minecraft.world.level.Level.class, "tickBlockEntities").invoke(level);
                 managerTick.invoke(manager);

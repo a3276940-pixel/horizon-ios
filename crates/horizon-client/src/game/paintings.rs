@@ -152,7 +152,7 @@ impl Game<'_> {
             hit.pos[2] + hit.face[2],
         ];
         let mut candidate = Painting {
-            id: self.next_entity.wrapping_add(1),
+            id: self.next_entity.get().wrapping_add(1),
             pos,
             facing,
             variant: Arc::from(""),
@@ -193,9 +193,9 @@ impl Game<'_> {
             hit.pos[1],
             hit.pos[2] + hit.face[2],
         ];
-        self.next_entity += 1;
+        let id = self.next_entity.alloc_one();
         let mut candidate = Painting {
-            id: self.next_entity,
+            id,
             pos,
             facing,
             variant: Arc::from(""),

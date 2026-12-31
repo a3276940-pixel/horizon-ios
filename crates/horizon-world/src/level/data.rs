@@ -196,10 +196,8 @@ pub struct BlockData {
     pub link: Option<BlockId>,
     /// Second block link: attached stem (stems) or stem (attached stems).
     pub link2: Option<BlockId>,
-    /// Support blocks (stems, plants); a content mod's connecting block's
-    /// `connects_to` (a `PipeBlock` alone in its chain).
+    /// A content mod's connecting block's `connects_to` tag (a `PipeBlock` alone in its chain).
     pub support_tag: Option<Arc<BlockSet>>,
-    pub support_tag2: Option<Arc<BlockSet>>,
     pub feature: Option<Arc<str>>,
     pub grow_probability: f64,
     pub growth_direction: Direction,
@@ -342,6 +340,7 @@ named_blocks! {
     pointed_dripstone = "pointed_dripstone",
     dripstone_block = "dripstone_block",
     ladder = "ladder",
+    cobweb = "cobweb",
     sweet_berry_bush = "sweet_berry_bush",
     torchflower = "torchflower",
     pitcher_plant = "pitcher_plant",
@@ -371,6 +370,9 @@ named_blocks! {
     composter = "composter",
     respawn_anchor = "respawn_anchor",
     end_portal_frame = "end_portal_frame",
+    end_portal = "end_portal",
+    end_gateway = "end_gateway",
+    structure_void = "structure_void",
     crafter = "crafter",
     copper_bulb = "copper_bulb",
     glow_lichen = "glow_lichen",
@@ -412,6 +414,7 @@ tags! {
     stairs = "stairs",
     slabs = "slabs",
     doors = "doors",
+    signs = "signs",
     trapdoors = "trapdoors",
     rails = "rails",
     beds = "beds",
@@ -425,15 +428,12 @@ tags! {
     infiniburn_nether = "infiniburn_nether",
     infiniburn_end = "infiniburn_end",
     soul_fire_base_blocks = "soul_fire_base_blocks",
-    washed_away_by_fluids = "washed_away_by_fluids",
-    blocks_fluid_flow = "blocks_fluid_flow",
     blocks_motion = "blocks_motion",
     unstable_bottom_center = "unstable_bottom_center",
     cannot_support_snow_layer = "cannot_support_snow_layer",
     support_override_snow_layer = "support_override_snow_layer",
     maintains_farmland = "maintains_farmland",
     supports_vegetation = "supports_vegetation",
-    supports_crops = "supports_crops",
     supports_cactus = "supports_cactus",
     supports_sugar_cane = "supports_sugar_cane",
     supports_sugar_cane_adjacently = "supports_sugar_cane_adjacently",
@@ -461,7 +461,6 @@ tags! {
     shulker_boxes = "shulker_boxes",
     pale_oak_logs = "pale_oak_logs",
     convertible_to_mud = "convertible_to_mud",
-    grows_crops = "grows_crops",
     candles = "candles",
     candle_cakes = "candle_cakes",
     campfires = "campfires",
@@ -967,11 +966,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             (state < table.state_count() as u64).then(|| table.block(BlockStateId(state as u32)))
         });
         let link2 = ["attachedStem", "stem"].into_iter().find_map(block_field);
-        let support_tag = ["stemSupportBlocks", "supportBlocks", "connectsTo"]
-            .into_iter()
-            .find_map(|k| field(k).and_then(Value::as_str))
-            .and_then(tag);
-        let support_tag2 = field("fruitSupportBlocks")
+        let support_tag = field("connectsTo")
             .and_then(Value::as_str)
             .and_then(tag);
         let feature = field("feature")
@@ -1012,7 +1007,6 @@ fn build_with_gameplay<G: GameplayStateSource>(
             link,
             link2,
             support_tag,
-            support_tag2,
             feature,
             grow_probability: field("growPerTickProbability")
                 .and_then(Value::as_f64)

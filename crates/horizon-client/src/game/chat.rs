@@ -689,9 +689,9 @@ impl Game<'_> {
         };
         let unchanged =
             self.ui.chat_draft_shown && self.ui.chat_draft.as_ref().is_some_and(|d| d.text == text);
-        if should_discard_draft(reason, self.settings.file.bool("saveChatDrafts"))
-            || text.trim().is_empty()
-        {
+        // 1.21.5 has no Save Chat Drafts option: closing the chat on purpose
+        // (or sending) discards the draft; only an interruption keeps it.
+        if should_discard_draft(reason, false) || text.trim().is_empty() {
             self.ui.chat_draft = None;
         } else if !unchanged {
             self.ui.chat_draft = Some(ChatDraft {
@@ -782,6 +782,10 @@ impl Game<'_> {
     }
     /// A chat message from the game (ChatComponent.addServerSystemMessage).
     pub(super) fn system_message(&mut self, text: Text) {
+        if self.exec.trace.is_some() {
+            self.trace_message(text);
+            return;
+        }
         if let Some(capture) = self.chat_capture.as_mut() {
             capture.push(text);
             return;

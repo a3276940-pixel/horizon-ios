@@ -31,6 +31,34 @@ fn asset_path(root: &Path, folder: &str, id: &str, suffix: &str) -> std::path::P
         .join(format!("{path}{suffix}"))
 }
 
+/// 1.21.5's trim palettes (`trim_material`'s `asset_name`) and their base palette.
+const LEGACY_PALETTES: &str = "trims/color_palettes";
+const LEGACY_BASE_PALETTE: &str = "minecraft:trims/color_palettes/trim_palette";
+
+/// 26.3 keeps palettes under `textures/palettes/<id>.png` (`palette_id`); 1.21.5
+/// keeps them under `textures/trims/color_palettes/<asset_name>.png`.
+fn palette_path(root: &Path, id: &str) -> std::path::PathBuf {
+    let id = qualified(id);
+    let path = id.split_once(':').map_or(id.as_str(), |(_, path)| path);
+    let folder = if path.starts_with("trims/color_palettes/") {
+        "textures"
+    } else {
+        "textures/palettes"
+    };
+    asset_path(root, folder, &id, ".png")
+}
+
+/// The palette id for a 1.21.5 trim material's `asset_name`.
+fn legacy_palette_id(asset_name: &str) -> String {
+    let id = qualified(asset_name);
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", &id));
+    if path.starts_with("trims/color_palettes/") {
+        id
+    } else {
+        format!("{namespace}:{LEGACY_PALETTES}/{path}")
+    }
+}
+
 /// `EquipmentClientInfo.TrimOverride`: when the trim matches (`when`'s
 /// material and pattern, each optional), use `texture` instead of the
 /// pattern's asset id and `palette` (none when absent) as the palette.
@@ -100,9 +128,17 @@ impl TrimRegistry {
                     else {
                         continue;
                     };
-                    if let Some(v) = value.get(key).and_then(Value::as_str) {
+                    let mapped = value.get(key).and_then(Value::as_str).map(qualified);
+                    // 1.21.5's trim_material names its palette `asset_name` instead.
+                    let mapped = mapped.or_else(|| {
+                        (folder == "trim_material")
+                            .then(|| value.get("asset_name").and_then(Value::as_str))
+                            .flatten()
+                            .map(legacy_palette_id)
+                    });
+                    if let Some(v) = mapped {
                         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                        map.insert(format!("{namespace}:{name}"), qualified(v));
+                        map.insert(format!("{namespace}:{name}"), v);
                     }
                 }
             }
@@ -183,10 +219,17 @@ impl TrimTexture {
                 m.get("palette")?
                     .get("base_palette")?
                     .as_str()
-                    .map(str::to_owned)
+                    .map(qualified)
             });
+        // 1.21.5's trim textures have no palette metadata; their shared base is
+        // `textures/trims/color_palettes/trim_palette.png`.
+        let base = base.or_else(|| {
+            palette_path(root, LEGACY_BASE_PALETTE)
+                .exists()
+                .then(|| LEGACY_BASE_PALETTE.to_owned())
+        });
         let load = |id: &str| {
-            crate::hud::decode(&asset_path(root, "textures/palettes", id, ".png"))
+            crate::hud::decode(&palette_path(root, id))
                 .ok()
                 .map(|(_, _, p)| argb(&p))
         };
@@ -328,6 +371,11 @@ mod tests {
             "humanoid",
         )
         .unwrap();
+        // 1.21.5's trim_material names its palette `asset_name`.
+        assert_eq!(
+            t.palette.as_deref(),
+            Some("minecraft:trims/color_palettes/gold")
+        );
         let (w, h, gold) = t.generate(&root).unwrap();
         assert_eq!((w, h), (64, 32));
         let plain = TrimTexture {
@@ -337,9 +385,11 @@ mod tests {
         let (_, _, grey) = plain.generate(&root).unwrap();
         // Every opaque pixel of the grey pattern takes a gold palette colour.
         let gold_palette = argb(
-            &crate::hud::decode(&root.join("assets/minecraft/textures/palettes/trim/gold.png"))
-                .unwrap()
-                .2,
+            &crate::hud::decode(
+                &root.join("assets/minecraft/textures/trims/color_palettes/gold.png"),
+            )
+            .unwrap()
+            .2,
         );
         let mut opaque = 0;
         for (g, c) in grey.chunks(4).zip(gold.chunks(4)) {

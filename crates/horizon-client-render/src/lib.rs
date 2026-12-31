@@ -56,6 +56,7 @@ pub mod jigsaw_block;
 pub use horizon_world::json_folder;
 pub mod level_loading;
 pub mod light;
+pub mod light_texture;
 pub mod lod;
 pub mod logging;
 pub mod menu_blur;

@@ -1,13 +1,13 @@
-SectionStorage.unpackPendingLoads	missing		minor: POI region files are written but never read back; POI come from blocks (poi_sections.rs), so saved POI claims are not restored
+SectionStorage.unpackPendingLoads	inline	crates/horizon-client-render/src/poi_sections.rs::PoiSections::get	no pending load futures; a section's POI list is built from its blocks when first queried (gap: minor: saved POI free_tickets are not restored on load)
 SectionStorage.flushAll	inline	crates/horizon-client/src/game.rs::Game::save_level	saves modified chunks with their POI and flushes the writer
 SectionStorage.getOrLoad	port	crates/horizon-client-render/src/poi_sections.rs::PoiSections::get	gap: minor: the section's POI list is derived from its blocks, not loaded from the POI file
 SectionStorage.getOrCreate	skip:other		no POI record to create; PoiSections::get derives each section's list from its blocks
 SectionStorage.prefetch	skip:java		async prefetch of POI files; nothing is loaded from disk, so there is nothing to prefetch
-SectionStorage.unpackChunk	missing		minor: POI region files are never read back; POI come from blocks (poi_sections.rs), so saved POI claims are not restored
-SectionStorage.tryRead	missing		minor: POI region files are never read back; POI come from blocks (poi_sections.rs), so saved POI claims are not restored
+SectionStorage.unpackChunk	inline	crates/horizon-client-render/src/poi_sections.rs::PoiSections::get	no packed POI section to unpack; the list is built from blocks on query; only save.rs::resolve_poi reads the old POI record, to keep claims when rewriting a chunk (gap: minor: saved POI claims are not restored on load)
+SectionStorage.tryRead	inline	crates/horizon-client/src/save.rs::resolve_poi	reads the saved POI record only when rewriting a chunk to keep free_tickets (read_region_record + keep_claims); POI seen in game comes from blocks, not this read (gap: minor: saved claims are not restored on load)
 SectionStorage.writeChunk	port	crates/horizon-client/src/save.rs::SaveDir::save_poi	queues the chunk's POI records to the region writer; claims kept by resolve_poi
 SectionStorage.setDirty	inline	crates/horizon-client/src/game.rs::Game::update_world	the chunk modified list marks chunks to save together with their POI
-SectionStorage.PackedChunk.parse	missing		minor: POI region files are never read back, so POI ticket claims are not restored on load
+SectionStorage.PackedChunk.parse	inline	crates/horizon-client/src/save.rs::keep_claims	reads the saved Sections/Records free_tickets only when rewriting a chunk; POI sections themselves are derived from blocks (PoiSections::get), so saved ticket claims are not loaded (gap: minor)
 SerializableChunkData.parse	port	crates/horizon-client/src/save.rs::decode_column	gap: minor: entity tags are read by Persistent::load (load_entities), not here
 SerializableChunkData.logErrors	skip:debug		logs load problems; Horizon warns with log::warn where a problem is found
 SerializableChunkData.copyOf	skip:java		snapshot copy for the async writer; Horizon shares the chunk as Arc<Chunk> in Record::Chunk
@@ -39,14 +39,14 @@ EnderDragonFight.updateDragon	port	crates/horizon-client/src/game/dragon.rs::Gam
 EnderDragonFight.abortRespawnSequence	port	crates/horizon-client/src/game/dragon.rs::Game::abort_respawn	clears the respawn, resets the spike crystals and reactivates the portal
 EnderDragonFight.respawnDragon	port	crates/horizon-client/src/game/dragon.rs::Game::try_respawn	turns the portal bedrock back to end stone, takes the crystals and starts the respawn
 EnderDragonFight.resetSpikeCrystals	port	crates/horizon-client/src/game/dragon.rs::Game::reset_spike_crystals	makes spike crystals vulnerable again and clears their beams
-Visibility.fromFullChunkStatus	missing		unsure: Horizon has entity_ticking checks in ticket_levels.rs but no TICKING/TRACKED/HIDDEN split; not clear whether entities in loaded, non-ticking chunks stay visible
+Visibility.fromFullChunkStatus	inline	crates/horizon-client/src/ticket_levels.rs::Levels::loaded_entity_ticking	the TICKING branch: loading level <= ENTITY_TICKING; TRACKED/HIDDEN is chunk residency (entities load and unload with the chunk, persist.rs) and clients track entities in chunks they hold (lan/entity.rs::sees) without checking ticking, so loaded non-ticking chunks stay visible
 GameEvent.register	skip:data		registers a game event with its default radius; Horizon reads events from fixed tables (notification_radius)
 GameEventDispatcher.post	port	crates/horizon-client/src/game/sculk.rs::Game::post_game_event	delivers the event to sensors, shriekers and wardens within the radius
 GameEventDispatcher.handleGameEventMessagesInQueue	inline	crates/horizon-client/src/game/sculk.rs::Game::post_game_event	gap: minor: no sort by distance before delivery; the selector keeps the nearest candidate, which only differs on ties
 VibrationSystem.Listener.forceScheduleVibration	port	crates/horizon-client/src/game/sculk.rs::Game::sculk_stand_on	a step on a sensor schedules the step event after the sensor's own checks
 VibrationSystem.Listener.scheduleVibration	port	crates/horizon-client-render/src/sculk.rs::Data::schedule	adds the candidate to the selector; the distance is computed by sculk_listen
 VibrationSystem.Ticker.trySelectAndScheduleVibration	port	crates/horizon-client-render/src/sculk.rs::Data::tick	gap: minor: picks the chosen candidate and travel time; the particle is sent by tick_sculk_block
-VibrationSystem.Ticker.tryReloadVibrationParticle	missing		minor: the travelling vibration particle is sent once when the trip starts; vanilla resends it until a player receives it, which matters only for players who arrive mid-trip
+VibrationSystem.Ticker.tryReloadVibrationParticle	port	crates/horizon-client-render/src/sculk.rs::Data::tick	Data::from_nbt sets the reload flag like Data.CODEC; tick returns Tick.reload (ticks left and progress via Reload::start), and tick_sculk_block, warden pre_tick and allay tick resend the particle while sculk::reaches_player finds a player within 32 blocks, then clear the flag
 VibrationSystem.Ticker.receiveVibration	port	crates/horizon-client/src/game/sculk.rs::Game::sculk_receive	gap: minor: the adjacent-chunk hold-back is in Data::tick, not here
 VibrationSystem.Ticker.areAdjacentChunksTicking	inline	crates/horizon-client/src/game/sculk.rs::Game::tick_sculk_blocks	computes the adjacent flag per sensor from the 3x3 block-ticking chunks
 GameRules.codec	skip:java		codec for the saved game rules; to_nbt and from_nbt do the read and write
@@ -123,7 +123,7 @@ TreeFeature.isAirOrLeaves	inline	crates/horizon-world/src/worldgen/tree/trunk.rs
 UnderwaterMagmaFeature.getFloorY	port	crates/horizon-world/src/worldgen/underwater_magma.rs::UnderwaterMagmaFeature::scan	scans down through water to the floor
 UnderwaterMagmaFeature.isValidPlacement	port	crates/horizon-world/src/worldgen/underwater_magma.rs::UnderwaterMagmaFeature::valid	not in water or air, covered below and hidden from the sides
 UnderwaterMagmaFeature.isWaterOrAir	inline	crates/horizon-world/src/worldgen/underwater_magma.rs::UnderwaterMagmaFeature::valid	the water-or-air rejection at the start
-UnderwaterMagmaFeature.isVisibleFromOutside	port	crates/horizon-world/src/worldgen/underwater_magma.rs::UnderwaterMagmaFeature::occluded	the face occlusion test
+UnderwaterMagmaFeature.isVisibleFromOutside	inline	crates/horizon-world/src/worldgen/underwater_magma.rs::UnderwaterMagmaFeature::valid	1.21.5 folds the face occlusion test into isValidPlacement (the block, the block below and the four horizontal neighbours are not water or air); there is no separate occluded fn
 VegetationPatchFeature.distributeVegetation	inline	crates/horizon-world/src/worldgen/vegetation.rs::VegetationPatchFeature::place	the chance loop over the surface positions
 WaterloggedVegetationPatchFeature.placeGroundPatch	inline	crates/horizon-world/src/worldgen/vegetation.rs::VegetationPatchFeature::place	the ground patch (ground_patch) and then the water conversion of the surface
 WaterloggedVegetationPatchFeature.isExposed	inline	crates/horizon-world/src/worldgen/vegetation.rs::VegetationPatchFeature::place	the exposed test over the four sides and below

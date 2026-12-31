@@ -27,23 +27,23 @@ RegistryFileCodec.encode	skip:java		codec encode of registry file references
 RegistryFileCodec.decode	skip:java		codec decode of registry file references (inline definitions allowed)
 RegistryFixedCodec.encode	skip:java		codec encode of fixed registry references
 RegistryFixedCodec.decode	skip:java		codec decode of fixed registry references
-CircleGizmo.emit	missing		minor: debug circle gizmo (F3 debug renderers only); gizmos.rs has no circle primitive
+CircleGizmo.emit	skip:java		26.3-only: CircleGizmo and net.minecraft.gizmos are absent from the 1.21.5 named client and server-game jars (present only in 26.3); 1.21.5's F3 debug renderers use the old DebugRenderer API
 GizmoStyle.hasStroke	skip:other		style predicate; Horizon debug lines always carry one width (gizmos.rs::Line), so there is no stroke to test
 Gizmos.addGizmo	skip:other		registration into vanilla's thread-local collector; Horizon's gizmos.rs::Gizmos holds the lines directly
 Gizmos.rect	inline	crates/horizon-client/src/game/debug_renderers.rs::Game::solid_face_shapes	the box-and-direction fill overload `SolidFaceRenderer` uses: one cuboid face's four corners from gizmos.rs::cuboid_fill_quads, filled with a plain colour; the four-corner overload has no caller
 Gizmos.billboardTextOverBlock	inline	crates/horizon-client/src/game/debug_renderers.rs::Game::debug_renderer_geometry	the frame's texts: centred billboard text above a block in its own colour, sized by gizmos.rs::billboard_text_unit (block and sky light, water amounts)
-Gizmos.billboardTextOverMob	missing		minor: debug text above a mob (debug renderers only); gizmos.rs has no billboard text
+Gizmos.billboardTextOverMob	skip:java		26.3-only: Gizmos and net.minecraft.gizmos are absent from the 1.21.5 named client and server-game jars (present only in 26.3); 1.21.5 has no billboard debug text gizmo
 Gizmos.TemporaryCollection.close	skip:other		restores vanilla's thread-local gizmo collector; Horizon has no collector stack
 LineGizmo.emit	port	crates/horizon-client/src/gizmos.rs::Gizmos::line	gap: minor: no alpha multiplier, so debug lines do not fade
-PointGizmo.emit	missing		minor: debug point gizmo (F3 debug renderers only); gizmos.rs has no point primitive
+PointGizmo.emit	skip:java		26.3-only: PointGizmo and net.minecraft.gizmos are absent from the 1.21.5 named client and server-game jars (present only in 26.3); 1.21.5's F3 debug renderers use the old DebugRenderer API
 RectGizmo.fromCuboidFace	inline	crates/horizon-client/src/game/debug_renderers.rs::Game::solid_face_shapes	the four corners of one cuboid face, in gizmos.rs::cuboid_fill_quads' order (+X, -X, -Z, +Z, +Y, -Y), for the sturdy sides
 RectGizmo.emit	inline	crates/horizon-client/src/gizmos.rs::cuboid_fill_quads	the filled quad of a rect gizmo: cuboid_fill_quads' six faces, filled with a plain colour in debug_renderer_geometry
 SimpleGizmoCollector.add	skip:other		adds to vanilla's per-frame gizmo collector; Horizon has no collector object, gizmos.rs::Gizmos holds the lines
 SimpleGizmoCollector.drainGizmos	skip:other		per-frame hand-off and expiry of vanilla's collector; Horizon's debug gizmos have no expiry
-SimpleGizmoCollector.GizmoInstance.persistForMillis	missing		minor: debug gizmos that stay on screen for a set time (F3 debug renderers only); gizmos.rs has no expiry
-SimpleGizmoCollector.GizmoInstance.getAlphaMultiplier	missing		minor: fade-out of persisted debug gizmos; gizmos.rs has no fade
+SimpleGizmoCollector.GizmoInstance.persistForMillis	skip:java		26.3-only: SimpleGizmoCollector and net.minecraft.gizmos are absent from the 1.21.5 named client and server-game jars (present only in 26.3); 1.21.5 has no persisted debug gizmos
+SimpleGizmoCollector.GizmoInstance.getAlphaMultiplier	skip:java		26.3-only: SimpleGizmoCollector and net.minecraft.gizmos are absent from the 1.21.5 named client and server-game jars (present only in 26.3); 1.21.5 debug gizmos have no fade
 TextGizmo.emit	inline	crates/horizon-client/src/game/debug_renderers.rs::Game::debug_renderer_geometry	a text gizmo draws through the billboard text path, one font pixel at billboard_text_unit's world size
-TextGizmo.Style.withLeftAlignment	missing		minor: left-aligned debug label text (debug renderers only); no text style in gizmos.rs
+TextGizmo.Style.withLeftAlignment	skip:java		26.3-only: TextGizmo and net.minecraft.gizmos are absent from the 1.21.5 named client and server-game jars (present only in 26.3); 1.21.5 has no debug text gizmo style
 DeprecatedTranslationsInfo.loadFromJson	port	crates/horizon-client-core/src/lang.rs::apply_deprecated	parses and applies the deprecated list in one fn; vanilla throws on a bad file, Horizon ignores it
 DeprecatedTranslationsInfo.loadFromResource	inline	crates/horizon-client-core/src/lang.rs::Language::load	reads assets/minecraft/lang/deprecated.json from the first source that has it, then applies it
 Language.parseTranslations	port	crates/horizon-client-core/src/lang.rs::Language::load	reads each lang file from every source; a file that fails to parse is skipped
@@ -141,9 +141,9 @@ NbtOps.NbtRecordBuilder.build	skip:java		record builder for codecs
 NbtUtils.setValueHelper	port	crates/horizon-world/src/worldgen/structure/template.rs::read_state	a valid property value is set; a bad one keeps the default and the warning is not logged
 NbtUtils.writeStateProperties	port	crates/horizon-world/src/datafix/block_state_data.rs::State::to_tag	Properties written only when the state has any
 NbtUtils.writeBlockState	port	crates/horizon-world/src/datafix/block_state_data.rs::State::to_tag	{Name, Properties}
-NbtUtils.packStructureTemplate	missing		minor: writes the packed palette form of a structure template (string palette, sorted blocks); Horizon's template code only reads templates
+NbtUtils.packStructureTemplate	port	crates/horizon-world/src/worldgen/structure/template.rs::pack_structure_template	1.21.5 packed .snbt structure form: palette as name{key:value} strings, palettes mapped by index, blocks moved to data sorted Y/X/Z with string states, entities sorted Y/X/Z
 NbtUtils.unpackStructureTemplate	port	crates/horizon-world/src/worldgen/structure/template.rs::StructureTemplate::from_nbt	gap: minor: reads the unpacked palette and blocks only; a packed string palette with its data list is not read and its states load as air
-NbtUtils.packBlockState	missing		minor: writes name{key:value} palette strings; Horizon has no state-to-string writer for templates
+NbtUtils.packBlockState	port	crates/horizon-world/src/worldgen/structure/template.rs::pack_block_state	1.21.5 Name/Properties tag as name{key:value,...} with properties sorted by key
 NbtUtils.unpackBlockState	port	crates/horizon-world/src/worldgen/structure/template.rs::parse_state_string	gap: minor: resolves the text to a state id, not an NBT state; invalid text gives None
 NbtUtils.addCurrentDataVersion	inline	crates/horizon-world/src/datafix/files.rs::add_versions	gap: minor: add_versions stamps level.dat only, and it also sets LastPlayed and Version
 NbtUtils.addDataVersion	inline	crates/horizon-world/src/datafix/mod.rs::update_chunk_to	gap: minor: stamps chunks only; the same stamp is in update_region_tag_to and update_player_to

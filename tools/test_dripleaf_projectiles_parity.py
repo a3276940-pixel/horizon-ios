@@ -84,8 +84,8 @@ def run_side(command, out, label):
             ready = [reply(f'execute if loaded 0 200 {z}', remaining) for z in (0, 16)]
             if all(any('Test passed' in m for m in messages) for messages in ready):
                 break
-        for text in ('gamerule minecraft:random_tick_speed 0', 'gamerule minecraft:spawn_mobs false',
-                     'gamerule minecraft:mob_griefing false', 'fill 0 198 0 15 199 31 stone',
+        for text in ('gamerule randomTickSpeed 0', 'gamerule doMobSpawning false',
+                     'gamerule mobGriefing false', 'fill 0 198 0 15 199 31 stone',
                      'fill 0 200 0 15 204 31 air'):
             record(text)
         for _, x, z in SCENES:

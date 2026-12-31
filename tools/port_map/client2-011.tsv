@@ -82,7 +82,7 @@ Tooltip.create	skip:java		factory; Horizon passes the lines to ui::tooltip
 Tooltip.toCharSequence	port	crates/horizon-client-render/src/screen_draw.rs::tooltip	wraps at 170 px as splitTooltip does; no per-language cache
 WidgetSprites.get	port	crates/horizon-client-render/src/ui.rs::button	disabled and hovered pick the sprite; gap: minor: keyboard focus does not pick the highlighted sprite
 WidgetTooltipHolder.refreshTooltipForNextRenderPass	port	crates/horizon-client-render/src/ui.rs::tooltip	gap: minor: tooltips show only under the pointer, not for keyboard focus
-WidgetTooltipHolder.createTooltipPositioner	missing		minor: a keyboard-focused widget gets no tooltip placed below or above it
+WidgetTooltipHolder.createTooltipPositioner	port	crates/horizon-client-render/src/ui.rs::tooltip_below_or_above	keyboard focus without hover uses BelowOrAboveWidgetTooltipPositioner (below_or_above_tooltip_position), under the widget or over it when it does not fit; MenuTooltipPositioner stays in menu_tooltip_position
 DebugEntryBiome.display	port	crates/horizon-client/src/game/debug_lines.rs::Game::debug_biome_line	the biome's name at the feet, inside the build height
 DebugEntryBiome.printBiome	inline	crates/horizon-client/src/game/debug_lines.rs::Game::debug_biome_line	the biome's name is printed
 DebugEntryChunkGeneration.display	inline	crates/horizon-client/src/game/debug_keys.rs::DensityCache::line	gap: minor: the density line only; no blending status line
@@ -134,9 +134,9 @@ FpsDebugChart.getSampleColor	port	crates/horizon-client/src/debug_chart.rs::Char
 PingDebugChart.extractAdditionalLinesAndLabels	port	crates/horizon-client/src/debug_chart.rs::Chart::lines_and_labels	
 PingDebugChart.toDisplayString	port	crates/horizon-client/src/debug_chart.rs::Chart::display	
 PingDebugChart.getSampleColor	port	crates/horizon-client/src/debug_chart.rs::Chart::color	
-ProfilerPieChart.extractRenderState	missing		minor: F3+1 profiler pie chart is not drawn; the chart toggle always reads hidden
-ProfilerPieChart.splitNodeName	missing		minor: profiler node names for the pie chart not ported
-ProfilerPieChart.profilerPieChartKeyPress	missing		minor: profiler pie keys are not handled
+ProfilerPieChart.extractRenderState	skip:java		26.3-only render-state extraction for the F3+1 profiler pie chart; absent in 1.21.5
+ProfilerPieChart.splitNodeName	skip:java		26.3-only profiler node names for the pie chart; absent in 1.21.5
+ProfilerPieChart.profilerPieChartKeyPress	skip:debug		F3+1 debug-only profiler pie navigation; Horizon has no ProfileResults or pie data
 TpsDebugChart.extractAdditionalLinesAndLabels	port	crates/horizon-client/src/debug_chart.rs::Chart::lines_and_labels	
 TpsDebugChart.getValueForAggregation	port	crates/horizon-client/src/debug_chart.rs::Chart::aggregated	tick time without its idle part
 TpsDebugChart.toDisplayString	port	crates/horizon-client/src/debug_chart.rs::Chart::display	

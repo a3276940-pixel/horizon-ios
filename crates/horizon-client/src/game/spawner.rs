@@ -142,7 +142,7 @@ impl Game<'_> {
             let id = match plan {
                 Planned::Finalized(mut mob, equipment) => {
                     self.next_entity += 1;
-                    mob.id = self.next_entity;
+                    mob.id = self.next_entity.get();
                     let id = mob.id;
                     self.mobs.push(mob);
                     self.native_mobs_joined(self.mobs.len() - 1, false);
@@ -156,6 +156,13 @@ impl Game<'_> {
                 }
             };
             if let Some((id, equipment)) = id {
+                // Carpet TIS Addition's lifetime tracker: spawner and trial spawner mobs.
+                super::server_mods::lifetime::on_spawned_mob(
+                    self,
+                    id,
+                    horizon_server_mods::tis_lifetime::SpawnReason::Spawner,
+                    None,
+                );
                 // `nextSpawnData.getEquipment().ifPresent(mob::equip)`.
                 if let Some(table) = equipment {
                     self.equip_from_table(id, &table);
@@ -180,7 +187,17 @@ impl Game<'_> {
             let mut mob = Mob::new(0, kind, at, r.yaw);
             let facts = self.biome_facts(x.floor() as i32, y.floor() as i32, z.floor() as i32);
             let difficulty = self.local_difficulty(r.position);
-            spawning::finalize(&mut mob, &facts, &difficulty);
+            let _ = spawning::finalize_with_reason(
+                &mut mob,
+                &facts,
+                &difficulty,
+                if r.trial {
+                    horizon_client::mobs::finalize::Reason::TrialSpawner
+                } else {
+                    horizon_client::mobs::finalize::Reason::Spawner
+                },
+                None,
+            );
             // TrialSpawner.spawnMob: setPersistenceRequired.
             mob.persistent = r.trial;
             horizon_client::mobs::raider::finalize(

@@ -139,6 +139,10 @@ pub(super) struct CombatTracker {
     /// neither resists on nor breaks a rail or the block under one
     /// (`MinecartTNT.getBlockExplosionResistance`, `shouldBlockExplode`).
     pub(super) rail_proof_blast: bool,
+    /// The blast now going off comes from a TNT that went through a portal
+    /// (`PrimedTnt.usedPortal`): nether portals neither add resistance nor
+    /// break (`PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR`).
+    pub(super) portal_proof_blast: bool,
     /// The mob that owns the projectile exploding now (`getIndirectSourceEntity`):
     /// the mobs the blast hurts record it as their attacker.
     pub(super) explosion_owner: Option<u32>,

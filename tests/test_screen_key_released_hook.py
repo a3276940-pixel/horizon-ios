@@ -35,7 +35,7 @@ enum WindowEvent { KeyboardInput { event: KeyEvent }, Other }
 struct KeyEvent { state: ElementState, physical_key: PhysicalKey }
 #[derive(Clone, Copy, PartialEq)] enum KeyAction { Press, Release, Repeat }
 fn glfw_modifiers(bits: u32) -> u32 { bits }
-fn gameplay_has_keyboard(screen: bool, title: bool, dialog: bool) -> bool { screen && !title && !dialog }
+fn gameplay_has_keyboard(screen: bool, title: bool) -> bool { screen && !title }
 BUTTON
 fn container_key_clones(_: i32, _: KeyAction) -> bool { false }
 mod keybinds { pub fn key_name(key: i32) -> Option<&'static str> { (key == 1).then_some("key.keyboard.a") } }

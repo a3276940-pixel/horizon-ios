@@ -149,6 +149,10 @@ path = "tests/launch_api.rs"
 name = "mod_api_hooks"
 path = "tests/mod_api_hooks.rs"
 
+[[test]]
+name = "ram_files"
+path = "tests/ram_files.rs"
+
 [[example]]
 name = "native_gui_overlay_probe"
 path = "examples/native_gui_overlay_probe.rs"

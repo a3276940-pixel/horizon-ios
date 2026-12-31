@@ -3,11 +3,11 @@
 //! their face is lost or when badly hurt, and shrugging off arrows while
 //! closed.
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobWorld, Species, Who,
+    Damage, DamageKind, Mob, MobEvent, MobWorld, Seen, Species, Who,
     anim::{Poses, State},
     control::LookKind,
     goals::{
-        Cx, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, NearestTarget, RandomLookAround,
+        Cx, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, NearestTarget, Prey, RandomLookAround,
         goal_clone, reduced,
     },
 };
@@ -49,8 +49,34 @@ pub fn peek_height_scale(m: &Mob) -> Option<f32> {
     (m.extra.variant3 == DOWN && peek > 0.0).then_some(1.0 + peek)
 }
 
+/// `Shulker.ShulkerNearestAttackGoal.getTargetSearchArea` and
+/// `Shulker.ShulkerDefenseAttackGoal.getTargetSearchArea`: the search box
+/// reaches four blocks along the attach face's axis.
+pub fn in_target_search_band(m: &Mob, at: Vec3) -> bool {
+    let d = at.subtract(m.position);
+    let along = match m.extra.variant3 {
+        0 | 1 => d.y,
+        2 | 3 => d.z,
+        _ => d.x,
+    };
+    along.abs() <= 4.0 + 0.5
+}
+/// `Shulker.move`: a shell swept by a shulker box's opening lid
+/// (`MoverType.SHULKER_BOX`) teleports somewhere instead of being pushed.
+pub fn on_shulker_box_move(m: &mut Mob) {
+    m.extra.flag = true;
+}
+/// `Shulker.ShulkerDefenseAttackGoal`: only enemy mobs outside its own team
+/// and inside the attach-axis search box.
+fn defense_target(m: &Mob, w: &MobWorld, s: &Seen) -> bool {
+    in_target_search_band(m, s.position)
+        && !crate::scoreboard::teams_allied(w.teams.of(Who::Mob(m.id)), w.teams.of(Who::Mob(s.id)))
+}
+/// `Shulker.registerGoals`, with the shell's spawn defaults. The constructor
+/// never sets no-gravity (`Shulker.getDeltaMovement` is always zero, so a
+/// shell does not fall without the flag): a fresh shell saves no
+/// `NoGravity`, like vanilla's.
 pub fn register(m: &mut Mob) {
-    m.no_gravity = true;
     m.yaw = 0.0;
     m.body_yaw = 0.0;
     m.previous_body_yaw = 0.0;
@@ -75,14 +101,17 @@ pub fn register(m: &mut Mob) {
         2,
         NearestTarget::player(true).gate(peaceful_off).when(|m, w| {
             let Some(p) = &w.player else { return false };
-            let d = p.position.subtract(m.position);
-            let axis = match m.extra.variant3 {
-                0 | 1 => d.y,
-                2 | 3 => d.z,
-                _ => d.x,
-            };
-            axis.abs() <= 4.0 + 0.5
+            in_target_search_band(m, p.position)
         }),
+    );
+    // ShulkerDefenseAttackGoal: on a team, a shulker defends nearby Enemies.
+    m.ai.targets.add(
+        3,
+        NearestTarget::new(Prey::Filter(|s| s.hostile), true)
+            .interval(10)
+            .gate(|m, w| w.teams.of(Who::Mob(m.id)).is_some())
+            .target_when(defense_target)
+            .named("ShulkerDefenseAttackGoal"),
     );
 }
 fn face_step(face: u8) -> [i32; 3] {
@@ -574,8 +603,23 @@ fn hit_by_shulker_bullet(
         return;
     }
     let mut baby = Mob::new(0, m.kind.clone(), old_position, 0.0);
-    baby.extra.color = m.extra.color;
+    baby.extra.color = baby_color(m.extra.color);
     events.push(MobEvent::Spawn(Box::new(baby)));
+}
+/// The colour byte of the baby a bullet-hit shell leaves behind
+/// (`baby.setVariant(this.getVariant())` in vanilla): `getColor` reads the
+/// saved byte signed — 16 and above are undyed ([`NO_COLOR`]), a negative
+/// byte goes through `DyeColor.byId`'s `OutOfBoundsStrategy.ZERO` to white
+/// (0), and 0..=15 is the dye itself.
+fn baby_color(color: u8) -> u8 {
+    let color = color as i8;
+    if color < 0 {
+        0
+    } else if color <= 15 {
+        color as u8
+    } else {
+        NO_COLOR
+    }
 }
 /// A ProjectileWorld over the mob world, for aiming a new bullet.
 struct Probe<'a, 'w> {
@@ -779,6 +823,187 @@ mod tests {
     use super::*;
     use crate::mobs::sensor_scan_tests::kind;
     use std::sync::Arc;
+
+    /// `Shulker.move(MoverType.SHULKER_BOX, …)`: a shell swept by a shulker
+    /// box's opening lid teleports instead of taking the push (the deferred
+    /// teleport `ai_step` runs).
+    #[test]
+    fn a_lid_push_queues_the_shulker_teleport() {
+        let mut m = shulker();
+        assert!(!m.extra.flag);
+        on_shulker_box_move(&mut m);
+        assert!(m.extra.flag);
+    }
+
+    /// `ShulkerDefenseAttackGoal.getTargetSearchArea` and
+    /// `ShulkerNearestAttackGoal.getTargetSearchArea`: four blocks deep along
+    /// the attach face's axis only.
+    #[test]
+    fn the_shulker_search_box_is_four_blocks_deep_along_the_attach_axis() {
+        let mut m = shulker();
+        m.position = Vec3::new(0.5, 64.0, 0.5);
+        // Face 2: attached to a z face (north/south).
+        assert!(in_target_search_band(&m, Vec3::new(0.5, 64.0, 4.5)));
+        assert!(!in_target_search_band(&m, Vec3::new(0.5, 64.0, 5.5)));
+        // Face 0: attached below, the band is vertical.
+        m.extra.variant3 = 0;
+        assert!(in_target_search_band(&m, Vec3::new(0.5, 68.5, 0.5)));
+        assert!(!in_target_search_band(&m, Vec3::new(0.5, 69.5, 0.5)));
+        // Face 4: west/east, the band runs along x.
+        m.extra.variant3 = 4;
+        assert!(in_target_search_band(&m, Vec3::new(4.5, 64.0, 0.5)));
+        assert!(!in_target_search_band(&m, Vec3::new(5.5, 64.0, 0.5)));
+    }
+
+    /// `Shulker.ShulkerDefenseAttackGoal`: only a shulker on a team takes an
+    /// Enemy mob in the search box; a teammate is not attacked, and an enemy
+    /// beyond the attach-axis band is not found.
+    #[test]
+    fn a_team_shulker_defends_against_nearby_enemies() {
+        use crate::mobs::world::with_test_world;
+        use horizon_core::random::LegacyRandom;
+
+        let enemy = |at: Vec3| {
+            let mut kind = kind();
+            let k = Arc::make_mut(&mut kind);
+            k.id = "minecraft:zombie".into();
+            k.species = Species::Zombie;
+            k.category = "monster".into();
+            Mob::new(2, kind, at, 0.0)
+        };
+        let near = Vec3::new(0.5, 64.0, 3.5);
+        let far = Vec3::new(0.5, 64.0, 8.5);
+        let seen = [enemy(near).seen(None)];
+        let far_seen = [enemy(far).seen(None)];
+        // No team: the defense goal stays off.
+        with_test_world(&seen, |w, _| {
+            let mut m = shulker();
+            register(&mut m);
+            m.position = Vec3::new(0.5, 64.0, 0.5);
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut targets = std::mem::take(&mut m.ai.targets);
+            for _ in 0..200 {
+                let mut cx = Cx {
+                    w,
+                    lr: &mut lr,
+                    events: &mut events,
+                };
+                targets.tick(&mut m, &mut cx);
+            }
+            m.ai.targets = targets;
+            assert_eq!(m.ai.target, None, "no team, no defense target");
+        });
+        // On a team: the near zombie is an Enemy and outside the team.
+        let team: &'static crate::scoreboard::Team = Box::leak(Box::new(
+            crate::scoreboard::Scoreboard::default()
+                .add_team("red")
+                .clone(),
+        ));
+        with_test_world(&seen, |w, _| {
+            let mut w = w.clone();
+            w.teams = Arc::new(crate::mobs::Teams {
+                player: None,
+                mobs: [(1, team)].into(),
+            });
+            let mut m = shulker();
+            register(&mut m);
+            m.position = Vec3::new(0.5, 64.0, 0.5);
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut targets = std::mem::take(&mut m.ai.targets);
+            for _ in 0..200 {
+                let mut cx = Cx {
+                    w: &w,
+                    lr: &mut lr,
+                    events: &mut events,
+                };
+                targets.tick(&mut m, &mut cx);
+                if m.ai.target.is_some() {
+                    break;
+                }
+            }
+            m.ai.targets = targets;
+            assert_eq!(m.ai.target, Some(Who::Mob(2)));
+        });
+        // A teammate is not an Enemy of the team.
+        with_test_world(&seen, |w, _| {
+            let mut w = w.clone();
+            w.teams = Arc::new(crate::mobs::Teams {
+                player: None,
+                mobs: [(1, team), (2, team)].into(),
+            });
+            let mut m = shulker();
+            register(&mut m);
+            m.position = Vec3::new(0.5, 64.0, 0.5);
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut targets = std::mem::take(&mut m.ai.targets);
+            for _ in 0..200 {
+                let mut cx = Cx {
+                    w: &w,
+                    lr: &mut lr,
+                    events: &mut events,
+                };
+                targets.tick(&mut m, &mut cx);
+            }
+            m.ai.targets = targets;
+            assert_eq!(m.ai.target, None, "a teammate is not targeted");
+        });
+        // Beyond the four-block attach-axis band, the target is not found.
+        with_test_world(&far_seen, |w, _| {
+            let mut w = w.clone();
+            w.teams = Arc::new(crate::mobs::Teams {
+                player: None,
+                mobs: [(1, team)].into(),
+            });
+            let mut m = shulker();
+            register(&mut m);
+            m.position = Vec3::new(0.5, 64.0, 0.5);
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut targets = std::mem::take(&mut m.ai.targets);
+            for _ in 0..200 {
+                let mut cx = Cx {
+                    w: &w,
+                    lr: &mut lr,
+                    events: &mut events,
+                };
+                targets.tick(&mut m, &mut cx);
+            }
+            m.ai.targets = targets;
+            assert_eq!(m.ai.target, None, "outside the search band");
+        });
+    }
+
+    /// The clone baby's colour: `baby.setVariant(this.getVariant())` — the
+    /// parent's signed colour byte through `DyeColor.byId` (a negative byte
+    /// takes white, `OutOfBoundsStrategy.ZERO`), undyed from 16 up.
+    #[test]
+    fn a_clone_baby_takes_its_parents_colour_as_vanilla_reads_it() {
+        for (parent, baby) in [
+            (0u8, 0u8),
+            (4, 4),
+            (15, 15),
+            (16, 16),
+            (17, 16),
+            (127, 16),
+            (128, 0),
+            (255, 0),
+        ] {
+            assert_eq!(baby_color(parent), baby, "parent colour byte {parent}");
+        }
+    }
+
+    /// A shell's constructor never sets no-gravity: a fresh one saves no
+    /// `NoGravity`, however it was made (summoned, spawned, or cloned).
+    #[test]
+    fn a_fresh_shulker_saves_no_no_gravity() {
+        let m = shulker();
+        assert!(!m.no_gravity);
+        let tag = crate::entity_nbt::mob_to_nbt(&m, [0; 4], None, None);
+        assert!(tag.get("NoGravity").is_none());
+    }
 
     /// A shulker fixed to a block face.
     pub(super) fn shulker() -> Mob {

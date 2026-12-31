@@ -56,7 +56,7 @@ pub fn sitting_dims(baby: bool) -> (f32, f32, f32) {
         (1.7, 2.375 - 1.43, 0.845)
     }
 }
-fn in_transition(m: &Mob) -> bool {
+pub fn in_transition(m: &Mob) -> bool {
     pose_time(m) < if sitting(m) { SIT_DOWN } else { STAND_UP }
 }
 /// `Camel.getPoseTime` of a client mob from the `LAST_POSE_CHANGE_TICK` it
@@ -490,7 +490,9 @@ mod tests {
     #[test]
     fn the_second_passenger_sits_behind() {
         with_test_world(&[], |_, types| {
-            let kind = std::sync::Arc::new(types.types["minecraft:camel_husk"].clone());
+            // 1.21.5 has the camel (camel husks are 26.3-only); both share
+            // `Camel.getPassengerAttachmentPoint`.
+            let kind = std::sync::Arc::new(types.types["minecraft:camel"].clone());
             let m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
             assert_eq!(passenger_attachment_at(&m, 0, 2, false)[2], 0.5);
             assert!((passenger_attachment_at(&m, 1, 2, false)[2] + 0.7).abs() < 1e-6);

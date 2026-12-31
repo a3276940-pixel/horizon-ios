@@ -58,6 +58,15 @@ pub(super) fn level_loading(progress: Option<f32>, tr: Tr<'_>) -> ScreenInfo {
     }
 }
 
+/// `ReceivingLevelScreen`: `GameNarrator.NO_TITLE`, no widgets and no
+/// navigation; nothing is narrated while it waits, and `onClose` says
+/// `narrator.ready_to_play`.
+pub(super) fn receiving_level() -> ScreenInfo {
+    ScreenInfo::new("receiving_level", "")
+        .without_widgets()
+        .without_navigation()
+}
+
 /// `BookEditScreen`: `GameNarrator.NO_TITLE` and no narrated page text; the
 /// page indicator is only drawn, never narrated.
 pub(super) fn book_edit() -> ScreenInfo {
@@ -153,6 +162,16 @@ mod tests {
                 vec!["loading.progress(56)".to_owned()]
             )]
         );
+    }
+
+    #[test]
+    fn receiving_level_has_no_title_navigation_or_repeated_narration() {
+        let info = receiving_level();
+        assert_eq!(info.id, "receiving_level");
+        assert_eq!(info.title, "", "GameNarrator.NO_TITLE");
+        assert!(info.extra.is_empty());
+        assert!(!info.widgets && !info.navigation);
+        assert_eq!(info.repeat_ms, None);
     }
 
     #[test]

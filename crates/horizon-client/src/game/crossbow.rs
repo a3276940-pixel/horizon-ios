@@ -206,16 +206,22 @@ impl Game<'_> {
         let Some(shooter) = self.mobs.iter_mut().find(|m| m.id == mob) else {
             return false;
         };
-        let Some(mut crossbow) = shooter.extra.main_hand_stack().cloned() else {
+        // `CrossbowItem.tryLoadProjectiles` stamps the loaded projectiles on
+        // the crossbow stack itself, in the weapon-holding hand.
+        let slot = horizon_client::mobs::illager::crossbow_slot(shooter);
+        let Some(mut crossbow) = horizon_client::mobs::finalize::item_stack(shooter, slot) else {
             return false;
         };
+        if &*crossbow.item != CROSSBOW {
+            return false;
+        }
         let loaded = projectile.is_some();
         crossbow.data_mut().charged = projectile
             .iter()
             .map(|ammo| horizon_client::arrows::drawn_ammo(ammo, false))
             .collect();
         crossbow.tidy();
-        shooter.extra.set_main_hand_stack(Some(crossbow));
+        horizon_client::mobs::finalize::set_item_stack(shooter, slot, crossbow);
         loaded
     }
     /// `CrossbowItem.use`: shoot when charged, else start charging.
@@ -361,7 +367,7 @@ impl Game<'_> {
                 let (player, name, projectile) = (
                     horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid()),
                     self.acting_player_name().to_owned(),
-                    self.next_entity,
+                    self.next_entity.get(),
                 );
                 self.native_entity_shoot_bow(player, &name, projectile, power as f32);
             }
@@ -688,5 +694,60 @@ mod tests {
         );
         inventory[7] = None;
         assert_eq!(slot("minecraft:bow", &None, &inventory), None);
+    }
+
+    /// `CrossbowItem.tryLoadProjectiles`, through the game's `CrossbowLoad`
+    /// handling: the loaded arrow lands on the crossbow in the weapon-holding
+    /// hand — the off hand here — never on the main-hand sword; and an empty
+    /// main hand still loads.
+    #[test]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    fn a_mob_loads_its_offhand_crossbow_not_its_main_hand() {
+        use crate::game::native_machines::tests::server_game;
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        let offhand = horizon_client::mobs::finalize::OFFHAND;
+        let mut game = server_game();
+        let pillager = game
+            .res
+            .mob_types()
+            .get("minecraft:pillager")
+            .unwrap()
+            .clone();
+        let mut mob = Mob::new(42, pillager, Vec3::ZERO, 0.0);
+        mob.extra
+            .set_main_hand_stack(Some(ItemStack::new("minecraft:iron_sword", 1)));
+        horizon_client::mobs::finalize::set_item_stack(
+            &mut mob,
+            offhand,
+            ItemStack::new(CROSSBOW, 1),
+        );
+        game.mobs.push(mob);
+        let weapon = ItemStack::new(CROSSBOW, 1);
+        assert!(
+            game.mob_crossbow_ammo(42, &weapon),
+            "off-hand crossbow loaded"
+        );
+        let mob = game.mobs.iter().find(|m| m.id == 42).unwrap();
+        let off = horizon_client::mobs::finalize::item_stack(mob, offhand).unwrap();
+        assert_eq!(off.data().unwrap().charged.len(), 1);
+        assert_eq!(&*off.data().unwrap().charged[0].item, ARROW);
+        assert_eq!(
+            &*mob.extra.main_hand_stack().unwrap().item,
+            "minecraft:iron_sword"
+        );
+
+        // Empty main hand: still loads from the off hand.
+        let mob = game.mobs.iter_mut().find(|m| m.id == 42).unwrap();
+        mob.extra.set_main_hand_stack(None);
+        horizon_client::mobs::finalize::set_item_stack(mob, offhand, ItemStack::new(CROSSBOW, 1));
+        assert!(
+            game.mob_crossbow_ammo(42, &weapon),
+            "an empty main hand still loads"
+        );
+        let mob = game.mobs.iter().find(|m| m.id == 42).unwrap();
+        let off = horizon_client::mobs::finalize::item_stack(mob, offhand).unwrap();
+        assert_eq!(off.data().unwrap().charged.len(), 1);
+        assert!(mob.extra.main_hand_stack().is_none());
     }
 }

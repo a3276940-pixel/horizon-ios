@@ -7,7 +7,7 @@ use crate::pyjson::Value;
 const CLASS_RULES: &[(&str, &str)] = &[
     ("FireBlock", "Fire"),
     ("CactusBlock", "Cactus"),
-    ("PathBlock", "Path"),
+    ("DirtPathBlock", "Path"),
     ("MushroomBlock", "Mushroom"),
     ("MultifaceBlock", "Multiface"),
     ("VineBlock", "Vine"),
@@ -26,7 +26,7 @@ const CLASS_RULES: &[(&str, &str)] = &[
     ("PitcherCropBlock", "PitcherCrop"),
     ("BigDripleafBlock", "BigDripleaf"),
     ("BigDripleafStemBlock", "BigDripleafStem"),
-    ("FarmlandBlock", "Farmland"),
+    ("FarmBlock", "Farmland"),
     ("CocoaBlock", "Cocoa"),
     ("SugarCaneBlock", "SugarCane"),
     ("SporeBlossomBlock", "SporeBlossom"),
@@ -40,7 +40,7 @@ const CLASS_RULES: &[(&str, &str)] = &[
     ("GrindstoneBlock", "Always"),
     ("RedstoneWallTorchBlock", "FullBehind"),
     ("BubbleColumnBlock", "BubbleColumn"),
-    ("RedstoneWireBlock", "RedstoneWire"),
+    ("RedStoneWireBlock", "RedstoneWire"),
     ("SoulFireBlock", "TagBelow:minecraft:soul_fire_base_blocks"),
     ("BlockBehaviour", "Always"),
     ("CakeBlock", "SolidBelow"),
@@ -69,7 +69,10 @@ const CLASS_RULES: &[(&str, &str)] = &[
 ];
 
 const VEGETATION_RULES: &[(&str, &str)] = &[
-    ("LilyPadBlock", "LilyPad"),
+    ("WaterlilyBlock", "LilyPad"),
+    // 1.21.5 `StemBlock`/`AttachedStemBlock.mayPlaceOn`: farmland.
+    ("StemBlock", "FarmlandBelow"),
+    ("AttachedStemBlock", "FarmlandBelow"),
     ("VegetationBlock", "TagBelow:minecraft:supports_vegetation"),
     ("AzaleaBlock", "TagBelow:minecraft:supports_azalea"),
     (
@@ -96,12 +99,13 @@ fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
     table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
-/// `{block: rule}` from the exporter's `{block: class}`, `{block: placement class}` and
-/// `{block: {field: support tag}}`, in the order Python's dict built it.
+/// `{block: rule}` from the exporter's `{block: class}` and `{block: placement class}`, in the
+/// order Python's dict built it. `support_tags` is accepted for the exporter's call shape but
+/// 1.21.5 reads no support tags: stems, crops and pitcher crops use farmland directly.
 pub fn bind_definitions(
     classes: &Value,
     placement: &Value,
-    support_tags: &Value,
+    _support_tags: &Value,
 ) -> Result<Value, String> {
     let classes = classes
         .as_object()
@@ -127,24 +131,6 @@ pub fn bind_definitions(
         let method = placed.ok_or_else(|| format!("No placement class for {name}"))?;
         if let Some(rule) = lookup(VEGETATION_RULES, method) {
             definitions.insert(name, Value::str(rule));
-        } else if ["AttachedStemBlock", "StemBlock"].contains(&method) {
-            let field = if method == "StemBlock" {
-                "stemSupportBlocks"
-            } else {
-                "supportBlocks"
-            };
-            // 26.3 reads a support tag per block; 1.21.5 has none.
-            let rule = match support_tags
-                .get(name)
-                .and_then(|t| t.get(field))
-                .and_then(Value::as_str)
-            {
-                Some(tag) => format!("TagBelow:{tag}"),
-                // 1.21.5's StemBlock and AttachedStemBlock.mayPlaceOn: farmland, which the
-                // compat tag supports_stem_crops (supports_crops) is.
-                None => "TagBelow:minecraft:supports_stem_crops".to_owned(),
-            };
-            definitions.insert(name, Value::Str(rule));
         }
     }
     Ok(definitions)
@@ -167,8 +153,8 @@ mod tests {
     #[test]
     fn plants_bind_by_1215_class_names() {
         let r = rules(
-            r#"{"crimson_fungus":"VegetationBlock","warped_roots":"VegetationBlock","pumpkin_stem":"VegetationBlock","attached_melon_stem":"VegetationBlock","poppy":"VegetationBlock"}"#,
-            r#"{"crimson_fungus":"FungusBlock","warped_roots":"RootsBlock","pumpkin_stem":"StemBlock","attached_melon_stem":"AttachedStemBlock","poppy":"VegetationBlock"}"#,
+            r#"{"crimson_fungus":"VegetationBlock","warped_roots":"VegetationBlock","pumpkin_stem":"VegetationBlock","attached_melon_stem":"VegetationBlock","wheat":"CropBlock","poppy":"VegetationBlock"}"#,
+            r#"{"crimson_fungus":"FungusBlock","warped_roots":"RootsBlock","pumpkin_stem":"StemBlock","attached_melon_stem":"AttachedStemBlock","wheat":"CropBlock","poppy":"VegetationBlock"}"#,
         );
         let get = |k: &str| r.get(k).and_then(Value::as_str).unwrap().to_owned();
         assert_eq!(
@@ -179,15 +165,54 @@ mod tests {
             get("warped_roots"),
             "TagBelow:minecraft:supports_warped_roots"
         );
-        assert_eq!(
-            get("pumpkin_stem"),
-            "TagBelow:minecraft:supports_stem_crops"
-        );
-        assert_eq!(
-            get("attached_melon_stem"),
-            "TagBelow:minecraft:supports_stem_crops"
-        );
+        assert_eq!(get("pumpkin_stem"), "FarmlandBelow");
+        assert_eq!(get("attached_melon_stem"), "FarmlandBelow");
+        assert_eq!(get("wheat"), "Crop");
         assert_eq!(get("poppy"), "TagBelow:minecraft:supports_vegetation");
+    }
+
+    #[test]
+    fn stems_and_crops_ignore_compat_support_tags() {
+        let r = bind_definitions(
+            &loads(
+                r#"{"pumpkin_stem":"VegetationBlock","attached_melon_stem":"VegetationBlock","wheat":"CropBlock","carrots":"CropBlock"}"#,
+            )
+            .unwrap(),
+            &loads(
+                r#"{"pumpkin_stem":"StemBlock","attached_melon_stem":"AttachedStemBlock","wheat":"CropBlock","carrots":"CropBlock"}"#,
+            )
+            .unwrap(),
+            &loads(
+                r#"{"pumpkin_stem":{"stemSupportBlocks":"minecraft:other_support","fruitSupportBlocks":"minecraft:other_fruit_support"},"attached_melon_stem":{"supportBlocks":"minecraft:other_support"},"wheat":{"supportBlocks":"minecraft:other_crop_support"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let get = |k: &str| r.get(k).and_then(Value::as_str).unwrap().to_owned();
+        assert_eq!(get("pumpkin_stem"), "FarmlandBelow");
+        assert_eq!(get("attached_melon_stem"), "FarmlandBelow");
+        assert_eq!(get("wheat"), "Crop");
+        assert_eq!(get("carrots"), "Crop");
+        for k in ["pumpkin_stem", "attached_melon_stem", "wheat", "carrots"] {
+            let rule = get(k);
+            assert!(
+                !rule.contains("TagBelow:"),
+                "{k} still reads a support tag: {rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_bind_by_1215_class_names() {
+        let r = rules(
+            r#"{"farmland":"FarmBlock","dirt_path":"DirtPathBlock","redstone_wire":"RedStoneWireBlock","lily_pad":"VegetationBlock"}"#,
+            r#"{"lily_pad":"WaterlilyBlock"}"#,
+        );
+        let get = |k: &str| r.get(k).and_then(Value::as_str).unwrap().to_owned();
+        assert_eq!(get("farmland"), "Farmland");
+        assert_eq!(get("dirt_path"), "Path");
+        assert_eq!(get("redstone_wire"), "RedstoneWire");
+        assert_eq!(get("lily_pad"), "LilyPad");
     }
 
     #[test]

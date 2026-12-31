@@ -7,8 +7,8 @@ class FeatureGraphCorpusTests(unittest.TestCase):
     def test_composition_decoding_failure_and_shared_randomness(self):
         definitions = list(graphs.definitions())
         self.assertEqual(definitions, list(graphs.definitions()))
-        self.assertEqual({d['type'] for d in definitions}, {'no_op', 'overlay', 'sequence', 'random_boolean_selector', 'simple_random_selector', 'random_selector', 'weighted_random_selector'})
-        self.assertTrue(any(d.get('features') == [] for d in definitions))
+        self.assertEqual({d['type'] for d in definitions}, {'minecraft:no_op', 'minecraft:simple_random_selector', 'minecraft:random_selector', 'minecraft:random_boolean_selector'})
+        self.assertTrue(any(isinstance(d.get('config'), dict) and d['config'].get('features') == [] for d in definitions))
         fixtures = list(graphs.corpus())
         self.assertEqual({f['legacy'] for f in fixtures}, {False, True})
         self.assertEqual({f['fail'] for f in fixtures}, {-1, 0, 7})

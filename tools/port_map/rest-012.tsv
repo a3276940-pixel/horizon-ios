@@ -8,7 +8,7 @@ PacketUtils.makeReportedException	skip:debug		crash report wrapper
 PacketUtils.fillCrashReport	skip:debug		crash report details
 ProtocolCodecBuilder.add	skip:java		codec registration builder
 ProtocolInfoBuilder.addPacket	skip:java		protocol registration; packet ids are static in ids.rs
-ProtocolInfoBuilder.withBundlePacket	missing		minor: bundle delimiter is a no-op (net.rs BundleDelimiter arm); bundled packets are applied one by one
+ProtocolInfoBuilder.withBundlePacket	inline	crates/horizon-client/src/lan/entity.rs::ServerEntity::send_changes	bundle registration is static (BundleDelimiter in the play packet table); send_changes brackets a fireball's motion and power with delimiters, and net.rs::receive_play ignores delimiters and applies each packet in order as ClientPacketListener.handleBundlePacket does
 ProtocolInfoBuilder.buildPacketCodec	skip:java		codec construction
 ProtocolInfoBuilder.buildUnbound	skip:java		protocol construction; enum variants in packet_enum!
 ProtocolInfoBuilder.protocol	skip:java		protocol builder entry point
@@ -36,7 +36,7 @@ ClientboundBossEventPacket.AddOperation.dispatch	port	crates/horizon-client/src/
 ClientboundChunksBiomesPacket.ChunkBiomeData.calculateChunkSize	inline	crates/horizon-protocol/src/packets/play.rs::ChunkBiomeData::from_biomes	the buffer grows as each section's container is written, so no size is computed or prefixed on the wire
 ClientboundChunksBiomesPacket.ChunkBiomeData.extractChunkData	port	crates/horizon-protocol/src/packets/play.rs::ChunkBiomeData::from_biomes	the column's sections' biome containers written one after another into the buffer
 ClientboundCommandSuggestionsPacket.toSuggestions	port	crates/horizon-client/src/game/remote.rs::Game::handle_command_suggestions	start, length and tooltip become the suggestion range
-ClientboundCommandsPacket.validateEntries	missing		minor: an impossible command tree is not rejected; from_packet skips bad child indexes
+ClientboundCommandsPacket.validateEntries	port	crates/horizon-protocol/src/packets/play.rs::Commands::read	redirect and child cycles are both refused with "Server sent an impossible command tree" before the root is read
 ClientboundCommandsPacket.enumerateNodes	port	crates/horizon-client/src/lan/commands.rs::CommandTree::packet_with	breadth-first node ids on the LAN host
 ClientboundCommandsPacket.createEntries	port	crates/horizon-client/src/lan/commands.rs::CommandTree::packet_with	builds the node list for the LAN host's Commands packet
 ClientboundCommandsPacket.createEntry	inline	crates/horizon-client/src/lan/commands.rs::CommandTree::packet_with	flags, redirect and children are set in the final node map
@@ -105,18 +105,18 @@ ServerboundSetStructureBlockPacket.<init>	port	crates/horizon-client/src/game/st
 ServerboundSetStructureBlockPacket.write	port	crates/horizon-protocol/src/packets/play.rs::SetStructureBlock::write	pos, update type and mode, the name, each offset and size as a byte, mirror and rotation, data, integrity, seed, then the four flags in one byte
 VecDelta.Stepped.hasDeltaX	skip:other		no callers in vanilla
 VecDelta.Stepped.hasDeltaZ	skip:other		no callers in vanilla
-VecDelta.Stepped.tryEncode	missing		minor: the LAN host sends only linear deltas (send_changes); no stepped path is encoded
+VecDelta.Stepped.tryEncode	skip:java		26.3-only: VecDelta is absent from the 1.21.5 named client/server-game jars; 1.21.5 uses VecDeltaCodec and sends three shorts per move packet (MoveEntity), and play.rs::VecDelta::read/write only serve the protocol adapter
 VecDeltaCodec.isDeltaTooBig	inline	crates/horizon-client/src/lan/entity.rs::ServerEntity::send_changes	the i16 range check on each delta
 VecDeltaCodec.tryEncode	inline	crates/horizon-client/src/lan/entity.rs::ServerEntity::send_changes	gap: minor: linear positions only; stepped paths are not encoded
-ClientIntent.byId	missing		minor: an unknown handshake intent is not rejected; the intent stays a raw number in handshake.rs
+ClientIntent.byId	port	crates/horizon-protocol/src/packets/handshake.rs::by_id	Intent reads a VarInt through by_id: only 1 (status), 2 (login) and 3 (transfer) are accepted, anything else is refused with Unknown connection intent
 ClientIntent.id	skip:other		constants STATUS, LOGIN and TRANSFER in handshake.rs
 ClientIntentionPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! Intention {protocol, host, port, intent}
-ClientboundCustomQueryPacket.readUnknownPayload	missing		minor: no 1 MiB cap on unknown login query payloads; CustomQuery keeps the raw data
-ClientboundCustomQueryPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! CustomQuery {transaction, channel Ident, data Rest}
+ClientboundCustomQueryPacket.readUnknownPayload	port	crates/horizon-protocol/src/packets/login.rs::QueryPayload::read	QueryPayload refuses payloads over 1 MiB (Payload may not be larger than 1048576 bytes); unlike vanilla's discarded payload, the bytes stay raw
+ClientboundCustomQueryPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! CustomQuery {transaction, channel Ident, data QueryPayload}
 ClientboundHelloPacket.write	port	crates/horizon-protocol/src/buf.rs::write	login hello packet! fields in vanilla order
-ServerboundCustomQueryAnswerPacket.read	port	crates/horizon-protocol/src/buf.rs::read	gap: minor: payload stays raw (Opt<Rest>); no per-channel reader
-ServerboundCustomQueryAnswerPacket.readUnknownPayload	missing		minor: no 1 MiB cap on unknown login query answers; the payload stays raw
-ServerboundCustomQueryAnswerPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! CustomQueryAnswer {transaction, payload Opt<Rest>}
+ServerboundCustomQueryAnswerPacket.read	port	crates/horizon-protocol/src/buf.rs::read	gap: minor: payload stays raw (QueryAnswerPayload); no per-channel reader
+ServerboundCustomQueryAnswerPacket.readUnknownPayload	port	crates/horizon-protocol/src/packets/login.rs::QueryAnswerPayload::read	QueryAnswerPayload caps the remaining bytes (presence byte plus payload) at 1 MiB; unlike vanilla's discarded answer, the payload stays raw
+ServerboundCustomQueryAnswerPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! CustomQueryAnswer {transaction, payload QueryAnswerPayload}
 ServerboundHelloPacket.write	port	crates/horizon-protocol/src/buf.rs::write	login start packet! name and profile id
 ServerboundKeyPacket.write	port	crates/horizon-protocol/src/buf.rs::write	login key packet! encrypted secret and challenge
 net/minecraft/network/syncher/EntityDataAccessor#equals	skip:java		typed accessor equality; Rust derives it

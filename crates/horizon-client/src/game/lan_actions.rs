@@ -17,11 +17,12 @@ use horizon_client::{
     items::ItemStack,
     lan::{
         guest::SPECTATOR,
-        hub::TickCtx,
+        hub::{Hub, TickCtx},
         menu::{Rules, Slots},
     },
     motion::{MotionEvent, MotionWorld, PlayerMotion},
     pose::Dimensions,
+    world::World,
 };
 use horizon_core::{
     geometry::{Aabb, Vec3},
@@ -307,6 +308,51 @@ fn direction(face: i32) -> [i32; 3] {
         4 => [-1, 0, 0],
         _ => [1, 0, 0],
     }
+}
+
+/// `Entity.touchingUnloadedChunk`: the box, grown by one block, reaches a
+/// chunk this level does not have.
+pub(super) fn touching_unloaded_chunk(world: &World, bounds: Aabb) -> bool {
+    let grown = bounds.inflate(Vec3::new(1.0, 1.0, 1.0));
+    let (min, max) = (grown.min_position(), grown.max_position());
+    let (x0, x1) = (min.x.floor() as i32, max.x.ceil() as i32);
+    let (z0, z1) = (min.z.floor() as i32, max.z.ceil() as i32);
+    (x0..=x1).any(|x| (z0..=z1).any(|z| !world.loaded(x, z)))
+}
+
+/// `ServerPlayerGameMode.destroyAndAck`: a break the server did not do sends
+/// the block back to the guest, which had predicted it gone.
+fn guest_destroy_ack(hub: &Hub, conn: u32, pos: [i32; 3], broken: bool, state: i32) {
+    if !broken {
+        log::debug!("guest destroy at {pos:?} refused; sending the block back");
+        hub.send_to(conn, &C::BlockUpdate(play::BlockUpdate { pos, state }));
+    }
+}
+
+/// `ServerPlayNetworkHandler.onQueryEntityNbt` / `onQueryBlockNbt`'s
+/// permission gate with Servux's `MixinServerPlayNetworkHandler_QueryNbt`:
+/// vanilla's level 2, or while `entity_data.nbt_query_override` is on, level
+/// 0 for a player meeting `nbt_query_permission_level` and level 4 otherwise.
+fn tag_query_allowed_level(permission: u8, override_enabled: bool, override_level: i32) -> bool {
+    let required = if !override_enabled {
+        2
+    } else if i32::from(permission) >= override_level {
+        0
+    } else {
+        4
+    };
+    i32::from(permission) >= required
+}
+
+/// Whether a guest of `permission` may answer an entity or block-entity tag
+/// query, honouring Servux's `nbt_query_override` while the module is on;
+/// vanilla's level-2 check when it is off.
+fn tag_query_allowed(permission: u8) -> bool {
+    tag_query_allowed_level(
+        permission,
+        super::server_mods::servux::nbt_query_override_enabled(),
+        super::server_mods::servux::nbt_query_permission_level(),
+    )
 }
 
 impl Game<'_> {
@@ -771,17 +817,20 @@ impl Game<'_> {
             projectiles,
             modifiers,
         } = swap;
+        // The guest's current connection: a command run as this guest (shadow
+        // of themselves) can replace its connection during the turn.
+        let live_conn = host.hub.guests.get(i).map_or(conn, |g| g.conn);
         // `ServerPlayer.permissions()` back to the host's after the turn.
         self.ui.registries.permission = permission;
         self.sculk.swap_player(&mut play.sculk);
         // The guest's damage record back into their slot, the host's in place.
         let guest_combat = std::mem::replace(&mut self.combat, combat);
-        self.guest_combat.insert(conn, guest_combat);
+        self.guest_combat.insert(live_conn, guest_combat);
         play.modifiers = std::mem::replace(&mut self.applied_modifiers, modifiers);
         // What the guest shot is theirs (Projectile.setOwner).
         for p in self.creatures.projectiles.iter_mut().skip(projectiles) {
             if p.owner == Some(horizon_client::mobs::Who::Player) && p.guest.is_none() {
-                p.guest = Some(conn);
+                p.guest = Some(live_conn);
             }
         }
         let guest = &host.hub.guests[i];
@@ -816,13 +865,13 @@ impl Game<'_> {
         play.swings += self.swings_started.wrapping_sub(swings);
         self.swings_started = swings;
         for packet in std::mem::replace(&mut self.guest_packets, packets) {
-            host.hub.send_to(conn, &packet);
+            host.hub.send_to(live_conn, &packet);
         }
         // ServerPlayer.connection.send: the guest's own entity events.
         let entity_id = host.hub.guests[i].entity_id;
         for event in std::mem::replace(&mut self.guest_entity_events, entity_events) {
             host.hub.send_to(
-                conn,
+                live_conn,
                 &C::EntityEvent(play::EntityEvent {
                     id: entity_id,
                     event,
@@ -840,12 +889,12 @@ impl Game<'_> {
             .unwrap_or(0) as i32;
         for (name, at, volume, pitch) in std::mem::take(&mut self.guest_player_sounds) {
             host.hub
-                .sound(&name, at, volume, pitch, players, Some(conn));
+                .sound(&name, at, volume, pitch, players, Some(live_conn));
         }
         // ServerItemCooldowns.onCooldownStarted: the guest's own cooldown.
         for (group, duration) in std::mem::take(&mut self.guest_cooldowns) {
             host.hub.send_to(
-                conn,
+                live_conn,
                 &C::Cooldown(play::Cooldown {
                     group: group.to_string(),
                     duration,
@@ -1077,41 +1126,38 @@ impl Game<'_> {
                 self.totem_event(body, false);
             }
         }
-        host.play.insert(conn, play);
-        for event in turn_events {
-            match event {
-                MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
-                    source,
-                }) => self.guest_damage_broadcast(host, conn, source),
-                MotionEvent::HurtSound(sound) => self.guest_hurt_sound(host, conn, sound),
-                _ => {}
-            }
-        }
+        host.play.insert(live_conn, play);
+        let at = host
+            .hub
+            .guests
+            .get(i)
+            .map_or([0.0; 3], |guest| guest.position);
+        self.forward_guest_motion_events(host, live_conn, turn_events, at);
         self.stat_criteria_changed(&name, stat_events);
         if let Some(pos) = opened
-            && !self.lan_open_container(host, conn, pos)
+            && !self.lan_open_container(host, live_conn, pos)
             && !host.hub.guests[i].spectator()
         {
             // Nothing the guest can use opened: its lid closes again.
             self.container_openers_changed(pos, false);
         }
         if let Some(station) = opened_station {
-            self.lan_station_opened(host, conn, station);
+            self.lan_station_opened(host, live_conn, station);
         }
         if let Some(edit) = guest_sign {
-            self.lan_open_sign_editor(host, conn, edit);
+            self.lan_open_sign_editor(host, live_conn, edit);
         }
         if let Some(key) = guest_lectern {
-            self.lan_open_lectern(host, conn, key);
+            self.lan_open_lectern(host, live_conn, key);
         }
         if let Some(pos) = guest_command_block {
-            self.lan_open_command_block(host, conn, pos);
+            self.lan_open_command_block(host, live_conn, pos);
         }
         if let Some(pos) = opened_table {
-            self.lan_open_crafting(host, conn, pos);
+            self.lan_open_crafting(host, live_conn, pos);
         }
         if let Some(mob) = guest_mount {
-            self.lan_open_mount(host, conn, mob);
+            self.lan_open_mount(host, live_conn, mob);
         }
         // The turn's teleports are in the hub now: the mods hear them.
         self.flush_teleport_notes(host);
@@ -1145,8 +1191,246 @@ impl Game<'_> {
         };
         let at = g.position;
         let source = horizon_client::settings::sound_source(sound) as i32;
-        self.audio.play_unshared(sound, Some(at), 1.0, 1.0);
-        host.hub.sound(sound, at, 1.0, 1.0, source, Some(conn));
+        // LivingEntity.playHurtSound's makeSound pitches by getVoicePitch,
+        // jittered from the entity's own random (not the level's).
+        let mut random =
+            horizon_core::random::LegacyRandom::new(horizon_client::sound_engine::unique_seed());
+        let pitch = super::remote::player_voice_pitch(&mut random);
+        self.audio.play_unshared(sound, Some(at), 1.0, pitch);
+        host.hub.sound(sound, at, 1.0, pitch, source, Some(conn));
+    }
+
+    /// Forwards a guest's movement events (`MotionWorld` for a fake player's
+    /// turn, or the server copy's tick for a real guest) to the players and
+    /// sounds around them: footsteps, swim/splash/chime sounds and particles,
+    /// fall sounds and crumbs, drown and honey/amethyst/bounce effects.
+    /// Bookkeeping variants the caller already ran (statistics, damage,
+    /// combat records, block changes already applied) are ignored here.
+    pub(super) fn forward_guest_motion_events(
+        &mut self,
+        host: &mut LanHost,
+        conn: u32,
+        events: Vec<MotionEvent>,
+        at: [f64; 3],
+    ) {
+        for event in events {
+            match event {
+                MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
+                    source,
+                }) => self.guest_damage_broadcast(host, conn, source),
+                MotionEvent::HurtSound(sound) => self.guest_hurt_sound(host, conn, sound),
+                // Entity.walkingStepSound / playMuffledStepSound: the step
+                // sound of the block at `position` (`SoundType.getStepSound`,
+                // volume * 0.15, pitch * 0.8 when muffled).
+                MotionEvent::Emission {
+                    position,
+                    state,
+                    muffled,
+                } => {
+                    let sounds = self.res.facts().get(state).sounds.clone();
+                    let name = &*sounds.step;
+                    let volume = sounds.volume * 0.15;
+                    let pitch = sounds.pitch * if muffled { 0.8 } else { 1.0 };
+                    let at = [
+                        f64::from(position.x) + 0.5,
+                        f64::from(position.y) + 0.5,
+                        f64::from(position.z) + 0.5,
+                    ];
+                    let source = horizon_client::settings::sound_source(name) as i32;
+                    self.audio.play_unshared(name, Some(at), volume, pitch);
+                    host.hub.sound(name, at, volume, pitch, source, Some(conn));
+                }
+                // Entity.playAmethystStepSound: block.amethyst_block.chime.
+                MotionEvent::Chime { volume, pitch } => {
+                    let name = "minecraft:block.amethyst_block.chime";
+                    let source = horizon_client::settings::sound_source(name) as i32;
+                    self.audio.play_unshared(name, Some(at), volume, pitch);
+                    host.hub.sound(name, at, volume, pitch, source, Some(conn));
+                }
+                // Entity.waterSwimSound: entity.player.swim.
+                MotionEvent::Swim { volume, pitch } => {
+                    let name = "minecraft:entity.player.swim";
+                    let source = horizon_client::settings::sound_source(name) as i32;
+                    self.audio.play_unshared(name, Some(at), volume, pitch);
+                    host.hub.sound(name, at, volume, pitch, source, Some(conn));
+                }
+                // Entity.doWaterSplashEffect's splash sound.
+                MotionEvent::Splash {
+                    high_speed,
+                    volume,
+                    pitch,
+                } => {
+                    let name = if high_speed {
+                        "minecraft:entity.player.splash.high_speed"
+                    } else {
+                        "minecraft:entity.player.splash"
+                    };
+                    let source = horizon_client::settings::sound_source(name) as i32;
+                    self.audio.play_unshared(name, Some(at), volume, pitch);
+                    host.hub.sound(name, at, volume, pitch, source, Some(conn));
+                }
+                // ...its BUBBLE / SPLASH particles...
+                MotionEvent::SplashParticle {
+                    bubble,
+                    position,
+                    velocity,
+                } => {
+                    let ty = if bubble {
+                        horizon_client::particles::ParticleType::Bubble
+                    } else {
+                        horizon_client::particles::ParticleType::Splash
+                    };
+                    guest_single_particle(
+                        host,
+                        &horizon_client::particles::ParticleOptions::simple(ty),
+                        [position.x, position.y, position.z],
+                        [velocity.x as f32, velocity.y as f32, velocity.z as f32],
+                    );
+                }
+                // ...and its SPLASH game event (sculk sensors listen for it).
+                MotionEvent::SplashEvent => {
+                    self.as_guest(host, conn, |game| {
+                        let ctx = game.player_context(None);
+                        game.post_game_event("minecraft:splash", at, ctx);
+                    });
+                }
+                // Entity.sendBubbleColumnParticles: one SPLASH or BUBBLE at
+                // the top of a bubble column the guest rides.
+                MotionEvent::BubbleColumnParticle { bubble, position } => {
+                    let ty = if bubble {
+                        horizon_client::particles::ParticleType::Bubble
+                    } else {
+                        horizon_client::particles::ParticleType::Splash
+                    };
+                    super::lan_particles::send_hub_level_particles(
+                        &host.hub,
+                        &horizon_client::particles::ParticleOptions::simple(ty),
+                        [position.x, position.y, position.z],
+                        [0.0; 3],
+                        0.0,
+                        1,
+                        None,
+                    );
+                }
+                // LivingEntity.checkFallDamage: the crumbs reach every player.
+                MotionEvent::Fall(horizon_client::landing::FallEvent::Particles {
+                    state,
+                    position,
+                    count,
+                    speed,
+                }) => self.landing_dust(Some(host), state, position, count, speed),
+                // A block's own sound names no player: the guest hears it too.
+                MotionEvent::Fall(horizon_client::landing::FallEvent::Sound {
+                    sound,
+                    position: Some(pos),
+                    volume,
+                    pitch,
+                }) if sound.block_sound().is_some() => {
+                    if let Some(name) = sound.block_sound() {
+                        let source = horizon_client::settings::sound_source(name) as i32;
+                        let at = [
+                            f64::from(pos.x) + 0.5,
+                            f64::from(pos.y) + 0.5,
+                            f64::from(pos.z) + 0.5,
+                        ];
+                        self.audio.play_unshared(name, Some(at), volume, pitch);
+                        host.hub.sound(name, at, volume, pitch, source, None);
+                    }
+                }
+                // LivingEntity.causeFallDamage, and HoneyBlock.fallOn's
+                // `entity.playSound`: Player.playSound skips the guest, whose
+                // own client plays it; everyone else hears it.
+                MotionEvent::Fall(horizon_client::landing::FallEvent::Sound {
+                    sound,
+                    volume,
+                    pitch,
+                    ..
+                }) => {
+                    if let Some(name) = sound
+                        .player_fall_sound()
+                        .or_else(|| sound.honey_landing_sound())
+                    {
+                        let source = horizon_client::settings::sound_source(name) as i32;
+                        self.audio.play_unshared(name, Some(at), volume, pitch);
+                        host.hub.sound(name, at, volume, pitch, source, Some(conn));
+                    }
+                }
+                // HoneyBlock.fallOn: entity event 54, including the player who
+                // landed (`broadcastEntityEvent` has no excluded player).
+                MotionEvent::Fall(horizon_client::landing::FallEvent::Broadcast(event))
+                    if horizon_client::landing::honey_particle_count(event as i8).is_some() =>
+                {
+                    if let Some(id) = host.hub.guest(conn).map(|g| g.entity_id) {
+                        host.hub.entity_event(id, event as i8, at);
+                    }
+                }
+                MotionEvent::Fall(event) => self.landing_block_updates(&event),
+                // PowderSnowBlock.entityInside: every player around sees the
+                // snowflake (`ServerLevel.sendParticles`).
+                MotionEvent::Snowflake { position, velocity } => {
+                    super::lan_particles::send_snowflake_particle(
+                        host,
+                        [position.x, position.y, position.z],
+                        [velocity.x, velocity.y, velocity.z],
+                    );
+                }
+                // LivingEntity.baseTick's entity event 67, to every client
+                // around, the guest's own included; this window draws it too.
+                MotionEvent::Drown => {
+                    if let Some(g) = host.hub.guest(conn) {
+                        host.hub
+                            .entity_event(g.entity_id, super::combat::DROWN_EVENT, at);
+                    }
+                    self.drown_particles(at, [0.0; 3]);
+                }
+                // HoneyBlock.maybeDoSlideEffects: the sound reaches the
+                // others (Player.playSound excludes the player, whose client
+                // plays it), the entity event 53 everyone around.
+                MotionEvent::HoneySlide {
+                    pos,
+                    sound,
+                    particles,
+                } => {
+                    if self.world.game_time % 20 == 0 {
+                        self.as_guest(host, conn, |game| {
+                            game.trigger_honey_slide([pos.x, pos.y, pos.z])
+                        });
+                    }
+                    let Some((id, at)) = host.hub.guest(conn).map(|g| (g.entity_id, g.position))
+                    else {
+                        continue;
+                    };
+                    if sound {
+                        let name = "minecraft:block.honey_block.slide";
+                        let source = horizon_client::settings::sound_source(name) as i32;
+                        self.audio.play_unshared(name, Some(at), 1.0, 1.0);
+                        host.hub.sound(name, at, 1.0, 1.0, source, Some(conn));
+                    }
+                    if particles {
+                        self.honey_slide_particles(at);
+                        host.hub.entity_event(id, 53, at);
+                    }
+                }
+                // Entity.restituteMovementAfterCollisions: GameEvent.BOUNCE.
+                MotionEvent::Bounce { .. } => {
+                    self.as_guest(host, conn, |game| {
+                        game.post_entity_event(
+                            "minecraft:bounce",
+                            horizon_client::mobs::Who::Player,
+                        );
+                    });
+                }
+                // LayeredCauldronBlock.handleEntityOnFireInside along the moves.
+                MotionEvent::CauldronExtinguish { pos } => {
+                    self.as_guest(host, conn, |game| game.cauldron_extinguish(pos));
+                }
+                // WitherRoseBlock.entityInside along the moves.
+                MotionEvent::InsideWitherRose => {
+                    self.as_guest(host, conn, |game| game.wither_rose_contact());
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `ServerLevel.players()` in turn: the host's own player, then each
@@ -1858,6 +2142,7 @@ impl Game<'_> {
                     // attacks the block at once, so a tap released in the same tick
                     // still plays a note. The dig is marked begun for tick_mining.
                     let pos = a.pos;
+                    let before = self.world.block(pos[0], pos[1], pos[2]);
                     let destroyed = self.as_guest(host, conn, |g| {
                         if g.creative {
                             let _ = g.break_block(pos);
@@ -1873,10 +2158,14 @@ impl Game<'_> {
                         }
                         false
                     });
-                    if destroyed == Some(true)
-                        && let Some(play) = host.play.get_mut(&conn)
-                    {
-                        play.digging = None;
+                    if destroyed == Some(true) {
+                        // ServerPlayerGameMode.destroyAndAck for the creative
+                        // destroy: a refused break sends the block back.
+                        let after = self.world.block(pos[0], pos[1], pos[2]);
+                        guest_destroy_ack(&host.hub, conn, pos, after != before, after.0 as i32);
+                        if let Some(play) = host.play.get_mut(&conn) {
+                            play.digging = None;
+                        }
                     }
                     // ServerPlayerGameMode.handleBlockBreakAction writes `destroyPos`
                     // only for a dig that takes more than one hit: a creative START
@@ -2014,10 +2303,12 @@ impl Game<'_> {
             // handleSetCarriedItem: a new slot stops a main-hand use.
             S::SetCarriedItem(p) => {
                 if !(0..9).contains(&p.slot) {
-                    eprintln!(
+                    let line = format!(
                         "{} tried to set an invalid carried item",
                         host.hub.guests[gi].name
                     );
+                    eprintln!("{line}");
+                    horizon_client::crash::report_packet_error("SetCarriedItem", &line);
                     return;
                 }
                 let (uuid, name, old_slot) = {
@@ -2494,6 +2785,30 @@ impl Game<'_> {
             S::CustomPayload(p) if p.channel == horizon_client::lod_net::CHANNEL => {
                 self.guest_far_terrain(host, conn, &p.data)
             }
+            S::CustomPayload(p)
+                if p.channel == "minecraft:register" || p.channel == "minecraft:unregister" =>
+            {
+                let channels = horizon_server_mods::servux::protocol::decode_channels(&p.data);
+                let uuid = host.hub.guests.get(gi).map(|g| g.uuid);
+                if let Some(uuid) = uuid {
+                    if p.channel == "minecraft:register" {
+                        let _ = horizon_client::lan::plugin_channels::add_client_channels(
+                            uuid, &channels,
+                        );
+                    } else {
+                        horizon_client::lan::plugin_channels::remove_client_channels(
+                            uuid, &channels,
+                        );
+                    }
+                    super::server_mods::servux_channels_changed(self, host, conn);
+                }
+            }
+            S::CustomPayload(p) if p.channel.starts_with("servux:") => {
+                super::server_mods::servux_packet(self, host, gi, &p.channel, &p.data);
+            }
+            S::CustomPayload(p) if p.channel == horizon_server_mods::tiscm::CHANNEL => {
+                super::server_mods::tiscm_packet(self, host, conn, &p.data);
+            }
             S::ChatCommandSigned(p) => self.guest_signed_command(host, conn, p),
             // handleChangeDifficulty and handleLockDifficulty: a game master or the
             // singleplayer owner (`isSingleplayerOwner`).
@@ -2630,8 +2945,9 @@ impl Game<'_> {
                 }
             }
             // handleEntityTagQuery: a game master's F3+I on an entity of their
-            // level gets its Entity.saveWithoutId.
-            S::EntityTagQuery(p) if host.hub.guests[gi].permission >= 2 => {
+            // level gets its Entity.saveWithoutId; Servux's nbt_query_override
+            // can change the permission gate.
+            S::EntityTagQuery(p) if tag_query_allowed(host.hub.guests[gi].permission) => {
                 if let Some(tag) = self.level_entity_tag(host, p.entity) {
                     host.hub.send_to(
                         conn,
@@ -2644,7 +2960,7 @@ impl Game<'_> {
             }
             // handleBlockEntityTagQuery: BlockEntity.saveWithoutMetadata, or
             // null where there is no block entity.
-            S::BlockEntityTagQuery(p) if host.hub.guests[gi].permission >= 2 => {
+            S::BlockEntityTagQuery(p) if tag_query_allowed(host.hub.guests[gi].permission) => {
                 let tag = self
                     .block_entity_tag(p.pos)
                     .unwrap_or(horizon_world::nbt::Tag::End);
@@ -2822,6 +3138,7 @@ impl Game<'_> {
             let conn = g.conn;
             let reason = format!("Invalid packet: count {} is not in 1..={max}", s.count);
             eprintln!("{} sent an invalid creative stack: {reason}", g.name);
+            horizon_client::crash::report_packet_error("SetCreativeModeSlot", &reason);
             host.hub
                 .kick(conn, horizon_protocol::text::literal(&reason));
             return false;
@@ -3080,7 +3397,7 @@ impl Game<'_> {
             .map(|(&fence, _)| fence)
     }
 
-    fn guest_attack(&mut self, host: &mut LanHost, conn: u32, id: i32) {
+    pub(super) fn guest_attack(&mut self, host: &mut LanHost, conn: u32, id: i32) {
         let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return;
         };
@@ -3123,6 +3440,16 @@ impl Game<'_> {
             }) == Some(true)
         {
             return;
+        }
+        // `ArmorStand.skipAttackInteraction`: ServerLevel.mayInteract refuses
+        // a stand under dedicated spawn protection before the hit lands (the
+        // world border was checked above).
+        if let Some(a) = self.armor_stands.iter().find(|a| a.id as i32 == id) {
+            let p = a.position;
+            let pos = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
+            if self.under_spawn_protection(host, gi, pos) {
+                return;
+            }
         }
         if let Some(victim) = Self::pvp_victim(host, conn, id) {
             if let Some(Some(strike)) = self.as_guest(host, conn, |g| g.pvp_strike())
@@ -3218,6 +3545,28 @@ impl Game<'_> {
         }
         host.hub.guests[gi].yaw = old_yaw;
         host.hub.guests[gi].pitch = old_pitch;
+    }
+
+    /// `/player <name> kill` through the full death pipeline: `guest_die`
+    /// runs with the guest's level in place (its drops and orbs land there).
+    /// The death cause `cause` is the death message's key. Returns whether the
+    /// guest died; a native `LivingDeathEvent` may cancel it, keeping them
+    /// alive at 1 health.
+    pub(super) fn kill_guest_as(&mut self, host: &mut LanHost, conn: u32, cause: &str) -> bool {
+        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
+            return false;
+        };
+        if host.hub.guests[gi].dead {
+            return false;
+        }
+        host.play.entry(conn).or_default().death_cause = Some(cause.to_owned());
+        host.hub.guests[gi].health = 0.0;
+        self.guest_die(host, gi, conn);
+        let dead = host.hub.guests[gi].dead;
+        if !dead && let Some(play) = host.play.get_mut(&conn) {
+            play.death_cause = None;
+        }
+        dead
     }
 
     /// Commands.performCommand for a guest with command access.
@@ -3346,6 +3695,8 @@ impl Game<'_> {
         let Some(mut host) = self.lan.take() else {
             return false;
         };
+        let guest_index = host.hub.guests.iter().position(|g| g.conn == c.conn);
+        let guest_uuid = guest_index.and_then(|i| host.hub.guests.get(i).map(|g| g.uuid));
         let Some(swap) = self.enter_guest(&mut host, c.conn) else {
             self.lan = Some(host);
             return false;
@@ -3364,6 +3715,17 @@ impl Game<'_> {
         let mut lines = self.chat_capture.take().unwrap_or_default();
         let mut host = self.lan.take().expect("a command puts the hub back");
         self.leave_guest(&mut host, swap);
+        // A command run as this guest (shadowing themselves) can replace its
+        // connection during the turn: its feedback follows the new one.
+        let feedback_conn = guest_uuid
+            .and_then(|uuid| {
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.uuid == uuid)
+                    .map(|g| g.conn)
+            })
+            .unwrap_or(c.conn);
         if std::mem::take(&mut self.save_after_guest_turn) {
             self.lan = Some(host);
             lines.push(self.save_all_reply());
@@ -3378,7 +3740,7 @@ impl Game<'_> {
         self.announce_guest_advancements(&mut host);
         for line in lines {
             host.hub.send_to(
-                c.conn,
+                feedback_conn,
                 &C::SystemChat(play::SystemChat {
                     content: horizon_client::lan::data::component_nbt(&line.component()),
                     overlay: false,
@@ -3386,7 +3748,7 @@ impl Game<'_> {
             );
         }
         // The other operators hear of it; never the player whose command it was.
-        self.send_admin_feedback(&mut host, Some(c.conn));
+        self.send_admin_feedback(&mut host, Some(feedback_conn));
         self.lan = Some(host);
         ok
     }
@@ -3735,6 +4097,9 @@ impl Game<'_> {
 
     /// Per tick, for every guest: dig, use items, pick up drops, die.
     pub(super) fn tick_guests(&mut self, host: &mut LanHost) {
+        // `SignBlockEntity.tick` for this level: clear editors who left the
+        // level, died or walked too far away (`game/sign_edit.rs`).
+        self.tick_sign_editors(host);
         self.tick_guest_cameras(host);
         self.lan_merchant_tick(host);
         self.lan_stations_tick(host);
@@ -3914,10 +4279,13 @@ impl Game<'_> {
             }
         }
         if host.hub.guests[gi].health <= 0.0 && !host.hub.guests[gi].dead {
+            let uuid = host.hub.guests[gi].uuid;
+            self.sign_editor_forget_player(uuid);
             self.guest_forget_digging(host, conn);
             // FishingHook.shouldStopFishing: its owner is dead.
             if let Some(play) = host.play.get_mut(&conn) {
                 play.hook = None;
+                play.sign_editing = None;
             }
         }
         let here = host.hub.here(&host.hub.guests[gi]);
@@ -3996,6 +4364,21 @@ impl Game<'_> {
             );
             // LivingEntity.die: the death animation, the dying player included.
             host.hub.entity_event(id, 3, at);
+            // LivingEntity.hurtServer's fatal makeSound(getDeathSound()):
+            // Player.playSound sends it to everyone around but the dying
+            // player, whose own client plays it from entity event 3.
+            let mut random = horizon_core::random::LegacyRandom::new(
+                horizon_client::sound_engine::unique_seed(),
+            );
+            let pitch = super::remote::player_voice_pitch(&mut random);
+            host.hub.sound(
+                "minecraft:entity.player.death",
+                at,
+                1.0,
+                pitch,
+                horizon_client::settings::sound_source("minecraft:entity.player.death") as i32,
+                Some(conn),
+            );
             // LivingEntity.die: the death is heard, and a sculk catalyst
             // nearby takes the experience (before the loot is dropped), as it
             // does for a mob.
@@ -4259,6 +4642,13 @@ impl Game<'_> {
         let deep_sleep = !was_deep && g.sleep_timer >= 100 && g.bed.is_some();
         let identity = deep_sleep.then(|| (g.uuid, g.name.clone()));
         if let Some(head) = g.bed {
+            // A sleeper restored from its save (`playerdata::apply`) never
+            // passed through `startSleepInBed`, so register its bed here,
+            // before any wake below: `free_left_beds` then frees it (and
+            // breaks a straw bed) however the restored sleeper gets up. A
+            // sleeper who lay down in play is already registered, and
+            // `occupy_bed` leaves an already-occupied bed alone.
+            self.occupy_bed(head);
             let block = self.world.block(head[0], head[1], head[2]);
             let bed = self.res.facts().get(block).name.ends_with("_bed");
             if g.dead || g.health <= 0.0 || !bed {
@@ -4413,8 +4803,30 @@ impl Game<'_> {
         if let Some(p) = self.player.as_mut() {
             p.auto_spin_attack_ticks = 0;
             p.auto_spin_attack_dmg = 0.0;
+            p.auto_spin_attack_item = None;
             p.velocity = p.velocity.scale(-0.2);
         }
+    }
+
+    /// `Player.resetAttackStrengthTicker` for a guest whose `/player attack`
+    /// action ran (a block hit, a miss or an entity hit).
+    pub(super) fn reset_guest_attack_ticks(&mut self, host: &mut LanHost, conn: u32) {
+        host.play.entry(conn).or_default().attack_ticks = 0;
+    }
+
+    /// The non-movement server-side player tick for a fake player whose motion
+    /// `/player` already ran through `MotionWorld::controlled_simulation_tick`
+    /// (`game/server_mods/player.rs`): the player-tick pieces the local
+    /// simulation does not cover. (`guest_server_tick` skips fake players so
+    /// their gravity and friction are not applied twice.)
+    pub(super) fn fake_player_after_tick(&mut self) {
+        self.rain_extinguish_player();
+        self.border_damage();
+        self.tick_mob_effects();
+        self.handle_shoulder_entities();
+        self.touch_pufferfish();
+        self.sculk_step_on_player();
+        self.tick_player_sculk_events();
     }
 
     /// The guest's body on the server each tick: ServerPlayer.tick's damage
@@ -4429,6 +4841,17 @@ impl Game<'_> {
     /// regeneration and the food tick (ServerPlayer.doTick). Their hurt
     /// sounds are heard at the guest.
     fn guest_server_tick(&mut self, host: &mut LanHost, conn: u32) {
+        if super::server_mods::player::is_fake(conn) {
+            // A fake player's movement, gravity, hazards and food are
+            // simulated by `/player`'s own `MotionWorld` turn (its action
+            // pack): skip the server copy's travel here so gravity and
+            // friction are not applied twice. Its vehicle still carries it.
+            if let Some(g) = host.hub.guest_mut(conn) {
+                g.boarding_cooldown = super::boarding::tick_down(g.boarding_cooldown);
+            }
+            self.guest_vehicle_tick(host, conn);
+            return;
+        }
         // Entity.baseTick: the boarding cooldown counts down once a tick.
         if let Some(g) = host.hub.guest_mut(conn) {
             g.boarding_cooldown = super::boarding::tick_down(g.boarding_cooldown);
@@ -4445,6 +4868,7 @@ impl Game<'_> {
         let Some(g) = host.hub.guest_mut(conn) else {
             return;
         };
+        let touching_unloaded = touching_unloaded_chunk(&self.world, g.bounds());
         let moves = std::mem::take(&mut g.moves);
         let from_ground = if moves.is_empty() {
             g.on_ground
@@ -4452,6 +4876,12 @@ impl Game<'_> {
             g.moves_from_ground
         };
         if g.spectator() {
+            // ServerPlayer.tick: `if (!isSpectator() || !touchingUnloadedChunk())
+            // super.tick()` — Player.tick and its effects are skipped here for a
+            // spectator over an unloaded chunk.
+            if touching_unloaded {
+                return;
+            }
             // Spectators' effects still run (LivingEntity.baseTick).
             if !g.effects.list.is_empty() {
                 self.as_guest(host, conn, |game| game.tick_mob_effects());
@@ -4536,9 +4966,13 @@ impl Game<'_> {
                 }
                 let landed = (|| -> horizon_client::Result<()> {
                     w.set_on_ground_with_movement(on_ground, false, movement)?;
-                    let pos = w.legacy_on_position()?;
-                    let state = w.block_state(pos)?;
-                    w.check_fall_damage(moved[1], on_ground, state, pos)?;
+                    // ServerPlayer.doCheckFallDamage skips the fall check over an
+                    // unloaded chunk.
+                    if !touching_unloaded {
+                        let pos = w.legacy_on_position()?;
+                        let state = w.block_state(pos)?;
+                        w.check_fall_damage(moved[1], on_ground, state, pos)?;
+                    }
                     w.check_movement_statistics(movement)
                 })();
                 if landed.is_err() {
@@ -4590,20 +5024,8 @@ impl Game<'_> {
                 w.server_player_pose_tick()
             };
             let mut events = std::mem::take(&mut w.player.events);
-            // LayeredCauldronBlock.handleEntityOnFireInside along those moves.
-            for event in &events {
-                if let MotionEvent::CauldronExtinguish { pos } = event {
-                    game.cauldron_extinguish(*pos);
-                }
-            }
             // Entity.baseTick: rain puts out a burning player.
             game.rain_extinguish_player();
-            // WitherRoseBlock.entityInside along those moves.
-            for event in &events {
-                if matches!(event, MotionEvent::InsideWitherRose) {
-                    game.wither_rose_contact();
-                }
-            }
             // ServerGamePacketListenerImpl.handleMovePlayer:
             // Player.checkMovementStatistics for each move.
             for d in travelled {
@@ -4679,124 +5101,8 @@ impl Game<'_> {
         self.as_guest(host, conn, |game| {
             game.sculk_step_on_player();
             game.tick_player_sculk_events();
-            // Entity.restituteMovementAfterCollisions: GameEvent.BOUNCE.
-            for event in &events {
-                if matches!(event, MotionEvent::Bounce { .. }) {
-                    game.post_entity_event("minecraft:bounce", horizon_client::mobs::Who::Player);
-                }
-            }
         });
-        for event in events {
-            match event {
-                MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
-                    source,
-                }) => self.guest_damage_broadcast(host, conn, source),
-                // LivingEntity.playHurtSound: the server's `Entity.playSound`
-                // reaches every player around but the hurt one, whose own
-                // client plays it from handleDamageEvent (#4149).
-                MotionEvent::HurtSound(sound) => self.guest_hurt_sound(host, conn, sound),
-                // LivingEntity.checkFallDamage: the crumbs reach every player.
-                MotionEvent::Fall(horizon_client::landing::FallEvent::Particles {
-                    state,
-                    position,
-                    count,
-                    speed,
-                }) => self.landing_dust(Some(host), state, position, count, speed),
-                // A block's own sound names no player: the guest hears it too.
-                MotionEvent::Fall(horizon_client::landing::FallEvent::Sound {
-                    sound,
-                    position: Some(pos),
-                    volume,
-                    pitch,
-                }) if sound.block_sound().is_some() => {
-                    if let Some(name) = sound.block_sound() {
-                        let source = horizon_client::settings::sound_source(name) as i32;
-                        let at = [
-                            f64::from(pos.x) + 0.5,
-                            f64::from(pos.y) + 0.5,
-                            f64::from(pos.z) + 0.5,
-                        ];
-                        self.audio.play_unshared(name, Some(at), volume, pitch);
-                        host.hub.sound(name, at, volume, pitch, source, None);
-                    }
-                }
-                // LivingEntity.causeFallDamage, and HoneyBlock.fallOn's
-                // `entity.playSound`: Player.playSound skips the guest, whose
-                // own client plays it; everyone else hears it.
-                MotionEvent::Fall(horizon_client::landing::FallEvent::Sound {
-                    sound,
-                    volume,
-                    pitch,
-                    ..
-                }) => {
-                    if let Some(name) = sound
-                        .player_fall_sound()
-                        .or_else(|| sound.honey_landing_sound())
-                    {
-                        let source = horizon_client::settings::sound_source(name) as i32;
-                        self.audio.play_unshared(name, Some(at), volume, pitch);
-                        host.hub.sound(name, at, volume, pitch, source, Some(conn));
-                    }
-                }
-                // HoneyBlock.fallOn: entity event 54, including the player who
-                // landed (`broadcastEntityEvent` has no excluded player).
-                MotionEvent::Fall(horizon_client::landing::FallEvent::Broadcast(event))
-                    if horizon_client::landing::honey_particle_count(event as i8).is_some() =>
-                {
-                    if let Some(id) = host.hub.guest(conn).map(|g| g.entity_id) {
-                        host.hub.entity_event(id, event as i8, at);
-                    }
-                }
-                MotionEvent::Fall(event) => self.landing_block_updates(&event),
-                // PowderSnowBlock.entityInside: every player around sees the
-                // snowflake (`ServerLevel.sendParticles`).
-                MotionEvent::Snowflake { position, velocity } => {
-                    super::lan_particles::send_snowflake_particle(
-                        host,
-                        [position.x, position.y, position.z],
-                        [velocity.x, velocity.y, velocity.z],
-                    );
-                }
-                // LivingEntity.baseTick's entity event 67, to every client
-                // around, the guest's own included; this window draws it too.
-                MotionEvent::Drown => {
-                    if let Some(g) = host.hub.guest(conn) {
-                        host.hub
-                            .entity_event(g.entity_id, super::combat::DROWN_EVENT, at);
-                    }
-                    self.drown_particles(at, [0.0; 3]);
-                }
-                // HoneyBlock.maybeDoSlideEffects: the sound reaches the
-                // others (Player.playSound excludes the player, whose client
-                // plays it), the entity event 53 everyone around.
-                MotionEvent::HoneySlide {
-                    pos,
-                    sound,
-                    particles,
-                } => {
-                    if self.world.game_time % 20 == 0 {
-                        self.as_guest(host, conn, |game| {
-                            game.trigger_honey_slide([pos.x, pos.y, pos.z])
-                        });
-                    }
-                    let Some((id, at)) = host.hub.guest(conn).map(|g| (g.entity_id, g.position))
-                    else {
-                        continue;
-                    };
-                    if sound {
-                        let name = "minecraft:block.honey_block.slide";
-                        let source = horizon_client::settings::sound_source(name) as i32;
-                        self.audio.play_unshared(name, Some(at), 1.0, 1.0);
-                        host.hub.sound(name, at, 1.0, 1.0, source, Some(conn));
-                    }
-                    if particles {
-                        self.honey_slide_particles(at);
-                        host.hub.entity_event(id, 53, at);
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.forward_guest_motion_events(host, conn, events, at);
         if let (Some(v), Some(g)) = (marked, host.hub.guest(conn)) {
             self.native_player_velocity(g.uuid, &g.name, [v.x, v.y, v.z]);
             g.send(&C::SetEntityMotion(play::SetEntityMotion {
@@ -4921,19 +5227,21 @@ impl Game<'_> {
         });
     }
 
-    /// `Entity.isInWall`: a suffocating block in the box at the eyes as wide
-    /// as 0.8 of the body (0.48 at scale 1, 0.048 at scale 0.1). Suffocating
-    /// is a full collision box that is also a full render cube
-    /// (`BlockBehaviour.isSuffocating`'s default; glass and the like opt
-    /// out), as the mobs' check has it.
-    fn in_wall(&self, at: [f64; 3], body: Dimensions) -> bool {
-        let y = (at[1] + f64::from(body.eye_height)).floor() as i32;
-        let [xs, zs] = eye_columns(at, body);
-        xs.into_iter().any(|x| {
-            zs.clone().any(|z| {
-                let f = self.res.facts().get(self.world.block(x, y, z));
-                f.full_collision && f.solid_render
-            })
+    /// `Entity.isInWall`: a block in the box at the eyes (0.8 of the body wide, 1e-6 tall) that
+    /// `isSuffocating` and whose collision shape reaches into that box, in every cell the box
+    /// covers. Suffocating is the blocks' own predicate (the world's
+    /// `#minecraft:causes_suffocation` with a full collision shape, a closed shulker box, and
+    /// farmland, dirt paths, soul sand and mud always), as the mobs' check has it.
+    pub(super) fn in_wall(&self, at: [f64; 3], body: Dimensions) -> bool {
+        let suffocation = self.mob_suffocation();
+        let eye = [at[0], at[1] + f64::from(body.eye_height), at[2]];
+        horizon_client::mobs::suffocation::in_wall(body.width, eye, |x, y, z, bounds| {
+            horizon_client::mobs::suffocation::suffocating_shape_intersects(
+                &self.world,
+                suffocation,
+                [x, y, z],
+                bounds,
+            )
         })
     }
 
@@ -4997,12 +5305,16 @@ impl Game<'_> {
         }
     }
 
-    /// ServerPlayerGameMode.destroyBlock for a guest, its crack cleared for the others
-    /// (`destroyBlockProgress(id, pos, -1)`).
+    /// ServerPlayerGameMode.destroyAndAck for a guest, its crack cleared for the others
+    /// (`destroyBlockProgress(id, pos, -1)`). A break the server refused sends the
+    /// block back to the guest.
     fn guest_destroy(&mut self, host: &mut LanHost, conn: u32, pos: [i32; 3]) {
-        self.as_guest(host, conn, |g| {
-            let _ = g.break_block(pos);
-        });
+        let before = self.world.block(pos[0], pos[1], pos[2]);
+        let broken = self.as_guest(host, conn, |g| {
+            g.break_block(pos).is_ok() && g.world.block(pos[0], pos[1], pos[2]) != before
+        }) == Some(true);
+        let state = self.world.block(pos[0], pos[1], pos[2]).0 as i32;
+        guest_destroy_ack(&host.hub, conn, pos, broken, state);
         self.guest_crack_gone(host, conn, pos);
     }
 
@@ -5346,7 +5658,13 @@ impl Game<'_> {
 
     /// `level.playSound(player, ...)` of a guest's use it predicted (`remote::hand_operated`
     /// blocks only, as the guest decides): the others hear it now, the guest already did.
-    fn guest_use_sounds(&mut self, host: &mut LanHost, conn: u32, logged: usize, heard: usize) {
+    pub(super) fn guest_use_sounds(
+        &mut self,
+        host: &mut LanHost,
+        conn: u32,
+        logged: usize,
+        heard: usize,
+    ) {
         let changed: Vec<(i32, i32, i32)> = self
             .world
             .block_log
@@ -5526,6 +5844,39 @@ impl Game<'_> {
     }
 }
 
+/// One particle from a guest's movement event (`Entity.doWaterSplashEffect`
+/// or `Entity.sendBubbleColumnParticles`): a `ClientboundLevelParticlesPacket`
+/// to every player within 32 blocks, with `velocity` as its initial speed.
+fn guest_single_particle(
+    host: &LanHost,
+    options: &horizon_client::particles::ParticleOptions,
+    at: [f64; 3],
+    velocity: [f32; 3],
+) {
+    let Some(particle) = Game::hub_particle(&host.hub, options, None) else {
+        return;
+    };
+    let packet = C::LevelParticles(play::LevelParticles {
+        particle,
+        override_limiter: false,
+        always_show: false,
+        pos: at,
+        dist: [0.0; 3],
+        max_speed: velocity,
+        count: 1,
+        randomization: 1,
+    });
+    for g in host.hub.guests.iter().filter(|g| host.hub.here(g)) {
+        // ServerLevel compares the player's block centre, strictly within 32.
+        let distance: f64 = (0..3)
+            .map(|k| (g.position[k].floor() + 0.5 - at[k]).powi(2))
+            .sum();
+        if distance < 32.0 * 32.0 {
+            g.send(&packet);
+        }
+    }
+}
+
 fn captured_block_break(sound: &horizon_client::audio::CapturedSound, blocks: &[[f64; 3]]) -> bool {
     sound.entity.is_none()
         && blocks
@@ -5542,14 +5893,6 @@ fn swing_packet(id: i32, hand: Hand, animation: SwingAnimation) -> C {
         kind: i32::from(animation.kind),
         duration: animation.duration,
     })
-}
-
-/// The block columns `Entity.isInWall` looks at: `AABB.ofSize` around the
-/// eyes, 0.8 of the body's width across (`BlockPos.betweenClosedStream`).
-fn eye_columns(at: [f64; 3], body: Dimensions) -> [std::ops::RangeInclusive<i32>; 2] {
-    let half = f64::from(body.width * 0.8) / 2.0;
-    let range = |v: f64| (v - half).floor() as i32..=(v + half).floor() as i32;
-    [range(at[0]), range(at[2])]
 }
 
 /// What `ServerPlayerGameMode.handleBlockBreakAction`'s STOP_DESTROY_BLOCK branch does with a
@@ -5580,7 +5923,6 @@ fn stop_dig(play: &GuestPlay, pos: [i32; 3], air: bool, ticks: u64, per_tick: f3
 
 #[cfg(test)]
 mod tests {
-    use super::eye_columns;
     use horizon_client::pose::Pose;
 
     #[test]
@@ -5649,19 +5991,22 @@ mod tests {
     /// suffocate there, as a full-sized player 0.3 from the wall doesn't.
     #[test]
     fn a_small_player_checks_only_the_blocks_at_their_small_eyes() {
-        let at = [205.95, 100.0, 530.5];
-        assert_eq!(
-            eye_columns(at, Pose::Standing.dimensions(0.1)),
-            [205..=205, 530..=530]
-        );
-        assert_eq!(
-            eye_columns(at, Pose::Standing.dimensions(1.0)),
-            [205..=206, 530..=530]
-        );
-        assert_eq!(
-            eye_columns([205.7, 100.0, 530.5], Pose::Standing.dimensions(1.0)),
-            [205..=205, 530..=530]
-        );
+        use horizon_client::mobs::suffocation::in_wall;
+        // A wall of full cubes from x 206 on.
+        let wall = |x: i32, _: i32, _: i32, eye: &horizon_core::geometry::Aabb| {
+            x >= 206 && eye.max(horizon_core::geometry::Axis::X) > 206.0
+        };
+        let eyes = |at: [f64; 3], scale: f32| {
+            let body = Pose::Standing.dimensions(scale);
+            in_wall(
+                body.width,
+                [at[0], at[1] + f64::from(body.eye_height), at[2]],
+                wall,
+            )
+        };
+        assert!(!eyes([205.95, 100.0, 530.5], 0.1));
+        assert!(eyes([205.95, 100.0, 530.5], 1.0));
+        assert!(!eyes([205.7, 100.0, 530.5], 1.0));
     }
 }
 
@@ -5872,5 +6217,147 @@ mod spin_target_tests {
             first_spin_target(swept, None, targets[..2].iter().copied()),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod guest_unloaded_tests {
+    use super::{guest_destroy_ack, touching_unloaded_chunk};
+    use horizon_client::lan::{
+        Joined, Lan, Out, PlayerSender,
+        chunks::ChunkEncoder,
+        data::SyncData,
+        guest::Guest,
+        hub::{Hub, HubConfig},
+    };
+    use horizon_protocol::packets::configuration::ClientInformation;
+    use std::sync::{
+        Arc,
+        atomic::AtomicI32,
+        mpsc::{Sender, channel},
+    };
+
+    fn test_guest(conn: u32, position: [f64; 3], tx: Sender<Out>) -> Guest {
+        let mut guest = Guest::new(
+            Joined {
+                conn,
+                uuid: u128::from(conn),
+                name: format!("Guest{conn}"),
+                properties: Vec::new(),
+                info: ClientInformation::new(8),
+                brand: "vanilla".into(),
+                sender: PlayerSender::new(tx, Arc::default()),
+                latency: Arc::new(AtomicI32::new(0)),
+                address: "127.0.0.1:25565".parse().unwrap(),
+                expected: false,
+            },
+            conn as i32,
+            position,
+            8,
+        );
+        guest.placed = true;
+        guest.dimension = "minecraft:overworld".into();
+        guest
+    }
+
+    fn hub_with_guest(tx: Sender<Out>) -> Hub {
+        let sync = Arc::new(SyncData::empty());
+        let config = HubConfig {
+            default_game_mode: 0,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 10,
+            simulation_distance: 10,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: false,
+            seed: 0,
+            max_players: 20,
+            integrated: false,
+            levels: Default::default(),
+        };
+        let encoder = ChunkEncoder::new(
+            [] as [(Arc<str>, bool); 0],
+            &horizon_protocol::registry::Builtin::default(),
+            &[],
+            &[],
+        );
+        let mut hub = Hub::new(Lan::detached(sync.clone()), sync, encoder, config);
+        hub.guests.push(test_guest(1, [0.5, 64.0, 0.5], tx));
+        hub
+    }
+
+    /// A refused guest break sends the block back to the acting guest
+    /// (`ServerPlayerGameMode.destroyAndAck`); a break that went through does not.
+    #[test]
+    fn a_refused_guest_break_sends_the_block_back() {
+        let (tx, rx) = channel();
+        let hub = hub_with_guest(tx);
+        let pos = [3, 64, 7];
+        guest_destroy_ack(&hub, 1, pos, false, 1);
+        let Out::Packet(body) = rx.try_recv().expect("a block update") else {
+            panic!("expected a packet");
+        };
+        let mut r = horizon_protocol::buf::Reader::new(&body);
+        let id = r.varint().unwrap();
+        match horizon_protocol::packets::play::Clientbound::decode(id, r.rest()).unwrap() {
+            horizon_protocol::packets::play::Clientbound::BlockUpdate(p) => {
+                assert_eq!(p.pos, pos);
+                assert_eq!(p.state, 1);
+            }
+            other => panic!("expected BlockUpdate, got {other:?}"),
+        }
+        guest_destroy_ack(&hub, 1, pos, true, 0);
+        assert!(
+            rx.try_recv().is_err(),
+            "a break that went through sends nothing back"
+        );
+    }
+
+    /// `Entity.touchingUnloadedChunk`: a guest whose box, grown by one, reaches
+    /// a missing chunk (its floor min x/z or ceil max x/z lands there) is
+    /// touching an unloaded chunk; one comfortably inside the loaded chunk is not.
+    #[test]
+    fn a_guest_at_the_loaded_edge_touches_an_unloaded_chunk() {
+        let (tx, _rx) = channel();
+        let mut world =
+            horizon_client::world::World::new(horizon_world::registry::BlockStateId(0), 0);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+        for (at, touching) in [
+            ([8.5, 64.0, 8.5], false),
+            ([13.5, 64.0, 8.5], false),
+            ([14.5, 64.0, 8.5], true),
+            ([8.5, 64.0, 14.5], true),
+            ([14.5, 64.0, 14.5], true),
+        ] {
+            let guest = test_guest(1, at, tx.clone());
+            assert_eq!(
+                touching_unloaded_chunk(&world, guest.bounds()),
+                touching,
+                "guest at {at:?}",
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tag_query_tests {
+    use super::tag_query_allowed_level;
+
+    /// Servux's `MixinServerPlayNetworkHandler_QueryNbt`: without the override
+    /// vanilla's level 2 applies; with it, a player meeting
+    /// `nbt_query_permission_level` needs level 0, anyone else level 4.
+    #[test]
+    fn tag_query_permission_follows_vanilla_and_servux_override() {
+        assert!(!tag_query_allowed_level(1, false, 0));
+        assert!(tag_query_allowed_level(2, false, 0));
+        assert!(!tag_query_allowed_level(0, true, 2));
+        assert!(!tag_query_allowed_level(1, true, 2));
+        assert!(tag_query_allowed_level(2, true, 2));
+        assert!(tag_query_allowed_level(0, true, 0));
+        assert!(!tag_query_allowed_level(3, true, 4));
+        assert!(tag_query_allowed_level(4, true, 4));
     }
 }

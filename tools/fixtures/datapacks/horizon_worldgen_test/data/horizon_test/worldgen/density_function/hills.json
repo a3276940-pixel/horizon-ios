@@ -1,7 +1,7 @@
 {
   "type": "minecraft:mul",
-  "left": 0.25,
-  "right": {
+  "argument1": 0.25,
+  "argument2": {
     "type": "minecraft:noise",
     "noise": "horizon_test:hills",
     "xz_scale": 0.5,

@@ -24,7 +24,22 @@ public abstract class Screen extends AbstractContainerEventHandler {
     protected void init() {}
     public void tick() {}
     public void afterMouseAction() {}
+    public void renderWithTooltip(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+        this.render(g, mouseX, mouseY, partialTick);
+    }
     public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {}
+    public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float partialTick) {}
+    public void onClose() { if (this.minecraft != null) this.minecraft.setScreen(null); }
+    public boolean isPauseScreen() { return false; }
+    public boolean shouldCloseOnEsc() { return true; }
+    protected void renderBlurredBackground() {}
+    protected void renderMenuBackground(GuiGraphics g) {}
+    public void resize(Minecraft mc, int width, int height) {
+        this.minecraft = mc; this.font = mc.font; this.width = width; this.height = height;
+        this.init();
+    }
+    public void added() {}
+    public void removed() {}
     public Component getTitle() { return this.title; }
     /** modifier state comes from Horizon input */
     public static boolean horizonShift, horizonCtrl, horizonAlt;
@@ -35,7 +50,10 @@ public abstract class Screen extends AbstractContainerEventHandler {
     @Override public boolean mouseScrolled(double x, double y, double dx, double dy) { return false; }
     @Override public boolean mouseClicked(double x, double y, int button) { return false; }
     @Override public boolean mouseReleased(double x, double y, int button) { return false; }
-    @Override public boolean keyPressed(int key, int scancode, int mods) { return false; }
+    @Override public boolean keyPressed(int key, int scancode, int mods) {
+        if (key == 256 && this.shouldCloseOnEsc()) { this.onClose(); return true; }
+        return false;
+    }
     @Override public boolean keyReleased(int key, int scancode, int mods) { return false; }
     @Override public boolean charTyped(char c, int mods) { return false; }
 }

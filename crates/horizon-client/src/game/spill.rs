@@ -3,7 +3,7 @@
 //! block drops (`Block.dropResources`), drawn from the level random at the
 //! moment vanilla draws them. The item entities they make are added to the
 //! world as soon as the behaviour returns, within the same tick.
-use super::{Game, GameLevel, Screen, dispenser::new_item_motion, storage::is_shulker_box};
+use super::{Game, GameLevel, Screen, dispenser::item_motion, storage::is_shulker_box};
 use horizon_client::{
     block_entity_item, block_entity_nbt,
     containers::{Banner, BlockEntity},
@@ -330,14 +330,16 @@ impl GameLevel<'_> {
         self.pending.attach(pos, &mut stack);
         let at = pop_position(&mut self.world.random, pos);
         // Upstream 5889f96489: the private overload reads the drops rule
-        // (doTileDrops in 1.21.5) after drawing its offsets.
-        if !self.rules.block_drops {
+        // (doTileDrops in 1.21.5) after drawing its offsets. Its ItemEntity
+        // then draws the constructor motion from the level random.
+        if stack.count == 0 || !self.rules.block_drops {
             return;
         }
+        let motion = item_motion(&mut self.world.random);
         self.spill.spawns.push(Spawn {
             stack,
             pos: at,
-            motion: None,
+            motion: Some(motion),
             delay: 10,
         });
     }
@@ -352,10 +354,11 @@ impl GameLevel<'_> {
     /// 0.7)` with the default pickup delay (`ComposterBlock.extractProduce`).
     pub(super) fn pop_above(&mut self, pos: BlockPos, item: std::sync::Arc<str>) {
         let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+        let motion = item_motion(&mut self.world.random);
         self.spill.spawns.push(Spawn {
             stack: ItemStack::new(&item, 1),
             pos: at,
-            motion: None,
+            motion: Some(motion),
             delay: 10,
         });
     }
@@ -563,10 +566,11 @@ impl GameLevel<'_> {
                             neighbour_updates += 1;
                         }
                         let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+                        let motion = item_motion(&mut self.world.random);
                         self.spill.spawns.push(Spawn {
                             stack: record,
                             pos: at,
-                            motion: None,
+                            motion: Some(motion),
                             delay: 10,
                         });
                         neighbour_updates += 1;
@@ -587,10 +591,12 @@ impl GameLevel<'_> {
                         && let Some(BlockEntity::Lectern(l)) = &entity
                         && let Some(book) = l.book.clone()
                     {
+                        let at = removal::lectern_book_position(pos, step);
+                        let motion = item_motion(&mut self.world.random);
                         self.spill.spawns.push(Spawn {
                             stack: book,
-                            pos: removal::lectern_book_position(pos, step),
-                            motion: None,
+                            pos: at,
+                            motion: Some(motion),
                             delay: 10,
                         });
                     }
@@ -736,7 +742,9 @@ impl Game<'_> {
             self.native_use_drops(used.table, origin, block, None, tool.as_ref(), drops);
         });
         for s in spill.spawns {
-            let motion = s.motion.unwrap_or_else(new_item_motion);
+            let motion = s
+                .motion
+                .unwrap_or_else(|| item_motion(&mut self.world.random));
             self.spawn_item(s.stack, s.pos, motion, s.delay);
         }
         for (at, value, merge_id) in spill.orbs {

@@ -23,7 +23,12 @@ impl Vec3 { fn new(x: f64, y: f64, z: f64) -> Self { Self(x,y,z) } }
 #[derive(Default)]
 struct Entity { id: u32, velocity: Vec3 }
 #[derive(Default)]
-struct Remote { pending_items: HashMap<i32, ((), Vec3)> }
+struct Remote {
+    entity_kinds: HashMap<i32, String>,
+    player_motion: HashMap<i32, (Vec3, i32)>,
+    pending_items: HashMap<i32, ((), Vec3)>,
+}
+fn motion_lerp_steps(_kind: &str) -> i32 { 0 }
 #[derive(Default)]
 struct Creatures { projectiles: Vec<Entity> }
 #[derive(Default)]

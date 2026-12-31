@@ -257,15 +257,15 @@ pub fn animate(m: &mut Mob) {
         m.extra.ints[EYES] = i32::from(!glowing);
     }
 }
-/// `Mob.stopInPlace`.
+/// `Mob.stopInPlace`: stop the navigation and the input; 1.21.5 does not
+/// clear the delta movement here (so an airborne or falling creaking keeps
+/// its vertical motion and onGround state).
 pub fn stop_in_place(m: &mut Mob) {
     m.nav_stop();
     m.ai.xxa = 0.0;
     m.ai.yya = 0.0;
     m.ai.zza = 0.0;
     m.ai.speed = 0.0;
-    m.velocity = horizon_core::geometry::Vec3::ZERO;
-    m.extra.leash_spin = 0.0;
 }
 /// `Creaking.activate`.
 fn activate(m: &mut Mob, events: &mut Vec<MobEvent>) {

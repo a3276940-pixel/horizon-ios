@@ -14,9 +14,26 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.phys.*;
 import net.minecraft.world.phys.shapes.*;
 
-/** Original I/O adapter. Every geometry calculation invokes the pinned vanilla classes. */
+/**
+ * Geometry oracle for the primitives 1.21.5 actually exposes: VoxelShape /
+ * Shapes / AABB / Vec3 / Mth / BlockPos / BlockGetter traversal / entity
+ * collide and step-height reflection.  The 26.3-only extensions are dropped:
+ * {@code BlockPos.betweenCornersInDirection} (only {@code betweenClosed}
+ * "closed" positions are printed for block-iterate/box-iterate),
+ * {@code BlockGetter.forEachBlockIntersectedBetween}'s boolean-returning visitor
+ * (1.21.5 {@code BlockStepVisitor.visit} returns void and cannot stop, so
+ * "sweep" prints only the visit count), double {@code Mth.sin/cos} (the real
+ * 1.21.5 float overloads are called),
+ * {@code Vec3.rotateClockwise90/rotation()/isFinite()},
+ * {@code Direction.axisStepOrder}, {@code AABB.nextDeflated},
+ * {@code AABB.distanceToSqr(AABB)}, and the public
+ * {@code CubeVoxelShape(DiscreteVoxelShape)} constructor (reflected like
+ * {@code ArrayVoxelShape}).  Every remaining calculation calls the pinned
+ * 1.21.5 classes.
+ */
 public final class VanillaGeometryOracle {
     private static final Constructor<ArrayVoxelShape> ARRAY;
+    private static final Constructor<CubeVoxelShape> CUBE;
     private static final Method INDEX;
     private static final Method MOTION, STEP, COLLIDE, ALLOCATE;
     private static final Object ALLOCATOR;
@@ -24,6 +41,8 @@ public final class VanillaGeometryOracle {
         try {
             ARRAY = ArrayVoxelShape.class.getDeclaredConstructor(DiscreteVoxelShape.class, double[].class, double[].class, double[].class);
             ARRAY.setAccessible(true);
+            CUBE = CubeVoxelShape.class.getDeclaredConstructor(DiscreteVoxelShape.class);
+            CUBE.setAccessible(true);
             INDEX = VoxelShape.class.getDeclaredMethod("findIndex", Direction.Axis.class, double.class);
             INDEX.setAccessible(true);
             MOTION = Entity.class.getDeclaredMethod("collideWithShapes", Vec3.class, AABB.class, List.class); MOTION.setAccessible(true);
@@ -108,18 +127,18 @@ public final class VanillaGeometryOracle {
             }
             case "block-iterate" -> {
                 BlockPos a = in.pos(), b = in.pos(); Vec3 movement = in.vector(); int limit = in.integer();
+                // movement is consumed for input compatibility; 1.21.5 has no betweenCornersInDirection.
                 positions("closed", BlockPos.betweenClosed(a, b), limit);
-                positions("direction", BlockPos.betweenCornersInDirection(a, b, movement), limit);
             }
             case "box-iterate" -> {
                 AABB box = in.box(); Vec3 movement = in.vector(); int limit = in.integer();
                 positions("closed", BlockPos.betweenClosed(box), limit);
-                positions("direction", BlockPos.betweenCornersInDirection(box, movement), limit);
             }
             case "sweep" -> {
                 Vec3 start = in.vector(), end = in.vector(); AABB box = in.box(); int stop = in.integer(); int[] count = {0};
-                boolean completed = BlockGetter.forEachBlockIntersectedBetween(start, end, box, (pos, step) -> { count[0]++; out.printf("block-visit %d %d %d %d%n", pos.getX(), pos.getY(), pos.getZ(), step); return count[0] != stop; });
-                out.printf("sweep %d %d%n", flag(completed), count[0]);
+                // 1.21.5 BlockStepVisitor.visit returns void and cannot stop early; stop is consumed only.
+                BlockGetter.forEachBlockIntersectedBetween(start, end, box, (pos, step) -> { count[0]++; out.printf("block-visit %d %d %d %d%n", pos.getX(), pos.getY(), pos.getZ(), step); });
+                out.printf("sweep %d%n", count[0]);
             }
             case "step-motion" -> {
                 AABB box = in.box(); Vec3 movement = in.vector(); float maxStep = (float)in.number(); boolean grounded = in.integer() != 0;
@@ -151,8 +170,7 @@ public final class VanillaGeometryOracle {
             }
             case "rotation" -> {
                 Vec3 v=in.vector();double angle=in.number();float pitch=(float)in.number(),yaw=(float)in.number();int axes=in.integer();Direction.Axis axis=Direction.Axis.values()[in.integer()];Direction direction=Direction.values()[in.integer()];double amount=in.number();
-                values("trig",Mth.sin(angle),Mth.cos(angle));vector("rotate-x",v.xRot((float)angle));vector("rotate-y",v.yRot((float)angle));vector("rotate-z",v.zRot((float)angle));vector("clockwise",v.rotateClockwise90());vector("look",Vec3.directionFromRotation(pitch,yaw));
-                Vec2 rotation=v.rotation();values("rotation",rotation.x,rotation.y);
+                values("trig",Mth.sin((float)angle),Mth.cos((float)angle));vector("rotate-x",v.xRot((float)angle));vector("rotate-y",v.yRot((float)angle));vector("rotate-z",v.zRot((float)angle));vector("look",Vec3.directionFromRotation(pitch,yaw));
                 EnumSet<Direction.Axis> selected=EnumSet.noneOf(Direction.Axis.class);for(Direction.Axis a:Direction.Axis.values())if((axes&(1<<a.ordinal()))!=0)selected.add(a);
                 vector("align",v.align(selected));vector("with",v.with(axis,amount));vector("relative",v.relative(direction,amount));
             }
@@ -160,17 +178,16 @@ public final class VanillaGeometryOracle {
                 Vec3 a = in.vector(), b = in.vector(); double t = in.number();
                 vector("add", a.add(b)); vector("subtract", a.subtract(b)); vector("vector-to", a.vectorTo(b)); vector("multiply", a.multiply(b)); vector("scale", a.scale(t)); vector("normalize", a.normalize()); vector("cross", a.cross(b)); vector("lerp", a.lerp(b, t)); vector("projected", a.projectedOn(b)); vector("reverse", a.reverse()); vector("horizontal", a.horizontal());
                 values("scalar", a.dot(b), a.lengthSqr(), a.length(), a.horizontalDistanceSqr(), a.horizontalDistance(), a.distanceToSqr(b), a.distanceTo(b));
-                out.printf("flags %d %d %d %d%n", flag(a.equals(b)), flag(a.isFinite()), flag(a.closerThan(b, t)), Direction.getApproximateNearest(a).ordinal());
-                var order = Direction.axisStepOrder(a); out.printf("order %d %d %d%n", order.get(0).ordinal(), order.get(1).ordinal(), order.get(2).ordinal());
+                out.printf("flags %d %d %d%n", flag(a.equals(b)), flag(a.closerThan(b, t)), Direction.getApproximateNearest(a).ordinal());
             }
             case "box" -> {
                 AABB a = in.box(), b = in.box(); Vec3 start = in.vector(), end = in.vector(), amount = in.vector(); Direction.Axis axis = Direction.Axis.values()[in.integer()]; double value = in.number();
-                box("bounds", a); box("move", a.move(amount)); box("inflate", a.inflate(amount.x, amount.y, amount.z)); box("deflate", a.deflate(amount.x, amount.y, amount.z)); box("contract", a.contract(amount.x, amount.y, amount.z)); box("expand", a.expandTowards(amount)); box("intersect", a.intersect(b)); box("union", a.minmax(b)); box("next", a.nextDeflated());
+                box("bounds", a); box("move", a.move(amount)); box("inflate", a.inflate(amount.x, amount.y, amount.z)); box("deflate", a.deflate(amount.x, amount.y, amount.z)); box("contract", a.contract(amount.x, amount.y, amount.z)); box("expand", a.expandTowards(amount)); box("intersect", a.intersect(b)); box("union", a.minmax(b));
                 box("set-min", switch(axis) { case X -> a.setMinX(value); case Y -> a.setMinY(value); case Z -> a.setMinZ(value); });
                 box("set-max", switch(axis) { case X -> a.setMaxX(value); case Y -> a.setMaxY(value); case Z -> a.setMaxZ(value); });
                 box("of-size", AABB.ofSize(start, amount.x, amount.y, amount.z)); box("unit", AABB.unitCubeFromLowerCorner(start));
                 vector("center", a.getCenter()); vector("bottom", a.getBottomCenter()); vector("size", new Vec3(a.getXsize(), a.getYsize(), a.getZsize()));
-                values("distance", a.getSize(), a.distanceToSqr(start), a.distanceToSqr(b));
+                values("distance", a.getSize(), a.distanceToSqr(start));
                 out.printf("flags %d %d %d %d%n", flag(a.intersects(b)), flag(a.contains(start)), flag(a.hasNaN()), flag(a.collidedAlongVector(amount, List.of(b))));
                 point("clip", a.clip(start, end)); hit(AABB.clip(List.of(a, b), start, end, BlockPos.ZERO));
             }
@@ -181,7 +198,7 @@ public final class VanillaGeometryOracle {
                 for (double[] coords : new double[][] {xs, ys, zs}) for (int i = 0; i < coords.length; i++) coords[i] = in.number();
                 String occupied = in.word(); BitSetDiscreteVoxelShape discrete = new BitSetDiscreteVoxelShape(nx, ny, nz);
                 for (int x = 0; x < nx; x++) for (int y = 0; y < ny; y++) for (int z = 0; z < nz; z++) if (occupied.charAt((x * ny + y) * nz + z) == '1') discrete.fill(x, y, z);
-                VoxelShape shape = cube ? new CubeVoxelShape(discrete) : ARRAY.newInstance(discrete, xs, ys, zs);
+                VoxelShape shape = cube ? CUBE.newInstance(discrete) : ARRAY.newInstance(discrete, xs, ys, zs);
                 List<AABB> boxes = shape.toAabbs(); out.printf("shape %d %d%n", shapes.size(), boxes.size());
                 values("axis-extrema",shape.min(Direction.Axis.X),shape.min(Direction.Axis.Y),shape.min(Direction.Axis.Z),shape.max(Direction.Axis.X),shape.max(Direction.Axis.Y),shape.max(Direction.Axis.Z));
                 if (shape.isEmpty()) out.println("shape-bounds none"); else box("shape-bounds", shape.bounds());

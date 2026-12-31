@@ -78,6 +78,51 @@ pub const WHITE: i32 = -1;
 pub const GRAY: u32 = 0xAAAAAA;
 pub const DARK_GRAY: u32 = 0x555555;
 
+/// `GuiGraphics.ScissorStack`: nested GUI scissors intersect with the
+/// enclosing rectangle; a push with no overlap becomes vanilla's empty
+/// `ScreenRectangle`, which contains no point. The rectangles here are
+/// `[left, top, right, bottom]`, and `contains_point` is true while no
+/// scissor is active.
+#[derive(Clone, Debug, Default)]
+pub struct ScissorStack {
+    stack: Vec<[i32; 4]>,
+}
+
+impl ScissorStack {
+    /// `ScissorStack.push`: the rectangle now clipping draws.
+    pub fn push(&mut self, [x0, y0, x1, y1]: [i32; 4]) -> [i32; 4] {
+        let current = match self.stack.last() {
+            Some(&[px0, py0, px1, py1]) => {
+                let (left, top) = (x0.max(px0), y0.max(py0));
+                let (right, bottom) = (x1.min(px1), y1.min(py1));
+                if left >= right || top >= bottom {
+                    [0, 0, 0, 0]
+                } else {
+                    [left, top, right, bottom]
+                }
+            }
+            None => [x0, y0, x1, y1],
+        };
+        self.stack.push(current);
+        current
+    }
+
+    /// `ScissorStack.pop`: the enclosing scissor after the pop, if any.
+    pub fn pop(&mut self) -> Option<[i32; 4]> {
+        self.stack.pop();
+        self.stack.last().copied()
+    }
+
+    /// `ScissorStack.containsPoint`: the half-open test against the innermost
+    /// active scissor, or true when the stack is empty.
+    pub fn contains_point(&self, x: i32, y: i32) -> bool {
+        match self.stack.last() {
+            Some(&[x0, y0, x1, y1]) => x >= x0 && x < x1 && y >= y0 && y < y1,
+            None => true,
+        }
+    }
+}
+
 pub fn fill(out: &mut Vec<Draw>, x0: i32, y0: i32, x1: i32, y1: i32, color: i32) {
     out.push(Draw::Fill {
         x0: x0.min(x1),
@@ -479,8 +524,8 @@ pub fn scroll_offset(max_position: i32, now_ms: i64) -> i32 {
 /// that `acceptScrolling` passes: a message that fits is centred on
 /// `center_x`, kept inside `[left, right]`; a wider one is left-aligned,
 /// clipped to the box and slides back and forth with the clock (`now_ms`).
-/// Vanilla intersects that clip with the enclosing scissor; `paint` does not
-/// stack scissors, so this must not be drawn inside another `Draw::Scissor`.
+/// Vanilla intersects that clip with the enclosing scissor; `paint` does the
+/// same through [`ScissorStack`].
 pub fn scrolling_text(
     out: &mut Vec<Draw>,
     m: &Measure,
@@ -979,7 +1024,8 @@ impl TextField {
 /// the atlas (`textures/gui/x.png` is `gui/x`; tiled textures from their
 /// corner), scissor clipping, and the tooltip at the mouse.
 pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
-    let mut clip: Option<(usize, [i32; 4])> = None;
+    let mut scissors = ScissorStack::default();
+    let mut clips: Vec<(usize, [i32; 4])> = Vec::new();
     let mut tooltip = None;
     for d in draws {
         match d {
@@ -1083,10 +1129,12 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 );
             }
             Draw::Scissor { x0, y0, x1, y1 } => {
-                clip = Some((batch.vertices.len(), [*x0, *y0, *x1, *y1]))
+                let rect = scissors.push([*x0, *y0, *x1, *y1]);
+                clips.push((batch.vertices.len(), rect));
             }
             Draw::NoScissor => {
-                if let Some((start, [x0, y0, x1, y1])) = clip.take() {
+                if let Some((start, [x0, y0, x1, y1])) = clips.pop() {
+                    scissors.pop();
                     batch.clip_since(start, x0 as f32, y0 as f32, x1 as f32, y1 as f32);
                 }
             }
@@ -1094,6 +1142,9 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 tooltip = Some((lines.clone(), (*x as f32, *y as f32)))
             }
         }
+    }
+    while let Some((start, [x0, y0, x1, y1])) = clips.pop() {
+        batch.clip_since(start, x0 as f32, y0 as f32, x1 as f32, y1 as f32);
     }
     if let Some((lines, at)) = tooltip {
         crate::ui::tooltip(batch, atlas, &lines, at);
@@ -1271,6 +1322,101 @@ mod button_label_tests {
         assert_eq!(scissor_of(&draw(&m, &Text::empty(), 4, 0)), None);
         // 1 px wide: the room is -3 px, even an empty label overflows it.
         assert!(scissor_of(&draw(&m, &Text::empty(), 1, 0)).is_some());
+    }
+
+    /// `GuiGraphics.ScissorStack`: nested pushes intersect with the enclosing
+    /// rectangle, a disjoint push is the empty rectangle, pop restores the
+    /// enclosing scissor, and containsPoint is true while the stack is empty.
+    #[test]
+    fn scissor_stack_intersects_pops_and_contains_points() {
+        let mut stack = ScissorStack::default();
+        assert!(stack.contains_point(i32::MIN, i32::MAX));
+        assert_eq!(stack.push([10, 20, 110, 70]), [10, 20, 110, 70]);
+        assert!(stack.contains_point(10, 20));
+        assert!(stack.contains_point(109, 69));
+        assert!(!stack.contains_point(110, 20));
+        assert!(!stack.contains_point(10, 70));
+        assert_eq!(stack.push([50, 0, 200, 50]), [50, 20, 110, 50]);
+        assert!(stack.contains_point(60, 40));
+        assert!(!stack.contains_point(45, 40));
+        assert_eq!(stack.pop(), Some([10, 20, 110, 70]));
+        assert_eq!(stack.push([200, 100, 300, 200]), [0, 0, 0, 0]);
+        assert!(!stack.contains_point(0, 0));
+        assert!(!stack.contains_point(250, 150));
+        assert_eq!(stack.pop(), Some([10, 20, 110, 70]));
+        assert_eq!(stack.pop(), None);
+        assert!(stack.contains_point(500, 500));
+    }
+
+    /// `paint` clips nested `Draw::Scissor` calls to the intersection of the
+    /// enclosing rectangle; an inner `Draw::NoScissor` restores the outer
+    /// scissor instead of clearing all clipping.
+    #[test]
+    fn nested_scissors_clip_to_their_intersection() {
+        let atlas = atlas();
+        let draws = vec![
+            Draw::Scissor {
+                x0: 0,
+                y0: 0,
+                x1: 100,
+                y1: 100,
+            },
+            Draw::Fill {
+                x0: 0,
+                y0: 0,
+                x1: 100,
+                y1: 100,
+                color: -1,
+            },
+            Draw::Scissor {
+                x0: 50,
+                y0: 50,
+                x1: 150,
+                y1: 150,
+            },
+            Draw::Fill {
+                x0: 0,
+                y0: 0,
+                x1: 150,
+                y1: 150,
+                color: -1,
+            },
+            Draw::NoScissor,
+            Draw::Fill {
+                x0: 0,
+                y0: 0,
+                x1: 100,
+                y1: 100,
+                color: -1,
+            },
+            Draw::NoScissor,
+        ];
+        let mut batch = HudBatch::new([320, 240]);
+        paint(&mut batch, &atlas, &draws);
+        let bounds: Vec<[f32; 4]> = batch
+            .vertices
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|q| {
+                let xs: Vec<f32> = q.iter().map(|v| v.pos[0]).collect();
+                let ys: Vec<f32> = q.iter().map(|v| v.pos[1]).collect();
+                [
+                    xs.iter().copied().fold(f32::INFINITY, f32::min),
+                    ys.iter().copied().fold(f32::INFINITY, f32::min),
+                    xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                    ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            bounds,
+            vec![
+                [0.0, 0.0, 100.0, 100.0],
+                [50.0, 50.0, 100.0, 100.0],
+                [0.0, 0.0, 100.0, 100.0],
+            ]
+        );
     }
 
     /// The vertices of the button's sprite alone.

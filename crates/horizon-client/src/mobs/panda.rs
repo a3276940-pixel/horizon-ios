@@ -855,7 +855,7 @@ impl Goal for PandaSit {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if m.extra.main_hand.is_none() {
             if let Some(at) = st(m).food_at {
-                m.nav_move_to_entity(cx.w, at, 0, f64::from(1.2_f32));
+                m.nav_move_to_entity(cx.w, at, 1, f64::from(1.2_f32));
             }
         } else {
             try_to_sit(m);

@@ -681,6 +681,7 @@ mod tests {
             vehicle: None,
             mob_drops,
             world_seed: 0,
+            this_score_holder: None,
         };
         let mut sequences = RandomSequences::default();
         let mut random = horizon_core::random::LegacyRandom::new(0);

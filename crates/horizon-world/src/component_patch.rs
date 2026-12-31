@@ -101,8 +101,10 @@ impl<K: Clone + Eq, V: Clone + PartialEq> ComponentMap<K, V> {
     pub fn has_non_default(&self, key: &K) -> bool {
         index(&self.patch.0, key).is_some()
     }
-    /// Vanilla set returns the prototype value for an earlier removal marker.
-    /// An unsanitized removal with no prototype causes an error after mutation.
+    /// Vanilla `PatchedDataComponentMap.set` returns the removed marker's
+    /// prototype value via `Optional.orElse(base)`, so it never errors even
+    /// for an unsanitized removal with no prototype value. Keep `Result` for
+    /// callers wired to `DurabilityStorage::Error` (currently always `Ok`).
     pub fn set(&mut self, key: K, value: Option<V>) -> Result<Option<V>, MissingPrototype> {
         let base = self.prototype.get(&key).cloned();
         let entries = Arc::make_mut(&mut self.patch.0);
@@ -111,11 +113,10 @@ impl<K: Clone + Eq, V: Clone + PartialEq> ComponentMap<K, V> {
         } else {
             put(entries, key, value)
         };
-        match previous {
-            Some(Some(v)) => Ok(Some(v)),
-            Some(None) => base.map(Some).ok_or(MissingPrototype),
-            None => Ok(base),
-        }
+        Ok(match previous {
+            Some(Some(v)) => Some(v),
+            Some(None) | None => base,
+        })
     }
     pub fn remove(&mut self, key: K) -> Option<V> {
         let base = self.prototype.get(&key).cloned();

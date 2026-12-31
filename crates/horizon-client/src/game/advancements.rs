@@ -212,6 +212,9 @@ impl adv::World for View<'_, '_> {
     fn block_entity_nbt(&self, p: [i32; 3]) -> Option<horizon_world::nbt::Tag> {
         self.0.block_entity_nbt(p)
     }
+    fn items(&self) -> Option<&horizon_client::items::Items> {
+        Some(self.0.items())
+    }
     fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
         // The world's packs' tags over the game's own, as the server's
         // registries bind them (`TagLoader.loadTagsForExistingRegistries`).
@@ -248,7 +251,12 @@ fn now_text() -> String {
 impl Game<'_> {
     /// `ItemPredicate.test` (the `item_filter` of a filtered item modifier).
     pub(super) fn loot_item_filter(&self, predicate: &Value, s: &ItemStack) -> bool {
-        adv::item(predicate, &item_view(s), &View(self))
+        adv::item(predicate, &self.item_view(s), &View(self))
+    }
+    /// An item stack as predicates see it, with the world's item-table
+    /// defaults (`ItemStack.get` reads the patched component map).
+    pub(super) fn item_view(&self, s: &ItemStack) -> ItemView {
+        adv::item_view(s, Some(self.items()))
     }
     /// `BaseContainerBlockEntity.canOpen`: whether the `lock` of the block
     /// entity at `key` keeps a player with this main hand out (`LockCode`).
@@ -262,22 +270,8 @@ impl Game<'_> {
             return false;
         };
         let lock = horizon_client::item_render::tag_json(lock);
-        let hand = hand.map(item_view);
+        let hand = hand.map(|h| self.item_view(h));
         !adv::can_unlock(&lock, spectator, hand.as_ref(), &View(self))
-    }
-}
-pub(super) fn item_view(s: &ItemStack) -> ItemView {
-    ItemView {
-        id: s.item.to_string(),
-        count: s.count,
-        damage: s.damage,
-        enchantments: s
-            .enchantments()
-            .iter()
-            .map(|(id, l)| (id.to_string(), *l))
-            .collect(),
-        potion: s.potion().map(str::to_owned),
-        custom_name: s.custom_name().is_some(),
     }
 }
 impl Game<'_> {
@@ -363,7 +357,7 @@ impl Game<'_> {
         self.advancement_tree();
         let progress = self
             .adv_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|p| horizon_world::ram_files::read_string(&p).ok())
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .map(|v| Progress::from_json(&v))
             .unwrap_or_default();
@@ -384,11 +378,8 @@ impl Game<'_> {
             .adv
             .progress
             .to_json(&self.adv.tree, horizon_world::DATA_VERSION);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(&json) {
-            let _ = std::fs::write(path, text);
+        if let Err(e) = super::stats::write_player_json(&path, &json) {
+            log::warn!("{e}");
         }
     }
     /// The player as predicates see it.
@@ -544,20 +535,23 @@ impl Game<'_> {
     }
     /// The player as predicates see it, with what it looks at when `looking`.
     pub(super) fn player_entity_looking(&self, looking: bool) -> EntityView {
+        self.player_entity_looking_depth(looking, 0)
+    }
+    fn player_entity_looking_depth(&self, looking: bool, depth: u8) -> EntityView {
         let Some(p) = self.player.as_ref() else {
             return EntityView::default();
         };
         let mut eq: [Option<ItemView>; 7] = Default::default();
-        eq[0] = self.held().map(item_view);
-        eq[1] = self.offhand.as_ref().map(item_view);
+        eq[0] = self.held().map(|s| self.item_view(s));
+        eq[1] = self.offhand.as_ref().map(|s| self.item_view(s));
         for (i, a) in self.armor.iter().enumerate() {
-            eq[2 + i] = a.as_ref().map(item_view);
+            eq[2 + i] = a.as_ref().map(|s| self.item_view(s));
         }
         let vehicle = self.riding.and_then(|id| {
             self.mobs
                 .iter()
                 .find(|m| m.id == id)
-                .map(|m| Box::new(self.mob_entity(m)))
+                .map(|m| Box::new(self.mob_entity_depth(m, depth + 1)))
                 .or_else(|| {
                     self.boats
                         .iter()
@@ -565,6 +559,39 @@ impl Game<'_> {
                         .map(|b| Box::new(self.boat_entity(b)))
                 })
         });
+        // `Entity.getSlot`: inventory slots 0..35, equipment at 98..105,
+        // cursor 499, crafting 500..503 and ender chest 200..226.
+        let mut slot_items = BTreeMap::new();
+        for (i, stack) in self.inventory.iter().enumerate().take(36) {
+            if let Some(stack) = stack {
+                slot_items.insert(i as i32, self.item_view(stack));
+            }
+        }
+        for (i, stack) in self.armor.iter().enumerate() {
+            if let Some(stack) = stack {
+                slot_items.insert([103, 102, 101, 100][i], self.item_view(stack));
+            }
+        }
+        if let Some(stack) = self.held() {
+            slot_items.insert(98, self.item_view(stack));
+        }
+        if let Some(stack) = self.offhand.as_ref() {
+            slot_items.insert(99, self.item_view(stack));
+        }
+        if let Some(stack) = self.carried.as_ref() {
+            slot_items.insert(499, self.item_view(stack));
+        }
+        for (i, stack) in self.craft_grid.iter().enumerate().take(4) {
+            if let Some(stack) = stack {
+                slot_items.insert(500 + i as i32, self.item_view(stack));
+            }
+        }
+        for (i, stack) in self.ender_items.iter().enumerate().take(27) {
+            if let Some(stack) = stack {
+                slot_items.insert(200 + i as i32, self.item_view(stack));
+            }
+        }
+        let movement = self.known_player_movement();
         EntityView {
             kind: "minecraft:player".into(),
             position: [p.position.x, p.position.y, p.position.z],
@@ -595,6 +622,11 @@ impl Game<'_> {
             looking_at: looking
                 .then(|| self.looking_at_entity().map(Box::new))
                 .flatten(),
+            velocity: [movement.x, movement.y, movement.z],
+            fall_distance: p.fall_distance,
+            team: self.player_team().map(|t| t.name.clone()),
+            supporting: p.ground.supporting_block.map(|b| [b.x, b.y, b.z]),
+            slot_items,
             ..Default::default()
         }
     }
@@ -636,9 +668,12 @@ impl Game<'_> {
         }
     }
     pub(super) fn mob_entity(&self, m: &horizon_client::mobs::Mob) -> EntityView {
+        self.mob_entity_depth(m, 0)
+    }
+    fn mob_entity_depth(&self, m: &horizon_client::mobs::Mob, depth: u8) -> EntityView {
         // mainhand, offhand, head, chest, legs, feet.
         let slot = |i: &Option<std::sync::Arc<str>>| {
-            i.as_ref().map(|id| item_view(&ItemStack::new(id, 1)))
+            i.as_ref().map(|id| self.item_view(&ItemStack::new(id, 1)))
         };
         let mut equipment: [Option<ItemView>; 7] = Default::default();
         equipment[0] = slot(&m.extra.main_hand);
@@ -651,15 +686,39 @@ impl Game<'_> {
         equipment[6] = m.extra.body.as_ref().map(|id| {
             let mut armor = ItemStack::new(id, 1);
             armor.damage = m.extra.body_damage.max(0) as u32;
-            item_view(&armor)
+            self.item_view(&armor)
         });
+        let mut slot_items = BTreeMap::new();
+        for (i, stack) in equipment.iter().enumerate() {
+            if let Some(stack) = stack {
+                // LivingEntity.getSlot: mainhand 98, offhand 99, head 103,
+                // chest 102, legs 101, feet 100 and body 105.
+                slot_items.insert([98, 99, 103, 102, 101, 100, 105][i], stack.clone());
+            }
+        }
         let passengers: Vec<EntityView> = self
             .mobs
             .iter()
             .filter(|r| r.extra.mount == Some(m.id))
-            .map(|r| self.mob_entity(r))
+            .map(|r| self.mob_entity_depth(r, depth + 1))
             .chain(self.rider_entity(m.id))
             .collect();
+        let target = if depth < 2 {
+            match m.ai.target {
+                Some(horizon_client::mobs::Who::Mob(id)) => self
+                    .mobs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| Box::new(self.mob_entity_depth(t, depth + 1))),
+                Some(horizon_client::mobs::Who::Player) => self
+                    .player
+                    .as_ref()
+                    .map(|_| Box::new(self.player_entity_looking_depth(false, depth + 1))),
+                None => None,
+            }
+        } else {
+            None
+        };
         // `NbtPredicate.getEntityTagToCompare`: the mob as saved, with the
         // mobs riding it under `Passengers`, when a criterion may ask.
         let nbt = self.adv.tree.tests_nbt().then(|| {
@@ -684,6 +743,12 @@ impl Game<'_> {
                 .collect(),
             passengers,
             nbt,
+            velocity: [m.velocity.x, m.velocity.y, m.velocity.z],
+            fall_distance: m.fall_distance,
+            team: self.mob_team_of(m).map(|t| t.name.clone()),
+            supporting: m.supporting,
+            target,
+            slot_items,
             ..Default::default()
         }
     }
@@ -968,7 +1033,7 @@ impl Game<'_> {
             .chain(self.armor.iter())
             .chain(std::iter::once(&self.offhand))
             .flatten()
-            .map(item_view)
+            .map(|s| self.item_view(s))
             .collect();
         // InventoryChangeTrigger slots: occupied, full and empty counts.
         let all: Vec<&Option<ItemStack>> = self
@@ -1139,7 +1204,7 @@ impl Game<'_> {
     ) {
         let me = self.player_entity_for("minecraft:killed_by_arrow");
         let victims = victims.to_vec();
-        let weapon = weapon.map(item_view);
+        let weapon = weapon.map(|w| self.item_view(w));
         self.trigger("minecraft:killed_by_arrow", move |c, w| {
             adv::killed_by_arrow(c, &me, &victims, weapon.as_ref(), w)
         });
@@ -1320,7 +1385,7 @@ impl Game<'_> {
             return;
         }
         let me = self.player_entity_for("minecraft:item_durability_changed");
-        let item = item_view(stack);
+        let item = self.item_view(stack);
         let max = self
             .res
             .items()
@@ -1348,7 +1413,7 @@ impl Game<'_> {
             return;
         }
         let me = self.player_entity_for("minecraft:using_item");
-        let it = item_view(stack);
+        let it = self.item_view(stack);
         self.trigger("minecraft:using_item", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -1480,7 +1545,7 @@ impl Game<'_> {
     /// A player condition plus one item (`item` key).
     pub(super) fn trigger_item(&mut self, name: &str, stack: &ItemStack) {
         let me = self.player_entity_for(name);
-        let it = item_view(stack);
+        let it = self.item_view(stack);
         self.trigger(name, move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -1498,7 +1563,7 @@ impl Game<'_> {
         target: &EntityView,
     ) {
         let me = self.player_entity_for(name);
-        let it = item_view(stack);
+        let it = self.item_view(stack);
         self.trigger(name, |c, w| adv::item_entity(c, &me, target, &it, w));
     }
     /// `ServerPlayer.onItemPickup`: the player in place (the host, or the
@@ -1546,7 +1611,7 @@ impl Game<'_> {
     /// `EnchantedItemTrigger`: the enchanted item and the levels it cost.
     pub(super) fn trigger_enchanted_item(&mut self, stack: &ItemStack, levels: i32) {
         let me = self.player_entity_for("minecraft:enchanted_item");
-        let it = item_view(stack);
+        let it = self.item_view(stack);
         self.trigger("minecraft:enchanted_item", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -1579,7 +1644,7 @@ impl Game<'_> {
     pub(super) fn trigger_trade(&mut self, villager: &EntityView, stack: &ItemStack) {
         let me = self.player_entity_for("minecraft:villager_trade");
         let villager = villager.clone();
-        let it = item_view(stack);
+        let it = self.item_view(stack);
         self.trigger("minecraft:villager_trade", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -1605,9 +1670,9 @@ impl Game<'_> {
         items: &[ItemStack],
     ) {
         let me = self.player_entity_for("minecraft:fishing_rod_hooked");
-        let rod = item_view(rod);
+        let rod = self.item_view(rod);
         let hooked = hooked.clone();
-        let items: Vec<ItemView> = items.iter().map(item_view).collect();
+        let items: Vec<ItemView> = items.iter().map(|s| self.item_view(s)).collect();
         self.trigger("minecraft:fishing_rod_hooked", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -1686,7 +1751,7 @@ impl Game<'_> {
     /// `ItemUsedOnLocationTrigger` (placed_block, item_used_on_block).
     pub(super) fn trigger_block(&mut self, name: &str, pos: [i32; 3], stack: &ItemStack) {
         let me = self.player_entity_for(name);
-        let it = item_view(stack);
+        let it = self.item_view(stack);
         self.trigger(name, move |c, w| {
             let ctx = adv::Entities {
                 this: Some(&me),
@@ -1710,7 +1775,7 @@ impl Game<'_> {
     }
     fn trigger_block_use(&mut self, name: &str, pos: [i32; 3], stack: Option<&ItemStack>) {
         let me = self.player_entity_for(name);
-        let it = stack.map(item_view);
+        let it = stack.map(|s| self.item_view(s));
         let centre = pos.map(|c| f64::from(c) + 0.5);
         self.trigger(name, move |c, w| {
             let player = adv::Entities {
@@ -1813,7 +1878,7 @@ impl Game<'_> {
             return;
         };
         let me = self.player_entity_for("minecraft:bee_nest_destroyed");
-        let tool = tool.map(item_view).unwrap_or_default();
+        let tool = tool.map(|s| self.item_view(s)).unwrap_or_default();
         self.trigger("minecraft:bee_nest_destroyed", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -1874,7 +1939,7 @@ impl Game<'_> {
                         id: "minecraft:air".to_owned(),
                         ..Default::default()
                     },
-                    item_view,
+                    |s| self.item_view(s),
                 )
             })
             .collect();

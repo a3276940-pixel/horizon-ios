@@ -39,6 +39,7 @@ mod cushion_placement_probe;
 mod emitter_particles_probe;
 mod enchanting_fixture;
 mod entity_anim_fixture;
+mod entity_canonical_check;
 mod entity_components_probe;
 mod entity_death_loot_fixture;
 mod entity_particles_probe;
@@ -143,6 +144,7 @@ probes! {
     emitter_particles_probe,
     enchanting_fixture,
     entity_anim_fixture,
+    entity_canonical_check,
     entity_components_probe,
     entity_death_loot_fixture,
     entity_particles_probe,

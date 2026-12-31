@@ -3,12 +3,12 @@ ServerData.read	port	crates/horizon-protocol/src/servers.rs::ServerEntry::from_t
 ServerData.copyNameIconFrom	inline	crates/horizon-client/src/multiplayer.rs::Screen::click	the Edit save writes name, ip and pack setting and keeps the icon
 ServerData.copyFrom	inline	crates/horizon-client/src/multiplayer.rs::Screen::click	Edit opens the form pre-filled from the entry (name, ip, pack setting)
 ServerData.validateIcon	port	crates/horizon-client/src/multiplayer.rs::icon_pixels	gap: minor: only 64x64 PNGs are kept; vanilla keeps any PNG up to 1024x1024 in servers.dat
-ServerList.get	missing		minor: Direct Connect never looks up a saved entry by address, so its saved pack setting and icon are not used
-ServerList.unhide	missing		minor: no hidden-server list (vanilla keeps up to 16 direct-join entries)
+ServerList.get	port	crates/horizon-protocol/src/servers.rs::get	searches visible entries then hidden ones by exact ip; gap: minor: Direct Connect does not call it yet, so a saved pack setting and icon are still not used on direct join
+ServerList.unhide	port	crates/horizon-protocol/src/servers.rs::unhide	moves the matching hidden entry to the end of the visible list, clearing hidden, and writes servers.dat; gap: minor: direct-connect entries are not added to the hidden list yet
 ServerList.remove	port	crates/horizon-client/src/multiplayer.rs::Screen::click	Delete confirm removes the selected row and saves
 ServerList.add	port	crates/horizon-client/src/multiplayer.rs::Screen::click	gap: minor: direct-join entries are not kept hidden (hidden=true)
 ServerList.swap	port	crates/horizon-client/src/multiplayer.rs::Screen::click	arrow click on a row swaps it with its neighbour and saves
-ServerList.set	missing		minor: no write-back of one saved entry by name and address (only the code-of-conduct save uses it)
+ServerList.set	port	crates/horizon-protocol/src/servers.rs::set	replaces the first entry with the same name and ip (visible entries first, then hidden ones), keeping its hidden flag and every other field
 ServerStatusPinger.pingServer	port	crates/horizon-client/src/multiplayer.rs::ping_all	gap: minor: no unknown-host message; one thread per server with a 5 s timeout
 ServerStatusPinger.onPingFailed	port	crates/horizon-client/src/multiplayer.rs::ping_all	failed ping stores Ping::Failed, shown as can't-connect in the row
 ServerStatusPinger.pingLegacyServer	port	crates/horizon-client/src/net.rs::ping_legacy	the pre-1.7 ping is tried when the status handshake fails (multiplayer.rs)
@@ -80,7 +80,7 @@ SkinReport.Builder.checkBuildable	skip:service		chat and player reporting
 SkinReport.Builder.build	skip:service		chat and player reporting
 BlockStatePredictionHandler.updateKnownServerState	port	crates/horizon-client/src/game/remote.rs::Game::server_block	a predicted block keeps its predicted state; the server state is remembered
 BlockStatePredictionHandler.startPredicting	port	crates/horizon-client/src/game/remote.rs::Game::predict_break	gap: minor: the sequence number is passed in by the caller instead of counted here
-AddressCheck.createFromService	missing		minor: no block-list suppliers are loaded, so no address is refused on connect
+AddressCheck.createFromService	skip:service		loads BlockListSupplier providers through Java ServiceLoader; Horizon has no Java service providers or block-list suppliers, so no address is refused on connect
 ServerAddress.isValidAddress	port	crates/horizon-protocol/src/servers.rs::parse_address	gap: minor: no IDN check on the host name
 ServerAddress.equals	skip:java		value equality; Horizon compares the strings
 ServerNameResolver.resolveAddress	port	crates/horizon-protocol/src/resolver.rs::resolve	gap: minor: no block-list check on the resolved address
@@ -97,7 +97,7 @@ AbstractMinecartRenderer.newRender	port	crates/horizon-client/src/game/minecarts
 AbstractMinecartRenderer.oldRender	port	crates/horizon-client/src/game/minecarts.rs::Game::cart_geometry	rail-based draw is the path Horizon has
 AbstractMinecartRenderer.newExtractState	port	crates/horizon-client/src/game/remote.rs::Game::remote_minecart_lerp	the cart's position and rotation sampled at the frame's partial tick from the steps a NewMinecartBehavior cart has queued; None when the cart has no lerp, and the renderer then keeps the entity's own interpolated position and rotation
 AbstractMinecartRenderer.oldExtractState	port	crates/horizon-client/src/game/minecarts.rs::Game::cart_geometry	rail front and back points are taken from the cart's rail position
-AbstractMinecartRenderer.getRenderOffset	missing		minor: only the new render path offsets the cart
+AbstractMinecartRenderer.getRenderOffset	inline	crates/horizon-client/src/game/minecarts.rs::Game::cart_geometry	gap: minor: the new render path draws the cart at the lerp (renderPos) position directly instead of as a separate render offset; the old path has no offset
 AbstractSkeletonRenderer.extractRenderState	port	crates/horizon-client/src/mobs/anim.rs::setup	gap: player: a skeleton's freeze-conversion shake (its isShaking) is not drawn; the aggressive and bow flags are read in setup
 AbstractSkeletonRenderer.getArmPose	port	crates/horizon-client/src/mobs/anim.rs::setup	bow-and-arrow arm pose when aggressive with a bow
 AbstractZombieRenderer.extractRenderState	port	crates/horizon-client/src/mobs/anim.rs::setup	aggressive arms (zombie arm pose)

@@ -49,8 +49,8 @@ def fixture():
         if position:
             op['position'] = position
         ops.append(op)
-    for s in ['tick freeze', 'gamerule minecraft:spawn_mobs false',
-              'gamerule minecraft:advance_time false', 'gamerule minecraft:mob_griefing false',
+    for s in ['tick freeze', 'gamerule doMobSpawning false',
+              'gamerule doDaylightCycle false', 'gamerule mobGriefing false',
               'time set midnight', 'difficulty normal', 'gamemode creative',
               'tp @s -6 -60 32', 'forceload add -32 -64 159 111']:
         cmd(s)

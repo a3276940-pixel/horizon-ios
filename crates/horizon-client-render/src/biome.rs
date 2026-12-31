@@ -1,7 +1,7 @@
 //! Biome colours from the pinned biome definitions and colormaps
 //! (`Biome.getGrassColor`/`getFoliageColor`/..., `BlockTintSources`).
 use crate::Result;
-use horizon_core::{noise::SimplexNoise, position::BlockPos, random::LegacyRandom};
+use horizon_core::{noise::v1215::PerlinSimplexNoise, position::BlockPos, random::LegacyRandom};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -156,7 +156,7 @@ impl BiomeInfo {
 pub struct Biomes {
     pub list: Vec<BiomeInfo>,
     pub index: HashMap<String, u16>,
-    info_noise: SimplexNoise,
+    info_noise: PerlinSimplexNoise,
     colormaps: Arc<Colormaps>,
     /// The built-in biomes, the first of `list` unless packs replaced them.
     builtin: Arc<Vec<BiomeInfo>>,
@@ -309,6 +309,50 @@ pub fn identifier_order(a: &str, b: &str) -> std::cmp::Ordering {
     split(a).cmp(&split(b))
 }
 impl Biomes {
+    /// A table of only `names` (id order) with default placeholder biome values: fixtures and tests.
+    pub fn from_names<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Self {
+        let maps = Colormaps {
+            grass: Vec::new(),
+            foliage: Vec::new(),
+            dry: Vec::new(),
+        };
+        let mut list = Vec::new();
+        let mut index = HashMap::new();
+        for name in names {
+            let name = name.into();
+            let info = BiomeInfo {
+                spawns: HashMap::new(),
+                spawn_costs: HashMap::new(),
+                creature_probability: 0.1,
+                increased_fire_burnout: false,
+                name: name.clone(),
+                temperature: 0.8,
+                frozen: false,
+                downfall: 0.4,
+                precipitation: true,
+                grass: 0x91BD59,
+                modifier: GrassModifier::None,
+                foliage: 0x77AB2F,
+                dry_foliage: 0x5D4930,
+                water: 0x3F76E4,
+                sky: None,
+                fog: None,
+                water_fog: 0x050533,
+                features: Vec::new(),
+            };
+            index.insert(name, list.len() as u16);
+            list.push(info);
+        }
+        Self {
+            builtin: Arc::new(list.clone()),
+            list,
+            index,
+            colormaps: Arc::new(maps),
+            packs: BTreeMap::new(),
+            info_noise: PerlinSimplexNoise::new(&mut LegacyRandom::new(2345), [0])
+                .expect("the biome info noise octave"),
+        }
+    }
     pub fn load(root: &Path) -> Result<Self> {
         let maps = Colormaps {
             grass: colormap(root, "grass")?,
@@ -344,7 +388,8 @@ impl Biomes {
             index,
             colormaps: Arc::new(maps),
             packs: BTreeMap::new(),
-            info_noise: SimplexNoise::with_skipped_offsets(&mut LegacyRandom::new(2345), true),
+            info_noise: PerlinSimplexNoise::new(&mut LegacyRandom::new(2345), [0])
+                .expect("the biome info noise octave"),
         })
     }
     /// The built-in biomes with a world's data packs' biome files (id →
@@ -418,7 +463,7 @@ impl Biomes {
             GrassModifier::None => b.grass,
             GrassModifier::DarkForest => ((b.grass & 0xFE_FEFE) + 0x28_340A) >> 1,
             GrassModifier::Swamp => {
-                if f64::from(self.info_noise.get2(x * 0.0225, z * 0.0225)) < -0.1 {
+                if self.info_noise.get_value(x * 0.0225, z * 0.0225, false) < -0.1 {
                     0x4C_763C
                 } else {
                     0x6A_7039
@@ -582,7 +627,8 @@ mod pack_tests {
                 .map(|(i, b)| (b.name.clone(), i as u16))
                 .collect(),
             list,
-            info_noise: SimplexNoise::with_skipped_offsets(&mut LegacyRandom::new(2345), true),
+            info_noise: PerlinSimplexNoise::new(&mut LegacyRandom::new(2345), [0])
+                .expect("the biome info noise octave"),
             colormaps: Arc::new(maps),
             packs: BTreeMap::new(),
         }
@@ -672,7 +718,8 @@ mod color_tests {
                 .map(|(i, b)| (b.name.clone(), i as u16))
                 .collect(),
             list,
-            info_noise: SimplexNoise::with_skipped_offsets(&mut LegacyRandom::new(2345), true),
+            info_noise: PerlinSimplexNoise::new(&mut LegacyRandom::new(2345), [0])
+                .expect("the biome info noise octave"),
             colormaps: Arc::new(maps),
             packs: BTreeMap::new(),
         }

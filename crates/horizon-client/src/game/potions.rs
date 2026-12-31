@@ -4,7 +4,7 @@
 //! effect attribute modifiers and the HUD effect icons (`Hud.extractEffects`).
 use super::{
     Game, Screen,
-    dragon::{Breath, FightPlayer, FightWho},
+    dragon::{Breath, FightPlayer, FightWho, breath_expired_with_wait},
     item_draw::owner_at,
     remote_projectiles::cloud_client_tick,
     splash_water::thrown_block_hit,
@@ -23,13 +23,16 @@ use horizon_client::{
     projectiles::{Projectile, ProjectileKind},
     text::Text,
 };
+use horizon_core::geometry::trig;
 use horizon_core::{
-    geometry::{Aabb, Axis, Direction, Vec3},
+    geometry::{Aabb, Direction, Vec3},
+    position::BlockPos,
     random::{LegacyRandom, RandomSource},
 };
 use horizon_world::nbt::Tag;
 
 /// Per-cloud settings; natural lingering clouds keep their creation defaults.
+#[derive(Clone, Copy)]
 pub(super) struct CloudSettings {
     pub(super) wait_time: i32,
     pub(super) reapplication_delay: i32,
@@ -88,6 +91,15 @@ fn thrown_player_at<'a>(
 fn thrown_margin(age: u32) -> f64 {
     ((f64::from(age) - 2.0) / 20.0).clamp(0.0, 0.3)
 }
+/// Where a potion's step enters an entity: `EntityHitResult.getLocation` from
+/// clipping the segment against its box grown by `margin`; `sample` when the
+/// step began inside the grown box (`AABB.clip` has no entry there).
+fn thrown_entity_hit(bounds: &Aabb, from: Vec3, to: Vec3, margin: f64, sample: Vec3) -> Vec3 {
+    bounds
+        .inflate(Vec3::new(margin, margin, margin))
+        .clip(from, to)
+        .unwrap_or(sample)
+}
 /// `Projectile.isOutsideOwnerCollisionRange` (`checkLeftOwner`): none of the
 /// boxes of the thrower's vehicle tree (`owner.getRootVehicle().getSelfAndPassengers()`,
 /// here `ridden`) is within a block of the potion's (0.25 wide) grown by its
@@ -113,6 +125,7 @@ pub(super) enum Victim {
     Player(FightWho),
 }
 /// A potion-bearing `AreaEffectCloud`: its effects, settings and recent victims.
+#[derive(Clone)]
 pub(super) struct PotionCloud {
     pub(super) settings: CloudSettings,
     effects: Vec<(&'static str, i32, i32)>,
@@ -132,46 +145,353 @@ pub(super) struct PotionCloud {
     source: Text,
     /// `AreaEffectCloud.getOwner`: the thrower (`ThrownLingeringPotion.onHitAsPotion`), whose
     /// kill a mob's death to its instant damage is.
-    owner: Option<Who>,
+    pub(super) owner: Option<Who>,
     /// On a server, the guest (by connection) who threw it.
-    guest: Option<u32>,
+    pub(super) guest: Option<u32>,
+    /// The exact `potion_contents` compound a loaded or thrown cloud carries,
+    /// saved back as it was instead of being regenerated from `effects`.
+    pub(super) potion_contents: Option<Tag>,
 }
 impl PotionCloud {
-    /// The `Particle` and `potion_contents` a cloud without a loaded compound saves
-    /// (`AreaEffectCloud.addAdditionalSaveData`).
-    pub(super) fn fill_save_data(&self, tag: &mut horizon_world::nbt::Compound) {
-        tag.entry("Particle".into()).or_insert_with(|| {
-            Tag::compound([
-                ("color", Tag::Int((self.color | 0xFF00_0000) as i32)),
-                ("type", Tag::String("minecraft:entity_effect".into())),
-            ])
-        });
-        if self.effects.is_empty() || tag.contains_key(&"potion_contents".into()) {
-            return;
+    /// The 1.21.5 `Particle` compound of a cloud with no loaded one: an
+    /// entity-effect particle in the potion's colour.
+    pub(super) fn particle_tag(&self) -> Tag {
+        Tag::compound([
+            ("type", Tag::String("minecraft:entity_effect".into())),
+            ("color", Tag::Int((self.color | 0xFF00_0000) as i32)),
+        ])
+    }
+    /// `potion_contents` for a cloud with modelled effects, following 1.21.5's
+    /// `MobEffectInstance.CODEC`: `amplifier` omitted at 0, `duration`
+    /// omitted at 0, `ambient` omitted false, `show_particles` omitted true,
+    /// and `show_icon` always written (1 when shown, 0 when hidden).
+    pub(super) fn potion_contents_tag(&self) -> Option<Tag> {
+        if let Some(contents) = &self.potion_contents {
+            return Some(contents.clone());
+        }
+        if self.effects.is_empty() {
+            return None;
         }
         let effects = self.effects.iter().map(|(id, duration, amp)| {
-            let mut e = vec![
-                ("id", Tag::String((*id).into())),
-                ("amplifier", Tag::Byte(*amp as i8)),
-                ("duration", Tag::Int(*duration)),
-            ];
+            let mut e = vec![("id", Tag::String(brewing::namespaced(*id).into()))];
+            let amp = (*amp).clamp(0, 255) as u8;
+            if amp != 0 {
+                e.push(("amplifier", Tag::Byte(amp as i8)));
+            }
+            if *duration != 0 {
+                e.push(("duration", Tag::Int(*duration)));
+            }
             if self.ambient.contains(id) {
                 e.push(("ambient", Tag::Byte(1)));
             }
-            if self.hidden.contains(id) {
+            let hidden = self.hidden.contains(id);
+            if hidden {
                 e.push(("show_particles", Tag::Byte(0)));
             }
+            e.push(("show_icon", Tag::Byte(i8::from(!hidden))));
             Tag::compound(e)
         });
-        tag.insert(
-            "potion_contents".into(),
-            Tag::compound([("custom_effects", Tag::List(effects.collect()))]),
-        );
+        Some(Tag::compound([
+            ("custom_effects", Tag::List(effects.collect())),
+        ]))
+    }
+    /// The `Particle` and `potion_contents` a cloud without a loaded compound saves
+    /// (`AreaEffectCloud.addAdditionalSaveData`).
+    pub(super) fn fill_save_data(&self, tag: &mut horizon_world::nbt::Compound) {
+        tag.remove(&"custom_particle".into());
+        tag.entry("Particle".into())
+            .or_insert_with(|| self.particle_tag());
+        if let Some(contents) = self.potion_contents_tag() {
+            tag.entry("potion_contents".into()).or_insert(contents);
+        }
     }
     /// `AreaEffectCloud.updateParticle`: an entity effect in the potion's colour.
     pub(super) fn particle(&self) -> ParticleOptions {
         let c = |shift: u32| (self.color >> shift & 255) as f32 / 255.0;
         ParticleOptions::colored(ParticleType::EntityEffect, [c(16), c(8), c(0), 1.0])
+    }
+}
+/// The stack's `minecraft:potion_contents` compound as saved: its potion id
+/// and any other fields (`custom_color`, `custom_effects`, `custom_name`), so
+/// a thrown lingering potion's cloud keeps them exactly.
+fn stack_potion_contents(stack: &ItemStack) -> Option<Tag> {
+    let data = stack.data()?;
+    if data.potion.is_none() && data.potion_extra.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<(&str, Tag)> = Vec::new();
+    if let Some(potion) = &data.potion {
+        entries.push(("potion", Tag::String((&**potion).into())));
+    }
+    for (key, value) in &data.potion_extra {
+        entries.push((key.as_str(), value.clone()));
+    }
+    Some(Tag::compound(entries))
+}
+/// How a saved `AreaEffectCloud` is simulated: a dragon cloud (the exact
+/// fireball or flame fields), a potion cloud with other non-empty
+/// `potion_contents`, or a cloud with no effect at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadedCloud {
+    Dragon(super::dragon::DragonCloud),
+    Potion,
+    Empty,
+}
+/// The `Particle` compound's `type` (or a bare string particle id).
+fn cloud_particle_type(particle: Option<&Tag>) -> Option<String> {
+    use horizon_client::save::text;
+    let particle = particle?;
+    match particle {
+        Tag::Compound(_) => text(particle.get("type")),
+        Tag::String(s) => Some(s.to_string_lossy()),
+        _ => None,
+    }
+}
+/// The dragon cloud a saved cloud's exact fields name: a
+/// `minecraft:dragon_breath` particle and a non-empty `custom_effects` list
+/// whose every effect is `instant_damage`. A fireball cloud's instant damage
+/// has amplifier 1 and duration 1; the flame cloud's has both 0 (omitted).
+fn dragon_cloud_kind(
+    particle: Option<&Tag>,
+    contents: Option<&Tag>,
+) -> Option<super::dragon::DragonCloud> {
+    use super::dragon::DragonCloud;
+    use horizon_client::save::{number, text};
+    if cloud_particle_type(particle).as_deref() != Some("minecraft:dragon_breath") {
+        return None;
+    }
+    let contents = contents?;
+    let Some(Tag::List(effects)) = contents.get("custom_effects") else {
+        return None;
+    };
+    if effects.is_empty() {
+        return None;
+    }
+    let mut fireball = false;
+    for effect in effects {
+        let id = text(effect.get("id"))?;
+        if id.strip_prefix("minecraft:").unwrap_or(&id) != "instant_damage" {
+            return None;
+        }
+        if number(effect.get("amplifier")).unwrap_or(0) >= 1
+            || number(effect.get("duration")).unwrap_or(0) >= 1
+        {
+            fireball = true;
+        }
+    }
+    Some(if fireball {
+        DragonCloud::Fireball
+    } else {
+        DragonCloud::Flame
+    })
+}
+/// `PotionContents.CODEC`: the full form, or the bare potion id string the
+/// codec accepts as its alternative (`entity_nbt` wraps it as `{potion}`).
+fn classify_loaded_cloud(particle: Option<&Tag>, contents: Option<&Tag>) -> LoadedCloud {
+    use horizon_client::save::{number, text};
+    if let Some(kind) = dragon_cloud_kind(particle, contents) {
+        return LoadedCloud::Dragon(kind);
+    }
+    if let Some(contents) = contents {
+        let potion = text(contents.get("potion")).is_some();
+        let custom = matches!(contents.get("custom_effects"), Some(Tag::List(l)) if !l.is_empty());
+        let color = number(contents.get("custom_color")).is_some();
+        let name = text(contents.get("custom_name")).is_some();
+        if potion || custom || color || name {
+            return LoadedCloud::Potion;
+        }
+    }
+    LoadedCloud::Empty
+}
+/// The `PotionCloud` fields `AreaEffectCloud.readAdditionalSaveData` reads
+/// from the potion contents and timing, before the live owner is resolved.
+struct CloudPotion {
+    settings: CloudSettings,
+    effects: Vec<(&'static str, i32, i32)>,
+    hidden: Vec<&'static str>,
+    ambient: Vec<&'static str>,
+    color: u32,
+    potion_contents: Tag,
+}
+impl CloudPotion {
+    fn into_cloud(
+        self,
+        radius_per_tick: f32,
+        owner: Option<Who>,
+        guest: Option<u32>,
+        victims: Vec<(Victim, i32)>,
+    ) -> PotionCloud {
+        PotionCloud {
+            settings: self.settings,
+            effects: self.effects,
+            hidden: self.hidden,
+            ambient: self.ambient,
+            radius_per_tick,
+            color: self.color,
+            victims,
+            source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
+            owner,
+            guest,
+            potion_contents: Some(self.potion_contents),
+        }
+    }
+}
+/// The fields a saved `AreaEffectCloud` loads before its live owner is
+/// resolved: shared by chunk loading and `/data merge entity`.
+struct CloudTemplate {
+    at: [f64; 3],
+    radius: f32,
+    age: i32,
+    duration: i32,
+    wait_time: i32,
+    radius_per_tick: f32,
+    owner_uuid: Option<[i32; 4]>,
+    particle: Option<Tag>,
+    dragon_cloud: Option<super::dragon::DragonCloud>,
+    potion: Option<CloudPotion>,
+}
+impl CloudTemplate {
+    fn into_breath(
+        self,
+        id: u32,
+        owner: Option<Who>,
+        guest: Option<u32>,
+        victims: Vec<(Victim, i32)>,
+    ) -> Breath {
+        let radius_per_tick = self.radius_per_tick;
+        let potion = self
+            .potion
+            .map(|p| p.into_cloud(radius_per_tick, owner, guest, victims.clone()));
+        Breath {
+            id,
+            at: self.at,
+            radius: self.radius,
+            age: self.age,
+            duration: self.duration,
+            dragon_cloud: self.dragon_cloud,
+            wait_time: self.wait_time,
+            radius_per_tick,
+            victims,
+            potion,
+            owner_uuid: self.owner_uuid,
+            particle: self.particle,
+        }
+    }
+}
+/// `AreaEffectCloud.readAdditionalSaveData`'s timing, radius, particle and
+/// classified `potion_contents` from `tag`, with the defaults a missing key
+/// takes.
+fn read_cloud_template(tag: &Tag) -> Option<CloudTemplate> {
+    use horizon_client::save::{float, number, text};
+    let snapshot = horizon_client::entity_nbt::area_effect_cloud_from_nbt(tag)?;
+    let int = |key, default| number(tag.get(key)).map_or(default, |v| v as i32);
+    let real = |key, default| float(tag.get(key)).map_or(default, |v| v as f32);
+    let radius = real("Radius", 3.0).clamp(0.0, 32.0);
+    let age = int("Age", 0);
+    let duration = int("Duration", -1);
+    let wait_time = int("WaitTime", 20);
+    let radius_per_tick = real("RadiusPerTick", 0.0);
+    // readAdditionalSaveData: an absent Particle starts as the default
+    // entity_effect -1 before updateColor recolours it.
+    let mut particle = snapshot.particle.clone();
+    if particle.is_none() {
+        particle = Some(Tag::compound([
+            ("type", Tag::String("minecraft:entity_effect".into())),
+            ("color", Tag::Int(-1)),
+        ]));
+    }
+    let contents = snapshot.potion_contents.as_ref();
+    let loaded = classify_loaded_cloud(particle.as_ref(), contents);
+    let mut potion = None;
+    let mut dragon_cloud = None;
+    match loaded {
+        LoadedCloud::Dragon(kind) => {
+            dragon_cloud = Some(kind);
+        }
+        LoadedCloud::Empty => {
+            // `PotionContents.EMPTY`: updateColor turns an entity_effect
+            // particle opaque 0 (0xFF000000, -16777216).
+            recolor_entity_effect(&mut particle, 0xFF00_0000u32 as i32);
+        }
+        LoadedCloud::Potion => {
+            let contents = contents.expect("potion contents");
+            let mut effects = text(contents.get("potion"))
+                .and_then(|id| brewing::potion(&id))
+                .map_or_else(Vec::new, |p| p.effects.to_vec());
+            let (mut hidden, mut ambient) = (Vec::new(), Vec::new());
+            if let Some(Tag::List(custom)) = contents.get("custom_effects") {
+                for effect in custom {
+                    let Some(def) = text(effect.get("id")).and_then(|id| brewing::effect(&id)) else {
+                        continue;
+                    };
+                    let duration = number(effect.get("duration")).unwrap_or(0) as i32;
+                    let amp = number(effect.get("amplifier")).unwrap_or(0).clamp(0, 255) as i32;
+                    effects.push((def.id, duration, amp));
+                    // show_icon defaults to show_particles when absent.
+                    let particles = number(effect.get("show_particles")).map_or(true, |v| v != 0);
+                    let icon = number(effect.get("show_icon")).map_or(particles, |v| v != 0);
+                    if !particles && !icon {
+                        hidden.push(def.id);
+                    }
+                    if number(effect.get("ambient")).unwrap_or(0) != 0 {
+                        ambient.push(def.id);
+                    }
+                }
+            }
+            let color = number(contents.get("custom_color")).map_or_else(
+                || {
+                    horizon_client_core::potions::effects_color(
+                        effects
+                            .iter()
+                            .filter(|(id, ..)| !hidden.contains(id))
+                            .map(|(id, _, amp)| (*id, *amp)),
+                    )
+                },
+                |color| color as u32,
+            );
+            recolor_entity_effect(&mut particle, (color | 0xFF00_0000) as i32);
+            potion = Some(CloudPotion {
+                settings: CloudSettings {
+                    wait_time,
+                    reapplication_delay: int("ReapplicationDelay", 20),
+                    radius_on_use: real("RadiusOnUse", 0.0),
+                    duration_on_use: int("DurationOnUse", 0),
+                    duration_scale: real("potion_duration_scale", 1.0),
+                },
+                effects,
+                hidden,
+                ambient,
+                color,
+                potion_contents: contents.clone(),
+            });
+        }
+    }
+    let at = snapshot.position;
+    Some(CloudTemplate {
+        at: [at.x, at.y, at.z],
+        radius,
+        age,
+        duration,
+        wait_time,
+        radius_per_tick,
+        owner_uuid: snapshot.owner,
+        particle,
+        dragon_cloud,
+        potion,
+    })
+}
+/// `AreaEffectCloud.readAdditionalSaveData`'s `updateColor`: a colour particle
+/// (`entity_effect`) takes the opaque potion colour, or opaque 0 when the
+/// potion contents are empty; simple particles like `dragon_breath` are left
+/// alone.
+fn recolor_entity_effect(particle: &mut Option<Tag>, color: i32) {
+    let entity_effect = matches!(particle.as_ref(), Some(Tag::Compound(_)))
+        && cloud_particle_type(particle.as_ref()).as_deref() == Some("minecraft:entity_effect");
+    if entity_effect {
+        *particle = Some(Tag::compound([
+            ("type", Tag::String("minecraft:entity_effect".into())),
+            ("color", Tag::Int(color)),
+        ]));
     }
 }
 /// `Projectile.getOwner` of a thrown potion: what its `indirectMagic` damage
@@ -570,15 +890,19 @@ fn thrown_kind(stack: &ItemStack) -> &'static str {
     }
 }
 
-/// `BottleItem.use`: find a living `AreaEffectCloud` owned by an `EnderDragon`
-/// within the player's box grown by 2, and shrink its radius by 0.5.
+/// `BottleItem.use`: find a living `AreaEffectCloud` owned by the current
+/// `EnderDragon` within the player's box grown by 2, and shrink its radius by
+/// 0.5. Any dragon-owned cloud (flame or fireball) is collectible.
 pub(super) fn collect_dragon_breath(
     player_box: Aabb,
     clouds: &mut [super::dragon::Breath],
+    dragon_uuid: Option<[i32; 4]>,
 ) -> bool {
     let search_box = player_box.inflate(Vec3::new(2.0, 2.0, 2.0));
     if let Some(c) = clouds.iter_mut().find(|c| {
-        if !c.from_dragon || c.potion.is_some() || super::dragon::breath_expired(c.age, c.duration)
+        if dragon_uuid.is_none()
+            || c.owner_uuid != dragon_uuid
+            || super::dragon::breath_expired_with_wait(c.age, c.wait_time, c.duration)
         {
             return false;
         }
@@ -612,33 +936,28 @@ impl Game<'_> {
                 };
                 let pitch = 0.4 / (self.world.random.next_float() * 0.4 + 0.8);
                 let (sound, power) = match &*stack.item {
-                    "minecraft:splash_potion" => ("minecraft:entity.splash_potion.throw", 0.5),
+                    "minecraft:splash_potion" => ("minecraft:entity.splash_potion.throw", 0.5_f32),
                     "minecraft:experience_bottle" => {
-                        ("minecraft:entity.experience_bottle.throw", 0.7)
+                        ("minecraft:entity.experience_bottle.throw", 0.7_f32)
                     }
-                    _ => ("minecraft:entity.lingering_potion.throw", 0.5),
+                    _ => ("minecraft:entity.lingering_potion.throw", 0.5_f32),
                 };
                 self.audio.play(sound, Some(eye), 0.5, pitch);
                 // Projectile.shootFromRotation(xRot, yRot, -20, 0.5, 1.0).
-                let (yaw, pitch) = (self.yaw.to_radians(), self.pitch.to_radians());
-                let dir = [
-                    -yaw.sin() * pitch.cos(),
-                    -(self.pitch - 20.0).to_radians().sin(),
-                    yaw.cos() * pitch.cos(),
-                ];
-                let l = dir
-                    .iter()
-                    .map(|c| f64::from(*c).powi(2))
-                    .sum::<f64>()
-                    .sqrt()
-                    .max(1e-9);
+                let yaw_r = self.yaw * trig::DEG_TO_RAD;
+                let pitch_r = self.pitch * trig::DEG_TO_RAD;
+                let f = -trig::sin(f64::from(yaw_r)) * trig::cos(f64::from(pitch_r));
+                let f1 = -trig::sin(f64::from((self.pitch - 20.0) * trig::DEG_TO_RAD));
+                let f2 = trig::cos(f64::from(yaw_r)) * trig::cos(f64::from(pitch_r));
                 // getMovementToShoot: normalize, add triangle(0, 0.0172275 * uncertainty), scale.
+                let v = Vec3::new(f64::from(f), f64::from(f1), f64::from(f2)).normalize();
                 let r = &mut self.world.random;
                 let mut jitter = || r.triangle(0.0, 0.0172275);
+                let power = f64::from(power);
                 let v = Vec3::new(
-                    (f64::from(dir[0]) / l + jitter()) * power,
-                    (f64::from(dir[1]) / l + jitter()) * power,
-                    (f64::from(dir[2]) / l + jitter()) * power,
+                    (v.x + jitter()) * power,
+                    (v.y + jitter()) * power,
+                    (v.z + jitter()) * power,
                 );
                 let pv = self.known_player_movement();
                 let on_ground = self.player.as_ref().is_some_and(|p| p.ground.on_ground);
@@ -666,8 +985,10 @@ impl Game<'_> {
                 // grown by 2. If one is found, it shrinks the cloud's radius by 0.5,
                 // plays item.bottle.fill_dragonbreath at the player, emits
                 // GameEvent.FLUID_PICKUP, and turns one bottle into dragon_breath.
+                let dragon_id = self.dragon.as_ref().map(|d| d.id);
+                let dragon_uuid = dragon_id.map(|id| self.uuid_for(id));
                 if let Some(player) = self.player.as_ref()
-                    && collect_dragon_breath(player.bounds(), &mut self.breath_clouds)
+                    && collect_dragon_breath(player.bounds(), &mut self.breath_clouds, dragon_uuid)
                 {
                     let player_pos = [player.position.x, player.position.y, player.position.z];
                     self.audio.play(
@@ -846,19 +1167,26 @@ impl Game<'_> {
     /// Instant effects act at once: harming hurts and healing heals, the
     /// other way round for the undead.
     pub(super) fn arrow_post_hurt_effects(&mut self, p: &Projectile, who: Who) {
+        let spectral = p.is_spectral_arrow();
+        let duration = p.arrow.as_ref().map_or(200, |a| a.duration);
         let from_item = p.arrow.as_ref().map(|a| &a.pickup_item);
-        let mut effects: Vec<(&'static str, i32, i32)> = match from_item {
-            Some(s) if &*s.item == "minecraft:spectral_arrow" => vec![("glowing", 200, 0)],
-            Some(s) => {
-                let scale = s.potion_duration_scale();
-                brewing::contents_effects(s)
-                    .into_iter()
-                    .map(|(id, d, amp)| {
-                        (id, horizon_client::effects::scaled_duration(d, scale), amp)
-                    })
-                    .collect()
+        let mut effects: Vec<(&'static str, i32, i32)> = if spectral {
+            // `SpectralArrow.doPostHurtEffects`: always Glowing, for the
+            // arrow's live `Duration` (ignore any item it was given).
+            vec![("glowing", duration, 0)]
+        } else {
+            match from_item {
+                Some(s) => {
+                    let scale = s.potion_duration_scale();
+                    brewing::contents_effects(s)
+                        .into_iter()
+                        .map(|(id, d, amp)| {
+                            (id, horizon_client::effects::scaled_duration(d, scale), amp)
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
             }
-            None => Vec::new(),
         };
         if effects.is_empty()
             && let ProjectileKind::Arrow {
@@ -1308,37 +1636,57 @@ impl Game<'_> {
                 let state =
                     self.world
                         .block(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
-                let mob = self.mobs.iter().find(|m| {
-                    m.alive()
-                        && (t.left_owner || Some(m.id) != vehicle)
-                        && (m.position.x - p.x).abs() < m.kind.width / 2.0 + 0.125
-                        && (m.position.z - p.z).abs() < m.kind.width / 2.0 + 0.125
-                        && p.y >= m.position.y
-                        && p.y <= m.position.y + m.kind.height
-                });
+                let mob = self
+                    .mobs
+                    .iter()
+                    .find(|m| {
+                        m.alive()
+                            && (t.left_owner || Some(m.id) != vehicle)
+                            && (m.position.x - p.x).abs() < m.kind.width / 2.0 + 0.125
+                            && (m.position.z - p.z).abs() < m.kind.width / 2.0 + 0.125
+                            && p.y >= m.position.y
+                            && p.y <= m.position.y + m.kind.height
+                    })
+                    .map(|m| m.bounds());
                 // A player (`canHitEntity`: not the thrower before it has left
                 // them), the box grown by the 0.3 pick margin.
-                let player = thrown_player_at(&players, skip, p, margin);
+                let player = thrown_player_at(&players, skip, p, margin).map(|(_, b)| *b);
                 if self.res.facts().get(state).full_collision || mob.is_some() || player.is_some() {
                     // A block hit has the face it came in by
                     // (`onHitBlock`); an entity hit has none.
                     let block = (mob.is_none() && player.is_none())
                         .then(|| thrown_block_hit(t.position, p, t.velocity));
-                    let at = mob.map(|m| m.position).or_else(|| {
-                        player.map(|(_, b)| {
-                            let c = b.center();
-                            Vec3::new(c.x, b.min(Axis::Y), c.z)
-                        })
-                    });
-                    hit = Some((p, at, block));
+                    // `ThrowableProjectile.tick` puts the projectile at the hit
+                    // location (`hitResult.getLocation()`) before `onHit`: the
+                    // entity box entry or the block face, not the mob's feet.
+                    let entity = mob.or(player);
+                    let at = match entity {
+                        Some(bounds) => {
+                            thrown_entity_hit(&bounds, t.position, next, margin, p)
+                        }
+                        None => {
+                            let cell = [
+                                p.x.floor() as i32,
+                                p.y.floor() as i32,
+                                p.z.floor() as i32,
+                            ];
+                            let shape = self.block_collision_shape(cell);
+                            let position = BlockPos::new(cell[0], cell[1], cell[2]);
+                            shape
+                                .clip(t.position, next, position)
+                                .map(|hit| hit.location)
+                                .unwrap_or(p)
+                        }
+                    };
+                    hit = Some((at, entity.is_some(), block));
                     break;
                 }
             }
-            if let Some((p, mob, block)) = hit {
+            if let Some((at, entity_hit, block)) = hit {
                 landed.push((
                     t.stack.clone(),
-                    p,
-                    mob,
+                    at,
+                    entity_hit.then_some(at),
                     block,
                     t.age,
                     t.owner.clone(),
@@ -1358,10 +1706,14 @@ impl Game<'_> {
         for (stack, at, mob, block, age, owner, guest) in landed {
             // Projectile.onHit (super.onHit of AbstractThrownPotion): a block
             // is heard at its centre, an entity at the hit.
-            let heard = if mob.is_some() {
-                [at.x, at.y, at.z]
+            let heard = if let Some((cell, _)) = block {
+                [
+                    f64::from(cell[0]) + 0.5,
+                    f64::from(cell[1]) + 0.5,
+                    f64::from(cell[2]) + 0.5,
+                ]
             } else {
-                [at.x.floor() + 0.5, at.y.floor() + 0.5, at.z.floor() + 0.5]
+                [at.x, at.y, at.z]
             };
             let thrower = owner.is_some().then_some(Who::Player);
             self.projectile_event("minecraft:projectile_land", thrower, heard);
@@ -1379,105 +1731,134 @@ impl Game<'_> {
             }
         }
     }
+    /// The live owner (`PotionCloud.owner`/`guest`) as the UUID an
+    /// `AreaEffectCloud` saves as `Owner`, falling back to the UUID it was
+    /// loaded with while the owner is not in this game.
+    pub(super) fn cloud_owner_uuid(
+        &mut self,
+        owner: Option<Who>,
+        guest: Option<u32>,
+        saved: Option<[i32; 4]>,
+    ) -> Option<[i32; 4]> {
+        match owner {
+            Some(Who::Player) => {
+                if let Some(conn) = guest {
+                    let uuid = self
+                        .lan
+                        .as_ref()
+                        .and_then(|host| host.hub.guest(conn).map(|g| g.uuid))
+                        .or_else(|| {
+                            (self.lan_acting == Some(conn))
+                                .then_some(self.lan_acting_uuid)
+                                .flatten()
+                        });
+                    return uuid
+                        .map(horizon_client::lan::playerdata::uuid_ints)
+                        .or(saved);
+                }
+                Some(self.level.ensure_player_uuid())
+            }
+            Some(Who::Mob(id)) if id != 0 => Some(self.uuid_for(id)),
+            _ => saved,
+        }
+    }
+    /// The player, guest or mob a saved `AreaEffectCloud.Owner` UUID names,
+    /// when it is in this game.
+    fn resolve_cloud_owner(&self, owner: Option<[i32; 4]>) -> (Option<Who>, Option<u32>) {
+        let Some(uuid) = owner else {
+            return (None, None);
+        };
+        let ints = horizon_client::lan::playerdata::uuid_ints;
+        let guest = self.lan.as_ref().and_then(|host| {
+            host.hub
+                .guests
+                .iter()
+                .find(|g| ints(g.uuid) == uuid)
+                .map(|g| g.conn)
+        });
+        if let Some(conn) = guest {
+            return (Some(Who::Player), Some(conn));
+        }
+        let acting = self.lan_acting_uuid.map(ints) == Some(uuid)
+            || self.level.player_uuid == Some(uuid)
+            || horizon_client::entity_nbt::player_uuid() == uuid;
+        if acting {
+            return (Some(Who::Player), None);
+        }
+        (self.mob_by_uuid(uuid).map(Who::Mob), None)
+    }
     /// `AreaEffectCloud.readAdditionalSaveData`: loaded clouds join the same
     /// simulation as lingering potions, with their own timing and potion data.
     /// The caller retains their UUID and original compound for command queries.
     pub(super) fn load_potion_cloud(&mut self, tag: &Tag) -> Option<u32> {
-        use horizon_client::save::{float, number, text};
-        let at = horizon_client::entity_nbt::position(tag)?;
-        let int = |key, default| number(tag.get(key)).map_or(default, |v| v as i32);
-        let real = |key, default| float(tag.get(key)).map_or(default, |v| v as f32);
-        let contents = tag.get("potion_contents");
-        let mut effects = contents
-            .and_then(|c| text(c.get("potion")))
-            .and_then(|id| brewing::potion(&id))
-            .map_or_else(Vec::new, |p| p.effects.to_vec());
-        let (mut hidden, mut ambient) = (Vec::new(), Vec::new());
-        if let Some(Tag::List(custom)) = contents.and_then(|c| c.get("custom_effects")) {
-            for effect in custom {
-                let Some(def) = text(effect.get("id")).and_then(|id| brewing::effect(&id)) else {
-                    continue;
-                };
-                let duration = number(effect.get("duration")).unwrap_or(0) as i32;
-                let amp = number(effect.get("amplifier")).unwrap_or(0).clamp(0, 255) as i32;
-                effects.push((def.id, duration, amp));
-                if number(effect.get("show_particles")) == Some(0) {
-                    hidden.push(def.id);
-                }
-                if number(effect.get("ambient")).unwrap_or(0) != 0 {
-                    ambient.push(def.id);
-                }
-            }
-        }
-        let color = contents
-            .and_then(|c| number(c.get("custom_color")))
-            .map_or_else(
-                || {
-                    horizon_client_core::potions::effects_color(
-                        effects
-                            .iter()
-                            .filter(|(id, ..)| !hidden.contains(id))
-                            .map(|(id, _, amp)| (*id, *amp)),
-                    )
-                },
-                |color| color as u32,
-            );
+        let template = read_cloud_template(tag)?;
+        let (owner, guest) = self.resolve_cloud_owner(template.owner_uuid);
         let id = self.take_entity_id();
-        self.breath_clouds.push(Breath {
-            id,
-            at: [at.x, at.y, at.z],
-            radius: real("Radius", 3.0).clamp(0.0, 32.0),
-            age: int("Age", 0),
-            duration: int("Duration", -1),
-            from_dragon: false,
-            victims: Vec::new(),
-            potion: Some(PotionCloud {
-                settings: CloudSettings {
-                    wait_time: int("WaitTime", 20),
-                    reapplication_delay: int("ReapplicationDelay", 20),
-                    radius_on_use: real("RadiusOnUse", 0.0),
-                    duration_on_use: int("DurationOnUse", 0),
-                    duration_scale: real("potion_duration_scale", 1.0),
-                },
-                effects,
-                hidden,
-                ambient,
-                radius_per_tick: real("RadiusPerTick", 0.0),
-                color,
-                victims: Vec::new(),
-                source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
-                owner: None,
-                guest: None,
-            }),
-        });
+        let cloud = template.into_breath(id, owner, guest, Vec::new());
+        self.breath_clouds.push(cloud);
         Some(id)
     }
-    /// `AreaEffectCloud.tick` for the lingering potions' clouds: the client
-    /// tick's particles, then the server tick.
+    /// `AreaEffectCloud.readAdditionalSaveData` for `/data merge entity` on a
+    /// live cloud: every modeled field is reclassified from `tag`, keeping
+    /// the cloud's id and its victims (vanilla's read does not clear them).
+    /// `Owner` updates `owner_uuid`; when it names the same UUID as before a
+    /// potion cloud keeps its cached live owner/guest (vanilla does not clear
+    /// the cached owner), and when it changes the new UUID is resolved in this
+    /// game (a cleared or unknown owner clears them).
+    pub(super) fn apply_potion_cloud(&mut self, id: u32, tag: &Tag) -> bool {
+        let Some(template) = read_cloud_template(tag) else {
+            return false;
+        };
+        let Some(i) = self.breath_clouds.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        let old = &self.breath_clouds[i];
+        let old_owner_uuid = old.owner_uuid;
+        let old_victims = match &old.potion {
+            Some(p) => p.victims.clone(),
+            None => old.victims.clone(),
+        };
+        let (owner, guest) = match old.potion.as_ref() {
+            Some(p) if template.owner_uuid == old_owner_uuid => (p.owner, p.guest),
+            _ => self.resolve_cloud_owner(template.owner_uuid),
+        };
+        self.breath_clouds[i] = template.into_breath(id, owner, guest, old_victims);
+        true
+    }
+    /// `AreaEffectCloud.tick` for every cloud: the client tick's particles and
+    /// the server tick. 1.21.5 ages every cloud in every dimension, whether or
+    /// not it holds a potion; this is the one owner of `age` and expiry, and
+    /// `dragon::tick_breath` reads the age it advances for the dragon clouds.
     fn tick_potion_clouds(&mut self) {
-        if self.breath_clouds.iter().all(|c| c.potion.is_none()) {
+        if self.breath_clouds.is_empty() {
             return;
         }
-        let players: Vec<FightPlayer> = self
-            .fight_players()
-            .into_iter()
-            .filter(|p| p.alive)
-            .collect();
+        let players: Vec<FightPlayer> = if self.breath_clouds.iter().any(|c| c.potion.is_some()) {
+            self.fight_players()
+                .into_iter()
+                .filter(|p| p.alive)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut clouds = std::mem::take(&mut self.breath_clouds);
-        clouds.retain_mut(|c| c.potion.is_none() || self.tick_potion_cloud(c, &players));
+        clouds.retain_mut(|c| {
+            c.age = c.age.wrapping_add(1);
+            if breath_expired_with_wait(c.age, c.wait_time, c.duration) {
+                return false;
+            }
+            c.potion.is_none() || self.tick_potion_cloud(c, &players)
+        });
         self.breath_clouds.append(&mut clouds);
     }
     /// `AreaEffectCloud.serverTick`: configured lifetime/radius changes and
     /// five-tick doses, with each victim's configured reapplication delay.
+    /// The shared tick has already advanced `age` and checked the duration.
     /// False once the cloud is gone.
     fn tick_potion_cloud(&mut self, c: &mut Breath, players: &[FightPlayer]) -> bool {
-        c.age = c.age.wrapping_add(1);
         let Some(potion) = c.potion.as_mut() else {
             return true;
         };
-        if c.duration != -1 && c.age.wrapping_sub(potion.settings.wait_time) >= c.duration {
-            return false;
-        }
         let waiting = c.age < potion.settings.wait_time;
         cloud_client_tick(
             &mut self.particles,
@@ -1584,7 +1965,9 @@ impl Game<'_> {
             radius: 2.5,
             age: 0,
             duration: 300,
-            from_dragon: false,
+            dragon_cloud: None,
+            wait_time: CloudSettings::lingering().wait_time,
+            radius_per_tick: -2.5 / 300.0,
             victims: Vec::new(),
             potion: Some(PotionCloud {
                 settings: CloudSettings::lingering(),
@@ -1597,7 +1980,10 @@ impl Game<'_> {
                 source: Text::translate("entity.minecraft.area_effect_cloud", &[]),
                 owner: None,
                 guest: None,
+                potion_contents: None,
             }),
+            owner_uuid: None,
+            particle: None,
         });
     }
     /// What a cloud puts on one entity: instant effects at half strength
@@ -1876,13 +2262,15 @@ impl Game<'_> {
     }
     /// `AbstractThrownPotion.onHit` with `ThrownSplashPotion.onHitAsPotion`, or
     /// `ThrownLingeringPotion.onHitAsPotion` for a lingering potion, read from
-    /// the stack's `potion_contents`; `mob` is where it hit a mob, `hit` the
-    /// block and face it hit, `age` its age.
+    /// the stack's `potion_contents`; `at` is the projectile's hit location
+    /// (`hitResult.getLocation()`), `hit` the block and face it hit, `age` its
+    /// age. `_mob` is kept for callers that pass the hit entity's feet; the
+    /// cloud and splash sit at `at`.
     pub(super) fn splash(
         &mut self,
         stack: &ItemStack,
         at: Vec3,
-        mob: Option<Vec3>,
+        _mob: Option<Vec3>,
         hit: Option<([i32; 3], Direction)>,
         age: u32,
         owner: &PotionOwner,
@@ -1890,9 +2278,8 @@ impl Game<'_> {
         let block = [at.x, at.y, at.z].map(|v| v.floor() as i32);
         if &*stack.item == "minecraft:experience_bottle" {
             // ThrownExperienceBottle.onHit: the water-coloured splash (level
-            // event 2002, its sound 1053) and 3 to 11 experience.
+            // event 2002 plays its sound too in 1.21.5) and 3 to 11 experience.
             self.level_event_at(2002, block, 0xFF38_5DC6u32 as i32);
-            self.level_event_at(1053, block, 0);
             let r = &mut self.world.random;
             let value = 3 + r.next_int_bound(5).unwrap_or(0) + r.next_int_bound(5).unwrap_or(0);
             self.spawn_orbs([at.x, at.y, at.z], value as u32);
@@ -1906,8 +2293,9 @@ impl Game<'_> {
         }
         self.affect_entities_around(stack, at, owner.player);
         let lingering = &*stack.item == "minecraft:lingering_potion";
-        // AbstractThrownPotion.onHit: level event 2007 and sound 1054 for a
-        // potion with instant effects, 2002 and 1053 otherwise.
+        // AbstractThrownPotion.onHit: level event 2007 for a potion with
+        // instant effects, 2002 otherwise; 1.21.5's handler plays the
+        // splash sound along with the particles.
         let potion = stack.potion().and_then(brewing::potion);
         let instant = potion.is_some_and(|d| {
             d.effects
@@ -1916,7 +2304,6 @@ impl Game<'_> {
         });
         let color = brewing::potion_color(stack.potion());
         self.level_event_at(if instant { 2007 } else { 2002 }, block, color as i32);
-        self.level_event_at(if instant { 1054 } else { 1053 }, block, 0);
         // AbstractThrownPotion.affectEntitiesAround: a water potion (the only
         // #rehydrates_axolotls) refills the air of the axolotls in the
         // projectile's box inflated by 4, 2 and 4 (Axolotl.rehydrate, 1800).
@@ -1948,19 +2335,21 @@ impl Game<'_> {
             return;
         };
         if lingering {
-            // The cloud sits at the mob it hit (its feet), else the impact;
-            // radius 3, wait 10, 600 ticks, shrinking to nothing, and a
-            // potion with no effects leaves none.
+            // The cloud sits at the hit location (`ThrownLingeringPotion` uses
+            // the projectile's position); radius 3, wait 10, 600 ticks,
+            // shrinking to nothing, and a potion with no effects leaves none.
             if !def.effects.is_empty() {
-                let at = mob.unwrap_or(at);
                 let id = self.take_entity_id();
+                let owner_uuid = self.cloud_owner_uuid(owner.who(), owner.guest, None);
                 self.breath_clouds.push(Breath {
                     id,
                     at: [at.x, at.y, at.z],
                     radius: 3.0,
                     age: 0,
                     duration: 600,
-                    from_dragon: false,
+                    dragon_cloud: None,
+                    wait_time: LINGERING_WAIT,
+                    radius_per_tick: -3.0 / 600.0,
                     victims: Vec::new(),
                     potion: Some(PotionCloud {
                         settings: CloudSettings::lingering(),
@@ -1975,7 +2364,10 @@ impl Game<'_> {
                         }),
                         owner: owner.who(),
                         guest: owner.guest,
+                        potion_contents: stack_potion_contents(stack),
                     }),
+                    owner_uuid,
+                    particle: None,
                 });
             }
             return;
@@ -2138,6 +2530,137 @@ mod tests {
         assert!(!mob_can_be_affected(&tags, "minecraft:wither", "wither"));
     }
 
+    /// `AreaEffectCloud.readAdditionalSaveData` defaults and classification
+    /// shared by chunk loading and `/data merge entity`: missing timing,
+    /// radius (clamped to 0..32), particle (recoloured entity_effect), potion
+    /// contents (full compound or bare string) and dragon clouds.
+    #[test]
+    fn a_loaded_cloud_reads_1_21_5_defaults_and_classifies_its_contents() {
+        use horizon_client::save::{number, text};
+        use horizon_world::nbt::Tag;
+
+        // No keys: every saved field takes its vanilla default; the absent
+        // particle becomes an entity_effect recoloured opaque black.
+        let empty =
+            read_cloud_template(&Tag::Compound(horizon_world::nbt::Compound::new())).unwrap();
+        assert_eq!(empty.radius, 3.0);
+        assert_eq!((empty.age, empty.duration, empty.wait_time), (0, -1, 20));
+        assert_eq!(empty.radius_per_tick, 0.0);
+        assert!(empty.potion.is_none() && empty.dragon_cloud.is_none());
+        assert_eq!(empty.owner_uuid, None);
+        let cloud = empty.into_breath(1, None, None, Vec::new());
+        assert_eq!(cloud.at, [0.0, 0.0, 0.0]);
+        assert_eq!(cloud.id, 1);
+        assert!(cloud.potion.is_none());
+        let particle = cloud.particle.unwrap();
+        assert_eq!(
+            text(particle.get("type")).as_deref(),
+            Some("minecraft:entity_effect")
+        );
+        assert_eq!(number(particle.get("color")), Some(-16_777_216));
+
+        let potion_tag = Tag::compound([
+            (
+                "Pos",
+                Tag::List(
+                    [1.5_f64, 64.0, -2.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .to_vec(),
+                ),
+            ),
+            ("Age", Tag::Int(7)),
+            ("Duration", Tag::Int(200)),
+            ("WaitTime", Tag::Int(5)),
+            ("ReapplicationDelay", Tag::Int(10)),
+            ("DurationOnUse", Tag::Int(3)),
+            ("RadiusOnUse", Tag::Float((-0.25f32).to_bits())),
+            ("RadiusPerTick", Tag::Float((-0.01f32).to_bits())),
+            ("Radius", Tag::Float(40.0f32.to_bits())),
+            ("Owner", Tag::IntArray(vec![1, 2, 3, 4])),
+            ("potion_duration_scale", Tag::Float(0.5f32.to_bits())),
+            (
+                "potion_contents",
+                Tag::compound([
+                    ("potion", Tag::String("minecraft:healing".into())),
+                    ("custom_color", Tag::Int(123)),
+                ]),
+            ),
+        ]);
+        let template = read_cloud_template(&potion_tag).unwrap();
+        assert_eq!(template.at, [1.5, 64.0, -2.5]);
+        assert_eq!(template.radius, 32.0, "Radius clamps to 0..32");
+        assert_eq!(
+            (template.age, template.duration, template.wait_time),
+            (7, 200, 5)
+        );
+        assert_eq!(template.radius_per_tick, -0.01_f32);
+        assert_eq!(template.owner_uuid, Some([1, 2, 3, 4]));
+        assert!(template.dragon_cloud.is_none());
+        let p = template.potion.expect("potion contents classify as a potion");
+        assert_eq!(p.color, 123);
+        assert_eq!(p.settings.wait_time, 5);
+        assert_eq!(p.settings.reapplication_delay, 10);
+        assert_eq!(p.settings.duration_on_use, 3);
+        assert_eq!(p.settings.radius_on_use, -0.25);
+        assert_eq!(p.settings.duration_scale, 0.5);
+        assert!(!p.effects.is_empty());
+        assert_eq!(
+            p.potion_contents,
+            potion_tag.get("potion_contents").unwrap().clone()
+        );
+
+        // A bare potion id string is the codec alternative.
+        let bare = Tag::compound([(
+            "potion_contents",
+            Tag::String("minecraft:healing".into()),
+        )]);
+        let template = read_cloud_template(&bare).unwrap();
+        let p = template.potion.expect("a bare string is a potion");
+        assert_eq!(
+            text(p.potion_contents.get("potion")).as_deref(),
+            Some("minecraft:healing")
+        );
+
+        // The dragon-breath particle with only instant_damage custom effects:
+        // amplifier 1 or duration 1 is a fireball cloud, 0/0 is the flame one.
+        let dragon = |amp: Option<i8>, duration: Option<i32>| {
+            let mut effect = vec![(
+                "id",
+                Tag::String("minecraft:instant_damage".into()),
+            )];
+            if let Some(amp) = amp {
+                effect.push(("amplifier", Tag::Byte(amp)));
+            }
+            if let Some(duration) = duration {
+                effect.push(("duration", Tag::Int(duration)));
+            }
+            Tag::compound([
+                (
+                    "Particle",
+                    Tag::compound([("type", Tag::String("minecraft:dragon_breath".into()))]),
+                ),
+                (
+                    "potion_contents",
+                    Tag::compound([("custom_effects", Tag::List(vec![Tag::compound(effect)]))]),
+                ),
+            ])
+        };
+        let fireball = read_cloud_template(&dragon(Some(1), Some(1))).unwrap();
+        let cloud = fireball.into_breath(9, None, None, Vec::new());
+        assert_eq!(
+            cloud.dragon_cloud,
+            Some(super::super::dragon::DragonCloud::Fireball)
+        );
+        assert!(cloud.potion.is_none());
+        let flame = read_cloud_template(&dragon(None, None)).unwrap();
+        let cloud = flame.into_breath(10, None, None, Vec::new());
+        assert_eq!(
+            cloud.dragon_cloud,
+            Some(super::super::dragon::DragonCloud::Flame)
+        );
+        assert!(cloud.potion.is_none());
+    }
+
     /// #5876: a potion thrown straight up from inside its thrower's box does
     /// not hit them while it climbs out, then hits them on the way down;
     /// another player in its path is hit at once.
@@ -2249,49 +2772,90 @@ mod tests {
     #[test]
     fn glass_bottle_collects_dragon_breath_from_dragon_cloud() {
         let player_box = Aabb::new(Vec3::new(-0.3, 64.0, -0.3), Vec3::new(0.3, 65.8, 0.3));
+        let dragon = [1, 2, 3, 4];
         let mut clouds = vec![super::super::dragon::Breath {
             id: 1,
             at: [1.0, 64.0, 0.0],
             radius: 5.0,
             age: 0,
             duration: 200,
-            from_dragon: true,
+            dragon_cloud: Some(super::super::dragon::DragonCloud::Flame),
+            wait_time: 20,
+            radius_per_tick: 0.0,
             victims: Vec::new(),
             potion: None,
+            owner_uuid: Some(dragon),
+            particle: None,
         }];
-        assert!(collect_dragon_breath(player_box, &mut clouds));
+        assert!(collect_dragon_breath(player_box, &mut clouds, Some(dragon)));
         assert_eq!(clouds[0].radius, 4.5);
-        assert!(collect_dragon_breath(player_box, &mut clouds));
+        assert!(collect_dragon_breath(player_box, &mut clouds, Some(dragon)));
         assert_eq!(clouds[0].radius, 4.0);
+        // No current dragon means no owner to match the cloud's.
+        assert!(!collect_dragon_breath(player_box, &mut clouds, None));
     }
 
-    /// `BottleItem.use`: clouds that are expired, non-dragon, lingering potions,
+    /// `BottleItem.use`: clouds that are expired, ownerless, another owner's,
     /// or out of reach cannot be bottled (#8054).
     #[test]
     fn glass_bottle_ignores_non_dragon_or_expired_or_out_of_range_clouds() {
         let player_box = Aabb::new(Vec3::new(-0.3, 64.0, -0.3), Vec3::new(0.3, 65.8, 0.3));
-        // Non-dragon cloud (`from_dragon: false`).
+        let dragon = [1, 2, 3, 4];
+        let other = [5, 6, 7, 8];
+        // Ownerless cloud.
         let mut non_dragon = vec![super::super::dragon::Breath {
             id: 1,
             at: [0.0, 64.0, 0.0],
             radius: 3.0,
             age: 0,
             duration: 600,
-            from_dragon: false,
+            dragon_cloud: None,
+            wait_time: 20,
+            radius_per_tick: 0.0,
             victims: Vec::new(),
             potion: None,
+            owner_uuid: None,
+            particle: None,
         }];
-        assert!(!collect_dragon_breath(player_box, &mut non_dragon));
+        assert!(!collect_dragon_breath(
+            player_box,
+            &mut non_dragon,
+            Some(dragon)
+        ));
         assert_eq!(non_dragon[0].radius, 3.0);
 
-        // Lingering potion cloud (`potion: Some(...)`).
+        // Another owner's dragon cloud.
+        let mut other_owner = vec![super::super::dragon::Breath {
+            id: 2,
+            at: [0.0, 64.0, 0.0],
+            radius: 5.0,
+            age: 0,
+            duration: 200,
+            dragon_cloud: Some(super::super::dragon::DragonCloud::Flame),
+            wait_time: 20,
+            radius_per_tick: 0.0,
+            victims: Vec::new(),
+            potion: None,
+            owner_uuid: Some(other),
+            particle: None,
+        }];
+        assert!(!collect_dragon_breath(
+            player_box,
+            &mut other_owner,
+            Some(dragon)
+        ));
+        assert_eq!(other_owner[0].radius, 5.0);
+
+        // Lingering potion cloud (ownerless: not dragon-owned).
         let mut lingering = vec![super::super::dragon::Breath {
             id: 2,
             at: [0.0, 64.0, 0.0],
             radius: 3.0,
             age: 0,
             duration: 600,
-            from_dragon: true,
+            dragon_cloud: None,
+            wait_time: 10,
+            radius_per_tick: -3.0 / 600.0,
             victims: Vec::new(),
             potion: Some(PotionCloud {
                 settings: CloudSettings::lingering(),
@@ -2304,9 +2868,16 @@ mod tests {
                 source: Text::empty(),
                 owner: None,
                 guest: None,
+                potion_contents: None,
             }),
+            owner_uuid: None,
+            particle: None,
         }];
-        assert!(!collect_dragon_breath(player_box, &mut lingering));
+        assert!(!collect_dragon_breath(
+            player_box,
+            &mut lingering,
+            Some(dragon)
+        ));
         assert_eq!(lingering[0].radius, 3.0);
 
         // Its last tick before the wait-shifted end still holds breath
@@ -2317,11 +2888,15 @@ mod tests {
             radius: 5.0,
             age: 219,
             duration: 200,
-            from_dragon: true,
+            dragon_cloud: Some(super::super::dragon::DragonCloud::Flame),
+            wait_time: 20,
+            radius_per_tick: 0.0,
             victims: Vec::new(),
             potion: None,
+            owner_uuid: Some(dragon),
+            particle: None,
         }];
-        assert!(collect_dragon_breath(player_box, &mut last));
+        assert!(collect_dragon_breath(player_box, &mut last, Some(dragon)));
         assert_eq!(last[0].radius, 4.5);
 
         // Expired cloud (`tickCount - waitTime >= duration`).
@@ -2331,11 +2906,15 @@ mod tests {
             radius: 5.0,
             age: 220,
             duration: 200,
-            from_dragon: true,
+            dragon_cloud: Some(super::super::dragon::DragonCloud::Flame),
+            wait_time: 20,
+            radius_per_tick: 0.0,
             victims: Vec::new(),
             potion: None,
+            owner_uuid: Some(dragon),
+            particle: None,
         }];
-        assert!(!collect_dragon_breath(player_box, &mut expired));
+        assert!(!collect_dragon_breath(player_box, &mut expired, Some(dragon)));
         assert_eq!(expired[0].radius, 5.0);
 
         // Out of horizontal reach: cloud at 10 blocks away with radius 1:
@@ -2346,11 +2925,15 @@ mod tests {
             radius: 1.0,
             age: 0,
             duration: 200,
-            from_dragon: true,
+            dragon_cloud: Some(super::super::dragon::DragonCloud::Flame),
+            wait_time: 20,
+            radius_per_tick: 0.0,
             victims: Vec::new(),
             potion: None,
+            owner_uuid: Some(dragon),
+            particle: None,
         }];
-        assert!(!collect_dragon_breath(player_box, &mut far));
+        assert!(!collect_dragon_breath(player_box, &mut far, Some(dragon)));
         assert_eq!(far[0].radius, 1.0);
 
         // Out of vertical reach: cloud at Y=64.0 (Y bounds [64.0, 64.5]),
@@ -2362,11 +2945,503 @@ mod tests {
             radius: 1.0,
             age: 0,
             duration: 200,
-            from_dragon: true,
+            dragon_cloud: Some(super::super::dragon::DragonCloud::Flame),
+            wait_time: 20,
+            radius_per_tick: 0.0,
             victims: Vec::new(),
             potion: None,
+            owner_uuid: Some(dragon),
+            particle: None,
         }];
-        assert!(!collect_dragon_breath(high_player, &mut ground_cloud));
+        assert!(!collect_dragon_breath(
+            high_player,
+            &mut ground_cloud,
+            Some(dragon)
+        ));
         assert_eq!(ground_cloud[0].radius, 1.0);
+    }
+
+    #[test]
+    fn glass_bottle_collects_the_fireball_cloud_and_respects_wait_time() {
+        let player_box = Aabb::new(Vec3::new(-0.3, 64.0, -0.3), Vec3::new(0.3, 65.8, 0.3));
+        let dragon = [7, 8, 9, 10];
+        let mut clouds = vec![super::super::dragon::Breath {
+            id: 1,
+            at: [0.0, 64.0, 0.0],
+            radius: 3.0,
+            age: 0,
+            duration: 600,
+            dragon_cloud: Some(super::super::dragon::DragonCloud::Fireball),
+            wait_time: 20,
+            radius_per_tick: (7.0_f32 - 3.0_f32) / 600.0_f32,
+            victims: Vec::new(),
+            potion: None,
+            owner_uuid: Some(dragon),
+            particle: None,
+        }];
+        assert!(collect_dragon_breath(player_box, &mut clouds, Some(dragon)));
+        assert_eq!(clouds[0].radius, 2.5);
+        // WaitTime 20 shifts the 600 tick duration's expiry to age 620.
+        clouds[0].age = 619;
+        assert!(collect_dragon_breath(player_box, &mut clouds, Some(dragon)));
+        clouds[0].age = 620;
+        assert!(!collect_dragon_breath(player_box, &mut clouds, Some(dragon)));
+    }
+
+    /// `MobEffectInstance.CODEC` in id 1.21.5: amplifier 0 and duration 0 are
+    /// omitted, ambient false and show_particles true are omitted, and
+    /// show_icon is always written.
+    #[test]
+    fn potion_contents_tag_follows_the_1_21_5_effect_codec() {
+        use horizon_client::save::{number, text};
+        let cloud = PotionCloud {
+            settings: CloudSettings::lingering(),
+            effects: vec![("instant_damage", 1, 1), ("poison", 0, 0)],
+            hidden: vec!["poison"],
+            ambient: Vec::new(),
+            radius_per_tick: 0.0,
+            color: 0,
+            victims: Vec::new(),
+            source: Text::empty(),
+            owner: None,
+            guest: None,
+            potion_contents: None,
+        };
+        let tag = cloud.potion_contents_tag().unwrap();
+        let Some(Tag::List(effects)) = tag.get("custom_effects") else {
+            panic!("custom_effects list");
+        };
+        assert_eq!(effects.len(), 2);
+        let damage = &effects[0];
+        assert_eq!(
+            text(damage.get("id")).as_deref(),
+            Some("minecraft:instant_damage")
+        );
+        assert_eq!(number(damage.get("amplifier")), Some(1));
+        assert_eq!(number(damage.get("duration")), Some(1));
+        assert!(damage.get("ambient").is_none());
+        assert!(damage.get("show_particles").is_none());
+        assert_eq!(number(damage.get("show_icon")), Some(1));
+        let poison = &effects[1];
+        assert_eq!(text(poison.get("id")).as_deref(), Some("minecraft:poison"));
+        assert!(poison.get("amplifier").is_none());
+        assert!(poison.get("duration").is_none());
+        assert_eq!(number(poison.get("show_particles")), Some(0));
+        assert_eq!(number(poison.get("show_icon")), Some(0));
+    }
+
+    /// A loaded or thrown cloud keeps its exact `potion_contents` compound
+    /// (a potion id, colour, name or custom effects) through saving, rather
+    /// than regenerating `custom_effects` from the resolved effects.
+    #[test]
+    fn a_cloud_keeps_its_stored_potion_contents() {
+        use super::super::dragon::{Breath, cloud_to_nbt};
+        let stored = Tag::compound([("potion", Tag::String("minecraft:poison".into()))]);
+        let cloud = PotionCloud {
+            settings: CloudSettings::lingering(),
+            effects: vec![("poison", 900, 0)],
+            hidden: Vec::new(),
+            ambient: Vec::new(),
+            radius_per_tick: -3.0 / 600.0,
+            color: 0,
+            victims: Vec::new(),
+            source: Text::empty(),
+            owner: None,
+            guest: None,
+            potion_contents: Some(stored.clone()),
+        };
+        assert_eq!(cloud.potion_contents_tag(), Some(stored.clone()));
+        let breath = Breath {
+            id: 2,
+            at: [0.0, 64.0, 0.0],
+            radius: 3.0,
+            age: 0,
+            duration: 600,
+            dragon_cloud: None,
+            wait_time: 10,
+            radius_per_tick: -3.0 / 600.0,
+            victims: Vec::new(),
+            potion: Some(cloud),
+            owner_uuid: None,
+            particle: None,
+        };
+        let tag = cloud_to_nbt(&breath, [1, 2, 3, 4], None, None);
+        assert_eq!(tag.get("potion_contents"), Some(&stored));
+    }
+
+    /// A newly thrown lingering potion's cloud saves the item's exact
+    /// `potion_contents` component (`{potion: "minecraft:poison"}` for a plain
+    /// poison potion), keeping its other fields as saved.
+    #[test]
+    fn a_thrown_lingering_potion_keeps_its_items_potion_contents() {
+        let stack =
+            ItemStack::new("minecraft:lingering_potion", 1).with_potion("minecraft:poison");
+        assert_eq!(
+            stack_potion_contents(&stack),
+            Some(Tag::compound([(
+                "potion",
+                Tag::String("minecraft:poison".into()),
+            )]))
+        );
+        let mut colored = stack;
+        colored
+            .data_mut()
+            .potion_extra
+            .push(("custom_color".into(), Tag::Int(0x11_22_33)));
+        let tag = stack_potion_contents(&colored).expect("potion contents");
+        assert_eq!(
+            tag.get("potion"),
+            Some(&Tag::String("minecraft:poison".into()))
+        );
+        assert_eq!(tag.get("custom_color"), Some(&Tag::Int(0x11_22_33)));
+        assert_eq!(
+            stack_potion_contents(&ItemStack::new("minecraft:lingering_potion", 1)),
+            None
+        );
+    }
+
+    /// Loading a saved cloud classifies it from its exact 1.21.5 fields:
+    /// dragon fireball/flame fields, a lingering potion's contents, or none.
+    #[test]
+    fn saved_clouds_classify_by_their_exact_fields() {
+        use super::super::dragon::{
+            Breath, DragonCloud, cloud_to_nbt, dragon_breath_particle,
+        };
+        use horizon_client::save::{float, number};
+        let breath =
+            |dragon_cloud: DragonCloud, duration: i32, radius: f32, radius_per_tick: f32| Breath {
+                id: 1,
+                at: [0.0, 64.0, 0.0],
+                radius,
+                age: 0,
+                duration,
+                dragon_cloud: Some(dragon_cloud),
+                wait_time: 20,
+                radius_per_tick,
+                victims: Vec::new(),
+                potion: None,
+                owner_uuid: None,
+                particle: Some(dragon_breath_particle()),
+            };
+        let fireball_tag = cloud_to_nbt(
+            &breath(
+                DragonCloud::Fireball,
+                600,
+                3.0,
+                (7.0_f32 - 3.0_f32) / 600.0_f32,
+            ),
+            [1, 2, 3, 4],
+            None,
+            None,
+        );
+        let snap =
+            horizon_client::entity_nbt::area_effect_cloud_from_nbt(&fireball_tag).unwrap();
+        assert_eq!(
+            classify_loaded_cloud(snap.particle.as_ref(), snap.potion_contents.as_ref()),
+            LoadedCloud::Dragon(DragonCloud::Fireball)
+        );
+        let flame_tag = cloud_to_nbt(
+            &breath(DragonCloud::Flame, 200, 5.0, 0.0),
+            [1, 2, 3, 4],
+            None,
+            None,
+        );
+        let snap = horizon_client::entity_nbt::area_effect_cloud_from_nbt(&flame_tag).unwrap();
+        assert_eq!(
+            classify_loaded_cloud(snap.particle.as_ref(), snap.potion_contents.as_ref()),
+            LoadedCloud::Dragon(DragonCloud::Flame)
+        );
+
+        // No potion_contents is PotionContents.EMPTY, not a dragon cloud.
+        let no_contents = Tag::compound([
+            (
+                "Particle",
+                Tag::compound([("type", Tag::String("minecraft:dragon_breath".into()))]),
+            ),
+            ("Duration", Tag::Int(600)),
+        ]);
+        let snap =
+            horizon_client::entity_nbt::area_effect_cloud_from_nbt(&no_contents).unwrap();
+        assert_eq!(
+            classify_loaded_cloud(snap.particle.as_ref(), snap.potion_contents.as_ref()),
+            LoadedCloud::Empty
+        );
+
+        // A lingering potion cloud: entity_effect particle + potion_contents.
+        let lingering_tag = cloud_to_nbt(
+            &Breath {
+                id: 2,
+                at: [0.0, 64.0, 0.0],
+                radius: 3.0,
+                age: 0,
+                duration: 600,
+                dragon_cloud: None,
+                wait_time: 10,
+                radius_per_tick: -3.0 / 600.0,
+                victims: Vec::new(),
+                potion: Some(PotionCloud {
+                    settings: CloudSettings::lingering(),
+                    effects: vec![("poison", 900, 0)],
+                    hidden: Vec::new(),
+                    ambient: Vec::new(),
+                    radius_per_tick: -3.0 / 600.0,
+                    color: 0,
+                    victims: Vec::new(),
+                    source: Text::empty(),
+                    owner: None,
+                    guest: None,
+                    potion_contents: None,
+                }),
+                owner_uuid: None,
+                particle: None,
+            },
+            [1, 2, 3, 4],
+            None,
+            None,
+        );
+        let snap =
+            horizon_client::entity_nbt::area_effect_cloud_from_nbt(&lingering_tag).unwrap();
+        assert_eq!(
+            classify_loaded_cloud(snap.particle.as_ref(), snap.potion_contents.as_ref()),
+            LoadedCloud::Potion
+        );
+        assert_eq!(number(lingering_tag.get("Duration")), Some(600));
+        assert_eq!(number(lingering_tag.get("WaitTime")), Some(10));
+        assert_eq!(float(lingering_tag.get("potion_duration_scale")), Some(0.25));
+    }
+
+    #[test]
+    fn loading_a_saved_cloud_populates_its_kind_fields() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        use super::super::dragon::{
+            Breath, DragonCloud, cloud_to_nbt, dragon_breath_particle,
+        };
+        use horizon_client::save::{float, number, text};
+        let mut game = crate::game::native_machines::tests::server_game();
+        let breath =
+            |dragon_cloud: DragonCloud, duration: i32, radius: f32, radius_per_tick: f32| Breath {
+                id: 1,
+                at: [0.0, 64.0, 0.0],
+                radius,
+                age: 0,
+                duration,
+                dragon_cloud: Some(dragon_cloud),
+                wait_time: 20,
+                radius_per_tick,
+                victims: Vec::new(),
+                potion: None,
+                owner_uuid: None,
+                particle: Some(dragon_breath_particle()),
+            };
+        let fireball = cloud_to_nbt(
+            &breath(
+                DragonCloud::Fireball,
+                600,
+                3.0,
+                (7.0_f32 - 3.0_f32) / 600.0_f32,
+            ),
+            [1, 2, 3, 4],
+            None,
+            None,
+        );
+        let id = game.load_potion_cloud(&fireball).unwrap();
+        let c = game.breath_clouds.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(c.dragon_cloud, Some(DragonCloud::Fireball));
+        assert!(c.potion.is_none());
+        assert_eq!((c.age, c.duration, c.wait_time), (0, 600, 20));
+        assert_eq!(c.radius, 3.0);
+        assert_eq!(
+            c.radius_per_tick.to_bits(),
+            ((7.0_f32 - 3.0_f32) / 600.0_f32).to_bits()
+        );
+        assert_eq!(
+            c.particle.as_ref().and_then(|p| text(p.get("type"))).as_deref(),
+            Some("minecraft:dragon_breath")
+        );
+
+        let flame = cloud_to_nbt(
+            &breath(DragonCloud::Flame, 200, 5.0, 0.0),
+            [1, 2, 3, 4],
+            None,
+            None,
+        );
+        let id = game.load_potion_cloud(&flame).unwrap();
+        let c = game.breath_clouds.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(c.dragon_cloud, Some(DragonCloud::Flame));
+        assert!(c.potion.is_none());
+        assert_eq!((c.duration, c.radius, c.radius_per_tick), (200, 5.0, 0.0));
+
+        // A cloud with no potion contents is no dragon cloud and no potion.
+        let none = Tag::compound([
+            (
+                "Pos",
+                Tag::List(vec![
+                    Tag::Double(0.0f64.to_bits()),
+                    Tag::Double(64.0f64.to_bits()),
+                    Tag::Double(0.0f64.to_bits()),
+                ]),
+            ),
+            ("Duration", Tag::Int(100)),
+        ]);
+        let id = game.load_potion_cloud(&none).unwrap();
+        let c = game.breath_clouds.iter().find(|c| c.id == id).unwrap();
+        assert!(c.dragon_cloud.is_none() && c.potion.is_none());
+        assert_eq!(
+            c.particle.as_ref().map(|p| number(p.get("color"))),
+            Some(Some(-16777216))
+        );
+
+        // A lingering potion cloud keeps its potion contents and colour.
+        let lingering = cloud_to_nbt(
+            &Breath {
+                id: 2,
+                at: [0.0, 64.0, 0.0],
+                radius: 3.0,
+                age: 0,
+                duration: 600,
+                dragon_cloud: None,
+                wait_time: 10,
+                radius_per_tick: -3.0 / 600.0,
+                victims: Vec::new(),
+                potion: Some(PotionCloud {
+                    settings: CloudSettings::lingering(),
+                    effects: vec![("poison", 900, 0)],
+                    hidden: Vec::new(),
+                    ambient: Vec::new(),
+                    radius_per_tick: -3.0 / 600.0,
+                    color: 0,
+                    victims: Vec::new(),
+                    source: Text::empty(),
+                    owner: None,
+                    guest: None,
+                    potion_contents: None,
+                }),
+                owner_uuid: None,
+                particle: None,
+            },
+            [1, 2, 3, 4],
+            None,
+            None,
+        );
+        let id = game.load_potion_cloud(&lingering).unwrap();
+        let c = game.breath_clouds.iter().find(|c| c.id == id).unwrap();
+        assert!(c.dragon_cloud.is_none());
+        let p = c.potion.as_ref().expect("potion cloud");
+        assert_eq!(p.settings.wait_time, 10);
+        assert_eq!(p.settings.duration_scale, 0.25);
+        assert_eq!(p.radius_per_tick.to_bits(), (-3.0_f32 / 600.0_f32).to_bits());
+        assert_eq!(
+            p.potion_contents_tag(),
+            lingering.get("potion_contents").cloned(),
+            "a loaded cloud saves its potion_contents exactly"
+        );
+        assert_eq!(
+            text(c.particle.as_ref().and_then(|t| t.get("type"))).as_deref(),
+            Some("minecraft:entity_effect")
+        );
+        assert_eq!(
+            float(c.particle.as_ref().and_then(|t| t.get("color"))).map(|v| v as i32),
+            Some(horizon_client_core::potions::effects_color([("poison", 0)].into_iter()) as i32
+                | 0xFF00_0000u32 as i32)
+        );
+    }
+
+    /// `ThrowableProjectile.tick` puts the projectile at its hit location:
+    /// a lingering potion hitting a pig from above makes its cloud on the
+    /// pig's grown box top, not at its feet, so the cloud does not overlap it.
+    #[test]
+    fn a_thrown_potion_hits_a_mob_at_the_hit_point_not_its_feet() {
+        let pig = Aabb::new(
+            Vec3::new(8.05, 201.0, 8.05),
+            Vec3::new(8.95, 201.9, 8.95),
+        );
+        let from = Vec3::new(8.5, 202.5, 8.5);
+        let to = Vec3::new(8.5, 201.5, 8.5);
+        let hit = thrown_entity_hit(&pig, from, to, 0.3, to);
+        assert!((hit.y - 202.2).abs() < 1e-9, "{hit:?}");
+        let cloud = Aabb::new(
+            Vec3::new(hit.x - 3.0, hit.y, hit.z - 3.0),
+            Vec3::new(hit.x + 3.0, hit.y + 0.5, hit.z + 3.0),
+        );
+        assert!(!cloud.intersects(pig), "the cloud sits above the pig");
+        let feet_cloud = Aabb::new(
+            Vec3::new(8.5 - 3.0, 201.0, 8.5 - 3.0),
+            Vec3::new(8.5 + 3.0, 201.5, 8.5 + 3.0),
+        );
+        assert!(
+            feet_cloud.intersects(pig),
+            "the old feet position overlapped it"
+        );
+        // With no pick margin (age under 2) it clips the mob's box itself.
+        let hit = thrown_entity_hit(&pig, from, to, 0.0, to);
+        assert!((hit.y - 201.9).abs() < 1e-9, "{hit:?}");
+        // A step that begins inside the grown box has no entry point.
+        let inside = Vec3::new(8.5, 201.5, 8.5);
+        assert_eq!(thrown_entity_hit(&pig, inside, to, 0.3, to), to);
+    }
+
+    /// 1.21.5 ages every `AreaEffectCloud` each tick even without a potion:
+    /// empty and dragon clouds age in every dimension, duration -1 never
+    /// expires, and a finite duration counts from after the wait time.
+    #[test]
+    fn every_cloud_ages_without_a_potion() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        use super::super::dragon::{Breath, DragonCloud};
+        let mut game = crate::game::native_machines::tests::server_game();
+        let cloud = |id: u32, duration: i32, dragon_cloud: Option<DragonCloud>| Breath {
+            id,
+            at: [4.0, 64.0, 4.0],
+            radius: 3.0,
+            age: 0,
+            duration,
+            dragon_cloud,
+            wait_time: 20,
+            radius_per_tick: 0.0,
+            victims: Vec::new(),
+            potion: None,
+            owner_uuid: None,
+            particle: None,
+        };
+        game.breath_clouds.push(cloud(1, 25, None));
+        game.breath_clouds.push(cloud(2, -1, None));
+        game.breath_clouds
+            .push(cloud(3, 25, Some(DragonCloud::Flame)));
+        for _ in 0..44 {
+            game.tick_potion_clouds();
+        }
+        assert!(game.breath_clouds.iter().all(|c| c.age == 44));
+        game.tick_potion_clouds();
+        assert_eq!(
+            game.breath_clouds.len(),
+            1,
+            "duration 25 with wait 20 expires at age 45"
+        );
+        assert_eq!(game.breath_clouds[0].id, 2);
+        assert_eq!(game.breath_clouds[0].age, 45);
+    }
+
+    #[test]
+    fn cloud_update_color_recolors_only_entity_effect_particles() {
+        use horizon_client::save::{number, text};
+        let mut effect = Some(Tag::compound([
+            ("type", Tag::String("minecraft:entity_effect".into())),
+            ("color", Tag::Int(-1)),
+        ]));
+        recolor_entity_effect(&mut effect, 0xFF00_0000u32 as i32);
+        assert_eq!(number(effect.as_ref().unwrap().get("color")), Some(-16777216));
+        let mut breath = Some(Tag::compound([(
+            "type",
+            Tag::String("minecraft:dragon_breath".into()),
+        )]));
+        recolor_entity_effect(&mut breath, 0xFF11_2233u32 as i32);
+        assert_eq!(
+            text(breath.as_ref().unwrap().get("type")).as_deref(),
+            Some("minecraft:dragon_breath")
+        );
+        assert!(breath.as_ref().unwrap().get("color").is_none());
     }
 }

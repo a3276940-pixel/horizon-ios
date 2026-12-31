@@ -114,7 +114,7 @@ DebugCommand.Tracer.onCommand	port	crates/horizon-client/src/game/commands/extra
 DebugCommand.Tracer.onReturn	inline	crates/horizon-client/src/game/commands/extra.rs::Game::trace_function	result appended to the [C] line
 DebugCommand.Tracer.onCall	port	crates/horizon-client/src/game/commands/extra.rs::Game::trace_function	[F] line with size
 DebugCommand.Tracer.onError	port	crates/horizon-client/src/game/commands/extra.rs::Game::trace_function	[E] line
-DebugCommand.Tracer.sendSystemMessage	missing		minor: no [M] lines for system messages in the trace file
+DebugCommand.Tracer.sendSystemMessage	port	crates/horizon-client/src/game/commands/extra.rs::Game::trace_function	messages emitted while a traced line runs are buffered on ExecState::trace and written as indent(depth+2) + "[M] " + plain; command feedback, failures and system messages are captured
 DebugConfigCommand.register	skip:debug		/debugconfig, a developer tool
 DebugConfigCommand.getUuidsInConfig	skip:debug		/debugconfig, a developer tool
 DebugConfigCommand.config	skip:debug		/debugconfig, a developer tool

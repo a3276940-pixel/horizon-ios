@@ -492,6 +492,59 @@ impl ServerAdvancements {
                 w.f32(r["experience"].as_f64().unwrap_or(0.0) as f32);
                 (cooking_category(kind, r), vec![&r["ingredient"]])
             }
+            // SmithingTransformRecipe.display: template (or empty), base,
+            // addition (or empty), the result stack, the smithing table.
+            "minecraft:smithing_transform" => {
+                w.varint(
+                    sync.id("minecraft:recipe_display", "minecraft:smithing")
+                        .unwrap_or(0),
+                );
+                let optional = |w: &mut Writer, v: Option<&Value>| match v.filter(|v| !v.is_null())
+                {
+                    Some(v) => ingredient_display(w, v, &slot, &item),
+                    None => {
+                        w.varint(slot("minecraft:empty"));
+                    }
+                };
+                optional(&mut w, r.get("template"));
+                ingredient_display(&mut w, &r["base"], &slot, &item);
+                optional(&mut w, r.get("addition"));
+                result(&mut w);
+                station(&mut w, "minecraft:smithing_table");
+                let mut placed = Vec::new();
+                if let Some(t) = r.get("template").filter(|v| !v.is_null()) {
+                    placed.push(t);
+                }
+                placed.push(&r["base"]);
+                if let Some(a) = r.get("addition").filter(|v| !v.is_null()) {
+                    placed.push(a);
+                }
+                ("smithing", placed)
+            }
+            // SmithingTrimRecipe.display: template, base, addition, the
+            // SmithingTrimDemoSlotDisplay of base, addition and the pattern,
+            // the smithing table.
+            "minecraft:smithing_trim" => {
+                let Some(pattern) = r["pattern"]
+                    .as_str()
+                    .and_then(|p| sync.id("minecraft:trim_pattern", p))
+                else {
+                    return Vec::new();
+                };
+                w.varint(
+                    sync.id("minecraft:recipe_display", "minecraft:smithing")
+                        .unwrap_or(0),
+                );
+                ingredient_display(&mut w, &r["template"], &slot, &item);
+                ingredient_display(&mut w, &r["base"], &slot, &item);
+                ingredient_display(&mut w, &r["addition"], &slot, &item);
+                w.varint(slot("minecraft:smithing_trim"));
+                ingredient_display(&mut w, &r["base"], &slot, &item);
+                ingredient_display(&mut w, &r["addition"], &slot, &item);
+                w.varint(pattern + 1);
+                station(&mut w, "minecraft:smithing_table");
+                ("smithing", vec![&r["template"], &r["base"], &r["addition"]])
+            }
             _ => return Vec::new(),
         };
         // The group, the recipe book category and the placement's ingredients.
@@ -677,20 +730,23 @@ mod tests {
         "minecraft:redstone_ore": {"protocol_id": 2},
         "minecraft:redstone": {"protocol_id": 3},
         "minecraft:furnace": {"protocol_id": 4},
-        "minecraft:blast_furnace": {"protocol_id": 5}
+        "minecraft:blast_furnace": {"protocol_id": 5},
+        "minecraft:smithing_table": {"protocol_id": 6},
+        "minecraft:netherite_ingot": {"protocol_id": 7},
+        "minecraft:diamond_sword": {"protocol_id": 8},
+        "minecraft:netherite_sword": {"protocol_id": 9},
+        "minecraft:netherite_upgrade_smithing_template": {"protocol_id": 10},
+        "minecraft:raiser_armor_trim_smithing_template": {"protocol_id": 11}
       }},
       "minecraft:slot_display": {"entries": {
         "minecraft:empty": {"protocol_id": 0},
         "minecraft:any_fuel": {"protocol_id": 1},
-        "minecraft:with_any_potion": {"protocol_id": 2},
-        "minecraft:only_with_component": {"protocol_id": 3},
-        "minecraft:item": {"protocol_id": 4},
-        "minecraft:item_stack": {"protocol_id": 5},
-        "minecraft:tag": {"protocol_id": 6},
-        "minecraft:dyed": {"protocol_id": 7},
-        "minecraft:smithing_trim": {"protocol_id": 8},
-        "minecraft:with_remainder": {"protocol_id": 9},
-        "minecraft:composite": {"protocol_id": 10}
+        "minecraft:item": {"protocol_id": 2},
+        "minecraft:item_stack": {"protocol_id": 3},
+        "minecraft:tag": {"protocol_id": 4},
+        "minecraft:smithing_trim": {"protocol_id": 5},
+        "minecraft:with_remainder": {"protocol_id": 6},
+        "minecraft:composite": {"protocol_id": 7}
       }},
       "minecraft:recipe_display": {"entries": {
         "minecraft:crafting_shapeless": {"protocol_id": 0},
@@ -880,6 +936,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// SmithingTransformRecipe.display and SmithingTrimRecipe.display: the
+    /// book entry carries the recipes' slot displays, requirements and the
+    /// smithing category.
+    #[test]
+    fn smithing_recipes_send_their_displays_in_the_book() {
+        let root = resources(
+            "smithing",
+            &[
+                (
+                    "netherite_sword_smithing",
+                    r#"{"type":"minecraft:smithing_transform",
+                    "template":"minecraft:netherite_upgrade_smithing_template",
+                    "base":"minecraft:diamond_sword",
+                    "addition":"minecraft:netherite_ingot",
+                    "result":{"id":"minecraft:netherite_sword"}}"#,
+                ),
+                (
+                    "raiser_armor_trim_smithing",
+                    r##"{"type":"minecraft:smithing_trim",
+                    "template":"minecraft:raiser_armor_trim_smithing_template",
+                    "base":"#minecraft:trimmable_armor",
+                    "addition":"#minecraft:trim_materials",
+                    "pattern":"minecraft:raiser"}"##,
+                ),
+            ],
+        );
+        let pattern_dir = root.join("data/minecraft/trim_pattern");
+        std::fs::create_dir_all(&pattern_dir).unwrap();
+        std::fs::write(
+            pattern_dir.join("raiser.json"),
+            r#"{"asset_id":"minecraft:raiser","decal":false,"description":{"translate":"trim_pattern.minecraft.raiser"}}"#,
+        )
+        .unwrap();
+        let (sync, transform) = entry(&root, "minecraft:netherite_sword_smithing");
+        let item = |n: &str| sync.id("minecraft:item", n).unwrap();
+        let smithing_table = item("minecraft:smithing_table");
+        let item_display = |n: &str| SlotDisplay::Composite(vec![SlotDisplay::Item(item(n))]);
+        assert_eq!(
+            transform.category,
+            sync.id("minecraft:recipe_book_category", "minecraft:smithing")
+                .unwrap()
+        );
+        match &transform.display {
+            RecipeDisplay::Smithing {
+                template,
+                base,
+                addition,
+                result,
+                station,
+            } => {
+                assert_eq!(
+                    template,
+                    &item_display("minecraft:netherite_upgrade_smithing_template")
+                );
+                assert_eq!(base, &item_display("minecraft:diamond_sword"));
+                assert_eq!(addition, &item_display("minecraft:netherite_ingot"));
+                assert_eq!(
+                    result,
+                    &SlotDisplay::ItemStack(Stack::new(item("minecraft:netherite_sword"), 1))
+                );
+                assert_eq!(station, &SlotDisplay::Item(smithing_table));
+            }
+            other => panic!("expected a smithing display, got {other:?}"),
+        }
+        let req = transform.requirements.as_ref().unwrap();
+        assert_eq!(req.len(), 3);
+
+        let (sync, trim) = entry(&root, "minecraft:raiser_armor_trim_smithing");
+        let item = |n: &str| sync.id("minecraft:item", n).unwrap();
+        let pattern = sync
+            .id("minecraft:trim_pattern", "minecraft:raiser")
+            .unwrap();
+        match &trim.display {
+            RecipeDisplay::Smithing {
+                template,
+                base,
+                addition,
+                result,
+                station,
+            } => {
+                assert_eq!(
+                    template,
+                    &SlotDisplay::Composite(vec![SlotDisplay::Item(item(
+                        "minecraft:raiser_armor_trim_smithing_template"
+                    ))])
+                );
+                assert_eq!(
+                    base,
+                    &SlotDisplay::Tag(HolderSet::Tag("minecraft:trimmable_armor".into()))
+                );
+                assert_eq!(
+                    addition,
+                    &SlotDisplay::Tag(HolderSet::Tag("minecraft:trim_materials".into()))
+                );
+                assert_eq!(
+                    result,
+                    &SlotDisplay::SmithingTrim {
+                        base: Box::new(SlotDisplay::Tag(HolderSet::Tag(
+                            "minecraft:trimmable_armor".into()
+                        ))),
+                        material: Box::new(SlotDisplay::Tag(HolderSet::Tag(
+                            "minecraft:trim_materials".into()
+                        ))),
+                        pattern: horizon_protocol::packets::recipes::TrimPattern::Id(pattern),
+                    }
+                );
+                assert_eq!(
+                    station,
+                    &SlotDisplay::Item(item("minecraft:smithing_table"))
+                );
+            }
+            other => panic!("expected a smithing display, got {other:?}"),
+        }
+        let req = trim.requirements.as_ref().unwrap();
+        assert_eq!(req.len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The property sets and the stonecutter read a NeoForge shape's items
     /// too, not an empty slot: UpdateRecipes carries them.
     #[test]
@@ -1058,7 +1232,7 @@ mod tests {
         };
         assert_eq!(
             ingredient,
-            SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:raw_copper")]))
+            SlotDisplay::Composite(vec![SlotDisplay::Item(item("minecraft:raw_copper"))])
         );
         assert_eq!(fuel, SlotDisplay::AnyFuel);
         assert_eq!(
@@ -1116,7 +1290,7 @@ mod tests {
         };
         assert_eq!(
             ingredient,
-            SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:redstone")])),
+            SlotDisplay::Composite(vec![SlotDisplay::Item(item("minecraft:redstone"))]),
             "the display shows the swapped input too"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1156,7 +1330,7 @@ mod tests {
         };
         assert_eq!(
             ingredient,
-            SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:redstone_ore")]))
+            SlotDisplay::Composite(vec![SlotDisplay::Item(item("minecraft:redstone_ore"))])
         );
         assert_eq!(station, SlotDisplay::Item(item("minecraft:blast_furnace")));
         assert_eq!(duration, 200);

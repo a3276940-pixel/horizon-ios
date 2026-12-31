@@ -11,10 +11,10 @@ import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MoverType;
-import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
-import net.minecraft.world.entity.vehicle.boat.Boat;
+import net.minecraft.world.entity.vehicle.AbstractBoat;
+import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.server.level.ServerLevel;
@@ -32,10 +32,8 @@ import net.minecraft.world.phys.Vec3;
  */
 public final class VanillaBoatAuthorityOracle {
     static final class Lvl extends ServerLevel {
-        int next;
         Lvl() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
         @Override public boolean isClientSide() { return true; }
-        @Override public int getNextEntityId() { return next++; }
         @Override public void sendPacketToServer(net.minecraft.network.protocol.Packet<?> packet) {}
         @Override public RegistryAccess registryAccess() { return ParityData.access; }
         @Override public BlockState getBlockState(BlockPos pos) { return Blocks.AIR.defaultBlockState(); }
@@ -47,7 +45,7 @@ public final class VanillaBoatAuthorityOracle {
 
     static final class Probe extends Boat {
         boolean owned;
-        Probe(Lvl level) { super(EntityTypes.OAK_BOAT, level, () -> Items.OAK_BOAT); }
+        Probe(Lvl level) { super(EntityType.OAK_BOAT, level, () -> Items.OAK_BOAT); }
         @Override protected boolean isLocalClientAuthoritative() { return owned; }
         @Override public void baseTick() {}
         @Override public void move(MoverType type, Vec3 movement) {}

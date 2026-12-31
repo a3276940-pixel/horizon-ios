@@ -86,17 +86,10 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| v.as_str().unwrap().to_owned())
             .collect()
     };
-    let natural = names(&info["blocks_flow"]);
+    let motion = names(&info["blocks_motion"]);
     let ice = names(&info["ice"]);
-    let all = (0..registry.len())
-        .map(|i| registry.state(BlockStateId(i as u32)).unwrap().name.clone())
-        .collect();
-    let bindings = [
-        FluidRegistry::new(&registry, &natural, &ice)?,
-        FluidRegistry::new(&registry, &BTreeSet::new(), &ice)?,
-        FluidRegistry::new(&registry, &all, &ice)?,
-    ];
-    assert!(bindings[0].fluid(BlockStateId(u32::MAX)).is_err());
+    let binding = FluidRegistry::new(&registry, &motion, &ice)?;
+    assert!(binding.fluid(BlockStateId(u32::MAX)).is_err());
     assert!(
         FluidRegistry::new(
             &registry,
@@ -106,7 +99,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         .is_err()
     );
     let foreign = BlockRegistry::from_nbt(&load("block-registry.nbt")?)?;
-    let foreign_binding = FluidRegistry::new(&foreign, &natural, &ice)?;
+    let foreign_binding = FluidRegistry::new(&foreign, &motion, &ice)?;
     let dummy = serde_json::json!({"fail":-1,"cells":{},"default":u32::MAX});
     let mut sink = io::sink();
     let mut probe = World {
@@ -115,7 +108,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         calls: 0,
     };
     assert!(RegistryFluidWorld::new(&foreign_binding, &support, &mut probe).is_err());
-    let mut bound = RegistryFluidWorld::new(&bindings[0], &support, &mut probe)?;
+    let mut bound = RegistryFluidWorld::new(&binding, &support, &mut probe)?;
     assert!(matches!(
         horizon_world::fluid_flow::FluidFlowWorld::fluid(&mut bound, BlockPos::new(0, 0, 0)),
         Err(horizon_world::registry_fluid::FluidQueryError::Data(_))
@@ -127,7 +120,6 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(probe.calls, 2);
     for line in fs::read_to_string(dir.join("inputs.txt"))?.lines() {
         let f: Value = serde_json::from_str(line)?;
-        let bindings = &bindings[f["tag"].as_u64().unwrap() as usize];
         let mut world = World {
             f: &f,
             out: &mut out,
@@ -139,8 +131,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             a[1].as_i64().unwrap() as i32,
             a[2].as_i64().unwrap() as i32,
         );
-        let root = bindings.fluid(BlockStateId(f["root"].as_u64().unwrap() as u32))?;
-        let mut w = RegistryFluidWorld::new(bindings, &support, &mut world)?;
+        let root = binding.fluid(BlockStateId(f["root"].as_u64().unwrap() as u32))?;
+        let mut w = RegistryFluidWorld::new(&binding, &support, &mut world)?;
         let result = match f["mode"].as_str().unwrap() {
             "flow" => fluid_flow::flow_at(&mut w, root, p).map(|v| {
                 format!(

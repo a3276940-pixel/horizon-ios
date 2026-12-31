@@ -76,7 +76,7 @@ impl Game<'_> {
         let pressed = action != KeyAction::Release;
         let switcher_open = self.screen == Screen::GameModeSwitcher;
         if switcher_open && pressed {
-            if name == self.settings.keys.get("key.debug.switchGameMode") {
+            if key == KeyCode::F4 {
                 if let Some(switcher) = &mut self.gamemode_switcher {
                     switcher.cycle();
                 }
@@ -132,17 +132,14 @@ impl Game<'_> {
         if pressed && (typing || screen_key) {
             return false;
         }
-        let crash_down = keybinds::key_code(self.settings.keys.get("key.debug.crash"))
-            .is_some_and(|k| self.physical_keys.contains(&k));
+        let crash_down = self.physical_keys.contains(&KeyCode::KeyC);
         let shift = self.physical_keys.contains(&KeyCode::ShiftLeft)
             || self.physical_keys.contains(&KeyCode::ShiftRight);
         let now = self.debug_millis();
-        let binds = self.settings.keys.clone();
         let mut keys = std::mem::take(&mut self.debug_keys);
         let modifier_was_down = keys.modifier_down;
         let to_game = keys.key_press(
             &mut Host { game: self },
-            &binds,
             name,
             action,
             shift,
@@ -151,7 +148,7 @@ impl Game<'_> {
         );
         self.debug_keys = keys;
         if switcher_open {
-            if name == binds.get("key.debug.modifier") {
+            if key == KeyCode::F3 {
                 self.close_gamemode_switcher(true);
                 return true;
             }
@@ -160,8 +157,9 @@ impl Game<'_> {
         if !pressed {
             return false;
         }
-        // The debug modifier does nothing else.
-        if name == binds.get("key.debug.modifier") || name == binds.get("key.debug.overlay") {
+        // F3 is a fixed key, not a mapping: without a screen it does nothing
+        // else, and behind a screen the screen keeps it.
+        if key == KeyCode::F3 && self.open_screen() == OpenScreen::None {
             return true;
         }
         if self.open_screen() == OpenScreen::None {
@@ -180,11 +178,7 @@ impl Game<'_> {
         match self.debug_keys.tick(now) {
             None => {}
             Some(CrashNotice::Message) => {
-                let args = [
-                    self.key_text("key.debug.modifier"),
-                    self.key_text("key.debug.crash"),
-                ];
-                self.debug_feedback(Text::translate("debug.crash.message", &args));
+                self.debug_feedback(Text::translate("debug.crash.message", &[]));
             }
             Some(CrashNotice::Warning(seconds)) => self.debug_warning(Text::translate(
                 "debug.crash.warning",
@@ -254,10 +248,6 @@ impl Game<'_> {
             !self.has_singleplayer_server(),
         ));
         hud_layout::paint(batch, atlas, &draws);
-    }
-    /// `KeyMapping.getTranslatedKeyMessage`.
-    fn key_text(&self, mapping: &str) -> Text {
-        keybinds::display_name(self.settings.keys.get(mapping))
     }
     /// `KeyboardHandler.decorateDebugComponent`: `[Debug]:` in bold, a space,
     /// the message, shown with `Minecraft.showDebugChat`.
@@ -373,7 +363,7 @@ impl Game<'_> {
                 }
                 true
             }
-            DebugAction::SwitchGameMode if self.open_screen() == OpenScreen::None => {
+            DebugAction::SwitchGameMode => {
                 if self.player.is_none() || !self.gamemaster() {
                     self.debug_translated("debug.gamemodes.error");
                 } else {
@@ -410,24 +400,6 @@ impl Game<'_> {
                     );
                     self.set_clipboard(&command);
                 }
-                true
-            }
-            DebugAction::DumpVersion => {
-                self.debug_translated("debug.version.header");
-                for line in self.version_lines() {
-                    self.show_debug_chat(line);
-                }
-                true
-            }
-            DebugAction::ImprovedTransparency => {
-                self.settings.improved_transparency = !self.settings.improved_transparency;
-                self.settings.save(&Self::options_path());
-                self.apply_settings();
-                self.debug_translated(if self.settings.improved_transparency {
-                    "debug.improvedTransparency.on"
-                } else {
-                    "debug.improvedTransparency.off"
-                });
                 true
             }
             DebugAction::FpsCharts => {
@@ -516,21 +488,17 @@ impl Game<'_> {
             // Screens Horizon does not have (the profiling recorder): the key is used up
             // as in vanilla.
             DebugAction::Profiling => true,
-            DebugAction::SwitchGameMode | DebugAction::CopyLocation => false,
+            DebugAction::CopyLocation => false,
         }
     }
-    /// `ServerboundChangeGameModePacket` handled by the integrated server:
-    /// `GameModeCommand.setGameMode` with its feedback.
+    /// The F3+F4 switcher and F3+N change the mode with an unsigned
+    /// `/gamemode` command (`GameModeSwitcherScreen.switchToHoveredGameMode` and
+    /// `KeyboardHandler.handleDebugKeys`), as 1.21.5 has no
+    /// `ServerboundChangeGameModePacket` (26.x). A server runs it as this
+    /// player's command; without one, `GameModeCommand.setGameMode` directly.
     pub(super) fn change_game_mode(&mut self, mode: GameMode) {
         if self.remote.is_some() {
-            use horizon_protocol::packets::play::ChangeGameMode;
-            let mode = match mode {
-                GameMode::Survival => 0,
-                GameMode::Creative => 1,
-                GameMode::Adventure => 2,
-                GameMode::Spectator => 3,
-            };
-            self.send(Serverbound::ChangeGameMode(ChangeGameMode { mode }));
+            self.send_unattended_command(&format!("gamemode {}", mode.name()));
             return;
         }
         if self.set_game_mode(mode) {

@@ -27,6 +27,7 @@
 //! [-w, w], and the depth buffers packs read hold GL window depth.
 
 use glam::{DMat4, DVec3, Mat4, Vec3, Vec4};
+use horizon_core::geometry::trig::DEG_TO_RAD;
 use horizon_shaders::Shadow;
 
 use super::Frame;
@@ -360,16 +361,18 @@ impl Default for FrameUniforms {
 /// `(0, 100, 0)` on the frame the sky draws a body on: Y -90°, then X by its angle in degrees;
 /// `sunPathRotation` (`tilt`, degrees) then turns the path about the world's X axis (7.1, OQ-6).
 fn body(angle: f32, tilt: f32) -> Vec3 {
-    (tilt_matrix(tilt)
-        * Mat4::from_rotation_y((-90.0f32).to_radians())
-        * Mat4::from_rotation_x(angle.to_radians()))
-    .transform_vector3(Vec3::new(0.0, 100.0, 0.0))
+    let mut m = crate::camera::joml::Mat4::IDENTITY;
+    m.rotate_y(-90.0f32 * DEG_TO_RAD);
+    m.rotate_x(angle * DEG_TO_RAD);
+    (tilt_matrix(tilt) * m.to_glam()).transform_vector3(Vec3::new(0.0, 100.0, 0.0))
 }
 
 /// `sunPathRotation`'s turn of the sky's bodies: `tilt` degrees about the world's X axis, so a
 /// positive angle moves the noon sun toward -Z (north), as Iris does.
 pub fn tilt_matrix(tilt: f32) -> Mat4 {
-    Mat4::from_rotation_x(-tilt.to_radians())
+    let mut m = crate::camera::joml::Mat4::IDENTITY;
+    m.rotate_x(-tilt * DEG_TO_RAD);
+    m.to_glam()
 }
 
 /// The world direction of the shadow light (7.1): the sun by day, the moon by night.
@@ -408,7 +411,6 @@ fn shadow_light_degrees(frame: &Frame) -> f32 {
 /// `invert()`. `shadow_camera`'s view, built in doubles, differs in the last bits (6e-17 for
 /// 0), and on a texel boundary of the map that is enough to read the other texel (#8464).
 pub fn shadow_model_view(frame: &Frame, shadow: &Shadow) -> (Mat4, Mat4) {
-    use horizon_core::geometry::trig::DEG_TO_RAD;
     let mut m = crate::camera::joml::Mat4::IDENTITY;
     m.rotate_x(90.0 * DEG_TO_RAD);
     m.rotate_z(-(shadow_light_degrees(frame) * DEG_TO_RAD));
@@ -436,10 +438,9 @@ pub fn shadow_model_view(frame: &Frame, shadow: &Shadow) -> (Mat4, Mat4) {
 /// and JOML's general `invert()` of that, in floats. glam's perspective differs in the last
 /// bits.
 pub fn pack_projection(fov_degrees: f32, aspect: f32, far: f32) -> (Mat4, Mat4) {
-    use horizon_core::geometry::trig::DEG_TO_RAD;
     let fov = f64::from(fov_degrees * DEG_TO_RAD);
     let (aspect, near, far) = (f64::from(aspect), f64::from(0.05f32), f64::from(far));
-    let h = (fov * 0.5).tan();
+    let h = horizon_core::jmath::tan(fov * 0.5);
     let m = glam::DMat4::from_cols(
         glam::DVec4::new(1.0 / (h * aspect), 0.0, 0.0, 0.0),
         glam::DVec4::new(0.0, 1.0 / h, 0.0, 0.0),
@@ -510,6 +511,28 @@ pub fn shadow_culling(frame: &Frame, shadow: &Shadow) -> Mat4 {
 /// not of `shadowModelView` (Iris's matrices, measured).
 pub const SHADOW_EYE: f32 = 100.0;
 
+/// `DMat4::from_rotation_x` with Java's `Math.sin`/`Math.cos` (fdlibm/Intel stub).
+fn rot_x64(angle: f64) -> DMat4 {
+    let (s, c) = (horizon_core::jmath::sin(angle), horizon_core::jmath::cos(angle));
+    DMat4::from_cols(
+        glam::DVec4::new(1.0, 0.0, 0.0, 0.0),
+        glam::DVec4::new(0.0, c, s, 0.0),
+        glam::DVec4::new(0.0, -s, c, 0.0),
+        glam::DVec4::new(0.0, 0.0, 0.0, 1.0),
+    )
+}
+
+/// `DMat4::from_rotation_z` with Java's `Math.sin`/`Math.cos` (fdlibm/Intel stub).
+fn rot_z64(angle: f64) -> DMat4 {
+    let (s, c) = (horizon_core::jmath::sin(angle), horizon_core::jmath::cos(angle));
+    DMat4::from_cols(
+        glam::DVec4::new(c, s, 0.0, 0.0),
+        glam::DVec4::new(-s, c, 0.0, 0.0),
+        glam::DVec4::new(0.0, 0.0, 1.0, 0.0),
+        glam::DVec4::new(0.0, 0.0, 0.0, 1.0),
+    )
+}
+
 /// The shadow camera as Iris places it (7.1; measured from the outside): its view (player
 /// space to shadow view space) and GL projection. The view undoes `sunPathRotation`, turns the
 /// light's path about Z by the light's angle from the zenith, then X by 90 degrees, so the
@@ -520,11 +543,9 @@ pub const SHADOW_EYE: f32 = 100.0;
 /// with `shadowMapFov`.
 pub fn shadow_camera(light: Vec3, camera: DVec3, shadow: &Shadow) -> (Mat4, Mat4) {
     let tilt = f64::from(shadow.sun_path_rotation).to_radians();
-    let untilted = DMat4::from_rotation_x(tilt).transform_vector3(light.as_dvec3());
-    let zenith = untilted.x.atan2(untilted.y);
-    let rotation = DMat4::from_rotation_x(std::f64::consts::FRAC_PI_2)
-        * DMat4::from_rotation_z(zenith)
-        * DMat4::from_rotation_x(tilt);
+    let untilted = rot_x64(tilt).transform_vector3(light.as_dvec3());
+    let zenith = horizon_core::jmath::atan2(untilted.x, untilted.y);
+    let rotation = rot_x64(std::f64::consts::FRAC_PI_2) * rot_z64(zenith) * rot_x64(tilt);
     let step = f64::from(shadow.interval);
     let origin = if step > 0.0 {
         let remainder = if shadow.euclidean_snap {
@@ -540,7 +561,10 @@ pub fn shadow_camera(light: Vec3, camera: DVec3, shadow: &Shadow) -> (Mat4, Mat4
     let (near, far) = (shadow.near, shadow.far);
     let eye = Mat4::from_translation(Vec3::new(0.0, 0.0, -SHADOW_EYE));
     let projection = match shadow.fov {
-        Some(fov) => Mat4::perspective_rh_gl(fov.to_radians(), 1.0, near, far) * eye,
+        Some(fov) => {
+            Mat4::from_cols_array(&crate::camera::perspective(fov, 1.0, 1.0, near, far, false))
+                * eye
+        }
         None => {
             let d = shadow.distance;
             Mat4::orthographic_rh_gl(-d, d, -d, d, -near, far) * eye
@@ -595,12 +619,14 @@ impl FrameUniforms {
         let fract = |p: glam::DVec3| Value::f(&(p - whole(p)).as_vec3().to_array());
         // The player's, not the camera's: in a third-person view the camera is behind (or in
         // front of, turned around) the eye the pack lights from.
-        let [yaw, pitch] = frame.eye_rotation.map(f32::to_radians);
-        let look = Vec3::new(
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        );
+        let [yaw_deg, pitch_deg] = frame.eye_rotation;
+        let pitch_r = pitch_deg * DEG_TO_RAD;
+        let yaw_r = -yaw_deg * DEG_TO_RAD;
+        let cp = horizon_core::geometry::trig::cos(f64::from(pitch_r));
+        let sp = horizon_core::geometry::trig::sin(f64::from(pitch_r));
+        let cy = horizon_core::geometry::trig::cos(f64::from(yaw_r));
+        let sy = horizon_core::geometry::trig::sin(f64::from(yaw_r));
+        let look = Vec3::new(sy * cp, -sp, cy * cp);
 
         let to_view = |v: Vec3| view.transform_vector3(v);
         let sun_angle = day_fraction(frame.sky.sun_angle);

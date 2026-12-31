@@ -36,7 +36,7 @@ struct Host<'a> {
     added: Vec<Mob>,
     uuids: &'a mut HashMap<u32, [i32; 4]>,
     creaking: Option<Arc<MobType>>,
-    next_entity: &'a mut u32,
+    next_entity: &'a mut horizon_client::entity_counter::EntityCounter,
     spawning: bool,
 }
 impl HeartHost for Host<'_> {
@@ -68,9 +68,9 @@ impl HeartHost for Host<'_> {
         self.creaking.clone()
     }
     fn create_mob(&mut self, kind: Arc<MobType>, at: Vec3) -> Mob {
-        *self.next_entity += 1;
+        let id = self.next_entity.alloc_one();
         // A new entity's random is its own (Mob::new seeds it).
-        let mut m = Mob::new(*self.next_entity, kind, at, 0.0);
+        let mut m = Mob::new(id, kind, at, 0.0);
         let seed = i64::from(m.id);
         horizon_client::mobs::monster_brain::init(&mut m, seed);
         m
@@ -111,7 +111,7 @@ impl Game<'_> {
     ) -> Result<()> {
         let mut mobs = std::mem::take(&mut self.mobs);
         let mut uuids = std::mem::take(&mut self.persist.uuids);
-        let mut next_entity = self.next_entity;
+        let mut next_entity = self.next_entity.clone();
         let mut random = self.world.random.clone();
         let spawning = self.spawning_monsters();
         let creaking = self.res.mob_types().get("minecraft:creaking").cloned();
@@ -138,7 +138,8 @@ impl Game<'_> {
         mobs.extend(added);
         self.mobs = mobs;
         self.persist.uuids = uuids;
-        self.next_entity = next_entity;
+        self.next_entity.sync_from_shared();
+        self.next_entity.set(next_entity.get());
         self.world.random = random;
         let mut mob_events = Vec::new();
         for e in events {

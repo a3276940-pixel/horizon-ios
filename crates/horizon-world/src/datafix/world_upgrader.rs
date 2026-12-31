@@ -126,6 +126,8 @@ struct Builder {
     folder: &'static str,
     default_version: i32,
     recreate_region_files: bool,
+    /// The region codec chunks are written with (`RegionFileVersion.getSelected`).
+    compression: Compression,
     /// The `__context` of a chunk: the dimension and generator type.
     context: Option<(String, Option<String>)>,
     tag_modifiers: BTreeMap<i32, Arc<TagModifier>>,
@@ -142,9 +144,14 @@ impl Builder {
                 -1
             },
             recreate_region_files: recreate,
+            compression: Compression::Zlib,
             context: None,
             tag_modifiers: BTreeMap::new(),
         }
+    }
+    fn with_compression(mut self, compression: Compression) -> Self {
+        self.compression = compression;
+        self
     }
     /// `addTagModifier`: at most one per data version.
     fn add_tag_modifier(&mut self, version: i32, modifier: TagModifier) {
@@ -313,7 +320,8 @@ impl RegionStorageUpgrader {
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs() as u32);
-            let out = ChunkRecord::from_nbt(&root, Compression::Zlib, timestamp, limits)?;
+            let out =
+                ChunkRecord::from_nbt(&root, self.builder.compression, timestamp, limits)?;
             let target = if self.builder.recreate_region_files {
                 let dir = resolve_recreate_directory(&self.region_folder);
                 fs::create_dir_all(&dir)?;
@@ -440,6 +448,24 @@ impl WorldUpgrader {
         erase_cache: bool,
         recreate_region_files: bool,
     ) -> Self {
+        Self::new_with_compression(
+            base,
+            levels,
+            erase_cache,
+            recreate_region_files,
+            Compression::Zlib,
+        )
+    }
+
+    /// [`new`](Self::new), writing upgraded chunks with `compression`
+    /// (`RegionFileVersion.getSelected`).
+    pub fn new_with_compression(
+        base: &Path,
+        levels: Vec<String>,
+        erase_cache: bool,
+        recreate_region_files: bool,
+        compression: Compression,
+    ) -> Self {
         let progress = Arc::new(UpgradeProgress::new());
         let worker_progress = progress.clone();
         let worker_levels = levels.clone();
@@ -454,6 +480,7 @@ impl WorldUpgrader {
                         &worker_progress,
                         erase_cache,
                         recreate_region_files,
+                        compression,
                     );
                 }));
                 if result.is_err() {
@@ -519,20 +546,23 @@ fn work(
     progress: &Arc<UpgradeProgress>,
     erase_cache: bool,
     recreate: bool,
+    compression: Compression,
 ) {
     let started = std::time::Instant::now();
     upgrade_levels(
         base,
         levels,
         progress,
-        Builder::new(UpgradeDataFixType::EntityChunk, "entities", recreate),
+        Builder::new(UpgradeDataFixType::EntityChunk, "entities", recreate)
+            .with_compression(compression),
         |_, _| {},
     );
     upgrade_levels(
         base,
         levels,
         progress,
-        Builder::new(UpgradeDataFixType::PoiChunk, "poi", recreate),
+        Builder::new(UpgradeDataFixType::PoiChunk, "poi", recreate)
+            .with_compression(compression),
         |_, _| {},
     );
     let generators = generators(base).unwrap_or_default();
@@ -540,7 +570,8 @@ fn work(
         base,
         levels,
         progress,
-        Builder::new(UpgradeDataFixType::Chunk, "region", recreate),
+        Builder::new(UpgradeDataFixType::Chunk, "region", recreate)
+            .with_compression(compression),
         |builder, level| {
             let generator = generators
                 .iter()

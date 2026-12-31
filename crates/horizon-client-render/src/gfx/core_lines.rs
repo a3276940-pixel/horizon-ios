@@ -466,6 +466,18 @@ mod tests {
             );
             return;
         };
+        // 1.21.5's rendertype_lines.vsh uses legacy standalone uniforms (and has no
+        // shaders/include/globals.glsl); translate_core targets 26.3's uniform blocks.
+        if !root
+            .join("assets/minecraft/shaders/include/globals.glsl")
+            .exists()
+        {
+            eprintln!(
+                "skipping resource-backed lines shader check: {} has no 26.3 shaders/include/globals.glsl",
+                root.display()
+            );
+            return;
+        }
         let include = |id: &str| {
             let (namespace, path) = id.split_once(':')?;
             std::fs::read_to_string(root.join(format!("assets/{namespace}/{path}"))).ok()

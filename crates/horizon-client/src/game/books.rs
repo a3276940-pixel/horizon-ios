@@ -11,6 +11,7 @@ use horizon_client::{
     item_data::{StackData, WrittenBook},
     items::ItemStack,
     menu::{Kind, Menu},
+    mobs::Who,
     text::Text,
     ui,
     widgets::{self, Narratable},
@@ -216,17 +217,62 @@ impl Game<'_> {
             "minecraft:written_book" => true,
             _ => return false,
         };
+        let mut stack = stack.clone();
+        if written
+            && stack
+                .data()
+                .and_then(|d| d.written.as_ref())
+                .is_some_and(|w| !w.resolved)
+        {
+            let source = self.player_source();
+            self.resolve_written_book(&mut stack, source);
+            let slot = self.held_slot();
+            if let Some(held) = self.stack_in_mut(slot) {
+                *held = stack.clone();
+            }
+        }
         if self.lan_acting.is_some() {
             if written {
                 let hand = i32::from(self.hand == Hand::Off);
                 self.guest_packets
                     .push(C::OpenBook(play::OpenBook { hand }));
             }
-        } else if let Some(screen) = self.book_screen(stack) {
+        } else if let Some(screen) = self.book_screen(&stack) {
             self.open_book(screen);
         }
         self.swing_arm();
         true
+    }
+    /// `WrittenBookContent.resolveForItem`: resolve a written book stack's
+    /// pages for the given command source, in place.
+    fn resolve_written_book(
+        &mut self,
+        stack: &mut ItemStack,
+        source: super::commands::execute::Source,
+    ) -> bool {
+        let outer = self.command_source.replace(source);
+        let resolved = WrittenBook::resolve_for_item(stack, &mut |tag| {
+            let value = horizon_client::scoreboard::tag_to_json(tag);
+            match self.resolve_component_value(&value) {
+                Ok(text) => Ok(WrittenBook::component_tag(&text.component())),
+                Err(_) => Err(()),
+            }
+        });
+        self.command_source = outer;
+        resolved
+    }
+    /// `LecternBlockEntity.createCommandSourceStack`: the lectern's centre,
+    /// no entity.
+    fn lectern_source(&self, pos: [i32; 3]) -> super::commands::execute::Source {
+        let mut source = self.player_source();
+        source.entity = None;
+        source.pos = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.5,
+            f64::from(pos[2]) + 0.5,
+        ];
+        source.rot = [0.0, 0.0];
+        source
     }
     /// The screen a book in hand opens: `BookEditScreen` for a book and
     /// quill, `BookViewScreen` for a written book.
@@ -276,8 +322,19 @@ impl Game<'_> {
     pub(super) fn remote_open_book(&mut self, hand: i32) {
         let hand = if hand == 1 { Hand::Off } else { Hand::Main };
         let screen = self.with_hand(hand, |g| {
-            let stack = g.held().filter(|s| &*s.item == "minecraft:written_book")?;
-            g.book_screen(&stack.clone())
+            let mut stack = g
+                .held()
+                .filter(|s| &*s.item == "minecraft:written_book")?
+                .clone();
+            if stack
+                .data()
+                .and_then(|d| d.written.as_ref())
+                .is_some_and(|w| !w.resolved)
+            {
+                let source = g.player_source();
+                g.resolve_written_book(&mut stack, source);
+            }
+            g.book_screen(&stack)
         });
         if let Some(screen) = screen {
             self.open_book(screen);
@@ -357,6 +414,7 @@ impl Game<'_> {
                 generation: 0,
                 pages,
                 page_tags: Vec::new(),
+                resolved: false,
             });
             *stack = written;
         } else {
@@ -800,6 +858,38 @@ impl Game<'_> {
             b.lectern_update_below(level, ticks, p, state);
         });
     }
+    /// `LecternBlock.resetBookState`: `POWERED=false` and `HAS_BOOK` in one
+    /// `setBlockAndUpdate`, the `block_change` post, then `updateBelow` on
+    /// the block below with its orientation. A book placed on a lectern a
+    /// command left powered (`LecternBlock.placeBook` calls this too) loses
+    /// the signal, as a book taken off does.
+    fn reset_lectern_book_state(&mut self, key: (i32, i32, i32), has_book: bool, who: Option<Who>) {
+        let state = self.world.block(key.0, key.1, key.2);
+        let registry = self.pack.assets.registry;
+        if let Some(mut s) = registry.state(state).cloned()
+            && s.properties.contains_key("has_book")
+        {
+            s.properties.insert("powered".into(), "false".into());
+            s.properties.insert("has_book".into(), has_book.to_string());
+            if let Some(new) = registry.id(&s) {
+                let p = BlockPos::new(key.0, key.1, key.2);
+                self.with_level(|b, level, ticks| {
+                    b.set_block(level, ticks, p, new, level_flags::UPDATE_ALL)
+                });
+            }
+        }
+        let after = self.world.block(key.0, key.1, key.2);
+        self.post_block_game_event(
+            "minecraft:block_change",
+            [key.0, key.1, key.2],
+            who,
+            Some(after),
+        );
+        let p = BlockPos::new(key.0, key.1, key.2);
+        self.with_level(|b, level, ticks| {
+            b.lectern_update_below(level, ticks, p, state);
+        });
+    }
     fn set_lectern_property(&mut self, key: (i32, i32, i32), name: &str, value: bool) {
         let state = self.world.block(key.0, key.1, key.2);
         let registry = self.pack.assets.registry;
@@ -858,6 +948,8 @@ impl Game<'_> {
         }
         let mut one = book.clone();
         one.count = 1;
+        let source = self.lectern_source(pos);
+        self.resolve_written_book(&mut one, source);
         self.world.block_entities.insert(
             key,
             BlockEntity::Lectern(Lectern {
@@ -865,7 +957,7 @@ impl Game<'_> {
                 page: 0,
             }),
         );
-        self.set_lectern_property(key, "has_book", true);
+        self.reset_lectern_book_state(key, true, self.remote.is_none().then_some(Who::Player));
         if !self.creative {
             self.consume_held();
         }
@@ -888,9 +980,29 @@ impl Game<'_> {
         let Some(BlockEntity::Lectern(l)) = self.world.block_entities.get(&key) else {
             return false;
         };
-        let Some(book) = &l.book else { return false };
+        let Some(mut book) = l.book.clone() else {
+            return false;
+        };
+        let before = book.clone();
+        if book
+            .data()
+            .and_then(|d| d.written.as_ref())
+            .is_some_and(|w| !w.resolved)
+        {
+            let source = self.lectern_source(pos);
+            self.resolve_written_book(&mut book, source);
+            if book != before
+                && let Some(BlockEntity::Lectern(l)) = self.world.block_entities.get_mut(&key)
+            {
+                l.book = Some(book.clone());
+            }
+        }
+        let page = match self.world.block_entities.get(&key) {
+            Some(BlockEntity::Lectern(l)) => l.page,
+            _ => 0,
+        };
         let pages = view_pages(book.data());
-        let page = (l.page.max(0) as usize).min(pages.len().saturating_sub(1));
+        let page = (page.max(0) as usize).min(pages.len().saturating_sub(1));
         self.award_custom_stat("interact_with_lectern", 1);
         self.open_book(BookScreen::View {
             pages,
@@ -1098,8 +1210,7 @@ impl Game<'_> {
         l.book = menu.slot(0).cloned();
         l.page = menu.data[0];
         if had && l.book.is_none() {
-            self.set_lectern_powered(key, false);
-            self.set_lectern_property(key, "has_book", false);
+            self.reset_lectern_book_state(key, false, None);
             self.container_changed(key);
         } else if menu.data[0] != before {
             self.set_lectern_powered(key, true);
@@ -1579,5 +1690,57 @@ mod tests {
     fn signing_lines_centre_with_integer_division() {
         assert_eq!(centred_x(100.0, 45.0), 100.0 + 36.0 + 34.0);
         assert_eq!(centred_x(100.0, 114.0), 136.0);
+    }
+
+    /// `LecternBlock.placeBook` -> `resetBookState(true)`: a book onto a lectern
+    /// a command left `powered=true, has_book=false` clears `POWERED` in the
+    /// same state write as `HAS_BOOK`, and the block below is updated from the
+    /// lectern, so the powered copper bulb under it drops its power at once.
+    #[test]
+    fn placing_a_book_clears_powered_and_the_bulb_below() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut game = crate::game::native_machines::tests::server_game();
+        let pos = [8, 64, 8];
+        let below = [8, 63, 8];
+        let registry = game.pack.assets.registry;
+        let default = registry.default_state("minecraft:lectern").unwrap();
+        let mut state = registry.state(default).unwrap().clone();
+        state.properties.insert("powered".into(), "true".into());
+        state.properties.insert("has_book".into(), "false".into());
+        let powered = registry.id(&state).unwrap();
+        game.world.set(pos[0], pos[1], pos[2], powered).unwrap();
+        game.world.block_entities.insert(
+            (pos[0], pos[1], pos[2]),
+            BlockEntity::Lectern(Lectern {
+                book: None,
+                page: 0,
+            }),
+        );
+        let bulb_default = registry.default_state("minecraft:copper_bulb").unwrap();
+        let mut bulb = registry.state(bulb_default).unwrap().clone();
+        bulb.properties.insert("powered".into(), "true".into());
+        bulb.properties.insert("lit".into(), "true".into());
+        let powered_bulb = registry.id(&bulb).unwrap();
+        game.world
+            .set(below[0], below[1], below[2], powered_bulb)
+            .unwrap();
+
+        let book = ItemStack::new("minecraft:written_book", 1);
+        assert!(game.use_lectern(pos, Some(&book)), "the book goes on");
+
+        let state = game.world.block(pos[0], pos[1], pos[2]);
+        let props = &registry.state(state).unwrap().properties;
+        assert_eq!(props.get("powered").map(String::as_str), Some("false"));
+        assert_eq!(props.get("has_book").map(String::as_str), Some("true"));
+
+        let bulb_state = game.world.block(below[0], below[1], below[2]);
+        let bulb_props = &registry.state(bulb_state).unwrap().properties;
+        assert_eq!(
+            bulb_props.get("powered").map(String::as_str),
+            Some("false"),
+            "the bulb below heard the lectern stop signalling"
+        );
     }
 }

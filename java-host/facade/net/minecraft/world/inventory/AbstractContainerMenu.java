@@ -1,5 +1,8 @@
 package net.minecraft.world.inventory;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.OptionalInt;
 import net.minecraft.core.NonNullList;
 import net.minecraft.world.Container;
@@ -15,14 +18,44 @@ public abstract class AbstractContainerMenu {
     public final int containerId;
     private ItemStack carried = ItemStack.EMPTY;
     private int stateId;
+    /** Container data slots (furnace progress/fuel/time, enchanting seed, ...) sent by ContainerSetData. */
+    private final Map<Integer, Integer> dataSlots = new HashMap<>();
 
     protected AbstractContainerMenu(MenuType<?> type, int id) { this.containerId = id; }
     public AbstractContainerMenu() { this(null, 0); }
 
     protected Slot addSlot(Slot s) { s.index = this.slots.size(); this.slots.add(s); return s; }
+    protected void addStandardInventorySlots(Container inv, int x, int y) {
+        if (inv == null) return;
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 9; c++) this.addSlot(new Slot(inv, c + (r + 1) * 9, x + c * 18, y + r * 18));
+        for (int c = 0; c < 9; c++) this.addSlot(new Slot(inv, c, x + c * 18, y + 58));
+    }
+    public void slotsChanged(Container container) {}
+    public boolean stillValid(Player player) { return true; }
+    public void setItem(int slot, int stateId, ItemStack stack) {
+        if (slot >= 0 && slot < this.slots.size()) {
+            Slot s = this.slots.get(slot);
+            if (s != null) s.set(stack != null ? stack : ItemStack.EMPTY);
+        }
+        if (stateId >= 0) this.stateId = stateId;
+    }
+    public void initializeContents(int stateId, List<ItemStack> items, ItemStack carried) {
+        for (int i = 0; i < this.slots.size(); i++) {
+            ItemStack stack = items != null && i < items.size() ? items.get(i) : ItemStack.EMPTY;
+            Slot s = this.slots.get(i);
+            if (s != null) s.set(stack != null ? stack : ItemStack.EMPTY);
+        }
+        this.carried = carried != null ? carried : ItemStack.EMPTY;
+        this.stateId = stateId;
+    }
+    public void setData(int id, int value) { this.dataSlots.put(Integer.valueOf(id), Integer.valueOf(value)); }
+    public int getData(int id, int defaultValue) {
+        Integer value = this.dataSlots.get(Integer.valueOf(id));
+        return value != null ? value.intValue() : defaultValue;
+    }
     public Slot getSlot(int i) { return this.slots.get(i); }
     public ItemStack getCarried() { return this.carried; }
-    public void setCarried(ItemStack s) { this.carried = s; }
+    public void setCarried(ItemStack s) { this.carried = s != null ? s : ItemStack.EMPTY; }
     public int getStateId() { return this.stateId; }
     public void horizon$setStateId(int s) { this.stateId = s; }
     public int incrementStateId() { this.stateId = this.stateId + 1 & 32767; return this.stateId; }

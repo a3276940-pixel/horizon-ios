@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no LoomScreen.extractBackground/CrafterScreen extraction, GuiGraphicsExtractor, RenderPipeline, SpriteId, CursorType or 26.3 BannerFlagModel package (1.21.5 has client.model.BannerFlagModel); screens render through GuiGraphics.
+ * 1.21.5 replacement plan: Retire; rebuild a 1.21.5 GuiGraphics screen-render capture oracle for LoomScreen/CrafterScreen if screen-layout parity is retained, and update the screen_layout_fixture schema.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

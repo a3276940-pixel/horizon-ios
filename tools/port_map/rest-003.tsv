@@ -26,7 +26,7 @@ TargetBlockTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/a
 TradeTrigger.trigger	port	crates/horizon-client/src/game/advancements.rs::Game::trigger_trade	fired from trading.rs
 TradeTrigger.TriggerInstance.tradedWithVillager	skip:data		criterion factory
 TradeTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/advancements.rs::Game::trigger_trade	villager and item predicates
-UsedEnderEyeTrigger.trigger	missing		minor: no 26.3 advancement uses used_ender_eye; ender eye use (end.rs) fires no trigger
+UsedEnderEyeTrigger.trigger	port	crates/horizon-client/src/game/end.rs::Game::trigger_used_ender_eye	the eye-of-ender use fires the trigger against the stronghold ring chunk's corner (block x/z) that Horizon signals to, checking the player and squared distance predicates; gap: minor: vanilla passes the structure start's exact block position
 UsedTotemTrigger.TriggerInstance.usedTotem	skip:data		criterion factory
 UsedTotemTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/advancements.rs::Game::trigger_item	fired from totem.rs
 UsingItemTrigger.TriggerInstance.lookingAt	skip:data		criterion factory
@@ -59,7 +59,7 @@ KeyMapping.matches	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::m
 KeyMapping.matchesMouse	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::mappings_for	mouse buttons bound by name
 KeyMapping.registerMapping	skip:java		mapping table registration
 KeyMapping.Category.register	skip:data		category registry
-KeyboardHandler.handleChunkDebugKeys	missing		minor: F3+E, F, L, M, O, U, V, W do nothing (section paths, fog, smart cull, multi-draw, octree, frustum, section visibility, wireframe); no keybinds exist for them
+KeyboardHandler.handleChunkDebugKeys	skip:debug		debug chunk toggles; 1.21.5's private handleChunkDebugKeys has no callers (keyPress never calls it), so F3+E/F/L/O/U/V/W do nothing in vanilla 1.21.5
 KeyboardHandler.copyCreateBlockCommand	port	crates/horizon-client/src/game/debug_keys.rs::Game::copy_recreate_command	
 KeyboardHandler.copyCreateEntityCommand	port	crates/horizon-client/src/game/debug_keys.rs::Game::copy_recreate_command	
 KeyboardHandler.charTyped	port	crates/horizon-client/src/game.rs::Game::window_event	typed text routed to the open screen
@@ -68,11 +68,11 @@ KeyboardHandler.textEditing	port	crates/horizon-client/src/game/ime.rs::Game::im
 KeyboardHandler.submitPreeditEvent	inline	crates/horizon-client-render/src/preedit.rs::set_preedit	the preedit reaches the screen's field directly, and Commit types the text
 Minecraft.<init>	inline	crates/horizon-client/src/game.rs::run_loading	the last start's startedCleanly is read by unclean_start_recovery (fullscreen dropped when it is false), then this start is marked unfinished until the handoff
 Minecraft.onGameLoadFinished	inline	crates/horizon-client/src/game.rs::Loading::finish	the handoff's last two steps: startedCleanly set true and the options saved; the initial screens come from the menu handoff and there is no load-time telemetry
-Minecraft.createTitle	missing		minor: the window title is always Horizon (with_title in game.rs), no version or world type
+Minecraft.createTitle	skip:ui		Horizon's window title is always Horizon (with_title in game.rs; split windows add the player key), by branding; no version, mod marker, or singleplayer/multiplayer/server type
 Minecraft.createUserApiService	skip:service		
-Minecraft.abortResourcePackRecovery	missing		minor: no automatic abort when a pack keeps failing; errors stay on the Packs page
+Minecraft.abortResourcePackRecovery	inline	crates/horizon-client/src/game/packs.rs::Game::selection_reload_failed	gap: minor: when no selected pack can be cleared, the failed reload opens the Packs page with the error; vanilla disconnects the world, returns to the title screen and adds the load-fail toast
 Minecraft.addResourcePackLoadFailToast	port	crates/horizon-client/src/game/packs.rs::Game::reload_packs	gap: minor: the failure is a Packs-page error, not a toast
-Minecraft.triggerResourcePackRecovery	missing		minor: a failing pack at runtime is not removed; reload_packs only reports reload errors
+Minecraft.triggerResourcePackRecovery	port	crates/horizon-client/src/game/packs.rs::Game::selection_reload_failed	gap: minor: handles a failed pack reload by dropping selected packs, saving and reloading with the load-fail toast, but only reload failures reach it (no ShaderManager compile-failure callback; resource-pack core shaders warn and fall back) and its no-pack branch stays on the Packs page instead of crashing or aborting
 Minecraft.run	port	crates/horizon-client/src/game.rs::run_event_loop	the loop that runs the game to its end, the window event loop or Game::run_headless when headless, then the crash report as emergencySaveAndCrash does; run_with is the process entry that reaches it
 Minecraft.saveReport	port	crates/horizon-client-render/src/crash.rs::Report::save	
 Minecraft.saveReportAndShutdownSoundManager	port	crates/horizon-client-render/src/crash.rs::Report::save	gap: minor: sound shutdown is not part of Report::save
@@ -84,7 +84,7 @@ Minecraft.pauseIfInactive	port	crates/horizon-client/src/game.rs::Game::window_e
 Minecraft.constructProfiler	skip:debug		profiler plumbing
 Minecraft.finishProfilers	skip:debug		profiler plumbing
 Minecraft.resizeGui	port	crates/horizon-client-input/src/window.rs::calculate_scale	gap: minor: GUI scale only; no screen resize or mouse resync in this fn
-Minecraft.emergencySave	missing		unsure: no world save before a crash report was found; the panic path only writes the report
+Minecraft.emergencySave	port	crates/horizon-client/src/game.rs::Game::save_for_exit	saves the world or disconnects on event-loop exit, including errors that become crash reports (the debug crash also saves in debug_keys.rs::tick_debug_keys); gap: minor: a Rust panic writes its report from the crash hook before any save
 Minecraft.debugClientMetricsStart	skip:debug		metrics recording
 Minecraft.archiveProfilingReport	skip:debug		profiling archive
 Minecraft.isLevelRunningNormally	port	crates/horizon-client/src/clock.rs::TickRateManager::runs_normally	

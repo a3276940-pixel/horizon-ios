@@ -219,16 +219,22 @@ const DEFAULT_PUSH: (&str, f32, f32) = ("entity.sulfur_cube.regular.push", 0.5, 
 static ITEMS: OnceLock<Vec<HashSet<String>>> = OnceLock::new();
 /// The items of each archetype's `#sulfur_cube_archetype/<name>` tag.
 pub fn load_archetype_items(tags: &HashMap<String, HashSet<String>>) {
-    let _ = ITEMS.set(
-        ARCHETYPES
-            .iter()
-            .map(|a| {
-                tags.get(&format!("minecraft:sulfur_cube_archetype/{}", a.name))
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect(),
-    );
+    let items: Vec<HashSet<String>> = ARCHETYPES
+        .iter()
+        .map(|a| {
+            tags.get(&format!("minecraft:sulfur_cube_archetype/{}", a.name))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    // 1.21.5 has none of 26.3's sulfur_cube_archetype tags, and its resource
+    // tests load `MobTypes` in parallel with the unit fixtures below. An
+    // all-empty load leaves the one-shot lookup unset so it cannot win the
+    // race against those fixtures; `archetype_of` still answers None while unset.
+    if items.iter().all(HashSet::is_empty) {
+        return;
+    }
+    let _ = ITEMS.set(items);
 }
 // These unit fixtures share a process-wide item lookup. Whichever initializes
 // it first must include both the explosive and hot bodies exercised below.
@@ -494,6 +500,13 @@ pub fn set_size(m: &mut Mob, size: i32, update_health: bool) {
 pub fn finalize(m: &mut Mob) {
     let size = if m.is_baby() { 1 } else { 2 };
     set_size(m, size, true);
+    super::finalize::set_base(m, super::finalize::Attr::MaxHealth, f64::from(4 * size));
+    super::finalize::set_base(
+        m,
+        super::finalize::Attr::MovementSpeed,
+        f64::from(0.2f32 + 0.1f32 * size as f32),
+    );
+    m.health = super::finalize::max_health(m);
 }
 /// `getSplitCount`: two babies, none from a primed cube.
 pub fn split_count(m: &Mob) -> i32 {
@@ -1466,11 +1479,15 @@ mod resistance_tests {
 #[cfg(test)]
 mod mob_contact_tests {
     use super::*;
+    use crate::mobs::{Mob, Species};
     use std::sync::Arc;
 
     #[test]
     fn mob_tick_contacts_only_overlapping_pushable_mobs_with_a_hot_body() {
         test_archetype_items();
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.species = Species::SulfurCube;
+        let kind = Arc::new(kind);
         let victim = |id: u32, at: Vec3, alive: bool| {
             let mut m = Mob::new(id, crate::mobs::sensor_scan_tests::kind(), at, 0.0);
             if !alive {
@@ -1483,19 +1500,14 @@ mod mob_contact_tests {
             victim(3, Vec3::new(8.0, 0.0, 0.0), true),
             victim(4, Vec3::ZERO, false),
         ];
-        crate::mobs::world::with_test_world(&others, |w, types| {
+        crate::mobs::world::with_test_world(&others, |w, _types| {
             for no_ai in [true, false] {
                 for body in [
                     None,
                     Some("minecraft:white_concrete_powder"),
                     Some("minecraft:magma_block"),
                 ] {
-                    let mut m = Mob::new(
-                        1,
-                        Arc::new(types.types["minecraft:sulfur_cube"].clone()),
-                        Vec3::ZERO,
-                        0.0,
-                    );
+                    let mut m = Mob::new(1, Arc::clone(&kind), Vec3::ZERO, 0.0);
                     m.no_ai = no_ai;
                     m.no_gravity = true;
                     m.persistent = true;

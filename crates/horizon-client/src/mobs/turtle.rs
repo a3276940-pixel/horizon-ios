@@ -3,8 +3,8 @@
 //! (`TurtleLayEggGoal`). `extra.flag` is `hasEgg`, `extra.flag2` `isLayingEgg`,
 //! `extra.counter` `layEggCounter`, `extra.home` `homePos`, `extra.counter2`
 //! `goingHome` and `extra.point` `travelPos`. Its own `TurtleMoveControl`
-//! sets the speed it walks and swims at, and `travel` swims with its own
-//! `travelInWater`.
+//! sets the speed it walks and swims at, and `travel` swims in water
+//! (`Turtle.travel`).
 use super::{
     Mob, MobEvent, MobWorld,
     control::{EPSILON, Operation, rotlerp},
@@ -151,9 +151,9 @@ pub fn move_control(m: &mut Mob) {
     m.set_speed(m.ai.speed + 0.125 * (wanted - m.ai.speed));
     m.velocity.y += f64::from(m.ai.speed) * (yd / dist) * 0.1;
 }
-/// `Turtle.travelInWater`: swims at 0.1 move speed with 0.9 drag, and sinks
-/// slowly unless it has a target or is going home and near its home. On
-/// land the usual travel.
+/// `Turtle.travel`: in water, swims at 0.1 move speed with 0.9 drag, and
+/// sinks slowly unless it has a target or is going home and within 20 blocks
+/// of its home. On land, returns false for `LivingEntity.travel`.
 pub fn travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>) -> bool {
     if !m.fluids.in_water {
         return false;
@@ -162,7 +162,8 @@ pub fn travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>
     m.do_move(w, events);
     m.velocity = m.velocity.scale(0.9);
     if m.ai.target.is_none() && (!going_home(m) || !close_to_home(m, 20.0)) {
-        m.velocity.y -= 0.005;
+        // `Vec3.add(0.0, -0.005, 0.0)`: adding 0.0 turns a -0.0 into 0.0.
+        m.velocity = Vec3::new(m.velocity.x + 0.0, m.velocity.y - 0.005, m.velocity.z + 0.0);
     }
     true
 }
@@ -522,6 +523,10 @@ mod tests {
             y: 0,
             z: 10,
             kind: PathType::Walkable,
+            walked_distance: 0.0,
+            cost_malus: 0.0,
+            closed: false,
+            f: 0.0,
         };
         m.ai.nav.path = Some(Path {
             nodes: vec![node],
@@ -529,6 +534,7 @@ mod tests {
             target: [0, 0, 10],
             dist_to_target: 0.0,
             reached: true,
+            debug: None,
         });
         m.ai.mov.set_wanted(0.0, 0.0, 10.0, 1.0);
         m
@@ -605,8 +611,8 @@ mod tests {
     #[test]
     fn water_speed_is_cut_away_from_home_and_for_babies() {
         // updateSpeed in water near home: no cut, the lerp climbs towards
-        // 0.25, and it lifts the turtle 0.005 a tick. (Only the control's
-        // speed: Turtle.travelInWater is not ported.)
+        // 0.25, and it lifts the turtle 0.005 a tick. (Only the speed the
+        // move control stores; `Turtle.travel` in water is tested below.)
         let mut m = strolling_turtle();
         m.on_ground = false;
         m.fluids.in_water = true;
@@ -628,6 +634,76 @@ mod tests {
         m.extra.age = -24000;
         let young = 0.06_f32 + 0.125 * (0.25 - 0.06_f32);
         assert_eq!(speeds(&mut m, 20), vec![young; 20]);
+    }
+
+    /// `Turtle.travel`: in water, `moveRelative(0.1, input)`, the move, then
+    /// the motion scaled by 0.9. With no target and not going home within 20
+    /// blocks of its home it then sinks by 0.005. On land it returns false
+    /// for `LivingEntity.travel` to run.
+    #[test]
+    fn water_travel_swims_scales_by_nine_tenths_and_sinks_unless_home_or_hunting() {
+        // A turtle at (0.5, 80.0, 0.5) facing +z, travelling in water.
+        // Returns its velocity after the tick.
+        fn swim(
+            w: &MobWorld,
+            target: bool,
+            going_home: bool,
+            home: Option<[i32; 3]>,
+        ) -> (f64, f64, f64) {
+            let input = Vec3::new(0.0, 0.0, 1.0);
+            let mut m = strolling_turtle();
+            m.position = Vec3::new(0.5, 80.0, 0.5);
+            m.on_ground = false;
+            m.yaw = 0.0;
+            m.velocity = Vec3::new(1.0, -0.5, 0.125);
+            m.fluids.in_water = true;
+            m.ai.target = target.then_some(crate::mobs::Who::Player);
+            m.extra.counter2 = i32::from(going_home);
+            m.extra.home = home;
+            assert!(travel(&mut m, w, input, &mut Vec::new()));
+            // moveRelative(0.1, input) adds a tenth forward, the move takes
+            // the position by the velocity it had, and the motion is then
+            // scaled by 0.9.
+            assert!((m.position.x - 1.5).abs() < 1.0e-7, "{}", m.position.x);
+            assert!((m.position.y - 79.5).abs() < 1.0e-7, "{}", m.position.y);
+            assert!((m.position.z - 0.725).abs() < 1.0e-7, "{}", m.position.z);
+            (m.velocity.x, m.velocity.y, m.velocity.z)
+        }
+        let ran = crate::mobs::world::with_test_world(&[], |w, _| {
+            let scaled = |v: (f64, f64, f64)| {
+                (v.0 - 0.9).abs() < 1.0e-7
+                    && (v.1 + 0.45).abs() < 1.0e-7
+                    && (v.2 - 0.2025).abs() < 1.0e-7
+            };
+            let sunk = |v: (f64, f64, f64)| {
+                (v.0 - 0.9).abs() < 1.0e-7
+                    && (v.1 + 0.455).abs() < 1.0e-7
+                    && (v.2 - 0.2025).abs() < 1.0e-7
+            };
+            // No target, not going home: sinks 0.005 after the 0.9 scale.
+            let v = swim(w, false, false, None);
+            assert!(sunk(v), "{v:?}");
+            // A target stops the sink.
+            let v = swim(w, true, false, None);
+            assert!(scaled(v), "{v:?}");
+            // Going home within 20 blocks of its home (0.5, 80.5, 0.5) stops
+            // the sink too.
+            let v = swim(w, false, true, Some([0, 80, 0]));
+            assert!(scaled(v), "{v:?}");
+            // Going home 40 blocks from it, it still sinks.
+            let v = swim(w, false, true, Some([0, 80, 40]));
+            assert!(sunk(v), "{v:?}");
+            // On land the water branch does not run: false, nothing moved.
+            let mut m = strolling_turtle();
+            m.position = Vec3::new(0.5, 80.0, 0.5);
+            m.yaw = 0.0;
+            m.velocity = Vec3::new(1.0, -0.5, 0.125);
+            assert!(!travel(&mut m, w, Vec3::new(0.0, 0.0, 1.0), &mut Vec::new()));
+            assert_eq!(m.position, Vec3::new(0.5, 80.0, 0.5));
+            assert_eq!(m.velocity, Vec3::new(1.0, -0.5, 0.125));
+        });
+        // Without a test world the closure does not run; there is nothing else to check.
+        let _ = ran;
     }
 
     #[test]

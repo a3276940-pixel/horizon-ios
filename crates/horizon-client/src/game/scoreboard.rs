@@ -525,6 +525,11 @@ impl Game<'_> {
         self.remote_player_name(id)
             .map_or_else(|| uuid_text(uuid), str::to_owned)
     }
+    /// The scoreboard holder name of a mob whose UUID is known (`scoreboard
+    /// entities`); None when no score can refer to it.
+    pub(super) fn mob_score_holder(&self, id: u32) -> Option<String> {
+        self.persist.uuids.get(&id).copied().map(uuid_text)
+    }
     /// `TamableAnimal.getTeam` of a mob or another player: its own team, else,
     /// when it is a tamed pet, its root owner's.
     pub(super) fn mob_team(&self, id: u32) -> Option<&sb::Team> {

@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no 26.3 WorldBorderRenderer.extract/prepare/prepareDynamicTransforms, DynamicGpuData, GuiGraphicsExtractor/Hud or renderpearl buffer classes; 1.21.5 WorldBorderRenderer.render(WorldBorder,Vec3,double,double) uses GpuBuffer/RenderSystem auto-storage buffers.
+ * 1.21.5 replacement plan: Retire; replace with a headless 1.21.5 WorldBorder math/size/lerp/color oracle, and only add GPU-buffer capture if a real device or mock rendering strategy is available; update world_border_render_fixture accordingly.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

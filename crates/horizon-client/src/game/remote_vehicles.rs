@@ -162,8 +162,12 @@ impl Game<'_> {
             if m.extra.mount == Some(vehicle_id) && !passengers.contains(&(m.id as i32)) {
                 m.extra.mount = None;
                 m.extra.passenger = false;
+                m.extra.vehicle_body_yaw = None;
             } else if passengers.contains(&(m.id as i32)) {
-                m.extra.mount = Some(vehicle_id);
+                if m.extra.mount != Some(vehicle_id) {
+                    m.extra.mount = Some(vehicle_id);
+                    m.extra.vehicle_body_yaw = None;
+                }
                 m.extra.passenger = true;
             }
         }

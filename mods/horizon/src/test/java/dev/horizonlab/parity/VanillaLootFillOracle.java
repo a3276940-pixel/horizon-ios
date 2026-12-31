@@ -46,14 +46,14 @@ public final class VanillaLootFillOracle {
         var resources=new MultiPackResourceManager(PackType.SERVER_DATA,repo.openAllSelected());
         var layers=RegistryLayer.createRegistryAccess();
         var staticTags=TagLoader.loadTagsForExistingRegistries(resources,layers.getLayer(RegistryLayer.STATIC));
-        var context=TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD),staticTags);
-        RegistryAccess.Frozen world=RegistryDataLoader.load(resources,context,RegistryDataLoader.WORLD_REGISTRIES,Runnable::run).join();
-        var worldLayers=layers.replaceFrom(RegistryLayer.WORLD,world);
+        var context=TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLDGEN),staticTags);
+        RegistryAccess.Frozen world=RegistryDataLoader.load(resources,context,RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dimensionContext=java.util.stream.Stream.concat(context.stream(),world.listRegistries()).toList();
+        RegistryAccess.Frozen dimensions=RegistryDataLoader.load(resources,dimensionContext,RegistryDataLoader.DIMENSION_REGISTRIES);
+        var worldLayers=layers.replaceFrom(RegistryLayer.WORLDGEN,world,dimensions);
         var loaded=ReloadableServerRegistries.reload(worldLayers,staticTags,resources,Runnable::run).join();
         HolderLookup.Provider lookup=loaded.lookupWithUpdatedTags();
-        var components=BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup);
         staticTags.forEach(Registry.PendingTags::apply);
-        components.forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
         RegistryAccess access=loaded.layers().compositeAccess();
         var unsafeField=Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");unsafeField.setAccessible(true);
         Object unsafe=unsafeField.get(null);
@@ -75,7 +75,7 @@ public final class VanillaLootFillOracle {
                     long seed=Long.parseLong(args[i]);
                     w.println("table "+name+" "+seed);
                     try {
-                        var params=new LootParams(level,ContextMap.EMPTY,Map.of(),0.0F);
+                        var contextCtor=ContextMap.class.getDeclaredConstructor(Map.class);contextCtor.setAccessible(true);var params=new LootParams(level,(ContextMap)contextCtor.newInstance(Map.of()),Map.of(),0.0F);
                         LootContext lootContext=ctor.newInstance(params,RandomSource.create(seed),lookup);
                         var items=new it.unimi.dsi.fastutil.objects.ObjectArrayList<ItemStack>();
                         table.getRandomItemsRaw(lootContext,result->{

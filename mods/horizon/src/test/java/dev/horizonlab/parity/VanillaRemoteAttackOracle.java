@@ -19,7 +19,7 @@ import net.minecraft.world.effect.*;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.ai.attributes.AttributeMap;
 import net.minecraft.world.entity.ai.attributes.Attributes;
-import net.minecraft.world.entity.monster.zombie.Zombie;
+import net.minecraft.world.entity.monster.Zombie;
 import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Player;
@@ -79,7 +79,7 @@ public final class VanillaRemoteAttackOracle {
         boolean spin;
 
         Attacker() {
-            super(null, null, null, null, null, Input.EMPTY, false, null, null);
+            super(null, null, null, null, null, false, false);
         }
 
         @Override public AttributeMap getAttributes() { return map; }
@@ -97,8 +97,7 @@ public final class VanillaRemoteAttackOracle {
         }
 
         @Override public float getHealth() { return 20.0F; }
-        @Override public void knockback(double power, double x, double z, DamageSource source, float scale, boolean flag) {}
-        @Override public void knockback(double power, double x, double z, DamageSource source, float scale) {}
+        @Override public void knockback(double power, double x, double z) {}
     }
 
     static final class MobTarget extends Zombie {
@@ -107,8 +106,7 @@ public final class VanillaRemoteAttackOracle {
         }
 
         @Override public float getHealth() { return 20.0F; }
-        @Override public void knockback(double power, double x, double z, DamageSource source, float scale, boolean flag) {}
-        @Override public void knockback(double power, double x, double z, DamageSource source, float scale) {}
+        @Override public void knockback(double power, double x, double z) {}
     }
 
     static <T extends Entity> T entity(Class<T> type, EntityType<?> kind, Client level) throws Exception {
@@ -135,7 +133,7 @@ public final class VanillaRemoteAttackOracle {
              var lines = Files.lines(Path.of(args[0]))) {
             for (var line : (Iterable<String>) lines::iterator) {
                 var c = JsonParser.parseString(line).getAsJsonObject();
-                Attacker player = entity(Attacker.class, EntityTypes.PLAYER, level);
+                Attacker player = entity(Attacker.class, EntityType.PLAYER, level);
                 field(Player.class, "abilities").set(player, new Abilities());
                 field(LivingEntity.class, "activeEffects").set(player, new HashMap<>());
                 player.map = new AttributeMap(Player.createAttributes().build());
@@ -157,8 +155,8 @@ public final class VanillaRemoteAttackOracle {
                 player.setDeltaMovement(new Vec3(d(v.get(0)), d(v.get(1)), d(v.get(2))));
                 float strength = player.getAttackStrengthScale(0.5F);
                 Entity target = c.get("target").getAsString().equals("player")
-                    ? entity(PlayerTarget.class, EntityTypes.PLAYER, level)
-                    : entity(MobTarget.class, EntityTypes.ZOMBIE, level);
+                    ? entity(PlayerTarget.class, EntityType.PLAYER, level)
+                    : entity(MobTarget.class, EntityType.ZOMBIE, level);
                 player.attack(target);
                 Vec3 after = player.getDeltaMovement();
                 out.printf("%08x %016x %016x %016x %s%n", Float.floatToRawIntBits(strength), Double.doubleToRawLongBits(after.x),

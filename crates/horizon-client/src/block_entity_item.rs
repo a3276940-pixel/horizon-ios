@@ -250,11 +250,8 @@ fn slot_entry(entry: &Tag) -> Option<Tag> {
     Some(container_slot(slot, item))
 }
 
-/// An `ItemContainerContents` slot: `ItemStackTemplate` leaves out a count of 1.
-fn container_slot(slot: i32, mut item: Compound) -> Tag {
-    if item.get(&JavaString::from("count")) == Some(&Tag::Int(1)) {
-        item.remove(&JavaString::from("count"));
-    }
+/// An `ItemContainerContents` slot: `ItemStackTemplate` always writes its count.
+fn container_slot(slot: i32, item: Compound) -> Tag {
     Tag::compound([("slot", Tag::Int(slot)), ("item", Tag::Compound(item))])
 }
 
@@ -496,6 +493,24 @@ mod tests {
         assert!(pick(&empty).is_empty());
     }
 
+    /// `ItemStackTemplate` always writes its count, including 1.
+    #[test]
+    fn a_picked_container_item_keeps_its_count_of_one() {
+        let chest = saved(
+            "{id:\"minecraft:chest\",x:1,y:2,z:3,\
+             Items:[{Slot:0b,id:\"minecraft:stone\",count:1}]}",
+        );
+        let patch = pick(&chest);
+        assert_eq!(
+            canon(&patch),
+            crate::item_data::canon_tag(&snbt(
+                "{\"minecraft:container\":[{slot:0,item:{id:\"minecraft:stone\",count:1}}]}"
+            ))
+        );
+        let fresh = saved("{id:\"minecraft:chest\",x:1,y:2,z:3}");
+        assert_eq!(place(&fresh, &patch, false), chest);
+    }
+
     #[test]
     fn a_command_block_keeps_its_command_in_block_entity_data() {
         let block = saved(
@@ -652,5 +667,39 @@ mod tests {
         assert_eq!(keys, ["minecraft:sign_text_front", "minecraft:waxed"]);
         let fresh = saved("{id:\"minecraft:sign\",x:0,y:0,z:0}");
         assert_eq!(place(&fresh, &patch, false), sign);
+    }
+
+    /// `DataComponentPatch.forget`: the components `applyImplicitComponents`
+    /// consumes are stripped from the block entity's stored `components`; only
+    /// the unhandled explicit components remain there.
+    #[test]
+    fn placing_strips_implicit_components_from_the_block_entities_components() {
+        let Tag::Compound(patch) = snbt(
+            "{\"minecraft:custom_name\":\"Loot\",\
+             \"minecraft:container\":[{slot:0,item:{id:\"minecraft:stone\",count:1}}],\
+             \"minecraft:lore\":[\"kept\"]}",
+        ) else {
+            panic!("patch compound");
+        };
+        let fresh = saved("{id:\"minecraft:chest\",x:0,y:0,z:0}");
+        let placed = place(&fresh, &patch, false);
+        let components = placed
+            .get("components")
+            .and_then(|c| c.get("minecraft:lore"));
+        assert!(components.is_some(), "unhandled explicit component is kept");
+        assert_eq!(
+            placed
+                .get("components")
+                .and_then(|c| c.get("minecraft:container")),
+            None
+        );
+        assert_eq!(
+            placed
+                .get("components")
+                .and_then(|c| c.get("minecraft:custom_name")),
+            None
+        );
+        assert!(placed.get("Items").is_some());
+        assert_eq!(placed.get("CustomName"), Some(&Tag::String("Loot".into())));
     }
 }

@@ -8,6 +8,7 @@ use horizon_client::{
     hud_layout::GuiDraw,
     locator_bar::{ClientWaypoints, View},
 };
+use horizon_core::geometry::trig;
 use horizon_protocol::packets::play::TrackedWaypoint;
 
 /// `Player.getEyeHeight` while standing.
@@ -89,17 +90,15 @@ impl Game<'_> {
         let alpha = self.clock.camera_fraction();
         // Camera.getViewRotationProjectionMatrix, through view space: the
         // depth along the look direction and the height on screen.
-        let (sy, cy) = (
-            f64::from(yaw.to_radians()).sin(),
-            f64::from(yaw.to_radians()).cos(),
+        let q = horizon_client::camera::joml::Quat::rotation_yxz(
+            std::f32::consts::PI - yaw * trig::DEG_TO_RAD,
+            -pitch * trig::DEG_TO_RAD,
+            0.0,
         );
-        let (sp, cp) = (
-            f64::from(pitch.to_radians()).sin(),
-            f64::from(pitch.to_radians()).cos(),
-        );
-        let forward = [-sy * cp, -sp, cy * cp];
-        let up = [-sy * sp, cp, cy * sp];
-        let focal = 1.0 / f64::from((fov / 2.0).to_radians()).tan();
+        let forward = q.transform([0.0, 0.0, -1.0]).map(f64::from);
+        let up = q.transform([0.0, 1.0, 0.0]).map(f64::from);
+        let fov_y = fov * trig::DEG_TO_RAD;
+        let focal = 1.0 / horizon_core::jmath::tan(f64::from(fov_y * 0.5));
         let project = |o: [f64; 3]| {
             let dot = |a: [f64; 3]| a[0] * o[0] + a[1] * o[1] + a[2] * o[2];
             let depth = dot(forward);

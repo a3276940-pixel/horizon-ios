@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Save-format differential test: vanilla 26.3 world -> Horizon -> vanilla.
+"""Save-format differential test: vanilla 1.21.5 world -> Horizon -> vanilla.
 
 1. A headless vanilla server (flat world, offline) is filled with one of every block
    entity type and many entity types (tools/save_roundtrip_scene.py), a bot player
@@ -8,7 +8,7 @@
    entity section (`save-all`) and quits; this is world H.
 3. The NBT of V0 and H is compared: chunks (block states and biomes decoded, so palette
    order does not matter), block entities, entities, heightmaps, light, ticks, structure
-   data, level.dat, data/*.dat, players/data/*.dat. Differences must be explained by
+   data, level.dat, data/*.dat, playerdata/*.dat. Differences must be explained by
    IGNORED below (vanilla-irrelevant: elapsed time, ordering, derived data) or the test
    fails.
 4. The vanilla server loads H: its log must show no errors, upgrades or DataFixer
@@ -52,9 +52,10 @@ RESOURCES = lab.RESOURCES
 SERVER = lab.GAME / 'jars' / 'server.jar'
 RUN = LOCAL / 'save-roundtrip' / 'run'
 
-# Game rules Horizon's player changes before saving: rule -> (vanilla's value, Horizon's).
-# The new value must be in Horizon's save, and nothing else may differ (#74).
-HORIZON_RULES = {'max_entity_cramming': (24, 30)}
+# Game rules Horizon's player changes before saving: 1.21.5 rule -> (vanilla's value, Horizon's).
+# 1.21.5 saves them as strings in level.dat's Data.GameRules; the new value must be in
+# Horizon's save, and nothing else may differ (#74).
+HORIZON_RULES = {'maxEntityCramming': ('24', '30')}
 
 # Differences that do not change what vanilla reads: path pattern (list indices as [])
 # -> reason. Anything else is a failure.
@@ -66,7 +67,11 @@ IGNORED = {
     # render distance 6 may finish some, as vanilla does when it loads the world at
     # that distance. Their blocks are still compared; only what a full chunk saves
     # differently (no worldgen heightmaps, entities in entities/) is accepted.
-    r'^chunk\.promoted\.(Status|Heightmaps\.(OCEAN_FLOOR_WG|WORLD_SURFACE_WG)|entities)$':
+    # Chunks vanilla saved before terrain have an empty `Heightmaps` (biomes,
+    # structure starts, carvers); the standard four heightmaps Horizon's
+    # finished chunk writes are then derived data. Chunks vanilla gave real
+    # heightmaps (initialize_light) still compare those strictly.
+    r'^chunk\.promoted\.(Status|Heightmaps(?:\.\w+)?|entities)$':
         'a proto chunk vanilla left at its view distance, finished by Horizon',
     # Single player's server thread sends the chunks its player tracks (view distance 6
     # and its outer ring), as vanilla's integrated server does, so it finishes some that
@@ -86,13 +91,15 @@ IGNORED = {
     r'server_data\.state_updating_resumes_at)$':
         'block entity timers advance',
     r'^entity\.(Passengers\[\]\.)*(Age|Motion\[\]|Rotation\[\]|Pos\[\]|OnGround|HurtTime|Health|TimeInOverworld|fall_distance|'
-    r'wasOnGround|Fire|Air|DeathTime|Fuse|life|inGround|ticks_in_ground|Time|EggLayTime)$': 'entity simulation advances',
+    r'wasOnGround|Fire|Air|DeathTime|Fuse|fuse|life|inGround|ticks_in_ground|Time|EggLayTime|'
+    r'active_effects\[\]\.duration)$': 'entity simulation advances',
     r'^level\.dat\.Data\.(Time|LastPlayed)$': 'clock and wall time of the save',
     r'^level\.dat\.Data\.(ServerBrands.*|singleplayer_uuid)$': 'a client world names its brand and its player',
+    r'^level\.dat\.Data\.Player(?:\.|$)': 'Horizon opens the world as single player, whose level.dat holds its player',
     r'^entity\.listener\.selector\.(event|tick)$': 'the warden listener holds the last vibration it heard; timing',
-    r'^players/data/.*\.dat\.warden_spawn_tracker\.': 'counts ticks since the last warning; timing',
-    r'^players/data/.*\.dat\.recipeBook\.(recipes|toBeDisplayed)': 'which recipes unlock depends on the pickup history of the bot',
-    r'^players/data/.*\.dat\.(Health|Pos\[\]|foodSaturationLevel|foodLevel|foodExhaustionLevel|Motion\[\]|OnGround)$':
+    r'^playerdata/.*\.dat\.warden_spawn_tracker\.': 'counts ticks since the last warning; timing',
+    r'^playerdata/.*\.dat\.recipeBook\.(recipes|toBeDisplayed)': 'which recipes unlock depends on the pickup history of the bot',
+    r'^playerdata/.*\.dat\.(Health|Pos\[\]|foodSaturationLevel|foodLevel|foodExhaustionLevel|Motion\[\]|OnGround)$':
         'the player keeps simulating',
 }
 
@@ -158,13 +165,24 @@ class Vanilla:
         raise TimeoutError(f'vanilla: no "{pattern}" in {timeout}s; last lines: {seen[-5:]}')
 
     def run(self, command, timeout=60):
-        """Run a console command; return the log lines it produced."""
+        """Run a console command; return its server-thread output lines.
+
+        Async log lines (for example a timed-out Yggdrasil public-key fetch) arrive
+        on other threads between the command and the ``say`` marker; they are not
+        command output and must not contaminate ``data get`` comparisons.
+        """
         self.counter += 1
         marker = f'@@{self.counter}@@'
         self.process.stdin.write(command + '\n' + 'say ' + marker + '\n')
         self.process.stdin.flush()
         out = self.wait(marker, timeout)
-        return [re.sub(r'^\[[0-9:]+\] \[[^\]]*\]: (System chat: )?', '', l) for l in out[:-1]]
+        prefix = re.compile(r'^\[[0-9:]+\] \[Server thread/(?:INFO|WARN|ERROR)\]: (?:System chat: )?')
+        result = []
+        for line in out[:-1]:
+            if not prefix.match(line):
+                continue
+            result.append(prefix.sub('', line))
+        return result
 
     def stop(self):
         try:
@@ -179,7 +197,7 @@ class Vanilla:
 
 
 def command_failed(lines):
-    return any(re.search(r'(Unknown|Expected|Incorrect|Invalid|Could not|Unable|Failed|That block|error)', l, re.I)
+    return any(re.search(r"(Unknown|Expected|Incorrect|Invalid|Could not|Unable|Failed|That block|error|Can't find element)", l, re.I)
                for l in lines)
 
 
@@ -198,8 +216,8 @@ def entity_command(i, kind, extra):
     at = re.search(r'Pos:\[(-?[0-9.]+)d,(-?[0-9.]+)d,(-?[0-9.]+)d\]', extra)
     if at:
         x, z = at.group(1), at.group(3)
-    nbt = (f'UUID:{entity_uuid(i)},NoAI:1b,Silent:1b,NoGravity:1b,Invulnerable:1b,Tags:["rt"],'
-           f'CustomName:{{text:"E{i}"}}' + (',' + extra if extra else ''))
+    nbt = (f'UUID:{entity_uuid(i)},NoAI:1b,Silent:1b,NoGravity:1b,Invulnerable:1b,PersistenceRequired:1b,'
+           f'Tags:["rt"],CustomName:{{text:"E{i}"}}' + (',' + extra if extra else ''))
     if kind in ('item_frame', 'glow_item_frame', 'painting'):
         nbt += f',block_pos:[I;{x},-60,{z}],Pos:[{x}.5d,-60.0d,{z}.5d]'
     return f'summon minecraft:{kind} {x} {at.group(2) if at else -60} {z} {{{nbt}}}'
@@ -262,15 +280,26 @@ def normalize_scoreboard(data):
     return data
 
 
+def normalize_tickets(data):
+    """A dimension's tickets sit in a hash map in vanilla: compare them as a set."""
+    section = data.get('data') if isinstance(data, dict) else None
+    tickets = section.get('tickets') if isinstance(section, dict) else None
+    if isinstance(tickets, list):
+        section['tickets'] = sorted(
+            tickets, key=lambda t: json.dumps(t, sort_keys=True, default=str))
+    return data
+
+
 def build_world(directory):
     """Fill a fresh vanilla world; returns the failed scene commands."""
     server = Vanilla(directory)
     failed = []
     # A bot joins first so the player file exists and the chunks around spawn are loaded.
     server.run('forceload add 0 0 63 63')
-    for rule in ('spawn_mobs', 'spawn_monsters', 'spawn_wandering_traders', 'spawn_patrols', 'spawn_phantoms',
-                 'spawn_wardens', 'raids'):
-        server.run(f'gamerule {rule} false')
+    for rule, value in (('doMobSpawning', 'false'), ('doPatrolSpawning', 'false'),
+                        ('doTraderSpawning', 'false'), ('doWardenSpawning', 'false'),
+                        ('doInsomnia', 'false'), ('disableRaids', 'true')):
+        server.run(f'gamerule {rule} {value}')
     server.run('gamerule randomTickSpeed 0')
     time.sleep(3)
     server.run('fill 0 -61 0 47 -61 47 minecraft:stone')
@@ -498,10 +527,6 @@ def compare_chunks(vanilla, horizon, report):
         out = []
         diff(va, ha, 'chunk', out)
         promoted = va.get('Status') != 'minecraft:full' and ha.get('Status') == 'minecraft:full'
-        if promoted:
-            rule = re.compile(r'^chunk\.(Status|Heightmaps\.\w+_WG|entities)$')
-            out = [(path.replace('chunk.', 'chunk.promoted.', 1) if rule.match(path) else path, p, q)
-                   for path, p, q in out]
         for y in sorted(set(vs) | set(hs)):
             empty = {'blocks': ['minecraft:air'] * 4096, 'biomes': None, 'BlockLight': None, 'SkyLight': None}
             a, b = vs.get(y, empty), hs.get(y, empty)
@@ -524,6 +549,16 @@ def compare_chunks(vanilla, horizon, report):
         elif promoted and va.get('Status') not in LIT_STATUSES:
             unlit = re.compile(r'^chunk\.sections\.(SkyLight|BlockLight)\[')
             out = [(path.replace('chunk.', 'chunk.unlit.', 1) if unlit.match(path) else path, p, q)
+                   for path, p, q in out]
+        if promoted:
+            # Vanilla's pre-terrain chunks save an empty `Heightmaps` compound;
+            # the standard maps Horizon writes when it finishes the chunk are
+            # derived data. A chunk vanilla gave real heightmaps (initialize_light)
+            # keeps them compared strictly: only the 26.3-era `_WG` names are
+            # promoted there.
+            hm = r'Heightmaps\.\w+_WG' if va.get('Heightmaps') else r'Heightmaps(?:\.\w+)?'
+            rule = re.compile(rf'^chunk\.(Status|{hm}|entities)$')
+            out = [(path.replace('chunk.', 'chunk.promoted.', 1) if rule.match(path) else path, p, q)
                    for path, p, q in out]
         for path, p, q in out:
             report.append((f'{path} @{key}', p, q))
@@ -596,7 +631,7 @@ def compare_worlds(vanilla, horizon):
     chunks = {(k[1], k[2]) for k in load_regions(va / 'region')}
     compare_entities(load_regions(va / 'entities'), load_regions(ha / 'entities'), report, chunks)
     for rel in ['level.dat'] + sorted(
-            str(p.relative_to(vanilla)) for pattern in ('data/**/*.dat', 'players/**/*.dat')
+            str(p.relative_to(vanilla)) for pattern in ('data/**/*.dat', 'playerdata/**/*.dat')
             for p in vanilla.glob(pattern)):
         a, b = vanilla / rel, horizon / rel
         if not b.exists():
@@ -605,9 +640,11 @@ def compare_worlds(vanilla, horizon):
             va, hb = anvil_dump.read_dat(str(a)), anvil_dump.read_dat(str(b))
             if rel.endswith('scoreboard.dat'):
                 va, hb = normalize_scoreboard(va), normalize_scoreboard(hb)
+            elif rel.endswith('data/chunks.dat'):
+                va, hb = normalize_tickets(va), normalize_tickets(hb)
             compare_dat(rel, va, hb, report)
     for rule, (old, new) in HORIZON_RULES.items():
-        changed = (f'data/minecraft/game_rules.dat.data.minecraft:{rule}', old, new)
+        changed = (f'level.dat.Data.GameRules.{rule}', old, new)
         if changed in report:
             report.remove(changed)
         else:

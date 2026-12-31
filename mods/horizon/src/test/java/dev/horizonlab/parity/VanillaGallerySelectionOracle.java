@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no 26.3 blockstate dispatch (block.dispatch, resources.model.geometry/cuboid/sprite, ModelBaker sprites, StrictJsonParser, dispatch material baker); 1.21.5 uses BlockStateModelLoader/BlockModel/ModelDiscovery and different types.
+ * 1.21.5 replacement plan: Replace with a 1.21.5 gallery selection oracle built on BlockStateModelLoader + BlockModel + ModelDiscovery, and adjust test_native_client.py expected model signatures/scene totals for the 1.21.5 model pipeline.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

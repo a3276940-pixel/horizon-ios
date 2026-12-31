@@ -1,6 +1,7 @@
 //! Original comparison transport for terracotta bands and surface queries.
 use horizon_core::{
-    noise::{NanRange, Noise},
+    density::NoiseSource,
+    noise::v1215::NormalNoise,
     random::{LegacyRandom, PositionalRandom, RandomSource, XoroshiroRandom},
 };
 use horizon_world::{
@@ -19,17 +20,17 @@ use std::{
     sync::Arc,
 };
 #[derive(Debug)]
-struct ConstantNoise(f32);
-impl Noise for ConstantNoise {
-    fn range(&self) -> Result<[f32; 2], NanRange> {
-        Ok([f32::NEG_INFINITY, f32::INFINITY])
+struct ConstantNoise(f64);
+impl NoiseSource for ConstantNoise {
+    fn get_value(&self, _: f64, y: f64, _: f64) -> f64 {
+        assert_eq!(y, 0.0);
+        // The oracle's constant override is a NormalNoise whose first Perlin
+        // returns this value and whose second returns 0.0: 1.21.5 computes
+        // (first + second) * valueFactor, turning -0.0 into +0.0.
+        self.0 + 0.0
     }
-    fn get2(&self, _: f64, _: f64) -> f32 {
-        panic!("unexpected 2d noise query")
-    }
-    fn get3(&self, _: f64, y: f64, _: f64) -> f32 {
-        assert_eq!(y, 0.);
-        self.0
+    fn max_value(&self) -> f64 {
+        f64::INFINITY
     }
 }
 fn blocks() -> ClayBandBlocks {
@@ -62,18 +63,21 @@ fn fixture<R: RandomSource>(
         writeln!(out, "{}", state.0)?;
     }
     writeln!(out, "next {} {}", direct.next_long(), direct.next_int())?;
-    let mut samplers: Vec<Arc<dyn Noise>> = Vec::new();
+    let mut samplers: Vec<Arc<dyn NoiseSource>> = Vec::new();
     for (i, name) in ["clay_bands_offset", "surface", "surface_secondary"]
         .iter()
         .enumerate()
     {
-        let sampler: Arc<dyn Noise> = if let Some(bits) = f["overrides"][i].as_str() {
-            Arc::new(ConstantNoise(f32::from_bits(u32::from_str_radix(
-                bits, 16,
-            )?)))
+        let sampler: Arc<dyn NoiseSource> = if let Some(bits) = f["overrides"][i].as_str() {
+            Arc::new(ConstantNoise(f64::from(f32::from_bits(
+                u32::from_str_radix(bits, 16)?,
+            ))))
         } else {
             let id = format!("minecraft:{name}");
-            Arc::new(decode_noise(&noises[&id])?.create(&mut root.from_hash_of(&id))?)
+            Arc::new(NormalNoise::create(
+                &mut root.from_hash_of(&id),
+                decode_noise(&noises[&id])?,
+            ))
         };
         samplers.push(sampler);
     }

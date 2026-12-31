@@ -105,7 +105,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     {
                         return;
                     }
-                    if self.level.redstone_experiments() && changed == b.named.redstone_wire {
+                    // RedStoneWireBlock.neighborChanged: a client's wire keeps the power the
+                    // server sent (#17535).
+                    if self.level.is_client_side()
+                        || self.level.redstone_experiments() && changed == b.named.redstone_wire
+                    {
                         return;
                     }
                     if self.can_survive(state, pos) {
@@ -220,7 +224,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 Class::RedstoneTorch => self.torch_notify_neighbors(pos, state),
                 Class::RedstoneWire => {
-                    if !same {
+                    // RedStoneWireBlock.updateShape: a client's wire keeps the power the
+                    // server sent (#17535).
+                    if !same && !self.level.is_client_side() {
                         if let Some(order) = self.level.alternate_current()
                             && !self.level.is_client_side()
                         {
@@ -394,7 +400,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     }
                 }
                 Class::RedstoneWire => {
-                    if !moved {
+                    // RedStoneWireBlock.affectNeighborsAfterRemoval takes a ServerLevel
+                    // (#17535): a client's wire keeps the power the server sent.
+                    if !moved && !self.level.is_client_side() {
                         for direction in Direction::ALL {
                             self.update_neighbors_at(rel(pos, direction), block);
                         }
@@ -444,19 +452,23 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
 
     /// `ServerPlayerGameMode.destroyBlock`: `playerWillDestroy` then
-    /// `removeBlock`. Drops are the caller's (tool-dependent loot).
+    /// `removeBlock`. Drops are the caller's (tool-dependent loot). `will_destroy`
+    /// is the state a block's own `playerWillDestroy` handed on, when the caller
+    /// ran it; the block in the world otherwise.
     pub(crate) fn player_destroy(
         &mut self,
         pos: BlockPos,
+        will_destroy: Option<BlockStateId>,
         creative: bool,
         correct_tool: bool,
     ) -> bool {
         let b = self.b;
         let p = b.props;
-        let state = self.state(pos);
-        if b.is_air(state) {
+        let current = self.state(pos);
+        if b.is_air(current) {
             return false;
         }
+        let state = will_destroy.unwrap_or(current);
         let data = b.data(state);
         // DoorBlock also clears the bottom half when the tool would not drop it.
         if ((creative && data.is(Class::DoublePlant))
@@ -504,7 +516,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         } else {
             self.level_event(2001, pos, state.0 as i32);
         }
-        self.game_event(pos, "minecraft:block_destroy");
+        // `Block.playerWillDestroy`: `Context.of(player, state)`, so a sculk sensor
+        // ignores a broken block in `dampens_vibrations` (wool). The state is the one
+        // handed on: a tripwire cut with shears posts the armed string vanilla had.
+        self.game_event_state(pos, "minecraft:block_destroy", state);
         let removed = self.remove_block(pos, false);
         // MovingPistonBlock.destroy: a moving piston the player broke takes
         // the extended base behind it with it. setBlock callers keep it.
@@ -795,5 +810,289 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 impl super::Behaviours {
     pub(crate) fn table_phase_key(&self) -> super::states::PropKey {
         self.props.sculk_sensor_phase
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use crate::chunk::BlockState;
+    use crate::level::{
+        Behaviours, EntityQuery, LevelAccess, LevelEvent, Ticks, data, states::BlockId,
+    };
+    use crate::registry::{BlockRegistry, BlockStateId};
+    use horizon_core::geometry::{Aabb, Vec3};
+    use horizon_core::position::BlockPos;
+    use horizon_core::random::LegacyRandom;
+    use std::{cell::RefCell, collections::HashMap, path::PathBuf, sync::OnceLock};
+
+    struct Fixture {
+        registry: BlockRegistry,
+        behaviours: Behaviours,
+    }
+
+    fn fixture() -> Option<&'static Fixture> {
+        static FIXTURE: OnceLock<Option<Fixture>> = OnceLock::new();
+        FIXTURE
+            .get_or_init(|| {
+                let root = std::env::var_os("HORIZON_RESOURCES")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../.local/horizon-client")
+                            .join(horizon_core::VANILLA_VERSION)
+                    });
+                if !root.join("block-behaviours.json").exists() {
+                    eprintln!("skipping level tests: no resources at {}", root.display());
+                    return None;
+                }
+                let registry = data::load_registry(&root).expect("registry");
+                let behaviours = Behaviours::load(&registry, &root).expect("behaviours");
+                Some(Fixture {
+                    registry,
+                    behaviours,
+                })
+            })
+            .as_ref()
+    }
+
+    struct TestLevel {
+        blocks: HashMap<BlockPos, BlockStateId>,
+        air: BlockStateId,
+        random: LegacyRandom,
+        client_side: bool,
+        events: Vec<LevelEvent>,
+        neighbors: RefCell<Vec<BlockPos>>,
+        entity_boxes: Vec<Aabb>,
+    }
+
+    impl TestLevel {
+        fn new(b: &Behaviours) -> Self {
+            Self {
+                blocks: HashMap::new(),
+                air: b.air(),
+                random: LegacyRandom::new(42),
+                client_side: false,
+                events: Vec::new(),
+                neighbors: RefCell::new(Vec::new()),
+                entity_boxes: Vec::new(),
+            }
+        }
+        fn id(&self, f: &Fixture, name: &str, props: &[(&str, &str)]) -> BlockStateId {
+            let state = BlockState {
+                name: format!("minecraft:{name}"),
+                properties: props
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            };
+            f.registry
+                .resolve(&state)
+                .unwrap_or_else(|_| panic!("unknown state {name} {props:?}"))
+        }
+        fn put(&mut self, pos: BlockPos, state: BlockStateId) {
+            self.blocks.insert(pos, state);
+        }
+        fn prop(&self, f: &Fixture, pos: BlockPos, key: &str) -> String {
+            f.registry
+                .state(self.block_state(pos))
+                .unwrap()
+                .properties
+                .get(key)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    impl LevelAccess for TestLevel {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.blocks.get(&pos).copied().unwrap_or(self.air)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            Some(self.blocks.insert(pos, state).unwrap_or(self.air))
+        }
+        fn is_loaded(&self, _pos: BlockPos) -> bool {
+            true
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            &mut self.random
+        }
+        fn game_time(&self) -> i64 {
+            0
+        }
+        fn is_client_side(&self) -> bool {
+            self.client_side
+        }
+        fn observe_neighbor_changed(
+            &self,
+            pos: BlockPos,
+            _state: BlockStateId,
+            _changed: BlockId,
+            _moved: bool,
+        ) {
+            self.neighbors.borrow_mut().push(pos);
+        }
+        fn count_entities(&self, area: Aabb, _query: EntityQuery) -> usize {
+            self.entity_boxes
+                .iter()
+                .filter(|b| area.intersects(**b))
+                .count()
+        }
+        fn emit(&mut self, event: LevelEvent) {
+            self.events.push(event);
+        }
+    }
+
+    /// RedStoneWireBlock.neighborChanged works out the wire's power only when
+    /// `!level.isClientSide()`: a client's wire keeps the power the server sent.
+    #[test]
+    fn a_client_wire_keeps_the_servers_power_when_a_neighbour_changes() {
+        let Some(f) = fixture() else { return };
+        for client in [true, false] {
+            let mut level = TestLevel::new(&f.behaviours);
+            level.client_side = client;
+            let pos = BlockPos::new(0, 1, 0);
+            let stone = level.id(f, "stone", &[]);
+            let wire = level.id(f, "redstone_wire", &[("power", "15")]);
+            let air = level.id(f, "air", &[]);
+            level.put(pos.offset(0, -1, 0), stone);
+            level.put(pos, wire);
+            let mut ticks = Ticks::new(0);
+            f.behaviours.handle_neighbor_changed(
+                &mut level,
+                &mut ticks,
+                pos,
+                f.behaviours.block(air),
+            );
+            let expected = if client { "15" } else { "0" };
+            assert_eq!(level.prop(f, pos, "power"), expected, "client={client}");
+        }
+    }
+
+    /// RedStoneWireBlock.affectNeighborsAfterRemoval takes a `ServerLevel`: only
+    /// a server's removed wire works out its neighbours' power and notifies them.
+    #[test]
+    fn a_client_wire_removed_leaves_its_neighbours_alone() {
+        let Some(f) = fixture() else { return };
+        let b = &f.behaviours;
+        let setup = TestLevel::new(b);
+        let stone = setup.id(f, "stone", &[]);
+        let removed = setup.id(f, "redstone_wire", &[("power", "15")]);
+        let beside = setup.id(f, "redstone_wire", &[("power", "14")]);
+        let (gone, kept) = (BlockPos::new(0, 1, 0), BlockPos::new(1, 1, 0));
+        for client in [true, false] {
+            let mut level = TestLevel::new(b);
+            level.client_side = client;
+            for pos in [gone, kept] {
+                level.put(pos.offset(0, -1, 0), stone);
+            }
+            level.put(kept, beside);
+            let mut ticks = Ticks::new(0);
+            b.sim(&mut level, &mut ticks)
+                .affect_neighbors_after_removal(removed, gone, false);
+            let power = b.table.int(level.block_state(kept), b.props.power);
+            let heard = level.neighbors.borrow().len();
+            if client {
+                assert_eq!(power, 14, "a client's wire keeps the server's power");
+                assert_eq!(heard, 0, "a client's removed wire notifies nothing");
+            } else {
+                assert_eq!(power, 0, "the server works the power out again");
+                assert!(heard > 0);
+            }
+        }
+    }
+
+    /// Block.playerWillDestroy posts BLOCK_DESTROY with the broken state, so a
+    /// sculk sensor ignores wool. A block's own `playerWillDestroy` may hand on
+    /// a state other than the block now in the world (sheared tripwire).
+    #[test]
+    fn player_destroy_reports_the_handed_on_state() {
+        let Some(f) = fixture() else { return };
+        let mut level = TestLevel::new(&f.behaviours);
+        let mut ticks = Ticks::new(0);
+        let wool = level.id(f, "white_wool", &[]);
+        let pos = BlockPos::new(0, 1, 0);
+        level.put(pos, wool);
+        assert!(
+            f.behaviours
+                .player_destroy_block(&mut level, &mut ticks, pos, false, true,)
+        );
+        assert!(level.events.iter().any(|e| matches!(
+            e,
+            LevelEvent::GameEvent { event: "minecraft:block_destroy", state: Some(s), .. }
+                if *s == wool
+        )));
+
+        let armed = level.id(f, "tripwire", &[]);
+        let disarmed = level.id(f, "tripwire", &[("disarmed", "true")]);
+        assert_ne!(armed, disarmed);
+        let wire_pos = BlockPos::new(1, 1, 0);
+        level.put(wire_pos, disarmed);
+        level.events.clear();
+        assert!(
+            f.behaviours
+                .player_destroy_block_as(&mut level, &mut ticks, wire_pos, armed, false, true,)
+        );
+        let destroyed: Vec<_> = level
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                LevelEvent::GameEvent {
+                    event: "minecraft:block_destroy",
+                    state,
+                    ..
+                } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(destroyed, [Some(armed)]);
+        assert!(level.events.iter().any(|e| matches!(
+            e,
+            LevelEvent::LevelEvent { id: 2001, pos: at, data, .. }
+                if *at == wire_pos && *data == armed.0 as i32
+        )));
+    }
+
+    /// TripWireBlock.checkPressed queries the wire shape's bounds: attached
+    /// `column(16, 1, 2.5)`, not-attached `column(16, 0, 8)`.
+    #[test]
+    fn a_tripwire_is_pressed_by_an_entity_reaching_into_its_shape_bounds() {
+        let Some(f) = fixture() else { return };
+        let cases: [(bool, f64, f64, bool, &str); 6] = [
+            (
+                false,
+                -8.0 / 16.0,
+                0.5 / 16.0,
+                true,
+                "not-attached bottom strip",
+            ),
+            (false, -16.0 / 16.0, -4.0 / 16.0, false, "entirely below y"),
+            (false, 9.0 / 16.0, 16.0 / 16.0, false, "above the 8/16 top"),
+            (true, -8.0 / 16.0, 0.5 / 16.0, false, "attached below 1/16"),
+            (true, -8.0 / 16.0, 1.5 / 16.0, true, "attached past 1/16"),
+            (true, 3.0 / 16.0, 8.0 / 16.0, false, "attached above 2.5/16"),
+        ];
+        for (attached, min_y, max_y, pressed, what) in cases {
+            let mut level = TestLevel::new(&f.behaviours);
+            let pos = BlockPos::new(0, 5, 0);
+            let wire = if attached {
+                level.id(f, "tripwire", &[("attached", "true")])
+            } else {
+                level.id(f, "tripwire", &[])
+            };
+            level.put(pos, wire);
+            level.entity_boxes.push(Aabb::new(
+                Vec3::new(0.25, 5.0 + min_y, 0.25),
+                Vec3::new(0.75, 5.0 + max_y, 0.75),
+            ));
+            let mut ticks = Ticks::new(0);
+            f.behaviours
+                .sim(&mut level, &mut ticks)
+                .tripwire_check_pressed(pos);
+            assert_eq!(
+                level.prop(f, pos, "powered"),
+                if pressed { "true" } else { "false" },
+                "{what}"
+            );
+        }
     }
 }

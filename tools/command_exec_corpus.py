@@ -33,44 +33,44 @@ def weather_predicate_cases():
             ('dry_thunder', False, True), ('dry_quiet', False, False)]
 
 def inline_predicate_constants():
-    always = {'type': 'minecraft:all_of', 'terms': []}
-    never = {'type': 'minecraft:inverted', 'term': always}
-    empty_any = {'type': 'minecraft:any_of', 'terms': []}
+    always = {'condition': 'minecraft:all_of', 'terms': []}
+    never = {'condition': 'minecraft:inverted', 'term': always}
+    empty_any = {'condition': 'minecraft:any_of', 'terms': []}
     return [
         ('always', always, True), ('never', never, False),
         ('empty_any', empty_any, False),
-        ('nested_all', {'type': 'minecraft:all_of', 'terms': [
-            always, {'type': 'minecraft:inverted', 'term': empty_any}]}, True),
-        ('nested_any', {'type': 'minecraft:any_of', 'terms': [never, always]}, True),
-        ('nested_inverted', {'type': 'minecraft:inverted', 'term': {
-            'type': 'minecraft:any_of', 'terms': [always]}}, False),
+        ('nested_all', {'condition': 'minecraft:all_of', 'terms': [
+            always, {'condition': 'minecraft:inverted', 'term': empty_any}]}, True),
+        ('nested_any', {'condition': 'minecraft:any_of', 'terms': [never, always]}, True),
+        ('nested_inverted', {'condition': 'minecraft:inverted', 'term': {
+            'condition': 'minecraft:any_of', 'terms': [always]}}, False),
     ]
 
 
 def predicate_selector_fixtures(group_names):
     fixtures = {}
     if 'named smoke predicates' in group_names:
-        always = {'type': 'minecraft:all_of', 'terms': []}
+        always = {'condition': 'minecraft:all_of', 'terms': []}
         fixtures['command_smoke:always'] = always
-        fixtures['command_smoke:never'] = {'type': 'minecraft:inverted', 'term': always}
+        fixtures['command_smoke:never'] = {'condition': 'minecraft:inverted', 'term': always}
         for name, smokey in [('smokey', True), ('clear', False)]:
             fixtures['command_smoke:' + name] = {
-                'type': 'minecraft:location_check', 'predicate': {'smokey': smokey}}
+                'condition': 'minecraft:location_check', 'predicate': {'smokey': smokey}}
     if 'selector missing predicates' in group_names:
-        sheep = {'type': 'minecraft:entity_properties', 'entity': 'this',
-                 'predicate': {'minecraft:entity_type': 'minecraft:sheep'}}
+        sheep = {'condition': 'minecraft:entity_properties', 'entity': 'this',
+                 'predicate': {'type': 'minecraft:sheep'}}
         fixtures.update({'h124_selector:sheep': sheep, 'minecraft:h124_selector_sheep': sheep})
     if 'named weather predicates' in group_names:
         for name, rain, thunder in weather_predicate_cases():
-            condition = {'type': 'minecraft:weather_check'}
+            condition = {'condition': 'minecraft:weather_check'}
             if rain is not None:
                 condition['raining'] = rain
             if thunder is not None:
                 condition['thundering'] = thunder
             fixtures['command_weather:' + name] = condition
-        always = {'type': 'minecraft:all_of', 'terms': []}
+        always = {'condition': 'minecraft:all_of', 'terms': []}
         fixtures['command_weather:always'] = always
-        fixtures['command_weather:never'] = {'type': 'minecraft:inverted', 'term': always}
+        fixtures['command_weather:never'] = {'condition': 'minecraft:inverted', 'term': always}
 
     if 'inline execute predicates' in group_names:
         fixtures.update({f'h286_inline:{name}': value
@@ -220,7 +220,7 @@ def named_weather_predicates():
         out.append(cmd(command, expect_result=result))
 
     check('/tick freeze')
-    check('/gamerule minecraft:advance_weather', 0)
+    check('/gamerule doWeatherCycle', 0)
     check('/execute if dimension minecraft:overworld')
     out.extend(setup('/forceload remove 0 0'))
     check('/forceload add 0 0')
@@ -255,8 +255,8 @@ def named_weather_predicates():
     out.append(cmd('/execute if predicate command_weather:missing'))
     check('/weather thunder 100t', 100)
     snapshot('storm_0', 0, False, False, storm)
-    # Fresh Java 26.3 measurements: both levels rise from zero. Thunder
-    # uses their product, rather than the saved flags or raw thunder level.
+    # Both hostile levels rise from zero. Thunder uses their product,
+    # rather than the saved flags or raw thunder level.
     elapsed = 0
     for at, rain, thunder in [(19, False, False), (20, True, False), (21, True, False),
                               (90, True, False), (91, True, False), (94, True, False),
@@ -285,7 +285,8 @@ def named_weather_predicates():
 
 def client_commands():
     return [
-        cmd('/version'),
+        # 1.21.5 has no /version, /posteffect, /waypoint, /dialog,
+        # /fetchprofile or /unpublish commands.
         cmd('/spectate'),
         cmd('/spectate @s'),
         cmd('/gamemode spectator'),
@@ -293,41 +294,9 @@ def client_commands():
         cmd('/spectate @s'),
         cmd('/spectate @s @s'),
         cmd('/gamemode creative'),
-        cmd('/posteffect list @s'),
-        cmd('/posteffect remove @s minecraft:blur'),
-        cmd('/posteffect clear @s'),
-        cmd('/posteffect add @s minecraft:blur'),
-        cmd('/posteffect add @s minecraft:blur'),
-        cmd('/posteffect add @a minecraft:invert'),
-        cmd('/posteffect list @s'),
-        cmd('/posteffect remove @s minecraft:blur'),
-        cmd('/posteffect remove @p minecraft:blur'),
-        cmd('/posteffect list @p'),
-        cmd('/posteffect clear @s'),
-        cmd('/posteffect clear @s'),
-        cmd('/waypoint list'),
-        cmd('/waypoint modify @s color red'),
-        cmd('/waypoint modify @s color dark_aqua'),
-        cmd('/waypoint modify @s color hex 12ab3f'),
-        cmd('/waypoint modify @s color hex F0A'),
-        cmd('/waypoint list'),
-        cmd('/waypoint modify @s color reset'),
-        cmd('/waypoint modify @s style set minecraft:bowtie'),
-        cmd('/waypoint modify @s style reset'),
-        cmd('/waypoint list'),
-        cmd('/dialog show @s minecraft:server_links'),
-        cmd('/dialog show @a minecraft:quick_actions'),
-        cmd('/dialog show @s {type:"minecraft:notice",title:"Hello"}'),
-        cmd('/dialog clear @s'),
-        cmd('/dialog clear @a'),
         cmd('/kick @s'),
         cmd('/kick @s Go away'),
         cmd('/kick Player'),
-        cmd('/fetchprofile name Notch'),
-        {'op': 'tick', 'n': 5, 'record': True},
-        cmd('/fetchprofile id 069a79f4-44e9-4726-a5be-fca90e38aaf5'),
-        {'op': 'tick', 'n': 5, 'record': True},
-        cmd('/unpublish'),
         cmd('/debug stop'),
         cmd('/debug start'),
         cmd('/debug start'),
@@ -382,9 +351,7 @@ def game_state():
         cmd('/random value 5..5'),
         cmd('/random roll 7..7'),
         cmd('/tick query'),
-        cmd('/stopwatch create harness:a'),
-        cmd('/stopwatch create harness:a'),
-        cmd('/stopwatch query harness:b'),
+        # 1.21.5 has no /stopwatch command.
     ]
 
 
@@ -419,7 +386,7 @@ def player_state():
         cmd('/enchant @s minecraft:efficiency 9'),
         cmd('/item replace entity @s armor.head with minecraft:golden_helmet'),
         cmd('/clear @s minecraft:golden_helmet 0'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_count",count:1}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_count",count:1}'),
         cmd('/clear @s'),
         cmd('/clear @s'),
         # Inventory.clearOrCountMatchingItems visits the off hand as well as
@@ -586,9 +553,7 @@ def entities():
         cmd('/spectate @e[tag=h,type=minecraft:pig,limit=1]'),
         cmd('/spectate'),
         cmd('/gamemode creative'),
-        cmd('/waypoint modify @e[tag=h,type=minecraft:pig,limit=1] color red'),
-        cmd('/waypoint modify @e[type=minecraft:armor_stand,limit=1] color red'),
-        cmd('/fetchprofile entity @e[tag=h,type=minecraft:pig,limit=1]'),
+        # 1.21.5 has no /waypoint command.
         cmd('/kill @e[tag=h,type=minecraft:pig]'),
         cmd('/kill @e[tag=h,type=minecraft:pig]'),
         cmd('/execute as @e[tag=h] run say mob'),
@@ -820,7 +785,6 @@ def scores():
         cmd('/team join red_team @s'),
         cmd('/team list'),
         cmd('/team list red_team'),
-        cmd('/waypoint list'),
         cmd('/team leave @s'),
         cmd('/team remove red_team'),
         cmd('/scoreboard objectives remove harness'),
@@ -987,7 +951,7 @@ def execute():
         cmd('/execute if data entity @e[tag=ex,limit=1] Tags[0]'),
         cmd('/execute if data block 4 210 4 Items'),
         cmd('/execute if data storage harness:s value'),
-        cmd('/execute if predicate minecraft:tool/can_shear'),
+        # 1.21.5 has no built-in minecraft:tool/can_shear predicate.
         cmd('/execute if predicate {condition:"minecraft:random_chance",chance:1.0}'),
         cmd('/execute if predicate {condition:"minecraft:entity_properties",entity:"this",predicate:{type:"minecraft:player"}}'),
         cmd('/execute if items entity @s weapon.mainhand minecraft:air'),
@@ -1134,12 +1098,12 @@ def end_portal_entities():
         {'op': 'tick', 'n': 10},
         cmd(f'{end} execute if entity @e[tag=end_portal_mob,{local}]'),
         cmd(f'/execute in minecraft:overworld if entity @e[tag=end_portal_mob,{local}]'),
-        *setup(f'{end} summon minecraft:falling_block 4.5 213 4.5 {{BlockState:{{id:"minecraft:sand"}},Time:1,Motion:[0.0d,-2.0d,0.0d],Tags:["end_portal_falling"]}}'),
+        *setup(f'{end} summon minecraft:falling_block 4.5 213 4.5 {{BlockState:{{Name:"minecraft:sand"}},Time:1,Motion:[0.0d,-2.0d,0.0d],Tags:["end_portal_falling"]}}'),
         {'op': 'tick', 'n': 10},
         cmd('/execute in minecraft:overworld if block 8 230 8 minecraft:sand'),
         cmd(f'{end} execute if block 4 210 4 minecraft:end_portal'),
         *setup('/execute in minecraft:overworld run setblock 8 230 8 minecraft:air',
-               f'{end} summon minecraft:falling_block 4.5 210.5 4.5 {{BlockState:{{id:"minecraft:gravel"}},Time:1,NoGravity:1b,Tags:["end_portal_float"]}}'),
+               f'{end} summon minecraft:falling_block 4.5 210.5 4.5 {{BlockState:{{Name:"minecraft:gravel"}},Time:1,NoGravity:1b,Tags:["end_portal_float"]}}'),
         {'op': 'tick', 'n': 5},
         {'op': 'falling', 'dimension': 'minecraft:the_end', 'block': 'minecraft:gravel', 'no_gravity': True},
         {'op': 'falling', 'dimension': 'minecraft:overworld', 'block': 'minecraft:gravel', 'no_gravity': True, 'discard': True},
@@ -1162,23 +1126,23 @@ def loot_set_damage():
     import json
     sequence = 'harness:loot_damage'
     uniform = {'type': 'minecraft:uniform', 'min': 0.2, 'max': 0.8}
-    cases = [('minecraft:iron_sword', {'type': 'minecraft:set_damage', 'damage': n})
+    cases = [('minecraft:iron_sword', {'function': 'minecraft:set_damage', 'damage': n})
              for n in (0, 0.5, -1, 1, 2)]
     cases += [
-        ('minecraft:stone', {'type': 'minecraft:set_damage', 'damage': 0.5}),
+        ('minecraft:stone', {'function': 'minecraft:set_damage', 'damage': 0.5}),
         ('minecraft:iron_sword', [
-            {'type': 'minecraft:set_damage', 'damage': 0.5},
-            {'type': 'minecraft:set_damage', 'damage': 0.25, 'add': True}]),
-        ('minecraft:iron_sword', {'type': 'minecraft:set_damage', 'damage': uniform}),
+            {'function': 'minecraft:set_damage', 'damage': 0.5},
+            {'function': 'minecraft:set_damage', 'damage': 0.25, 'add': True}]),
+        ('minecraft:iron_sword', {'function': 'minecraft:set_damage', 'damage': uniform}),
         # An ineligible item must leave the provider's random draw untouched.
-        ('minecraft:stone', {'type': 'minecraft:set_damage', 'damage': uniform}),
+        ('minecraft:stone', {'function': 'minecraft:set_damage', 'damage': uniform}),
     ]
     ops = setup('/setblock 2 220 2 minecraft:chest')
     # Keep the inline fallback without a named sequence covered as well.
-    cases.append(('minecraft:iron_sword', {'type': 'minecraft:set_damage', 'damage': 0.5}))
+    cases.append(('minecraft:iron_sword', {'function': 'minecraft:set_damage', 'damage': 0.5}))
     for index, (item, modifier) in enumerate(cases):
         table = {'random_sequence': sequence, 'pools': [{'rolls': 1, 'entries': [
-            {'type': 'minecraft:item', 'name': item, 'modifier': modifier}]}]}
+            {'type': 'minecraft:item', 'name': item, 'functions': [modifier]}]}]}
         if index == len(cases) - 1:
             del table['random_sequence']
         ops += setup(f'/random reset {sequence} 42 false true')
@@ -1193,44 +1157,44 @@ def loot_set_damage():
 def items_and_loot():
     return [
         *setup('/clear @s', '/gamemode survival'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_count",count:3}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_count",count:3}'),
         cmd('/item replace entity @s weapon.mainhand with minecraft:stone 10'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_count",count:3}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_count",count:3}'),
         cmd('/clear @s minecraft:stone 0'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_count",count:5,add:true}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_count",count:5,add:true}'),
         cmd('/clear @s minecraft:stone 0'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:limit_count",limit:{max:4}}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:limit_count",limit:{max:4}}'),
         cmd('/clear @s minecraft:stone 0'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_name",name:"Rock"}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_name",name:"Rock"}'),
         cmd('/data get entity @s SelectedItem'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_name",name:{text:"Item",color:"red"},target:"item_name"}'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_lore",lore:["one","two"],mode:"replace_all"}'),
-        cmd('/item modify entity @s weapon.mainhand [{type:"minecraft:set_count",count:2},{type:"minecraft:set_custom_data",tag:{a:1b}}]'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_name",name:{text:"Item",color:"red"},target:"item_name"}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_lore",lore:["one","two"],mode:"replace_all"}'),
+        cmd('/item modify entity @s weapon.mainhand [{function:"minecraft:set_count",count:2},{function:"minecraft:set_custom_data",tag:{a:1b}}]'),
         cmd('/data get entity @s SelectedItem'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_components",components:{"minecraft:max_stack_size":16}}'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:filtered",item_filter:{items:"minecraft:dirt"},on_pass:{type:"minecraft:set_count",count:1}}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_components",components:{"minecraft:max_stack_size":16}}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:filtered",item_filter:{items:"minecraft:dirt"},modifier:{function:"minecraft:set_count",count:1}}'),
         cmd('/clear @s minecraft:stone 0'),
         cmd('/item replace entity @s weapon.mainhand with minecraft:diamond_sword'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_damage",damage:0.5}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_damage",damage:0.5}'),
         cmd('/data get entity @s SelectedItem.components'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_enchantments",enchantments:{"minecraft:sharpness":3}}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_enchantments",enchantments:{"minecraft:sharpness":3}}'),
         cmd('/data get entity @s SelectedItem.components."minecraft:enchantments"'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_enchantments",enchantments:{"minecraft:sharpness":1},add:true}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:set_enchantments",enchantments:{"minecraft:sharpness":1},add:true}'),
         cmd('/data get entity @s SelectedItem.components."minecraft:enchantments"'),
-        cmd('/item modify entity @s weapon.mainhand {type:"minecraft:toggle_tooltips",toggles:{"minecraft:enchantments":false}}'),
-        cmd('/item modify entity @s armor.head {type:"minecraft:set_count",count:1}'),
-        cmd('/item modify entity @s weapon.offhand {type:"minecraft:set_count",count:1}'),
-        cmd('/item modify entity @s hotbar.* {type:"minecraft:set_count",count:1}'),
+        cmd('/item modify entity @s weapon.mainhand {function:"minecraft:toggle_tooltips",toggles:{"minecraft:enchantments":false}}'),
+        cmd('/item modify entity @s armor.head {function:"minecraft:set_count",count:1}'),
+        cmd('/item modify entity @s weapon.offhand {function:"minecraft:set_count",count:1}'),
+        cmd('/item modify entity @s hotbar.* {function:"minecraft:set_count",count:1}'),
         cmd('/item modify entity @s weapon.mainhand minecraft:nonexistent'),
         cmd('/item replace entity @s hotbar.1 from entity @s weapon.mainhand'),
-        cmd('/item replace entity @s hotbar.2 from entity @s weapon.mainhand {type:"minecraft:set_count",count:1}'),
+        cmd('/item replace entity @s hotbar.2 from entity @s weapon.mainhand {function:"minecraft:set_count",count:1}'),
         cmd('/clear @s minecraft:diamond_sword 0'),
         cmd('/setblock 3 206 3 minecraft:barrel'),
         cmd('/item replace block 3 206 3 container.4 with minecraft:emerald 7'),
-        cmd('/item modify block 3 206 3 container.4 {type:"minecraft:set_count",count:2}'),
-        cmd('/item modify block 3 206 3 container.5 {type:"minecraft:set_count",count:2}'),
-        cmd('/item modify block 3 206 3 container.99 {type:"minecraft:set_count",count:2}'),
-        cmd('/item modify block 3 207 3 container.0 {type:"minecraft:set_count",count:2}'),
+        cmd('/item modify block 3 206 3 container.4 {function:"minecraft:set_count",count:2}'),
+        cmd('/item modify block 3 206 3 container.5 {function:"minecraft:set_count",count:2}'),
+        cmd('/item modify block 3 206 3 container.99 {function:"minecraft:set_count",count:2}'),
+        cmd('/item modify block 3 207 3 container.0 {function:"minecraft:set_count",count:2}'),
         cmd('/data get block 3 206 3 Items'),
         cmd('/data get block 3 206 3'),
         cmd('/item replace entity @s hotbar.3 from block 3 206 3 container.4'),
@@ -1245,7 +1209,7 @@ def items_and_loot():
         # NestedLootTable: the reward tables pick another table and roll it.
         cmd('/loot spawn 3 210 3 loot minecraft:chests/trial_chambers/reward'),
         cmd('/loot give @s loot minecraft:chests/trial_chambers/reward_ominous'),
-        cmd('/loot give @s loot {pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:apple",functions:[{type:"minecraft:set_count",count:4}]}]}]}'),
+        cmd('/loot give @s loot {pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:apple",functions:[{function:"minecraft:set_count",count:4}]}]}]}'),
         cmd('/setblock 2 205 2 minecraft:stone'),
         cmd('/loot give @s mine 2 205 2'),
         cmd('/loot give @s mine 2 205 2 mainhand'),
@@ -1268,7 +1232,7 @@ def items_and_loot():
         cmd('/item replace entity @e[tag=c,limit=1] container.27 with minecraft:emerald 2'),
         cmd('/item replace entity @e[tag=h,limit=1] container.4 with minecraft:gold_ingot 5'),
         cmd('/item replace entity @e[tag=h,limit=1] container.5 with minecraft:gold_ingot 5'),
-        cmd('/item modify entity @e[tag=c,limit=1] container.0 {type:"minecraft:set_count",count:2}'),
+        cmd('/item modify entity @e[tag=c,limit=1] container.0 {function:"minecraft:set_count",count:2}'),
         cmd('/item replace entity @s hotbar.0 from entity @e[tag=c,limit=1] container.26'),
         cmd('/data get entity @e[tag=c,limit=1] Items'),
         cmd('/execute if items entity @e[tag=h,limit=1] container.* minecraft:gold_ingot'),
@@ -1482,7 +1446,8 @@ def item_block_containers():
     ops = setup('/tick freeze', f'/setblock {chest} minecraft:air strict', f'/setblock {chest} minecraft:chest strict')
     for block, size in (('minecraft:furnace', 3), ('minecraft:blast_furnace', 3), ('minecraft:smoker', 3),
                         ('minecraft:brewing_stand', 5), ('minecraft:crafter', 9),
-                        ('minecraft:chiseled_bookshelf', 6), ('minecraft:oak_shelf', 3), ('minecraft:jukebox', 1)):
+                        ('minecraft:chiseled_bookshelf', 6), ('minecraft:jukebox', 1)):
+        # 1.21.5 has no minecraft:oak_shelf block.
         ops += setup(f'/setblock {at} minecraft:air strict', f'/setblock {at} {block} strict')
         ops += [
             cmd(f'/item replace block {at} container.0 with minecraft:book 2'),
@@ -1490,7 +1455,7 @@ def item_block_containers():
             cmd(f'/item replace block {at} container.{size} with minecraft:book'),
             cmd(f'/execute if items block {at} container.* minecraft:book'),
             cmd(f'/execute if items block {at} container.* *'),
-            cmd(f'/item modify block {at} container.0 {{type:"minecraft:set_count",count:1}}'),
+            cmd(f'/item modify block {at} container.0 {{function:"minecraft:set_count",count:1}}'),
             cmd(f'/item replace block {chest} container.0 from block {at} container.0'),
             cmd(f'/data get block {chest} Items[0]'),
             cmd(f'/data get block {at} Items'),
@@ -1565,7 +1530,7 @@ def item_block_containers():
         ops += [
             cmd(f'/loot insert {at} loot minecraft:blocks/dirt'),
             cmd(f'/item replace block {at} container.0 with minecraft:book'),
-            cmd(f'/item modify block {at} container.0 {{type:"minecraft:set_count",count:1}}'),
+            cmd(f'/item modify block {at} container.0 {{function:"minecraft:set_count",count:1}}'),
             cmd(f'/item replace block {chest} container.0 from block {at} container.0'),
             cmd(f'/execute if items block {at} container.* *'),
         ]
@@ -1671,22 +1636,7 @@ def world_misc():
         cmd('/spectate'),
         cmd('/spectate @e[tag=nothing,limit=1]'),
         cmd('/gamemode creative'),
-        # The waypoint manager is a HashSet of entities (identity hash order),
-        # so at most one transmitter at a time. Range changes take effect when
-        # the entity ticks.
-        cmd('/attribute @s minecraft:waypoint_transmit_range base set 0'),
-        cmd('/waypoint list'),
-        {'op': 'tick', 'n': 1},
-        cmd('/waypoint list'),
-        cmd('/attribute @e[type=minecraft:pig,tag=w,limit=1] minecraft:waypoint_transmit_range base set 100'),
-        cmd('/attribute @e[type=minecraft:pig,tag=w,limit=1] minecraft:waypoint_transmit_range get'),
-        cmd('/waypoint list'),
-        {'op': 'tick', 'n': 1},
-        cmd('/waypoint list'),
-        cmd('/waypoint modify @e[type=minecraft:pig,tag=w,limit=1] color gold'),
-        cmd('/waypoint modify @e[tag=mk,limit=1] color gold'),
-        cmd('/waypoint list'),
-        cmd('/waypoint modify @e[tag=w] color gold'),
+        # 1.21.5 has no /waypoint command or waypoint_transmit_range attribute.
         cmd('/attribute @e[type=minecraft:armor_stand,tag=w,limit=1] minecraft:max_health get'),
         cmd('/attribute @e[type=minecraft:armor_stand,tag=w,limit=1] minecraft:scale modifier add harness:big 1 add_multiplied_base'),
         cmd('/attribute @e[type=minecraft:armor_stand,tag=w,limit=1] minecraft:scale get'),
@@ -1696,28 +1646,10 @@ def world_misc():
         cmd('/attribute @e[type=minecraft:armor_stand,tag=w,limit=1] minecraft:scale modifier remove harness:big'),
         cmd('/attribute @e[type=minecraft:armor_stand,tag=w,limit=1] minecraft:attack_damage get'),
         cmd('/attribute @e[tag=mk,limit=1] minecraft:scale get'),
-        cmd('/attribute @e[type=minecraft:pig,tag=w,limit=1] minecraft:waypoint_transmit_range base set 0'),
-        {'op': 'tick', 'n': 1},
-        cmd('/waypoint list'),
-        cmd('/waypoint modify @e[type=minecraft:pig,tag=w,limit=1] style set minecraft:bowtie'),
-        cmd('/waypoint list'),
-        {'op': 'tick', 'n': 1},
-        cmd('/waypoint list'),
         cmd('/kill @e[type=minecraft:pig,tag=w]'),
         {'op': 'tick', 'n': 1},
-        cmd('/waypoint list'),
         {'op': 'tick', 'n': 25},
-        cmd('/waypoint list'),
-        cmd('/attribute @s minecraft:waypoint_transmit_range base reset'),
-        {'op': 'tick', 'n': 1},
-        cmd('/waypoint list'),
-        cmd('/dialog show @s minecraft:custom_options'),
-        cmd('/dialog show @s minecraft:nonexistent'),
-        cmd('/dialog show @s {type:"minecraft:confirmation",title:"Sure?",yes:{label:"Yes"},no:{label:"No"}}'),
-        cmd('/dialog show @s {type:"minecraft:notice"}'),
-        cmd('/dialog show @e[tag=w] minecraft:server_links'),
-        cmd('/dialog clear @e[tag=w]'),
-        cmd('/dialog clear @s'),
+        # 1.21.5 has no /dialog command.
         cmd('/spreadplayers 8 8 0 1 false @s'),
         cmd('/spreadplayers 8 8 5 1 false @s'),
         cmd('/spreadplayers 8 8 0 1 under 100 false @s'),
@@ -1913,12 +1845,6 @@ def ticking():
         cmd('/tick sprint stop'),
         cmd('/tick rate 1'),
         cmd('/tick rate 20'),
-        cmd('/stopwatch create harness:t'),
-        cmd('/stopwatch restart harness:t'),
-        cmd('/stopwatch restart harness:missing'),
-        cmd('/stopwatch remove harness:t'),
-        cmd('/stopwatch remove harness:t'),
-        cmd('/stopwatch remove harness:a'),
         cmd('/random value 1..100 harness:seq'),
         cmd('/random value 1..100 harness:seq'),
         cmd('/random roll 1..6 harness:dice'),
@@ -1942,6 +1868,7 @@ def ticking():
     ]
 
 
+# 26.3-only /compute command; gated out of groups() for the 1.21.5 oracle.
 def compute():
     return [
         cmd('/compute default integer 5'),
@@ -2156,10 +2083,11 @@ def inline_execute_predicates():
         for argument in (f'h286_inline:{name}', json.dumps(value, separators=(',', ':'))):
             for sign in ('if', 'unless'):
                 cases.append((f'execute {sign} predicate {argument}', int(truth == (sign == 'if'))))
-    for value in ('h286_inline:missing', '{}', '{type:"minecraft:all_of"}',
-                  '{type:"minecraft:inverted"}', '{type:"h286_inline:missing"}',
-                  '{type:"minecraft:all_of",terms:[{}]}',
-                  '{type:"minecraft:inverted",term:{}}'):
+    # 1.21.5 keys inline loot conditions by condition (and functions by function).
+    for value in ('h286_inline:missing', '{}', '{condition:"minecraft:all_of"}',
+                  '{condition:"minecraft:inverted"}', '{condition:"h286_inline:missing"}',
+                  '{condition:"minecraft:all_of",terms:[{}]}',
+                  '{condition:"minecraft:inverted",term:{}}'):
         for sign in ('if', 'unless'):
             # Observe parse failure stores independently; do not assume callbacks fire.
             cases.append((f'execute {sign} predicate {value}', -99))
@@ -2185,6 +2113,7 @@ def inline_execute_predicates():
         '/scoreboard objectives remove inline_pred')
 
 
+# 26.3-only /time of <dimension> commands; gated out of groups() for 1.21.5.
 def end_clock_commands():
     """No observation ticks: independent built-in clocks and command callbacks."""
     ops = [*setup('/tick freeze', '/gamerule doDaylightCycle false',
@@ -2707,7 +2636,7 @@ def mob_fire_resistance_damage():
     ops = setup('/forceload add 0 0')
     case = 0
     fire_types = ('campfire', 'fireball', 'hot_floor', 'in_fire', 'lava',
-                  'on_fire', 'sulfur_cube_hot', 'unattributed_fireball')
+                  'on_fire', 'unattributed_fireball')  # 1.21.5 has no sulfur_cube_hot.
     cases = [(damage, variant) for damage in fire_types
              for variant in ('normal', 'fire_resistance', 'resistance', 'invulnerable')]
     cases += [('cactus', 'fire_resistance'), ('generic', 'fire_resistance')]
@@ -2992,7 +2921,7 @@ def forceload_query_order():
         cmd('/forceload query 32 0'),
         cmd('/forceload add -16 0'),
         cmd('/forceload add 0 -16'),
-        # Java 26.3: [0,-1], [2,0], [-1,0]. These replies say nothing
+        # Query order: [0,-1], [2,0], [-1,0]. These replies say nothing
         # about whether the force-loaded chunks have finished loading.
         cmd('/forceload query'),
         cmd('/forceload remove 32 0'),
@@ -3084,7 +3013,7 @@ def marker_data_mutation():
             cmd(f'/kill {marker}', expect_result=1), cmd(f'/kill {pig}', expect_result=1)]
     return ops + setup(f'/scoreboard objectives remove {objective}', '/forceload remove 0 0')
 def recipe_special_arguments():
-    """Recipe commands reject specials before book mutation; displays still count (#8883)."""
+    """Recipe commands reject specials before book mutation; 1.21.5 has 1361 unlockable recipes (#8883)."""
     objective = 'recipe_result'
     ops = setup(f'/scoreboard objectives add {objective} dummy', '/recipe take @s *')
     ops.append(cmd('/execute if entity @s[type=player]', expect_result=1))
@@ -3098,23 +3027,27 @@ def recipe_special_arguments():
             cmd(f'/scoreboard players get success {objective}', expect_result=int(expected > 0))]
 
     for recipe_id, displays in [('minecraft:crafting_table', 1),
-                                ('minecraft:leather_helmet_dyed', 1),
-                                ('minecraft:tipped_arrow', 1), ('minecraft:map_cloning', 8)]:
+                                ('minecraft:leather_helmet', 1)]:
         for verb, expected in [('give', displays), ('give', 0), ('take', displays), ('take', 0)]:
             ops += recipe(verb, recipe_id, expected)
-    special = ['black_banner_duplicate', 'book_cloning', 'decorated_pot',
-               'firework_rocket', 'repair_item', 'shield_decoration']
+    # 1.21.5 has 1373 recipe files; the 12 crafting_special_* and
+    # crafting_decorated_pot recipes are skipped by RecipeBook.add, leaving
+    # 1361 unlockable recipes.
+    special = ['armor_dye', 'banner_duplicate', 'book_cloning', 'decorated_pot',
+               'firework_rocket', 'firework_star', 'firework_star_fade',
+               'map_cloning', 'map_extending', 'repair_item', 'shield_decoration',
+               'tipped_arrow']
     invalid = special + ['h206_no_such_recipe', 'lingering_potion_awkward_blaze_powder']
     for recipe_id in invalid:
         for verb in ('give', 'take'):
             ops += recipe(verb, 'minecraft:' + recipe_id, 0)
-    ops += recipe('give', '*', 1746)
+    ops += recipe('give', '*', 1361)
     ops += recipe('give', '*', 0)
     # Explicit argument rejection is independent of whether the book is empty or full.
     for recipe_id in invalid:
         for verb in ('give', 'take'):
             ops += recipe(verb, 'minecraft:' + recipe_id, 0)
-    ops += recipe('take', '*', 1746)
+    ops += recipe('take', '*', 1361)
     ops += recipe('take', '*', 0)
     return ops + setup(f'/scoreboard objectives remove {objective}')
 def mob_effect_update_result():
@@ -3428,11 +3361,12 @@ def axolotl_hunting_memory():
                     'if block ~ ~ ~ minecraft:water', expect_result=1),
                 cmd(memory, expect_result=1)]
 
-    # NbtOps boolean numbers use doubleValue()!=0, including fractions and integers over a byte.
+    # NbtOps boolean numbers use getAsByte()!=0: 256 wraps to zero and
+    # fractional values truncate to zero, so only a nonzero low byte is true.
     codecs = [(v, '5L', b, 5) for v, b in [
         ('2b', True), ('-1b', True), ('0s', False), ('1s', True), ('0', False),
-        ('256', True), ('257', True), ('0L', False), ('1L', True), ('0f', False),
-        ('0.5f', True), ('-0.5f', True), ('0d', False), ('0.5d', True),
+        ('256', False), ('257', True), ('0L', False), ('1L', True), ('0f', False),
+        ('0.5f', False), ('-0.5f', False), ('0d', False), ('0.5d', False),
         ('"true"', None), ('{}', None), (None, None)]]
     codecs += [('0b', t, False, expected) for t, expected in [
         ('3', 3), ('3b', 3), ('3s', 3), ('3.5d', 3), ('"invalid"', None)]]
@@ -3471,6 +3405,7 @@ def axolotl_hunting_memory():
                        '/forceload remove 0 0')
 
 
+# 26.3-only mannequin entity; gated out of groups() for 1.21.5.
 def mannequin_pose_anchors():
     """Saved mannequin pose -> existing live dimensions -> exact eye anchor."""
     ops = setup('/tp @s 40.5 230 8.5', '/forceload add 32 0 63 31')
@@ -3479,7 +3414,7 @@ def mannequin_pose_anchors():
             for x, z in ((32, 0), (48, 0), (32, 16), (48, 16))]
     ops += setup('/tick freeze', '/fill 32 200 0 47 204 15 air')
     # Raw pose getter normalization is separate; this gate pins live anchors.
-    # Java 26.3 scale-1 eye positions, independent of Horizon's pose math.
+    # 26.3 scale-1 eye positions, independent of Horizon's pose math.
     cases = ((None, '201.62000000476837'), ('standing', '201.62000000476837'),
              ('crouching', '201.2699999809265'), ('swimming', '200.40000000596046'),
              ('fall_flying', '200.40000000596046'), ('sleeping', '200.20000000298023'),
@@ -3512,12 +3447,18 @@ def mannequin_pose_anchors():
 
 
 def primed_tnt_block_state():
-    """PrimedTnt decodes block_state and saves its canonical live state."""
-    cases = [None, '"minecraft:tnt"', '"minecraft:tnt[unstable=true]"',
-             '"minecraft:stone"', '{id:"minecraft:tnt",properties:{unstable:"true"}}',
-             '{id:"minecraft:oak_log",properties:{axis:"x"}}', '"audit_missing:block"']
-    expected = ['"minecraft:tnt"', '"minecraft:tnt"', '"minecraft:tnt"',
-                '"minecraft:stone"', cases[4], cases[5], '"minecraft:tnt"']
+    """PrimedTnt decodes the 1.21.5 compound block_state and saves its canonical live state."""
+    default = '{Name:"minecraft:tnt",Properties:{unstable:"false"}}'
+    cases = [None, default, '{Name:"minecraft:tnt"}',
+             '{Name:"minecraft:tnt",Properties:{unstable:"true"}}',
+             '{Name:"minecraft:stone"}',
+             '{Name:"minecraft:oak_log",Properties:{axis:"x"}}',
+             '{Name:"audit_missing:block"}']
+    expected = [default, default, default,
+                '{Name:"minecraft:tnt",Properties:{unstable:"true"}}',
+                '{Name:"minecraft:stone"}',
+                '{Name:"minecraft:oak_log",Properties:{axis:"x"}}',
+                default]
     ops = setup('/forceload add 0 16 15 31')
     ops.append(cmd('/execute if loaded 0 206 28', expect_result=1))
     for i, state in enumerate(cases):
@@ -3563,7 +3504,7 @@ def hurting_projectile_float_inertia():
 
 
 def allay_invalid_brain_retention():
-    """Live failed Brain loads retain LIKED_PLAYER; valid empty memories clear it."""
+    """Whole-Brain decode failures retain LIKED_PLAYER; cleared memories clear it."""
     ops = setup('/setblock 6 199 6 stone', '/scoreboard objectives add h226 dummy',
                 '/execute store result score before h226 run time query gametime')
     ops.append(cmd('/execute if loaded 6 200 6', expect_result=1))
@@ -3571,9 +3512,9 @@ def allay_invalid_brain_retention():
         ('remove', 'Brain', True),
         ('modify', 'Brain set value 0', True),
         ('modify', 'Brain set value "bad"', True),
-        ('modify', 'Brain set value {}', True),
-        ('remove', 'Brain.memories', True),
-        ('modify', 'Brain.memories set value 0', True),
+        ('modify', 'Brain set value {}', False),
+        ('remove', 'Brain.memories', False),
+        ('modify', 'Brain.memories set value 0', False),
         ('remove', 'Brain.memories."minecraft:liked_player"', False),
         ('modify', 'Brain set value {memories:{}}', False),
         ('modify', 'Brain.memories set value {}', False),
@@ -3604,7 +3545,7 @@ def allay_invalid_brain_retention():
 
 def large_fireball_fire():
     """LargeFireball.onHit fire eligibility, not random fire count/positions."""
-    ops = setup('/gamerule randomTickSpeed 0', '/gamerule fire_spread_radius_around_player 0',
+    ops = setup('/gamerule randomTickSpeed 0', '/gamerule doFireTick false',
                 '/gamemode spectator', '/tp @s 40.5 230 16.5', '/forceload add 0 0 95 31',
                 '/scoreboard objectives add fire_probe dummy')
     # Two bounded entity-ticking settle windows cover all six chunk columns;
@@ -3653,7 +3594,7 @@ def large_fireball_fire():
                     comparison='positive_result'),
                 cmd(f'/execute if score #fire fire_probe matches {"1.." if griefing and not tnt else "0"}', expect_result=1)]
     return ops + setup('/kill @e[tag=fireball_fire_actor]', '/scoreboard objectives remove fire_probe',
-                       '/gamerule mobGriefing true', '/gamerule fire_spread_radius_around_player 128',
+                       '/gamerule mobGriefing true', '/gamerule doFireTick true',
                        '/gamerule randomTickSpeed 3', '/tick unfreeze',
                        '/gamemode creative', '/tp @s 8.5 230 8.5')
 
@@ -3880,6 +3821,7 @@ def projectile_saved_uuid():
 
 
 
+# 26.3-only sulfur_cube entity; gated out of groups() for 1.21.5.
 def sulfur_cube_loaded_health():
     # Size is saved as physical size minus one. Babies age even with NoAI.
     cases = [(0, None, -24000, 4), (1, None, 0, 8),
@@ -4000,6 +3942,7 @@ def numeric_array_edits(include_storage_side_effects=False):
 
 
 
+# 26.3-only sulfur_cube entity; gated out of groups() for 1.21.5.
 def sulfur_cube_fuse_ticks(immediate_power=False):
     """SulfurCube.tickFuse runs with NoAI; customServerAiStep timers do not (#9018)."""
     ops = setup('/forceload add 0 0 79 15',
@@ -4104,7 +4047,7 @@ def sulfur_cube_fuse_ticks(immediate_power=False):
 def mob_nbt_damage_cooldown():
     """Unrelated NBT edits retain a live mob's internal damage protection."""
     objective = 'rewrite_hit'
-    out = setup('/gamerule minecraft:spawn_mobs false', '/forceload remove 0 0 31 15')
+    out = setup('/gamerule doMobSpawning false', '/forceload remove 0 0 31 15')
 
     def check(command, result=1):
         out.append(cmd(command, expect_result=result))
@@ -4131,7 +4074,7 @@ def mob_nbt_damage_cooldown():
         check(f'/scoreboard players operation #clock {objective} -= #before {objective}', elapsed)
 
     check('/tick freeze')
-    check('/gamerule minecraft:spawn_mobs', 0)
+    check('/gamerule doMobSpawning', 0)
     check('/forceload add 0 0 31 15', 2)
     out.append({'op': 'settle'})
     check('/execute if loaded 0 200 0')
@@ -4320,6 +4263,7 @@ def mob_full_resistance_hits():
 
 
 
+# 26.3-only sulfur_cube entity; gated out of groups() for 1.21.5.
 def sulfur_cube_mob_contact():
     """Actual mob ticks deliver hot-body contact damage, including NoAI (#9028)."""
     ops = setup('/forceload add 0 0 15 15', '/fill 0 199 0 15 199 15 stone',
@@ -4369,6 +4313,7 @@ def sulfur_cube_mob_contact():
 
 
 
+# 26.3-only nautilus entities; gated out of groups() for 1.21.5.
 def nautilus_saved_sitting():
     """TamableAnimal's ordered Sitting flag survives nautilus NBT edits (#9055).
 
@@ -4439,6 +4384,7 @@ def nautilus_saved_sitting():
 
 
 
+# 26.3-only zombie_nautilus entity; gated out of groups() for 1.21.5.
 def zombie_nautilus_ignored_age():
     """Ignored zombie-nautilus age keys must not survive raw NBT (#9082).
 
@@ -4518,6 +4464,8 @@ def zombie_nautilus_ignored_age():
 
 
 
+# 26.3-only structured item slots, /item fill, /item override and /execute if slots;
+# gated out of groups() for 1.21.5 (only literal item slots exist).
 def structured_item_slots():
     range3 = '{type:"minecraft:slot_range",slots:"container.3"}'
     range5 = '{type:"minecraft:slot_range",slots:"container.5"}'
@@ -4538,7 +4486,7 @@ def structured_item_slots():
     ops += clear() + [cmd('/item replace block 4 200 4 ' + group + ' with apple')] + state()
     ops += [cmd('/item override block 4 200 4 ' + group + ' with gold_ingot')] + state()
     ops += [cmd('/item fill block 4 200 4 ' + group + ' with apple'),
-            cmd('/item modify block 4 200 4 ' + group + ' {type:"minecraft:set_count",count:3}')] + state()
+            cmd('/item modify block 4 200 4 ' + group + ' {function:"minecraft:set_count",count:3}')] + state()
     ops += [cmd('/item replace block 6 200 4 container.0 from block 4 200 4 ' + group)] + state()
     ops += [cmd('/execute if slots block 4 200 4 ' + group),
             cmd('/execute if items block 4 200 4 ' + group + ' apple'),
@@ -4560,7 +4508,7 @@ def structured_item_slots():
     ops += [cmd('/item fill block 4 200 4 ' + explicit_group + ' with emerald')] + state()
     ops += clear() + setup('/item fill block 4 200 4 container.5 with apple')
     limited_filter = '{type:"minecraft:limit_slots",limit:1,slot_source:' + filtered + '}'
-    ops += [cmd('/item modify block 4 200 4 ' + limited_filter + ' {type:"minecraft:set_count",count:7}')] + state()
+    ops += [cmd('/item modify block 4 200 4 ' + limited_filter + ' {function:"minecraft:set_count",count:7}')] + state()
     # The repeated filtered slot stops matching after its first write.
     repeated_filter = '{type:"minecraft:filtered",item_filter:{items:"minecraft:apple"},slot_source:[' + range5 + ',' + range5 + ']}'
     ops += [cmd('/item fill block 4 200 4 ' + repeated_filter + ' with diamond')] + state()
@@ -4695,10 +4643,11 @@ def decorated_pot_data(string_sherd=False):
         else:
             ops.append(cmd('/data get block 4 200 4 item.count', expect_result=count))
     ops += setup('/setblock 4 200 4 air')
-    sherd = ('"minecraft:angler_pottery_sherd"' if string_sherd else
-             '{id:"minecraft:angler_pottery_sherd"}')
+    # 1.21.5 PotDecorations stores four item ids in back, left, right, front order
+    # (Items.BRICK for an empty side); the 26.3 string/item-stack diagnostic is gone.
+    sherds = '["minecraft:brick","minecraft:brick","minecraft:brick","minecraft:angler_pottery_sherd"]'
     ops += [cmd('/setblock 4 200 4 decorated_pot{item:{id:"minecraft:wheat",count:3},'
-                f'sherds:{{front:{sherd}}}}}', expect_result=1),
+                f'sherds:{sherds}}}', expect_result=1),
             cmd('/data get block 4 200 4 id'),
             cmd('/data get block 4 200 4 item.count', expect_result=3),
             cmd('/data get block 4 200 4 sherds')]
@@ -5266,7 +5215,7 @@ def mob_team_command_names():
         out.append(cmd(command, expect_result=result))
 
     check('/tick freeze')
-    check('/gamerule minecraft:spawn_mobs', 0)
+    check('/gamerule doMobSpawning', 0)
     out.extend(setup('/forceload remove 0 0'))
     check('/forceload add 0 0')
     out.append({'op': 'settle'})
@@ -5325,7 +5274,7 @@ def mob_team_command_names():
 
 
 def reinforcement_room(legacy=False):
-    ops = setup('/tick freeze', '/gamerule doMobSpawning false', '/gamerule spawn_monsters true',
+    ops = setup('/tick freeze', '/gamerule doMobSpawning false',
                 '/gamerule doMobLoot false', '/gamerule doDaylightCycle false', '/scoreboard objectives add h300 dummy',
                 '/forceload add -64 -64 63 63', '/tp @s 0.5 -63 3.5 0 0')
     ops += [{'op': 'settle'}]
@@ -5355,7 +5304,7 @@ def reinforcement_room(legacy=False):
     ops += setup('/gamerule doMobSpawning true', '/kill @e[type=zombie]', '/kill @e[type=zombified_piglin]',
                  '/execute store result score start h300 run time query gametime',
                  '/data modify storage h300:actor uuid set from entity @s UUID')
-    ops += [cmd('/gamerule doMobSpawning', expect_result=1), cmd('/gamerule spawn_monsters', expect_result=1),
+    ops += [cmd('/gamerule doMobSpawning', expect_result=1),
             cmd('/execute if entity @s[type=player,nbt={Pos:[0.5d,-63d,3.5d],Health:20f}]', expect_result=1)]
     return ops
 
@@ -5402,7 +5351,7 @@ def command_zombie_reinforcements(once=False, raw=False, legacy=False):
             out += read(f'data get entity {target} Pos[{axis}]', 1, 'coordinate', 'h300')
             out += [cmd(f'/execute if score coordinate h300 matches {bounds}', expect_result=1)]
         out += [cmd(f'/execute at {target} if block ~ ~-1 ~ stone', expect_result=1)]
-        out += read(f'attribute {target} minecraft:knockback_resistance modifier value get minecraft:random_spawn_bonus 1000', 1)
+        out += read(f'attribute {target} minecraft:follow_range modifier value get minecraft:zombie_random_spawn_bonus 1000', 1)
         out += [cmd('/execute if score #value parity matches 0..50', expect_result=1)]
         if not legacy:
             # A random baby may be a chicken jockey. These strict conditional
@@ -5462,10 +5411,10 @@ def command_zombie_reinforcements(once=False, raw=False, legacy=False):
             # These are the same six original reads, with their failure flags retained separately.
             ops += read('attribute @e[tag=origin,limit=1] minecraft:spawn_reinforcements base get 1000', 1)
             ops += original(difficulty + '/summoned base range', '/execute if score #value parity matches 0..100')
-            ops += read('attribute @e[tag=origin,limit=1] minecraft:knockback_resistance modifier value get minecraft:random_spawn_bonus 1000', 0)
-            ops += original(difficulty + '/summoned knockback range', '/execute if score #value parity matches 0..50')
-            ops += setup('/execute store success score #value parity run attribute @e[tag=origin,limit=1] minecraft:knockback_resistance modifier value get minecraft:random_spawn_bonus')
-            ops += original(difficulty + '/summoned knockback exists', '/execute if score #value parity matches 1')
+            ops += read('attribute @e[tag=origin,limit=1] minecraft:follow_range modifier value get minecraft:zombie_random_spawn_bonus 1000', 0)
+            ops += original(difficulty + '/summoned follow range', '/execute if score #value parity matches 0..50')
+            ops += setup('/execute store success score #value parity run attribute @e[tag=origin,limit=1] minecraft:follow_range modifier value get minecraft:zombie_random_spawn_bonus')
+            ops += original(difficulty + '/summoned follow range exists', '/execute if score #value parity matches 1')
             ops += chance('@e[tag=origin,limit=1]')
             ops += original(difficulty + '/first hurt', '/damage @e[tag=origin,limit=1] 1 minecraft:player_attack by @s')
             ops += original(difficulty + '/birth', '/execute if entity @e[type=zombie,tag=!origin]')
@@ -5552,7 +5501,9 @@ def groups():
         ('named weather predicates', named_weather_predicates()),
         ('named smoke predicates', named_smoke_predicates()),
         ('mining_efficiency_9021', mining_efficiency_9021()),
-        ('structured item slots', structured_item_slots()),
+        # 1.21.5 has no structured slot sources, /item fill, /item override
+        # or /execute if slots; only literal item slots exist.
+        # ('structured item slots', structured_item_slots()),
         ('loaded potion clouds', loaded_clouds(cmd, setup)),
         ('server clock', server_clock()),
         ('inline execute predicates', inline_execute_predicates()),
@@ -5561,7 +5512,8 @@ def groups():
         ('decorated pot data', decorated_pot_data()),
         ('comparator output data', comparator_output_data()),
         ('hopper empty slot limits', hopper_empty_slot_limits()),
-        ('End clock commands', end_clock_commands()),
+        # 1.21.5 has no /time of <dimension> clock commands.
+        # ('End clock commands', end_clock_commands()),
         ('client commands', client_commands()),
         ('game state', game_state()),
         ('player state', player_state()),
@@ -5570,8 +5522,9 @@ def groups():
         ('setblock destroy air', setblock_destroy_air()),
         ('forceload query order', forceload_query_order()),
         ('entities', entities()),
-        ('zombie nautilus ignored age', zombie_nautilus_ignored_age()),
-        ('nautilus saved Sitting', nautilus_saved_sitting()),
+        # 1.21.5 has no nautilus or zombie_nautilus entities.
+        # ('zombie nautilus ignored age', zombie_nautilus_ignored_age()),
+        # ('nautilus saved Sitting', nautilus_saved_sitting()),
         ('axolotl hunting memory', axolotl_hunting_memory()),
         ('marker data mutation', marker_data_mutation()),
         ('mob effect update result', mob_effect_update_result()),
@@ -5590,8 +5543,9 @@ def groups():
         ('mob armor damage', mob_armor_damage()),
         ('mob max health bounds', mob_max_health_bounds()),
         ('creeper custom fuse', creeper_custom_fuse()),
-        ('sulfur cube mob contact', sulfur_cube_mob_contact()),
-        ('sulfur cube fuse ticks', sulfur_cube_fuse_ticks()),
+        # 1.21.5 has no sulfur_cube entity.
+        # ('sulfur cube mob contact', sulfur_cube_mob_contact()),
+        # ('sulfur cube fuse ticks', sulfur_cube_fuse_ticks()),
         ('wither spawn', wither_spawn()),
         ('riding teleport', riding_teleport()),
         ('piston entity tick order', piston_entity_tick_order()),
@@ -5604,7 +5558,8 @@ def groups():
         ('scores, teams and bossbars', scores()),
         ('bossbar list order', bossbar_list_order()),
         ('large fireball fire', large_fireball_fire()),
-        ('mannequin pose anchors', mannequin_pose_anchors()),
+        # 1.21.5 has no mannequin entity.
+        # ('mannequin pose anchors', mannequin_pose_anchors()),
         ('item command damage', item_command_damage()),
         ('execute', execute()),
         ('projectile origin', projectile_origin()),
@@ -5637,10 +5592,12 @@ def groups():
         ('functions and packs', functions_and_packs()),
         ('mob NBT damage cooldown', mob_nbt_damage_cooldown()),
         ('mob full resistance hits', mob_full_resistance_hits()),
-        ('sulfur cube loaded health', sulfur_cube_loaded_health()),
+        # 1.21.5 has no sulfur_cube entity.
+        # ('sulfur cube loaded health', sulfur_cube_loaded_health()),
         ('function return feedback', function_return_feedback()),
         ('ticking and random', ticking()),
-        ('compute', compute()),
+        # 1.21.5 has no /compute command.
+        # ('compute', compute()),
         ('social and scoreboard', social()),
         ('test', test_command()),
         ('wither breaks', wither_breaks()),

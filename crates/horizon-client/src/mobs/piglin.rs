@@ -104,6 +104,9 @@ pub struct Memories {
     pub walk_off: i32,
     /// `ADMIRING_DISABLED`: the ticks left.
     pub admire_disabled: i32,
+    /// A `broadcastUniversalAnger` event reached this piglin: its next tick
+    /// picks the nearest visible attackable player (`NEAREST_VISIBLE_ATTACKABLE_PLAYER`).
+    pub pending_universal_anger: bool,
 }
 impl Memories {
     /// `StartAdmiringItemIfSeen.create(119)` (core activity) and the admire
@@ -613,7 +616,7 @@ fn dismount_or_skip_mounting(m: &mut Mob, w: &MobWorld) {
     m.extra.piglin.ride = None;
 }
 /// `LivingEntity.stopRiding`: get off the vehicle, onto the spot
-/// `Animal.getDismountLocationForPassenger` finds beside it.
+/// `getDismountLocationForPassenger` finds for it.
 fn dismount(m: &mut Mob, w: &MobWorld) {
     let Some(vehicle) = m.extra.mount else { return };
     let at = w
@@ -749,6 +752,39 @@ fn attackable(m: &mut Mob, w: &MobWorld, who: Who, check_sight: bool) -> bool {
         }
     }
 }
+/// `PiglinBruteAi.findNearestValidAttackTarget`: the brute's anger target
+/// while it can be attacked ignoring line of sight, else the nearest visible
+/// attackable player, else the nearest visible wither skeleton or wither.
+fn find_nearest_valid_attack_target(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+    if m.extra.anger > 0
+        && let Some(who) = m.ai.target
+        && attackable(m, w, who, false)
+    {
+        return Some(who);
+    }
+    if let Some(who) = nearest_visible_targetable_player(m, w) {
+        return Some(who);
+    }
+    living_near(m, w).into_iter().find(|&who| {
+        let Who::Mob(id) = who else { return false };
+        w.seen(id)
+            .is_some_and(|s| matches!(s.species, Species::WitherSkeleton | Species::Wither))
+            && visible(m, w, who)
+    })
+}
+/// `PiglinBruteAi.isNearestValidAttackTarget`: whether `target` is the brute's
+/// current nearest valid attack target, which `StopAttackingIfTargetInvalid`
+/// checks every tick of the fight activity.
+fn is_nearest_valid_attack_target(m: &mut Mob, w: &MobWorld, target: Who) -> bool {
+    find_nearest_valid_attack_target(m, w) == Some(target)
+}
+/// `PiglinBruteAi.setAngerTarget`: the brute's target for 600 ticks
+/// (`ANGRY_AT`; the `CANT_REACH_WALK_TARGET_SINCE` memory it erases is not
+/// modelled here).
+fn set_brute_anger_target(m: &mut Mob, who: Who) {
+    m.extra.anger = 600;
+    m.ai.target = Some(who);
+}
 /// `HoglinAi.maybeRetaliate`: the tests for an adult. It does not take on a
 /// piglin while it retreats, nor a hoglin, nor an attacker more than 4
 /// blocks further away than its target, nor one it cannot attack.
@@ -825,6 +861,46 @@ fn broadcast_anger(m: &Mob, w: &MobWorld, by: Who, at: Vec3, events: &mut Vec<Mo
         events.push(MobEvent::SetTarget { mob, target: by });
     }
 }
+/// `PiglinAi.getNearestVisibleTargetablePlayer`: the `PlayerSensor`'s
+/// nearest visible attackable player, empty when no player is in range, in
+/// sight and attackable.
+pub fn nearest_visible_targetable_player(m: &mut Mob, w: &MobWorld) -> Option<Who> {
+    attackable(m, w, Who::Player, true).then_some(Who::Player)
+}
+/// `PiglinAi.setAngerTarget`: the 600-tick anger target.
+fn set_anger_target(m: &mut Mob, who: Who) {
+    m.extra.anger = 600;
+    m.ai.target = Some(who);
+}
+/// `PiglinAi.setAngerTargetToNearestTargetablePlayerIfFound`: the nearest
+/// visible attackable player, else the attacker.
+fn set_anger_target_to_nearest_targetable_player_if_found(
+    m: &mut Mob,
+    w: &MobWorld,
+    by: Who,
+) {
+    let who = nearest_visible_targetable_player(m, w).unwrap_or(by);
+    set_anger_target(m, who);
+}
+/// `PiglinAi.broadcastUniversalAnger`: every adult piglin (brutes too)
+/// within the source's follow range is told to pick the nearest visible
+/// attackable player on its next tick.
+fn broadcast_universal_anger(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    let range = m.attrs.follow_range;
+    let id = m.id;
+    let others: Vec<u32> = w
+        .nearby(m.position, range, |s| {
+            s.id != id
+                && !s.baby
+                && s.alive
+                && matches!(s.species, Species::Piglin | Species::PiglinBrute)
+        })
+        .map(|s| s.id)
+        .collect();
+    for mob in others {
+        events.push(MobEvent::UniversalAnger { mob });
+    }
+}
 /// `PiglinAi.maybeRetaliate`: the tests. Not while retreating, only against
 /// an attacker it can attack and that is not more than 4 blocks further away
 /// than its target.
@@ -888,9 +964,16 @@ fn piglin_hurt(
         broadcast_retreat(m, w, by, at, events);
         m.ai.last_hurt_by = None;
     } else if piglin_retaliates(m, w, by, at) {
-        // `maybeRetaliate`: `broadcastAngerTarget` calls the adult piglins around it
-        // to the attacker, a brute's as a piglin's: the piglins and the brutes.
-        broadcast_anger(m, w, by, at, events);
+        if by == Who::Player && w.universal_anger {
+            // `maybeRetaliate`: with universal anger, aim at the nearest visible
+            // attackable player and anger every adult piglin around it.
+            set_anger_target_to_nearest_targetable_player_if_found(m, w, by);
+            broadcast_universal_anger(m, w, events);
+        } else {
+            // `maybeRetaliate`: `broadcastAngerTarget` calls the adult piglins around it
+            // to the attacker, a brute's as a piglin's: the piglins and the brutes.
+            broadcast_anger(m, w, by, at, events);
+        }
     } else {
         m.ai.last_hurt_by = None;
     }
@@ -899,6 +982,14 @@ fn piglin_hurt(
 /// mobs broadcast to it, the hit `wasHurtBy` reacts to and, for a piglin,
 /// its celebration.
 pub fn before_goals(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<MobEvent>) {
+    // `PiglinAi.broadcastUniversalAnger`: the anger target is chosen by the
+    // receiving piglin's own sight.
+    if m.extra.piglin.pending_universal_anger {
+        m.extra.piglin.pending_universal_anger = false;
+        if let Some(who) = nearest_visible_targetable_player(m, w) {
+            set_anger_target(m, who);
+        }
+    }
     for (from, at) in std::mem::take(&mut m.extra.piglin.retreats) {
         retreat_from_nearest(m, w, lr, from, at);
     }
@@ -1762,6 +1853,31 @@ pub fn ai_step(
     // `PiglinBrute.customServerAiStep`: `updateActivity`, then
     // `maybePlayActivitySound`, after the goals that pick the brute's target.
     if m.alive() && m.species() == Species::PiglinBrute {
+        // `PiglinBruteAi.wasHurtBy` (`PiglinAi.maybeRetaliate`): a non-piglin
+        // hit gives the brute its 600-tick anger target.
+        if let Some(by) = m.ai.last_hurt_by
+            && m.ai.target == Some(by)
+            && m.ai.last_hurt_by_time != m.extra.piglin.hurt_seen
+        {
+            m.extra.piglin.hurt_seen = m.ai.last_hurt_by_time;
+            let ignored = matches!(
+                by,
+                Who::Mob(id)
+                    if w.seen(id).is_some_and(|s| {
+                        matches!(s.species, Species::Piglin | Species::PiglinBrute)
+                    })
+            );
+            if !ignored {
+                set_brute_anger_target(m, by);
+            }
+        }
+        // `PiglinBruteAi.initFightActivity`: `StopAttackingIfTargetInvalid`
+        // gives up a target that is no longer the nearest valid one.
+        if let Some(target) = m.ai.target
+            && !is_nearest_valid_attack_target(m, w, target)
+        {
+            m.ai.target = None;
+        }
         update_activity(m, w, events);
         maybe_play_brute_sound(m, level_random, events);
     }
@@ -1943,10 +2059,10 @@ pub fn hoglin_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     cx.events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
 }
 /// `AbstractPiglinModel.setupAnim`: the ears flap around their default angle
-/// (30 degrees for adults, 5 for babies).
+/// (30 degrees, for all ages).
 pub fn ears(p: &mut Poses, s: &State) {
     use horizon_core::geometry::trig::DEG_TO_RAD;
-    let default = if s.baby { 5.0 } else { 30.0 } * DEG_TO_RAD;
+    let default = 30.0 * DEG_TO_RAD;
     let freq = s.age * 0.1 + s.pos * 0.5;
     let amp = 0.08 + s.speed * 0.4;
     p.zrot("left_ear", -default - (freq * 1.2).mcos() * amp);
@@ -2242,6 +2358,50 @@ mod hurt_broadcast_tests {
             "the piglin takes the player as its target: {events:?}"
         );
     }
+
+    #[test]
+    fn universal_anger_broadcasts_to_nearby_adults_and_sets_the_target_on_their_tick() {
+        let mut events = Vec::new();
+        let mut target_anger = 0;
+        let mut target_who = None;
+        let ran = with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.0, 64.0, 0.0)));
+            w.universal_anger = true;
+            let mut brute = mob(1, Species::PiglinBrute, Vec3::new(0.0, 64.0, 0.0));
+            brute.ai.last_hurt_by = Some(Who::Player);
+            brute.ai.last_hurt_by_time = 5;
+            let adult = mob(2, Species::Piglin, Vec3::new(3.0, 64.0, 0.0));
+            let mut baby = mob(3, Species::Piglin, Vec3::new(1.0, 64.0, 1.0));
+            baby.extra.age = -1200;
+            let others = [adult.seen(None), baby.seen(None)];
+            w.others = &others;
+            let mut lr = LegacyRandom::new(1);
+            before_goals(&mut brute, &w, &mut lr, &mut events);
+            let mut target = mob(2, Species::Piglin, Vec3::new(3.0, 64.0, 0.0));
+            target.extra.piglin.pending_universal_anger = true;
+            before_goals(&mut target, &w, &mut lr, &mut events);
+            target_anger = target.extra.anger;
+            target_who = target.ai.target;
+        });
+        if !ran {
+            return;
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, MobEvent::UniversalAnger { mob: 2 })),
+            "the nearby adult is told to pick a target: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, MobEvent::UniversalAnger { mob: 3 })),
+            "the baby is not: {events:?}"
+        );
+        assert_eq!(target_anger, 600);
+        assert_eq!(target_who, Some(Who::Player));
+    }
 }
 
 #[cfg(test)]
@@ -2480,6 +2640,72 @@ mod brute_home_tests {
             piglin.extra.home = Some([24, 0, 0]);
             piglin_hurt(&mut piglin, w, &mut lr, &mut events, Who::Mob(999));
             assert_eq!(piglin.extra.home, None, "the piglin drops its celebration");
+        });
+    }
+}
+
+#[cfg(test)]
+mod brute_target_tests {
+    use super::*;
+    use crate::mobs::sensor_scan_tests::kind;
+    use crate::mobs::world::{test_player, with_test_world};
+    use std::sync::Arc;
+
+    fn mob(id: u32, species: Species, at: Vec3) -> Mob {
+        let mut kind = kind();
+        Arc::make_mut(&mut kind).species = species;
+        Mob::new(id, kind, at, 0.0)
+    }
+
+    /// `PiglinBruteAi.setAngerTarget` and
+    /// `PiglinBruteAi.isNearestValidAttackTarget`: the 600-tick anger target
+    /// wins while attackable ignoring sight; otherwise the visible player or
+    /// nemesis does, and a brute drops a target that is no longer the nearest
+    /// valid one.
+    #[test]
+    fn a_brute_keeps_only_its_nearest_valid_target_and_stamps_anger() {
+        with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(2.0, 64.0, 0.0)));
+            let mut brute = mob(1, Species::PiglinBrute, Vec3::new(0.0, 64.0, 0.0));
+            let wither = mob(2, Species::WitherSkeleton, Vec3::new(1.0, 64.0, 0.0));
+            let others = [wither.seen(None)];
+            w.others = &others;
+            // A visible player outranks the wither skeleton.
+            assert!(!is_nearest_valid_attack_target(
+                &mut brute,
+                &w,
+                Who::Mob(2)
+            ));
+            assert!(is_nearest_valid_attack_target(&mut brute, &w, Who::Player));
+            // A brute clears a target that is not the nearest valid one.
+            brute.ai.target = Some(Who::Mob(2));
+            let mut lr = LegacyRandom::new(1);
+            let mut events = Vec::new();
+            ai_step(&mut brute, &w, &mut lr, &mut events);
+            assert_eq!(brute.ai.target, None);
+            // The anger target wins even while a player is visible.
+            set_brute_anger_target(&mut brute, Who::Mob(2));
+            assert_eq!(brute.extra.anger, 600);
+            assert_eq!(brute.ai.target, Some(Who::Mob(2)));
+            assert!(is_nearest_valid_attack_target(
+                &mut brute,
+                &w,
+                Who::Mob(2)
+            ));
+            assert!(!is_nearest_valid_attack_target(
+                &mut brute,
+                &w,
+                Who::Player
+            ));
+            // A hit stamps the 600-tick anger target; its own tick then runs.
+            brute.extra.anger = 0;
+            brute.ai.target = Some(Who::Player);
+            brute.ai.last_hurt_by = Some(Who::Player);
+            brute.ai.last_hurt_by_time = 7;
+            ai_step(&mut brute, &w, &mut lr, &mut events);
+            assert_eq!(brute.extra.anger, 599);
+            assert_eq!(brute.ai.target, Some(Who::Player));
         });
     }
 }

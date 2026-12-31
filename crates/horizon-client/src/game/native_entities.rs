@@ -159,7 +159,7 @@ impl Game<'_> {
         let mut tag = Tag::Compound(tag);
         place_summoned(&mut tag, pos);
         let from = self.mobs.len();
-        let first = self.next_entity + 1;
+        let first = self.next_entity.get() + 1;
         let deferred = (self.tnts.len(), self.falling.len(), self.rockets.len());
         let target = self.spawn_entity_from_nbt(tag);
         // These roots take their id as they load, and a rocket has no command
@@ -286,7 +286,7 @@ impl Game<'_> {
     /// the last announced, or one of the kinds that take their id late and
     /// have none. Reads a counter and five lists' ids; no walk.
     fn joins_pending(&self) -> bool {
-        self.next_entity > self.persist.joined_mark
+        self.next_entity.get() > self.persist.joined_mark
             || self.tnts.iter().any(|t| t.id == 0)
             || self.falling.iter().any(|f| f.id == 0)
             || self.creatures.projectiles.iter().any(|p| p.id == 0)
@@ -348,7 +348,7 @@ impl Game<'_> {
         }
         // Ids taken and never announced (the dragon's parts, another level's
         // entities) must not keep the next flush walking.
-        self.persist.joined_mark = self.persist.joined_mark.max(self.next_entity);
+        self.persist.joined_mark = self.persist.joined_mark.max(self.next_entity.get());
         kept
     }
     /// The entity with the lowest id above the last one announced.
@@ -444,7 +444,7 @@ impl Game<'_> {
                 self.persist.live.push((id, kind, true));
             }
         }
-        self.persist.joined_mark = self.persist.joined_mark.max(self.next_entity);
+        self.persist.joined_mark = self.persist.joined_mark.max(self.next_entity.get());
     }
     /// An entity taken out of the level without leaving it (an item through
     /// an End gateway): forgotten, not told of.

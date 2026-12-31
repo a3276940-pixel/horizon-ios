@@ -79,7 +79,7 @@ pub(super) fn sort(quads: &[ItemQuad]) -> Vec<Face> {
                 corners: std::array::from_fn::<_, 4, _>(|k| Corner {
                     pos: q.pos[k],
                     uv: q.uv[k],
-                    glint_uv: q.gui_glint_uv.unwrap_or(q.foil_uv)[k],
+                    glint_uv: q.gui_glint_uv.or(q.foil_decal_uv).unwrap_or(q.foil_uv)[k],
                     cit_uv: q.foil_uv[k],
                 })
                 .to_vec(),

@@ -192,6 +192,17 @@ impl Game<'_> {
         if !self.may_board() || !self.native_may_board(id) {
             return true;
         }
+        if self.mobs[index].species() == Species::Strider {
+            // `Strider.canAddPassenger`: no rider aboard and the eyes out of
+            // lava (`Entity.startRiding`).
+            let allowed = {
+                let w = self.mob_world_base(&[]);
+                horizon_client::mobs::strider::can_add_passenger(&self.mobs[index], &w)
+            };
+            if !allowed {
+                return true;
+            }
+        }
         self.start_riding(id);
         true
     }
@@ -602,7 +613,8 @@ impl Game<'_> {
             p.fall_distance = 0.0;
         }
     }
-    /// `removePassenger` + `getDismountLocationForPassenger`: beside the mount.
+    /// `removePassenger` + `getDismountLocationForPassenger`: where the
+    /// mount puts the rider.
     pub(super) fn dismount_mount(&mut self) {
         let Some(id) = self.riding else {
             return;
@@ -625,7 +637,6 @@ impl Game<'_> {
             position: m.position,
             bounds: m.bounds(),
             width: m.width(),
-            height: m.height(),
             yaw: m.yaw,
         };
         let Some(p) = self.player.as_ref() else {
@@ -833,13 +844,12 @@ impl Game<'_> {
 }
 
 /// The mount a rider gets off: its kind, where it stands, its box,
-/// `getBbWidth`, `getBbHeight` and body yaw.
+/// `getBbWidth` and body yaw.
 struct Mount {
     species: Species,
     position: Vec3,
     bounds: Aabb,
     width: f32,
-    height: f32,
     yaw: f32,
 }
 /// The rider getting off: `getYRot`, `getBbWidth`, and
@@ -864,8 +874,6 @@ fn rider_poses(p: &PlayerMotion) -> Vec<(Pose, Dimensions)> {
 }
 /// The level queries a dismount makes.
 trait DismountWorld {
-    /// A full collision block (the generic rule's test).
-    fn full_collision(&self, p: [i32; 3]) -> bool;
     /// `getFluidState(pos).is(FluidTags.LAVA)`.
     fn lava(&self, p: [i32; 3]) -> bool;
     /// `BlockGetter.getBlockFloorHeight(pos)`.
@@ -875,13 +883,6 @@ trait DismountWorld {
 }
 struct GameDismountWorld<'a, 'g>(&'a Game<'g>);
 impl DismountWorld for GameDismountWorld<'_, '_> {
-    fn full_collision(&self, p: [i32; 3]) -> bool {
-        let g = self.0;
-        g.res
-            .facts()
-            .get(g.world.block(p[0], p[1], p[2]))
-            .full_collision
-    }
     fn lava(&self, p: [i32; 3]) -> bool {
         let g = self.0;
         g.res.facts().get(g.world.block(p[0], p[1], p[2])).fluid == Fluid::Lava
@@ -897,6 +898,17 @@ impl DismountWorld for GameDismountWorld<'_, '_> {
         self.0.can_dismount_to(bounds)
     }
 }
+/// `Entity.getDismountLocationForPassenger`: on top of the mount.
+fn on_top(mount: &Mount) -> (Vec3, Option<Pose>) {
+    (
+        Vec3::new(
+            mount.position.x,
+            mount.bounds.max_position().y,
+            mount.position.z,
+        ),
+        None,
+    )
+}
 /// `getDismountLocationForPassenger`, and the pose the rider takes there.
 fn dismount_location(
     mount: &Mount,
@@ -909,69 +921,105 @@ fn dismount_location(
     if is_horse(mount.species) {
         return horse_dismount_location(mount, rider, world);
     }
-    // Beside the mount, else on top of it.
-    let yaw = mount.yaw.to_radians();
-    let side = Vec3::new(f64::from(yaw.cos()), 0.0, f64::from(yaw.sin()));
-    let w = f64::from(mount.width) / 2.0 + 0.4;
-    let base = mount.position;
-    let candidates = [
-        Vec3::new(base.x - side.x * w, base.y, base.z - side.z * w),
-        Vec3::new(base.x + side.x * w, base.y, base.z + side.z * w),
-        Vec3::new(base.x, base.y + f64::from(mount.height), base.z),
-    ];
-    let spot = candidates
-        .into_iter()
-        .find(|c| {
-            let f = |dy: i32| {
-                world.full_collision([
-                    c.x.floor() as i32,
-                    c.y.floor() as i32 + dy,
-                    c.z.floor() as i32,
-                ])
-            };
-            !f(0) && !f(1)
-        })
-        .unwrap_or(candidates[2]);
-    (spot, None)
+    if mount.species == Species::Pig {
+        return pig_dismount_location(mount, rider, world);
+    }
+    on_top(mount)
+}
+/// `DismountHelper.offsetsForDirection`: right, left, behind right, behind
+/// left, ahead right, ahead left, behind and ahead of the vehicle's facing.
+fn dismount_offsets(yaw: f32) -> [(i32, i32); 8] {
+    // `Direction.fromYRot`: south, west, north, east.
+    let facing = (f64::from(yaw) / 90.0 + 0.5).floor() as i32;
+    let (fx, fz) = [(0, 1), (-1, 0), (0, -1), (1, 0)][(facing & 3) as usize];
+    // `right` is `Direction.getClockWise`.
+    let (rx, rz) = (-fz, fx);
+    [
+        (rx, rz),
+        (-rx, -rz),
+        (rx - fx, rz - fz),
+        (-rx - fx, -rz - fz),
+        (fx + rx, fz + rz),
+        (fx - rx, fz - rz),
+        (-fx, -fz),
+        (fx, fz),
+    ]
+}
+/// `Pig.getDismountLocationForPassenger`: the eight blocks around the pig's
+/// block, each rider pose first (standing, crouching, swimming), on the
+/// first valid floor where the pose fits; else on top of the pig.
+fn pig_dismount_location(
+    mount: &Mount,
+    rider: &Rider,
+    world: &impl DismountWorld,
+) -> (Vec3, Option<Pose>) {
+    let offsets = dismount_offsets(mount.yaw);
+    let (bx, by, bz) = (
+        mount.position.x.floor() as i32,
+        mount.position.y.floor() as i32,
+        mount.position.z.floor() as i32,
+    );
+    for &(pose, dimensions) in &rider.poses {
+        for (dx, dz) in offsets {
+            let p = [bx + dx, by, bz + dz];
+            let floor = world.floor_height(p);
+            // `DismountHelper.isBlockFloorValid`.
+            if floor.is_infinite() || floor >= 1.0 {
+                continue;
+            }
+            // `Vec3.upFromBottomCenterOf`.
+            let at = Vec3::new(
+                f64::from(p[0]) + 0.5,
+                f64::from(by) + floor,
+                f64::from(p[2]) + 0.5,
+            );
+            if world.can_dismount_to(dimensions.bounds(at)) {
+                return (at, Some(pose));
+            }
+        }
+    }
+    on_top(mount)
 }
 /// `AbstractHorse.getDismountLocationForPassenger`: try the rider's main-hand
-/// side first, then the other side, walking upward through the mount's height.
-/// The first valid floor and rider pose wins; failing both sides leaves the
-/// rider at the mount's position.
+/// side first, then the other side. Along each side every dismount pose is
+/// scanned from the mount's feet up to 0.75 blocks above its box (standing
+/// before crouching before swimming); the first valid floor where a pose fits
+/// wins. Failing both sides leaves the rider at the mount's position.
 fn horse_dismount_location(
     mount: &Mount,
     rider: &Rider,
     world: &impl DismountWorld,
 ) -> (Vec3, Option<Pose>) {
+    // `getMainArm() == RIGHT ? 90 : -90`, then the other arm's side.
     let turn = if rider.main_arm_left { -90.0 } else { 90.0 };
-    let reach = (f64::from(mount.width) + f64::from(rider.width) + f64::from(1e-5_f32)) / 2.0;
     let limit = mount.bounds.max_position().y + 0.75;
     for turn in [turn, -turn] {
-        let radians = f64::from((mount.yaw + turn) * 0.017_453_292);
-        let (dx, dz) = (-trig::sin(radians), trig::cos(radians));
-        let scale = f64::from(dx.abs().max(dz.abs()));
-        let x = mount.position.x + f64::from(dx) * reach / scale;
-        let z = mount.position.z + f64::from(dz) * reach / scale;
-        let mut y = mount.position.y.floor() as i32;
-        loop {
-            let p = [x.floor() as i32, y, z.floor() as i32];
-            let shape = world.floor_height(p);
-            if f64::from(y) + shape > limit {
-                break;
-            }
-            if !shape.is_infinite() && shape < 1.0 {
-                let at = Vec3::new(x, f64::from(y) + shape, z);
-                if let Some(&(pose, dimensions)) = rider
-                    .poses
-                    .iter()
-                    .find(|(_, dimensions)| world.can_dismount_to(dimensions.bounds(at)))
-                {
-                    return (at, Some(pose));
+        let offset = escape_vector(
+            f64::from(mount.width),
+            f64::from(rider.width),
+            mount.yaw + turn,
+        );
+        let x = mount.position.x + offset.x;
+        let z = mount.position.z + offset.z;
+        for &(pose, dimensions) in &rider.poses {
+            // `MutableBlockPos.set(x, boundingBox.minY, z)`: floors each axis.
+            let mut y = mount.bounds.min_position().y.floor() as i32;
+            loop {
+                let p = [x.floor() as i32, y, z.floor() as i32];
+                let shape = world.floor_height(p);
+                if f64::from(y) + shape > limit {
+                    break;
                 }
-            }
-            y += 1;
-            if f64::from(y) >= limit {
-                break;
+                if !shape.is_infinite() && shape < 1.0 {
+                    let at = Vec3::new(x, f64::from(y) + shape, z);
+                    if world.can_dismount_to(dimensions.bounds(at)) {
+                        return (at, Some(pose));
+                    }
+                }
+                y += 1;
+                if f64::from(y) >= limit {
+                    break;
+                }
             }
         }
     }
@@ -996,7 +1044,7 @@ fn is_horse(species: Species) -> bool {
 pub(super) fn escape_vector(vehicle_width: f64, passenger_width: f64, yaw: f32) -> Vec3 {
     // 1.0E-5F: a float literal widened to double.
     let distance = (vehicle_width + passenger_width + f64::from(1.0e-5_f32)) / 2.0;
-    let radians = f64::from(yaw * 0.017_453_292);
+    let radians = f64::from(yaw * trig::DEG_TO_RAD);
     let (sin, cos) = (-trig::sin(radians), trig::cos(radians));
     let max = f64::from(sin.abs().max(cos.abs()));
     Vec3::new(
@@ -1358,9 +1406,6 @@ mod tests {
         }
     }
     impl DismountWorld for Sea {
-        fn full_collision(&self, p: [i32; 3]) -> bool {
-            self.solid(p)
-        }
         fn lava(&self, p: [i32; 3]) -> bool {
             p[1] <= 30 && !self.solid(p)
         }
@@ -1393,8 +1438,51 @@ mod tests {
                 Vec3::new(x + 0.45, SURFACE + 1.7, z + 0.45),
             ),
             width: 0.9,
-            height: 1.7,
             yaw: 0.0,
+        }
+    }
+    /// A dismount world with fractional floor heights per block and solid
+    /// obstruction boxes that `canDismountTo` tests the rider's box against.
+    struct Stage {
+        floors: HashMap<[i32; 3], f64>,
+        obstacles: Vec<Aabb>,
+    }
+    impl Stage {
+        fn new(floors: &[([i32; 3], f64)], obstacles: &[Aabb]) -> Self {
+            Self {
+                floors: floors.iter().copied().collect(),
+                obstacles: obstacles.to_vec(),
+            }
+        }
+    }
+    impl DismountWorld for Stage {
+        fn lava(&self, _p: [i32; 3]) -> bool {
+            false
+        }
+        fn floor_height(&self, p: [i32; 3]) -> f64 {
+            self.floors.get(&p).copied().unwrap_or(f64::NEG_INFINITY)
+        }
+        fn can_dismount_to(&self, bounds: Aabb) -> bool {
+            let (lo, hi) = (bounds.min_position(), bounds.max_position());
+            self.obstacles.iter().all(|o| {
+                let (olo, ohi) = (o.min_position(), o.max_position());
+                hi.x <= olo.x
+                    || lo.x >= ohi.x
+                    || hi.y <= olo.y
+                    || lo.y >= ohi.y
+                    || hi.z <= olo.z
+                    || lo.z >= ohi.z
+            })
+        }
+    }
+    /// A 0.9-wide mount at (0.5, y, 0.5) with a box `height` tall.
+    fn mount(species: Species, y: f64, height: f64, yaw: f32) -> Mount {
+        Mount {
+            species,
+            position: Vec3::new(0.5, y, 0.5),
+            bounds: Aabb::new(Vec3::new(0.05, y, 0.05), Vec3::new(0.95, y + height, 0.95)),
+            width: 0.9,
+            yaw,
         }
     }
     fn rider(yaw: f32) -> Rider {
@@ -1444,6 +1532,80 @@ mod tests {
         let (at, pose) = dismount_location(&strider_at(0.5, 0.5), &rider(0.0), &sea);
         assert_eq!(at, Vec3::new(0.5, 31.0, 1.5));
         assert_eq!(pose, Some(Pose::Swimming));
+    }
+
+    /// 1.21.5's `Entity.getDismountLocationForPassenger`: a mount without
+    /// its own rule (a cow, say, via `/ride`) puts its rider on its box top.
+    #[test]
+    fn a_generic_mount_puts_its_rider_on_top() {
+        let cow = mount(Species::Cow, 31.0, 1.4, 0.0);
+        let world = Stage::new(
+            &[([0, 31, 0], 0.0), ([1, 31, 0], 0.0), ([-1, 31, 0], 0.0)],
+            &[],
+        );
+        let (at, pose) = dismount_location(&cow, &rider(0.0), &world);
+        assert_eq!(at, Vec3::new(0.5, 32.4, 0.5));
+        assert_eq!(pose, None);
+    }
+
+    /// `Pig.getDismountLocationForPassenger`: around the pig's block in
+    /// `DismountHelper.offsetsForDirection` order (right, left, ...). A floor
+    /// height of 1.0 is invalid and skipped, so the left block's 0.25 wins.
+    #[test]
+    fn a_pig_puts_its_rider_on_the_floor_beside_it() {
+        let pig = mount(Species::Pig, 31.0, 0.9, 0.0);
+        let world = Stage::new(&[([-1, 31, 0], 1.0), ([1, 31, 0], 0.25)], &[]);
+        let (at, pose) = dismount_location(&pig, &rider(0.0), &world);
+        assert_eq!(at, Vec3::new(1.5, 31.25, 0.5));
+        assert_eq!(pose, Some(Pose::Standing));
+    }
+
+    /// The pig's dismount tests poses at each block before the next block:
+    /// an obstruction that leaves only the crouching box room returns that
+    /// block with `Pose::Crouching`.
+    #[test]
+    fn a_low_ceiling_makes_the_pig_dismount_crouch() {
+        let pig = mount(Species::Pig, 31.0, 0.9, 0.0);
+        // Standing's box reaches 33.05 (31.25 + 1.8); crouching's stops at 32.75.
+        let ceiling = Aabb::new(Vec3::new(1.0, 32.8, 0.0), Vec3::new(2.0, 32.9, 1.0));
+        let world = Stage::new(&[([1, 31, 0], 0.25)], &[ceiling]);
+        let (at, pose) = dismount_location(&pig, &rider(0.0), &world);
+        assert_eq!(at, Vec3::new(1.5, 31.25, 0.5));
+        assert_eq!(pose, Some(Pose::Crouching));
+    }
+
+    /// Without a valid floor beside it a pig falls back to `Entity`'s on-top
+    /// spot, box top not feet.
+    #[test]
+    fn a_pig_with_no_floor_beside_it_stays_on_top() {
+        let pig = mount(Species::Pig, 31.0, 0.9, 0.0);
+        let world = Stage::new(&[], &[]);
+        let (at, pose) = dismount_location(&pig, &rider(0.0), &world);
+        assert_eq!(at, Vec3::new(0.5, 31.9, 0.5));
+        assert_eq!(pose, None);
+    }
+
+    /// `AbstractHorse.getDismountLocationForPassenger` loops over the rider's
+    /// poses first, then moves up: a standing spot higher up beats a crouching
+    /// spot at the first floor. The right-arm side (`yaw + 90`) is scanned
+    /// first; a ceiling over its lower floor blocks standing but not crouching,
+    /// so the next floor up, where standing fits, wins.
+    #[test]
+    fn a_horse_prefers_standing_higher_over_crouching_lower() {
+        let horse = mount(Species::Horse, 30.0, 1.6, 0.0);
+        // Right-arm side is x = 0.5 - (0.9 + 0.6) / 2 = -0.25 -> block x = -1.
+        let ceiling = Aabb::new(Vec3::new(-1.0, 31.8, 0.0), Vec3::new(0.0, 31.9, 1.0));
+        let world = Stage::new(&[([-1, 30, 0], 0.25), ([-1, 32, 0], 0.0)], &[ceiling]);
+        let (at, pose) = dismount_location(&horse, &rider(0.0), &world);
+        assert_eq!(block_of(at), [-1, 32, 0]);
+        assert_eq!(at.y, 32.0);
+        assert_eq!(pose, Some(Pose::Standing));
+        // With no floor reachable, AbstractHorse returns its own position
+        // (not the rider on top of the box).
+        let empty = Stage::new(&[], &[]);
+        let (at, pose) = dismount_location(&horse, &rider(0.0), &empty);
+        assert_eq!(at, horse.position);
+        assert_eq!(pose, None);
     }
 
     #[test]

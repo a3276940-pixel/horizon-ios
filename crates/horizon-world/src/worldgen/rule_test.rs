@@ -1,7 +1,7 @@
 //! Registry-bound replacement predicates with ordered short-circuit evaluation.
 use super::{
-    DecodeError, Object, block_feature::FeatureBlockBindings, density::identifier, integer,
-    number_text, required,
+    DecodeError, Object, block_feature::FeatureBlockBindings, density::identifier, number_text,
+    required,
 };
 use crate::{
     block_properties::BoundBlockProperty,
@@ -9,7 +9,6 @@ use crate::{
     registry::BlockStateId,
 };
 use horizon_core::random::RandomSource;
-use serde_json::value::RawValue;
 use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Clone, Debug)]
@@ -17,14 +16,10 @@ pub struct RuleTest(Node);
 #[derive(Clone, Debug)]
 enum Node {
     True,
-    Not(Box<RuleTest>),
-    All(Vec<RuleTest>),
-    Any(Vec<RuleTest>),
     States(Arc<BTreeSet<BlockStateId>>),
     State(BlockStateId),
     RandomStates(Arc<BTreeSet<BlockStateId>>, f32),
     RandomState(BlockStateId, f32),
-    Height(i32, i32),
     Phase(Box<MatterPhase>),
 }
 /// `horizon:matter_phase`: Repurposed Structures' MatterPhaseRuleTest, which
@@ -112,13 +107,9 @@ impl RuleTest {
     pub(crate) fn decode(
         json: &str,
         bindings: &FeatureBlockBindings<'_>,
-        depth: usize,
-        remaining: &mut usize,
+        _depth: usize,
+        _remaining: &mut usize,
     ) -> Result<Self, DecodeError> {
-        if depth > 128 || *remaining == 0 {
-            return Err(DecodeError::Field("replacement rule depth or node count"));
-        }
-        *remaining -= 1;
         let object: Object = serde_json::from_str(json)?;
         let name = |field| -> Result<String, DecodeError> {
             identifier(&serde_json::from_str::<String>(
@@ -128,7 +119,7 @@ impl RuleTest {
         let state = || {
             bindings
                 .codec
-                .decode(required(&object, "block_state")?.get(), false)
+                .decode_1215(required(&object, "block_state")?.get())
                 .map_err(|e| DecodeError::Registry(e.to_string()))
         };
         let block = || {
@@ -161,32 +152,9 @@ impl RuleTest {
             ),
             "minecraft:random_block_match" => Node::RandomStates(block()?, probability()?),
             "minecraft:random_blockstate_match" => Node::RandomState(state()?, probability()?),
-            "minecraft:height_match" => Node::Height(
-                integer(required(&object, "min_inclusive")?)?,
-                integer(required(&object, "max_inclusive")?)?,
-            ),
-            "minecraft:not" => Node::Not(Box::new(Self::decode(
-                required(&object, "rule")?.get(),
-                bindings,
-                depth + 1,
-                remaining,
-            )?)),
-            kind @ ("minecraft:all_of" | "minecraft:any_of") => {
-                let values: Vec<Box<RawValue>> =
-                    serde_json::from_str(required(&object, "rules")?.get())?;
-                if values.len() > 8192 {
-                    return Err(DecodeError::Field("replacement rule list"));
-                }
-                let values = values
-                    .iter()
-                    .map(|v| Self::decode(v.get(), bindings, depth + 1, remaining))
-                    .collect::<Result<_, _>>()?;
-                if kind == "minecraft:all_of" {
-                    Node::All(values)
-                } else {
-                    Node::Any(values)
-                }
-            }
+            // 1.21.5's RuleTest registry has six vanilla types; its 26.3
+            // height_match and logical combinators are rejected like unknown
+            // predicate types. Keep the horizon: extension used by modpacks.
             "horizon:matter_phase" => {
                 Node::Phase(Box::new(MatterPhase::decode(&object, bindings)?))
             }
@@ -197,14 +165,11 @@ impl RuleTest {
     pub fn test(
         &self,
         state: BlockStateId,
-        position: [i32; 3],
+        _position: [i32; 3],
         random: &mut impl RandomSource,
     ) -> bool {
         match &self.0 {
             Node::True => true,
-            Node::Not(rule) => !rule.test(state, position, random),
-            Node::All(rules) => rules.iter().all(|rule| rule.test(state, position, random)),
-            Node::Any(rules) => rules.iter().any(|rule| rule.test(state, position, random)),
             Node::States(states) => states.contains(&state),
             Node::State(expected) => state == *expected,
             Node::RandomStates(states, probability) => {
@@ -213,7 +178,6 @@ impl RuleTest {
             Node::RandomState(expected, probability) => {
                 state == *expected && random.next_float() < *probability
             }
-            Node::Height(min, max) => *min <= position[1] && position[1] <= *max,
             Node::Phase(phase) => phase.test(state),
         }
     }

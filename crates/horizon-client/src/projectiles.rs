@@ -361,12 +361,43 @@ pub fn clip_including_border(
     to: Vec3,
     bounds: [f64; 4],
 ) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+    let end = hit.map_or(to, |h| h.0);
+    match border_stop(from, end, bounds) {
+        Some(stop) => Some(stop.hit()),
+        None => hit,
+    }
+}
+/// Where `CollisionGetter.clipIncludingBorder` stops a ray on the world
+/// border: a hit whose `BlockHitResult.isWorldBorderHit` is true.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorderStop {
+    /// `WorldBorder.clampVec3ToBound` of the clip's end.
+    pub at: Vec3,
+    /// `BlockPos.containing(at)`.
+    pub block: BlockPos,
+    /// `Direction.getApproximateNearest` of the travel.
+    pub face: Direction,
+}
+impl BorderStop {
+    /// The stop as a block clip's (location, block, face normal).
+    pub fn hit(self) -> (Vec3, [i32; 3], [i32; 3]) {
+        (
+            self.at,
+            [self.block.x, self.block.y, self.block.z],
+            self.face.normal(),
+        )
+    }
+}
+/// `CollisionGetter.clipIncludingBorder`'s border test on a block clip that
+/// ran from `from` to `end` (its hit location, or its end on a miss): a ray
+/// from inside the border whose end lies outside stops on the border. None
+/// when the border does not stop it. `bounds` is [minX, minZ, maxX, maxZ].
+pub fn border_stop(from: Vec3, end: Vec3, bounds: [f64; 4]) -> Option<BorderStop> {
     let [min_x, min_z, max_x, max_z] = bounds;
     // WorldBorder.isWithinBounds(x, z): the far edges are outside.
     let within = |p: Vec3| p.x >= min_x && p.x < max_x && p.z >= min_z && p.z < max_z;
-    let end = hit.map_or(to, |h| h.0);
     if !within(from) || within(end) {
-        return hit;
+        return None;
     }
     // Mth.clamp, up to 1.0E-5F inside the far edges.
     let clamp = |v: f64, low: f64, high: f64| if v < low { low } else { v.min(high) };
@@ -378,8 +409,24 @@ pub fn clip_including_border(
     );
     let face =
         Direction::approximate_nearest(Vec3::new(end.x - from.x, end.y - from.y, end.z - from.z));
-    let pos = BlockPos::containing(at);
-    Some((at, [pos.x, pos.y, pos.z], face.normal()))
+    Some(BorderStop {
+        at,
+        block: BlockPos::containing(at),
+        face,
+    })
+}
+/// The world border's branch of `Projectile.hitTargetOrDeflectSelf`, for a
+/// projectile whose `shouldBounceOnWorldBorder` is true (`AbstractArrow`,
+/// `FishingHook`): `deflect(REVERSE, null, owner, false, 0.2)`. The yaw turns `170 +
+/// nextFloat * 20` (one draw from the projectile's random) and the movement
+/// goes back at a tenth (`-0.2 * 0.5` per axis). `onHit` never runs: no hit
+/// sound, no sticking. Returns the new movement and the degrees of the turn.
+pub fn border_bounce(velocity: Vec3, random: &mut impl RandomSource) -> (Vec3, f32) {
+    let rotation = 170.0 + random.next_float() * 20.0;
+    (
+        Vec3::new(velocity.x * -0.1, velocity.y * -0.1, velocity.z * -0.1),
+        rotation,
+    )
 }
 /// Direction steps by 3D data value: down, up, north, south, west, east.
 pub const STEPS: [[i32; 3]; 6] = [
@@ -420,12 +467,40 @@ impl crate::entity_rules::EntityRules for Projectile {
 impl Projectile {
     /// `Entity.getBoundingBox`: its type's square box standing on its position.
     pub fn bounds(&self) -> Aabb {
-        let (p, half) = (self.position, self.kind.size() / 2.0);
+        self.bounds_at(self.position)
+    }
+    /// This projectile's box standing at p (makeBoundingBox).
+    fn bounds_at(&self, p: Vec3) -> Aabb {
+        let half = self.kind.size() / 2.0;
         let height = self.kind.size();
         Aabb::new(
             Vec3::new(p.x - half, p.y, p.z - half),
             Vec3::new(p.x + half, p.y + height, p.z + half),
         )
+    }
+    /// `Projectile.checkLeftOwner`: the owner is left once this projectile's box at the given
+    /// position, widened along its motion and inflated by one block, meets no box of its owner.
+    /// Vanilla runs it in Projectile.tick after the move, so it governs the next tick's search;
+    /// the shulker bullet's runs before its search, and the call below keeps Horizon's later tick
+    /// for it.
+    fn refresh_left_owner(&mut self, w: &impl ProjectileWorld, at: Vec3) {
+        if self.left_owner {
+            return;
+        }
+        let Some(owner) = self.owner else {
+            self.left_owner = true;
+            return;
+        };
+        let owner_box = w
+            .targets()
+            .iter()
+            .find(|(who, _)| *who == owner)
+            .map(|(_, b)| *b);
+        let expanded = self
+            .bounds_at(at)
+            .expand_towards(self.velocity)
+            .inflate(Vec3::new(1.0, 1.0, 1.0));
+        self.left_owner = owner_box.is_none_or(|b| !expanded.intersects(b));
     }
     pub fn new(kind: ProjectileKind, position: Vec3, owner: Option<Who>) -> Self {
         let kind_is_arrow = matches!(kind, ProjectileKind::Arrow { .. } | ProjectileKind::Trident);
@@ -612,7 +687,12 @@ impl Projectile {
         );
         for p in cells {
             if w.honey([p.x, p.y, p.z])
-                && let Some(v) = honey_slide(self.velocity, self.position, self.kind.size(), [p.x, p.y, p.z])
+                && let Some(v) = honey_slide(
+                    self.velocity,
+                    self.position,
+                    self.kind.size(),
+                    [p.x, p.y, p.z],
+                )
             {
                 self.velocity = v;
             }
@@ -689,10 +769,9 @@ impl Projectile {
         }
         let rgb = match (effect, &self.arrow) {
             (Some((id, _)), _) => crate::brewing::effect(id).map(|e| e.color),
-            (None, Some(a)) if &*a.pickup_item.item == "minecraft:tipped_arrow" => a
-                .pickup_item
-                .potion()
-                .map(|p| crate::brewing::potion_color(Some(p))),
+            // The pickup item's `minecraft:potion_contents` (a tipped arrow's
+            // potion id, custom effects or custom colour).
+            (None, Some(a)) => a.potion_color(),
             _ => None,
         };
         rgb.map_or(-1, |rgb| (rgb | 0xFF00_0000) as i32)
@@ -1048,15 +1127,7 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.owner)
-                .map(|(_, b)| *b);
-            self.left_owner =
-                owner_box.is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(from));
-        }
+        self.refresh_left_owner(w, from);
         if impact && let Some((who, at, _)) = best {
             self.position = at;
             return (false, Hit::Entity { who, at });
@@ -1239,16 +1310,19 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            // Leave the owner once no target box (the owner's) contains us.
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.owner)
-                .map(|(_, b)| *b);
-            self.left_owner = owner_box
-                .is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(self.position));
-        }
+        // Projectile.tick's checkLeftOwner runs after the move, at the position it ends at (the
+        // hit's location on a hit): the owner is left for the next tick's search once the widened
+        // box there meets none of the owner's.
+        let end_at = if impact {
+            match (&best, &block) {
+                (Some((_, at, _)), _) => *at,
+                (None, Some((at, _, _))) => *at,
+                (None, None) => to,
+            }
+        } else {
+            to
+        };
+        self.refresh_left_owner(w, end_at);
         // LlamaSpit never discards on an entity: `onHitEntity` only hurts, so
         // the spit flies on through what it hit (its block hit discards).
         let spit = self.kind == ProjectileKind::LlamaSpit;
@@ -1484,7 +1558,11 @@ mod tests {
         );
         assert_eq!(
             snowball(6.1, Vec3::new(0.1, -0.6, 0.05)),
-            Vec3::new(0.008896020724866017, -0.12740000247955321, 0.004448010362433009)
+            Vec3::new(
+                0.008896020724866017,
+                -0.12740000247955321,
+                0.004448010362433009
+            )
         );
         let air = f64::from(0.99_f32);
         assert_eq!(snowball(6.1, Vec3::ZERO), Vec3::new(0.0, -0.03 * air, 0.0));
@@ -2020,6 +2098,28 @@ mod tests {
             "pearl collides with a pickable wind charge"
         );
     }
+
+    /// Projectile.checkLeftOwner after the move (AbstractHurtingProjectile.tick's super.tick):
+    /// a charge thrown from inside its owner's box at a fast gliding pace (its own shot plus the
+    /// known movement it inherits) leaves the owner in one tick once the box it ends at, widened
+    /// along its motion and inflated by one block, no longer meets the owner's; a slow one still
+    /// has the owner in range. The owner is not hit on the first tick either way.
+    #[test]
+    fn a_wind_charge_leaves_its_owner_once_its_widened_box_clears_the_owner() {
+        let owner = Aabb::new(Vec3::new(-0.3, 100.0, -0.3), Vec3::new(0.3, 100.6, 0.3));
+        for (velocity_y, left) in [(-3.0, true), (-0.5, false)] {
+            let mut charge = Projectile::new(
+                ProjectileKind::WindCharge,
+                Vec3::new(0.0, 100.4, 0.0),
+                Some(Who::Player),
+            );
+            charge.velocity = Vec3::new(0.0, velocity_y, 0.0);
+            let (keep, hit) = charge.tick(&Wall(vec![(Who::Player, owner)]));
+            assert!(keep, "the charge flies on");
+            assert_eq!(hit, Hit::None, "the owner is not hit on its first tick");
+            assert_eq!(charge.left_owner, left, "velocity {velocity_y}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2101,7 +2201,10 @@ mod pearl_owner_tests {
         assert!(!pearl_may_cross(true, true, Some(false)));
         assert!(pearl_may_cross(true, true, Some(true)));
         assert!(pearl_may_cross(true, true, None), "no player owner loaded");
-        assert!(pearl_may_cross(false, true, Some(false)), "Nether to Overworld");
+        assert!(
+            pearl_may_cross(false, true, Some(false)),
+            "Nether to Overworld"
+        );
         assert!(pearl_may_cross(true, false, Some(false)), "End to Nether");
         assert!(pearl_may_cross(false, false, Some(false)), "into the End");
     }

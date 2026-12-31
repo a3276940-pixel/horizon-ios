@@ -35,7 +35,7 @@ ResolvedModel.resolveParticleMaterial	port	crates/horizon-client-render/src/mode
 ResolvedModel.findTopTransform	port	crates/horizon-assets/src/resolve.rs::ModelLibrary::resolve	display transform per context, inherited up the chain
 ResolvedModel.findTopTransforms	port	crates/horizon-assets/src/resolve.rs::ModelLibrary::resolve	display transforms for every context
 SimpleModelWrapper.bake	port	crates/horizon-assets/src/bake.rs::bake_block_model	gap: minor: no rejection of block models that use non-block sprites
-SimpleModelWrapper.findNonBlockSprites	missing		minor: vanilla replaces a block model whose quads use sprites outside the block atlas; Horizon keeps every sprite
+SimpleModelWrapper.findNonBlockSprites	skip:java		26.3-only: absent from the 1.21.5 named client jar; vanilla replaces a block model whose quads use sprites outside the block atlas, Horizon keeps every sprite
 UnbakedModel.GuiLight.getByName	port	crates/horizon-assets/src/model.rs::CuboidModel::decode	front and side only; other values are an error
 CuboidFace.Deserializer.deserialize	port	crates/horizon-assets/src/model.rs::Face::decode	texture, cullface, tintindex and rotation
 CuboidFace.Deserializer.getUVs	port	crates/horizon-assets/src/model.rs::Face::decode	uv as four numbers; absent uses default_uv in bake.rs

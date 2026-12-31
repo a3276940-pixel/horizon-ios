@@ -160,36 +160,72 @@ fn unreachable_children_still_fail_compilation_without_adding_a_rule() {
 }
 #[test]
 fn dynamic_predicate_on_empty_child_retains_each_temperature_call_and_error() {
-    for fail in [false, true] {
-        let mut w = worker(Queries {
-            fail_temperature: fail,
-            ..Queries::default()
-        });
-        let rule = w
-            .add_rule(condition(
-                MaterialCondition::Temperature,
-                condition(
-                    biome("minecraft:desert"),
-                    MaterialRule::Block(BlockStateId(9)),
-                ),
-            ))
-            .unwrap();
-        w.update_xz(0, 0, 0, 0);
-        w.update_y(1, 1, i32::MIN, 64);
-        for _ in 0..2 {
-            assert_eq!(
-                w.try_apply(rule, BlockPos::new(0, 64, 0)),
-                if fail {
-                    Err(MaterialRuleError::BiomeQueryFailed)
-                } else {
-                    Ok(None)
-                }
-            );
-        }
-        let q = w.into_surface();
-        assert_eq!(q.temperatures, 2);
-        assert_eq!(q.biomes, 1);
+    // 1.21.5 SurfaceRules.Temperature resolves to the context's shared
+    // TemperatureHelperCondition, a LazyYCondition: it is queried even when
+    // the condition's child rule is empty, cached for an unchanged Y revision
+    // (including a failed compute, which stamps the revision before throwing),
+    // and refreshed by updateY.
+    let mut w = worker(Queries::default());
+    let rule = w
+        .add_rule(condition(
+            MaterialCondition::Temperature,
+            condition(
+                biome("minecraft:desert"),
+                MaterialRule::Block(BlockStateId(9)),
+            ),
+        ))
+        .unwrap();
+    w.update_xz(0, 0, 0, 0);
+    w.update_y(1, 1, i32::MIN, 64);
+    // The predicate is tested before the empty child, but both applies share
+    // the one temperature result of this Y revision.
+    for _ in 0..2 {
+        assert_eq!(
+            w.try_apply(rule, BlockPos::new(0, 64, 0)),
+            Ok(None)
+        );
     }
+    // update_y refreshes both the temperature condition and the biome lookup.
+    w.update_y(1, 1, i32::MIN, 64);
+    assert_eq!(w.try_apply(rule, BlockPos::new(0, 64, 0)), Ok(None));
+    let q = w.into_surface();
+    assert_eq!(q.temperatures, 2);
+    assert_eq!(q.biomes, 2);
+
+    // A failed compute stamps the Y revision without a cached result, so a
+    // same-revision retry does not query temperature again and reports the
+    // missing cached result, as LazyCondition does. update_y lets it retry.
+    let mut w = worker(Queries {
+        fail_temperature: true,
+        ..Queries::default()
+    });
+    let rule = w
+        .add_rule(condition(
+            MaterialCondition::Temperature,
+            condition(
+                biome("minecraft:desert"),
+                MaterialRule::Block(BlockStateId(9)),
+            ),
+        ))
+        .unwrap();
+    w.update_xz(0, 0, 0, 0);
+    w.update_y(1, 1, i32::MIN, 64);
+    assert_eq!(
+        w.try_apply(rule, BlockPos::new(0, 64, 0)),
+        Err(MaterialRuleError::BiomeQueryFailed)
+    );
+    assert_eq!(
+        w.try_apply(rule, BlockPos::new(0, 64, 0)),
+        Err(MaterialRuleError::CachedConditionUnavailable)
+    );
+    w.update_y(1, 1, i32::MIN, 64);
+    assert_eq!(
+        w.try_apply(rule, BlockPos::new(0, 64, 0)),
+        Err(MaterialRuleError::BiomeQueryFailed)
+    );
+    let q = w.into_surface();
+    assert_eq!(q.temperatures, 2);
+    assert_eq!(q.biomes, 2);
 }
 #[test]
 fn ore_veins_are_dropped_from_the_bands_where_their_density_is_never_positive() {

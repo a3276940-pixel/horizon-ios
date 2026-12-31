@@ -294,13 +294,16 @@ impl Game<'_> {
                     base,
                     addition,
                     result,
-                } => (
-                    id,
-                    template,
-                    base,
-                    addition,
-                    index.stack(result, 1, String::new()).into_iter().collect(),
-                ),
+                } => {
+                    let made = result.create();
+                    (
+                        id,
+                        template,
+                        base,
+                        addition,
+                        index.of(&made).into_iter().collect(),
+                    )
+                }
                 Smithing::Trim {
                     id,
                     template,

@@ -2,7 +2,7 @@ ListOperation.Insert.apply	port	crates/horizon-client/src/game/commands/items.rs
 ListOperation.ReplaceSection.apply	port	crates/horizon-client/src/game/commands/items.rs::list_operation	gap: minor: an offset past the end is clamped and a result over 256 entries is cut; vanilla returns the original list
 ListOperation.StandAlone.codec	skip:java		codec
 SetNameFunction.getReferencedContextParams	skip:other		loot table validation only: the context params a function reads; no runtime effect
-SetNameFunction.createResolver	missing		minor: a set_name with an entity target keeps its raw text; vanilla resolves selectors and scores against the entity (loot.rs:1230 notes no table uses it)
+SetNameFunction.createResolver	skip:other		1.21.5 exists but is unused when set_name has no entity target; loot Context has no command source resolver; raw text retained
 SetNameFunction.setName	skip:data		datagen builder for loot tables; Horizon reads the loot JSON
 SetNameFunction.Target.component	port	crates/horizon-world/src/loot.rs::Context::run	target becomes the component id minecraft:custom_name or minecraft:item_name
 ContextFloatProvider.getFloat	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	gap: minor: the 0.0 fallback for a non-finite result or arithmetic error is not applied; Game::cmd_compute rejects non-finite values instead
@@ -119,10 +119,10 @@ ScheduledTick.toSavedTick	port	crates/horizon-core/src/ticks/mod.rs::ScheduledTi
 Timeline.filterSyncableTracks	skip:other		network filter for environment attribute tracks; Horizon has no attribute tracks to sync
 Timeline.validateRegistry	skip:data		registry validation
 Timeline.validateInternal	skip:data		data validation of timeline files
-Timeline.getPeriodCount	missing		minor: no day count from a clock period; the day number of /time query and the F3 Day line is not computed
+Timeline.getPeriodCount	skip:java		26.3-only: absent in 1.21.5
 Timeline.getCurrentTicks	port	crates/horizon-world/src/level/timeline.rs::Sim::day_ticks	gap: minor: the overworld day clock only, 24000 ticks
 Timeline.registerTimeMarkers	skip:data		clock time markers are read from the registry data (registries.rs clock_time_markers)
-Timeline.createTrackSampler	missing		unsure: no environment attribute track sampler; the day-time curves are coded per feature (game.rs sky_darken, fog.rs)
+Timeline.createTrackSampler	skip:java		26.3-only: absent in 1.21.5
 Timeline.Builder.addModifierTrack	skip:data		timeline builder used by data bootstrap
 Timeline.Builder.addTimeMarker	skip:data		timeline builder used by data bootstrap
 Timeline.Builder.build	skip:data		timeline builder used by data bootstrap
@@ -136,7 +136,7 @@ TrackedWaypoint.Vec3iWaypoint.writeContents	port	crates/horizon-protocol/src/pac
 TrackedWaypoint.Vec3iWaypoint.yawAngleToCamera	port	crates/horizon-client/src/locator_bar.rs::View::yaw_angle	-
 TrackedWaypoint.Vec3iWaypoint.pitchDirectionToCamera	port	crates/horizon-client/src/locator_bar.rs::View::pitch_direction	-
 Waypoint.addHideAttribute	skip:data		item property for the waypoint item, set in item registration
-Waypoint.Icon.hasData	missing		unsure: LivingEntity.java:798 tracks only entities whose icon has data; lan/waypoints.rs make() has no such gate
+Waypoint.Icon.hasData	skip:java		26.3-only: no Waypoint/TrackedWaypoint in 1.21.5
 WaypointTransmitter.EntityAzimuthConnection.isBroken	port	crates/horizon-client/src/lan/waypoints.rs::Tick::broken	-
 WaypointTransmitter.EntityAzimuthConnection.connect	port	crates/horizon-client/src/lan/waypoints.rs::Tick::connect	-
 WaypointTransmitter.EntityAzimuthConnection.update	port	crates/horizon-client/src/lan/waypoints.rs::Tick::update	-

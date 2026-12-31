@@ -2,7 +2,7 @@
 //! opened when a sign is placed, four lines limited to the sign's line
 //! width, Up/Down/Enter move between lines, Escape or Done closes.
 use super::{
-    Game,
+    Dim, Game,
     commands::{Target, execute::Source},
     lan::LanHost,
 };
@@ -15,10 +15,48 @@ use horizon_client::{
 };
 use horizon_client_input::events::KeyInput as KeyEvent;
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
+use std::collections::HashMap;
 use winit::{
     event::ElementState,
     keyboard::{KeyCode, PhysicalKey},
 };
+
+/// `SignBlockEntity.playerWhoMayEdit` per dimension and sign: the player who
+/// opened each sign's editor. The authoritative server keeps it; the window's
+/// client copy has none (`open_sign_editor` only records it while not remote).
+#[derive(Default)]
+pub(super) struct SignEditors {
+    by_key: HashMap<(Dim, [i32; 3]), u128>,
+}
+
+impl SignEditors {
+    fn editor(&self, dim: Dim, pos: [i32; 3]) -> Option<u128> {
+        self.by_key.get(&(dim, pos)).copied()
+    }
+    /// `SignBlock.otherPlayerIsEditingSign`: another player holds this sign.
+    pub(super) fn other_player_is_editing(&self, dim: Dim, pos: [i32; 3], player: u128) -> bool {
+        self.editor(dim, pos).is_some_and(|editor| editor != player)
+    }
+    /// The inverse, whether `player` may open this sign's editor now.
+    pub(super) fn may_edit(&self, dim: Dim, pos: [i32; 3], player: u128) -> bool {
+        !self.other_player_is_editing(dim, pos, player)
+    }
+    /// `SignBlockEntity.setAllowedPlayerEditor`, from `SignBlock.openTextEdit`.
+    pub(super) fn set_editor(&mut self, dim: Dim, pos: [i32; 3], player: u128) {
+        self.by_key.insert((dim, pos), player);
+    }
+    /// Clear the sign's editor once its update is applied or the editor closes.
+    pub(super) fn clear(&mut self, dim: Dim, pos: [i32; 3]) {
+        self.by_key.remove(&(dim, pos));
+    }
+    /// A player leaving or dying gives up every sign they were editing.
+    pub(super) fn clear_player(&mut self, player: u128) {
+        self.by_key.retain(|_, editor| *editor != player);
+    }
+    pub(super) fn clear_all(&mut self) {
+        self.by_key.clear();
+    }
+}
 
 pub(super) struct SignEditor {
     pub pos: (i32, i32, i32),
@@ -180,16 +218,17 @@ impl Game<'_> {
         let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get(&key) else {
             return;
         };
-        if sign.waxed {
+        let (waxed, hanging) = (sign.waxed, sign.hanging);
+        if waxed {
             // `getSignInteractionFailedSoundEvent`: a hanging sign has its own.
-            let sound = if sign.hanging {
+            let sound = if hanging {
                 "minecraft:block.hanging_sign.waxed_interact_fail"
             } else {
                 "minecraft:block.sign.waxed_interact_fail"
             };
             self.audio
                 .play(sound, Some(pos.map(|v| f64::from(v) + 0.5)), 1.0, 1.0);
-        } else if !executed && self.may_build() {
+        } else if !executed && self.may_edit_sign(pos) && self.may_build() {
             self.open_sign_editor(key, front);
         }
     }
@@ -201,10 +240,13 @@ impl Game<'_> {
             return false;
         };
         let key = (pos[0], pos[1], pos[2]);
-        let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get(&key) else {
+        if !matches!(
+            self.world.block_entities.get(&key),
+            Some(BlockEntity::Sign(sign)) if !sign.waxed
+        ) {
             return false;
-        };
-        if sign.waxed || !self.may_build() {
+        }
+        if !self.may_build() || !self.may_edit_sign(pos) {
             return false;
         }
         let item = &*stack.item;
@@ -293,12 +335,106 @@ impl Game<'_> {
             edit: sign_box(),
             lines,
         });
+        // `SignBlock.openTextEdit` stores the player who may edit before the
+        // editor opens. The window's remote copy only draws the editor.
+        if self.remote.is_none() {
+            let player =
+                horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid());
+            self.sign_editors
+                .set_editor(self.dim, [pos.0, pos.1, pos.2], player);
+        }
         self.sign_load();
         self.keys.clear();
         self.right = false;
         self.capture(false);
         if let (Some(player), Some(name)) = (self.lan_acting_uuid, self.lan_acting_name.clone()) {
             self.native_player_open_sign(player, &name, [pos.0, pos.1, pos.2], front);
+        }
+    }
+    /// The UUID of the player acting (the guest whose turn it is, else the
+    /// local player), as `SignEditors` stores it.
+    fn acting_sign_player(&mut self) -> u128 {
+        horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid())
+    }
+    /// `SignBlock.otherPlayerIsEditingSign` for the acting player: false when
+    /// another player holds this sign's editor.
+    fn may_edit_sign(&mut self, pos: [i32; 3]) -> bool {
+        let player = self.acting_sign_player();
+        self.sign_editors.may_edit(self.dim, pos, player)
+    }
+    /// A player left the game or died: every sign they were editing is free.
+    pub(super) fn sign_editor_forget_player(&mut self, player: u128) {
+        self.sign_editors.clear_player(player);
+    }
+    /// `SignBlockEntity.tick`: clears `playerWhoMayEdit` once that player is
+    /// gone from the sign's level, dead, or too far away to edit
+    /// (`playerIsTooFarAwayToEdit`, block interaction range + 4). The level in
+    /// place also checks the sign still stands and the editor's distance; a
+    /// player in another level invalidates their entries at once.
+    pub(super) fn tick_sign_editors(&mut self, host: &mut LanHost) {
+        let dim = self.dim;
+        let local_uuid = if self.player.is_some() {
+            Some(horizon_client::lan::playerdata::ints_uuid(
+                self.level.ensure_player_uuid(),
+            ))
+        } else {
+            None
+        };
+        let local_alive = self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.health.health() > 0.0);
+        let local_eye = self.eye_position();
+        let reach = self.reach();
+        let mut stale = Vec::new();
+        for (&(d, pos), &editor) in &self.sign_editors.by_key {
+            if let Some(g) = host.hub.guests.iter().find(|g| g.uuid == editor) {
+                let sign = d == dim
+                    && matches!(
+                        self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+                        Some(BlockEntity::Sign(_))
+                    );
+                let invalid = g.dead
+                    || !g.placed
+                    || g.dimension != d.id()
+                    || (d == dim && (!sign || !g.within_block_range(pos, 4.0)));
+                if invalid {
+                    stale.push((d, pos, editor));
+                }
+                continue;
+            }
+            if Some(editor) == local_uuid {
+                let near = local_alive
+                    && local_eye.is_some_and(|eye| {
+                        horizon_client::lan::guest::within_block_range(eye, reach + 4.0, pos)
+                    });
+                let sign = d == dim
+                    && matches!(
+                        self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+                        Some(BlockEntity::Sign(_))
+                    );
+                if d != dim || !near || !sign {
+                    stale.push((d, pos, editor));
+                }
+                continue;
+            }
+            // Gone from the hub and not the local player (left the world).
+            stale.push((d, pos, editor));
+        }
+        for (d, pos, editor) in stale {
+            self.sign_editors.clear(d, pos);
+            let conn = host
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == editor)
+                .map(|g| g.conn);
+            if let Some(conn) = conn
+                && let Some(play) = host.play.get_mut(&conn)
+                && play.sign_editing == Some(pos)
+            {
+                play.sign_editing = None;
+            }
         }
     }
     /// `AbstractSignEditScreen.tick`: the editor closes (and `removed` sends
@@ -333,6 +469,8 @@ impl Game<'_> {
                     front: edit.front,
                 }));
             } else {
+                self.sign_editors
+                    .clear(self.dim, [edit.pos.0, edit.pos.1, edit.pos.2]);
                 self.mark_block_entity_updated(edit.pos);
             }
         }
@@ -342,6 +480,15 @@ impl Game<'_> {
     /// the block, then the editor, on its client, and the guest may write on it.
     pub(super) fn lan_open_sign_editor(&mut self, host: &mut LanHost, conn: u32, edit: SignEditor) {
         let pos = [edit.pos.0, edit.pos.1, edit.pos.2];
+        let Some((guest, name)) = host.hub.guest(conn).map(|g| (g.uuid, g.name.clone())) else {
+            return;
+        };
+        // `SignBlock.otherPlayerIsEditingSign`: another player holds the sign.
+        if !self.sign_editors.may_edit(self.dim, pos, guest) {
+            log::warn!("{} just tried to edit a sign another player is editing", name);
+            return;
+        }
+        self.sign_editors.set_editor(self.dim, pos, guest);
         let state = self.world.block(pos[0], pos[1], pos[2]).0 as i32;
         host.hub
             .send_to(conn, &C::BlockUpdate(play::BlockUpdate { pos, state }));
@@ -356,8 +503,9 @@ impl Game<'_> {
     }
     /// `ServerGamePacketListenerImpl.handleSignUpdate`: the lines, formatting
     /// codes stripped, go on the sign the guest may write on unless it is
-    /// waxed (`SignBlockEntity.updateSignText`); a guest gone out of reach
-    /// may no longer write (`playerIsTooFarAwayToEdit`).
+    /// waxed or another player holds it (`SignBlockEntity.updateSignText`);
+    /// a guest gone out of reach may no longer write
+    /// (`playerIsTooFarAwayToEdit`).
     pub(super) fn lan_sign_update(
         &mut self,
         host: &mut LanHost,
@@ -367,18 +515,25 @@ impl Game<'_> {
         let Some(g) = host.hub.guest(conn) else {
             return;
         };
+        let guest_id = g.uuid;
         let near = g.within_block_range(p.pos, 4.0);
+        let dim = self.dim;
+        let key = (p.pos[0], p.pos[1], p.pos[2]);
         let Some(play) = host.play.get_mut(&conn) else {
             return;
         };
         if !near {
             play.sign_editing = None;
+            if self.sign_editors.editor(dim, p.pos) == Some(guest_id) {
+                self.sign_editors.clear(dim, p.pos);
+            }
         }
-        if play.sign_editing != Some(p.pos) {
+        if play.sign_editing != Some(p.pos)
+            || self.sign_editors.editor(dim, p.pos) != Some(guest_id)
+        {
             log::warn!("{} just tried to change non-editable sign", g.name);
             return;
         }
-        let key = (p.pos[0], p.pos[1], p.pos[2]);
         let lines = p.lines.join(" ");
         if !self.chat_filter_text(
             host,
@@ -390,6 +545,7 @@ impl Game<'_> {
             if let Some(play) = host.play.get_mut(&conn) {
                 play.sign_editing = None;
             }
+            self.sign_editors.clear(dim, p.pos);
             // The player's client shows the text it sent: the sign as it is, again.
             self.mark_block_entity_updated(key);
             return;
@@ -427,6 +583,7 @@ impl Game<'_> {
                 if let Some(play) = host.play.get_mut(&conn) {
                     play.sign_editing = None;
                 }
+                self.sign_editors.clear(dim, p.pos);
                 self.mark_block_entity_updated(key);
                 return;
             }
@@ -440,6 +597,8 @@ impl Game<'_> {
         };
         // A hook may have broken the sign.
         let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get_mut(&key) else {
+            play.sign_editing = None;
+            self.sign_editors.clear(dim, p.pos);
             return;
         };
         if sign.waxed {
@@ -454,6 +613,8 @@ impl Game<'_> {
             *line = horizon_client::clipboard::strip_formatting(new);
         }
         play.sign_editing = None;
+        // `SignBlockEntity.updateSignText` clears the allowed editor.
+        self.sign_editors.clear(dim, p.pos);
         self.mark_block_entity_updated(key);
     }
     /// `ClientPacketListener.handleOpenSignEditor`: the editor on a sign this
@@ -835,6 +996,13 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::SignEditors;
+    use super::super::Dim;
+
+    const ALICE: u128 = 0x1111;
+    const BOB: u128 = 0x2222;
+    const LOCAL: u128 = 0x3333;
+
     #[test]
     fn done_button_sits_on_whole_gui_pixels() {
         // `width / 2 - 100, height / 4 + 144` in ints: 334 high is 83 + 144.
@@ -863,5 +1031,63 @@ mod tests {
             assert_eq!(label, want, "{code}");
             assert!(missed.is_empty(), "{code}: {missed:?}");
         }
+    }
+
+    /// `SignBlock.otherPlayerIsEditingSign`: while one player edits a sign,
+    /// another guest and the local player both cannot open it; they may still
+    /// open other signs and the same coordinates in another dimension.
+    #[test]
+    fn another_player_cannot_edit_a_sign_someone_is_editing() {
+        let pos = [3, 64, 7];
+        let mut editors = SignEditors::default();
+        assert!(editors.may_edit(Dim::Overworld, pos, ALICE));
+        assert!(editors.may_edit(Dim::Overworld, pos, BOB));
+        assert!(editors.may_edit(Dim::Overworld, pos, LOCAL));
+
+        editors.set_editor(Dim::Overworld, pos, ALICE);
+        assert!(editors.may_edit(Dim::Overworld, pos, ALICE));
+        assert!(!editors.may_edit(Dim::Overworld, pos, BOB));
+        assert!(!editors.may_edit(Dim::Overworld, pos, LOCAL));
+        assert!(editors.other_player_is_editing(Dim::Overworld, pos, BOB));
+        assert!(editors.other_player_is_editing(Dim::Overworld, pos, LOCAL));
+        assert!(!editors.other_player_is_editing(Dim::Overworld, pos, ALICE));
+        assert!(editors.may_edit(Dim::Overworld, [3, 64, 8], BOB));
+        assert!(editors.may_edit(Dim::Nether, pos, BOB));
+    }
+
+    /// Once the first editor's update is applied (or their editor closes),
+    /// another guest or the local player can open the same sign.
+    #[test]
+    fn another_player_can_edit_the_sign_after_the_first_editor_clears_it() {
+        let pos = [12, 70, -5];
+        let mut editors = SignEditors::default();
+        editors.set_editor(Dim::Overworld, pos, ALICE);
+        assert!(!editors.may_edit(Dim::Overworld, pos, BOB));
+
+        // `SignBlockEntity.updateSignText` clears the allowed editor.
+        editors.clear(Dim::Overworld, pos);
+        assert!(editors.may_edit(Dim::Overworld, pos, BOB));
+        assert!(editors.may_edit(Dim::Overworld, pos, LOCAL));
+
+        editors.set_editor(Dim::Overworld, pos, BOB);
+        assert!(!editors.may_edit(Dim::Overworld, pos, ALICE));
+        assert!(!editors.may_edit(Dim::Overworld, pos, LOCAL));
+    }
+
+    /// A player leaving or dying gives up every sign they held, freeing them
+    /// for anyone else.
+    #[test]
+    fn leaving_or_dying_frees_the_signs_that_player_was_editing() {
+        let first = [0, 64, 0];
+        let second = [10, 70, 10];
+        let mut editors = SignEditors::default();
+        editors.set_editor(Dim::Overworld, first, ALICE);
+        editors.set_editor(Dim::Overworld, second, BOB);
+        editors.clear_player(ALICE);
+        assert!(editors.may_edit(Dim::Overworld, first, BOB));
+        assert!(editors.may_edit(Dim::Overworld, first, LOCAL));
+        assert!(!editors.may_edit(Dim::Overworld, second, ALICE));
+        editors.clear_all();
+        assert!(editors.may_edit(Dim::Overworld, second, ALICE));
     }
 }

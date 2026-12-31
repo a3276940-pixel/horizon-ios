@@ -489,7 +489,7 @@ impl Game<'_> {
             sources.push(id);
             self.mobs.push(m);
         }
-        self.next_entity = self.next_entity.max(200_000);
+        self.next_entity.set(self.next_entity.get().max(200_000));
         self.world.day_time = 6000;
         self.world.random = LegacyRandom::new(s.level_seed);
         self.audio.capture = Some(Vec::new());

@@ -18,13 +18,13 @@ import com.mojang.serialization.JsonOps;
 public final class VanillaChunkStageOracle {
     private static final Map<String,ChunkStatus> STAGES=new HashMap<>();
     private static BelowZeroRetrogen upgrade(String target,JsonArray words) {
-        var data=new JsonObject();data.addProperty("target_status",target);data.add("missing_bedrock",words);
+        var data=new JsonObject();data.addProperty("target_status",target.equals("terrain")?"carvers":target);data.add("missing_bedrock",words);
         return BelowZeroRetrogen.CODEC.parse(JsonOps.INSTANCE,data).getOrThrow();
     }
     public static void main(String[] args) throws Exception {
         if(args[0].equals("export")){VanillaHeightmapOracle.main(args);return;}
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
-        STAGES.put("empty",ChunkStatus.EMPTY);STAGES.put("structure_starts",ChunkStatus.STRUCTURE_STARTS);STAGES.put("structure_references",ChunkStatus.STRUCTURE_REFERENCES);STAGES.put("biomes",ChunkStatus.BIOMES);STAGES.put("terrain",ChunkStatus.TERRAIN);STAGES.put("features",ChunkStatus.FEATURES);
+        STAGES.put("empty",ChunkStatus.EMPTY);STAGES.put("structure_starts",ChunkStatus.STRUCTURE_STARTS);STAGES.put("structure_references",ChunkStatus.STRUCTURE_REFERENCES);STAGES.put("biomes",ChunkStatus.BIOMES);STAGES.put("terrain",ChunkStatus.CARVERS);STAGES.put("carvers",ChunkStatus.CARVERS);STAGES.put("features",ChunkStatus.FEATURES);
         Path dir=Path.of(args[1]);
         Holder<Biome> biome=Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},Biomes.PLAINS);
         var ids=new IdMapper<Holder<Biome>>();ids.add(biome);

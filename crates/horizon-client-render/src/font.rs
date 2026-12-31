@@ -206,6 +206,51 @@ fn resource_path(id: &str, folder: &str, ext: &str) -> String {
     let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
     format!("assets/{ns}/{folder}/{}{ext}", path.trim_end_matches(ext))
 }
+/// `BitmapProvider.Definition.validateDimensions`: a bitmap's codepoint grid must not be empty
+/// and every row must hold the same number of codepoints.
+fn validate_bitmap_dimensions(rows: &[serde_json::Value]) -> Result<(), String> {
+    let first = rows
+        .first()
+        .and_then(|row| row.as_str())
+        .ok_or("Expected to find data in codepoint grid")?;
+    let expected = first.chars().count();
+    if expected == 0 {
+        return Err("Expected to find data in codepoint grid".into());
+    }
+    for row in &rows[1..] {
+        let found = row
+            .as_str()
+            .ok_or("Expected to find data in codepoint grid")?
+            .chars()
+            .count();
+        if found != expected {
+            return Err(format!(
+                "Lines in codepoint grid have to be the same length (found: {found} codepoints, expected: {expected}), pad with \\u0000"
+            ));
+        }
+    }
+    Ok(())
+}
+/// `BitmapProvider.Definition.validate`: the ascent may not be higher than the height.
+fn validate_bitmap(ascent: f64, height: f64) -> Result<(), String> {
+    if ascent > height {
+        Err(format!("Ascent {ascent} higher than height {height}"))
+    } else {
+        Ok(())
+    }
+}
+/// The validation `BitmapProvider.Definition`'s codec runs on a bitmap provider, combining its
+/// codepoint grid and its ascent against the height.
+fn validate_bitmap_definition(p: &serde_json::Value) -> Result<(), String> {
+    let rows = p["chars"]
+        .as_array()
+        .ok_or("Expected to find data in codepoint grid")?;
+    validate_bitmap_dimensions(rows)?;
+    validate_bitmap(
+        p["ascent"].as_f64().unwrap_or(7.0),
+        p["height"].as_f64().unwrap_or(8.0),
+    )
+}
 /// Providers of a font definition with references expanded, in order, with
 /// their `filter` objects.
 fn providers(root: &Path, id: &str, depth: u32, out: &mut Vec<serde_json::Value>) {
@@ -215,6 +260,18 @@ fn providers(root: &Path, id: &str, depth: u32, out: &mut Vec<serde_json::Value>
     let Some(def) = read_json(root, &resource_path(id, "font", ".json")) else {
         return;
     };
+    // `FontManager.loadResourceStack`: a provider whose codec rejects its definition fails the
+    // whole font definition file, so none of its providers are loaded.
+    if let Some(defs) = def["providers"].as_array() {
+        for p in defs {
+            if p["type"] == "bitmap"
+                && let Err(problem) = validate_bitmap_definition(p)
+            {
+                log::warn!("font definition {id}: {problem}");
+                return;
+            }
+        }
+    }
     for p in def["providers"].as_array().into_iter().flatten() {
         if p["type"] == "reference" {
             let mut nested = Vec::new();
@@ -1774,5 +1831,63 @@ mod tests {
         assert!(font.glyph('z').rect.is_none());
         font.begin_frame();
         assert_eq!(font.epoch(), epoch);
+    }
+
+    /// `BitmapProvider.Definition.validateDimensions` and `.validate`: a ragged or empty grid,
+    /// or an ascent above the height, rejects the whole font definition file (the codec parse
+    /// in `FontManager.loadResourceStack`), so none of its providers load; an ascent equal to
+    /// the height is accepted.
+    #[test]
+    fn invalid_bitmap_definitions_reject_the_font_file() {
+        let sheet = png(16, 8, |x, _| x < 2);
+        let load_def = |name: &str, def: &[u8]| {
+            let root = root(
+                name,
+                &[
+                    ("assets/minecraft/font/default.json", def),
+                    ("assets/minecraft/textures/font/a.png", sheet.as_slice()),
+                ],
+            );
+            let font = load(&root);
+            let _ = std::fs::remove_dir_all(&root);
+            font
+        };
+        let invalid: [(&str, &[u8]); 4] = [
+            (
+                "ragged",
+                br#"{"providers":[{"type":"space","advances":{" ":4}},{"type":"bitmap","file":"minecraft:font/a.png","ascent":7,"chars":["ab","c"]}]}"#,
+            ),
+            (
+                "empty-grid",
+                br#"{"providers":[{"type":"bitmap","file":"minecraft:font/a.png","ascent":7,"chars":[]}]}"#,
+            ),
+            (
+                "empty-row",
+                br#"{"providers":[{"type":"bitmap","file":"minecraft:font/a.png","ascent":7,"chars":[""]}]}"#,
+            ),
+            (
+                "ascent-above-height",
+                br#"{"providers":[{"type":"bitmap","file":"minecraft:font/a.png","ascent":9,"chars":["a"]}]}"#,
+            ),
+        ];
+        for (name, def) in invalid {
+            let font = load_def(name, def);
+            assert_eq!(
+                font.glyph('a').advance,
+                6.0,
+                "{name}: the bitmap provider must not load"
+            );
+            assert_eq!(
+                font.glyph(' ').advance,
+                6.0,
+                "{name}: the whole definition file must be rejected"
+            );
+        }
+        let font = load_def(
+            "ascent-equals-height",
+            br#"{"providers":[{"type":"space","advances":{" ":4}},{"type":"bitmap","file":"minecraft:font/a.png","ascent":8,"height":8,"chars":["a"]}]}"#,
+        );
+        assert_eq!(font.glyph(' ').advance, 4.0);
+        assert_eq!(font.glyph('a').advance, 3.0);
     }
 }

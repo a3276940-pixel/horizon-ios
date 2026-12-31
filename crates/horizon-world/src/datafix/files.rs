@@ -1,8 +1,8 @@
-//! Opening an older world as 26.3 does: the file fixes of `FileFixerUpper`
-//! (`net.minecraft.util.filefix`, from DataVersion 4772 on) that move the
-//! files into the 26.x layout, then level.dat brought to the current version,
-//! and the upgrades vanilla runs as it reads each file ([`upgrade_world`]
-//! does them all at once, as a converter).
+//! Opening an older world as 1.21.5 does: 1493's legacy structure files are
+//! folded into their chunks, then level.dat is brought to the current version
+//! and the upgrades vanilla runs as it reads each file are done in 1.21.5's
+//! layout ([`upgrade_world_data`] does them all at once, as a converter).
+//! 1.21.5 has no `FileFixerUpper`; the 26.x file fixes are not applied.
 use super::dynamic::{as_bool, as_int, as_str, int_list, remove, set, string};
 use super::json::{self, Json};
 use super::progress::{UpgradeProgress, UpgradeType};
@@ -10,6 +10,7 @@ use super::schema::Ty;
 use super::{CURRENT, update};
 use crate::compression::Compression;
 use crate::nbt::{self, Compound, JavaString, Limits, NamedTag, Tag};
+use crate::ram_files;
 use crate::region::{ChunkRecord, RegionFile, RegionWriter};
 use std::fs;
 use std::io;
@@ -33,29 +34,29 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 /// `NbtIo.readCompressed`: the root compound of a gzip NBT file, if it exists.
 pub fn read_dat(path: &Path) -> io::Result<Option<Tag>> {
-    let bytes = match fs::read(path) {
+    let bytes = match ram_files::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let limits = Limits::default();
-    let raw = Compression::Gzip.decode(&bytes, limits.max_bytes)?;
+    let raw = Compression::Gzip.decode(&bytes[..], limits.max_bytes)?;
     let (root, _) = nbt::read_named(&raw, limits).map_err(|e| invalid(e.to_string()))?;
     Ok(Some(root.tag))
 }
 
 /// `SavedDataStorage.readTagFromDisk`: a file without the gzip header is plain NBT.
 pub fn read_saved_dat(path: &Path) -> io::Result<Option<Tag>> {
-    let bytes = match fs::read(path) {
+    let bytes = match ram_files::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let limits = Limits::default();
     let raw = if bytes.starts_with(&[0x1f, 0x8b]) {
-        Compression::Gzip.decode(&bytes, limits.max_bytes)?
+        Compression::Gzip.decode(&bytes[..], limits.max_bytes)?
     } else {
-        bytes
+        bytes.to_vec()
     };
     let (root, _) = nbt::read_named(&raw, limits).map_err(|e| invalid(e.to_string()))?;
     Ok(Some(root.tag))
@@ -71,7 +72,8 @@ pub fn write_dat(path: &Path, tag: &Tag) -> io::Result<()> {
         tag: tag.clone(),
     };
     let raw = nbt::write_named(&root, Limits::default()).map_err(|e| invalid(e.to_string()))?;
-    fs::write(path, Compression::Gzip.encode(&raw)?)
+    let compressed = Compression::Gzip.encode(&raw)?;
+    ram_files::write(path, &compressed)
 }
 
 /// `NbtUtils.getDataVersion`.
@@ -82,14 +84,10 @@ pub fn data_version(tag: &Tag, default: i32) -> i32 {
     }
 }
 
-/// `FileFixerUpper.requiresFileFixing`.
+/// `FileFixerUpper.requiresFileFixing`. 1.21.5 has no FileFixerUpper; only
+/// 1493's legacy structure files are folded into the chunks before the upgrade.
 pub fn requires_file_fixing(level_version: i32) -> bool {
-    let from = if level_version < FILE_FIXER_INTRODUCTION {
-        0
-    } else {
-        level_version
-    };
-    from < *FILE_FIXES.last().unwrap()
+    level_version < 1493
 }
 
 // ------------------------------------------------------------------ file operations
@@ -116,10 +114,15 @@ fn move_file(base: &Path, from: &str, to: &str) -> io::Result<()> {
             ),
         ));
     }
-    if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::rename(from, to)
+    let mut create_parent = || -> io::Result<()> {
+        match to.parent() {
+            Some(parent) => fs::create_dir_all(parent),
+            None => Ok(()),
+        }
+    };
+    let mut rename = || -> io::Result<()> { ram_files::rename(&from, &to) };
+    let mut steps: [&mut dyn FnMut() -> io::Result<()>; 2] = [&mut create_parent, &mut rename];
+    ram_files::run_with_retries(&format!("move {}", from.display()), &mut steps)
 }
 
 /// `FileFixUtil.deleteFileOrEmptyDirectory`.
@@ -128,14 +131,14 @@ fn delete(base: &Path, relative: &str) -> io::Result<()> {
     if path.is_dir() {
         let entries: Vec<_> = fs::read_dir(&path)?.collect::<Result<_, _>>()?;
         if entries.len() == 1 && entries[0].file_name() == ".DS_Store" {
-            let _ = fs::remove_file(entries[0].path());
+            let _ = ram_files::remove_file(&entries[0].path());
         }
         if fs::read_dir(&path)?.next().is_some() {
             return Ok(());
         }
         fs::remove_dir(&path)
     } else if path.exists() {
-        fs::remove_file(&path)
+        ram_files::remove_file(&path)
     } else {
         Ok(())
     }
@@ -661,8 +664,8 @@ fn fix_world_files_deferred(
             .cloned()
             .unwrap_or_else(|| Tag::Compound(Compound::new()));
         from = data_version(&data, -1);
-        let _ = fs::remove_file(base.join("level.dat_old"));
-        let _ = fs::remove_file(base.join("session.lock"));
+        let _ = ram_files::remove_file(&base.join("level.dat_old"));
+        let _ = ram_files::remove_file(&base.join("session.lock"));
     }
     update(Ty::Level, &mut data, from, CURRENT);
     add_versions(&mut data);
@@ -767,7 +770,9 @@ fn upgrade_regions(
             writer.write(*pos, record)?;
         }
         writer.finish()?;
-        fs::rename(&temporary, &path)?;
+        let mut rename = || -> io::Result<()> { ram_files::rename(&temporary, &path) };
+        let mut steps: [&mut dyn FnMut() -> io::Result<()>; 1] = [&mut rename];
+        ram_files::run_with_retries(&format!("move {}", temporary.display()), &mut steps)?;
         fs::remove_dir(&staging)?;
         progress.progress.increment_finished_operations();
     }
@@ -837,7 +842,7 @@ fn upgrade_json(path: &Path, ty: Ty) -> io::Result<()> {
 }
 
 fn upgrade_json_to(path: &Path, ty: Ty, to: i32) -> io::Result<()> {
-    let text = fs::read_to_string(path)?;
+    let text = ram_files::read_string(path)?;
     let units: Vec<u16> = text.encode_utf16().collect();
     let parsed = json::parse_lenient(&units)
         .ok_or_else(|| invalid(format!("bad JSON in {}", path.display())))?;
@@ -850,7 +855,7 @@ fn upgrade_json_to(path: &Path, ty: Ty, to: i32) -> io::Result<()> {
     update(ty, &mut tag, from, to);
     set(&mut tag, "DataVersion", Tag::Int(to));
     let out = json::to_stable_string(&tag_to_json(&tag));
-    fs::write(path, String::from_utf16_lossy(&out))
+    ram_files::write(path, String::from_utf16_lossy(&out).as_bytes())
 }
 
 /// The saved data type of a 1.21.5 file of a dimension's `data` folder
@@ -1089,11 +1094,12 @@ mod upgrade_tests {
     fn upgrade_reports_one_operation_per_file() {
         let base = std::env::temp_dir().join(format!("horizon-progress-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let level = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(4899))]))]);
+        let old = 4189;
+        let level = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(old))]))]);
         write_dat(&base.join("level.dat"), &level).unwrap();
-        let player = Tag::compound([("DataVersion", Tag::Int(4899))]);
-        write_dat(&base.join("players/data/a.dat"), &player).unwrap();
-        write_dat(&base.join("players/data/b.dat"), &player).unwrap();
+        let player = Tag::compound([("DataVersion", Tag::Int(old))]);
+        write_dat(&base.join("playerdata/a.dat"), &player).unwrap();
+        write_dat(&base.join("playerdata/b.dat"), &player).unwrap();
 
         let progress = UpgradeProgress::new();
         upgrade_world_with(&base, &progress).unwrap();
@@ -1111,11 +1117,12 @@ mod upgrade_tests {
     fn cancel_stops_the_data_upgrade_and_keeps_the_version() {
         let base = std::env::temp_dir().join(format!("horizon-cancel-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let level = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(4899))]))]);
+        let old = 4189;
+        let level = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(old))]))]);
         write_dat(&base.join("level.dat"), &level).unwrap();
         write_dat(
-            &base.join("players/data/a.dat"),
-            &Tag::compound([("DataVersion", Tag::Int(4899))]),
+            &base.join("playerdata/a.dat"),
+            &Tag::compound([("DataVersion", Tag::Int(old))]),
         )
         .unwrap();
 
@@ -1124,7 +1131,7 @@ mod upgrade_tests {
         let error = upgrade_world_with(&base, &progress).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(progress.total_file_fix_stats().finished_operations(), 0);
-        assert_eq!(level_version(&base), 4899);
+        assert_eq!(level_version(&base), old);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1134,10 +1141,10 @@ mod upgrade_tests {
     fn failed_upgrade_keeps_old_data_version() {
         let base = std::env::temp_dir().join(format!("horizon-upgrade-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let old = 4899;
+        let old = 4189;
         let level = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(old))]))]);
         write_dat(&base.join("level.dat"), &level).unwrap();
-        let region = base.join("dimensions/minecraft/overworld/region");
+        let region = base.join("region");
         fs::create_dir_all(&region).unwrap();
         // Not a valid region file name, so opening it fails mid-upgrade.
         fs::write(region.join("broken.mca"), b"x").unwrap();

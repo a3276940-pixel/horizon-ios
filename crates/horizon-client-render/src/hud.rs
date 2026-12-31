@@ -1091,38 +1091,18 @@ impl HudAtlas {
         for folder in folders {
             walk(&textures.join(folder), &mut files);
         }
-        // Content mods' entity textures: their equipment assets name them as
-        // `<ns>:<path>`, and native mods draw their block entities with them
-        // (`native_draw_quad`: `<ns>:entity/...`); and their mob effects'
-        // icons, `<ns>:mob_effect/<path>`.
-        let namespaces = horizon_items::content_namespaces::namespaces(root);
-        for folder in ["entity", "mob_effect"] {
-            if folders.contains(&folder) {
-                for namespace in &namespaces {
-                    walk(
-                        &root.join(format!("assets/{namespace}/textures/{folder}")),
-                        &mut files,
-                    );
-                }
-            }
-        }
         let assets = root.join("assets");
-        // A native mod's particle type names its textures `<ns>:particle/<path>`
-        // and needn't ship content, so every namespace's folder is packed.
-        if folders.contains(&"particle")
-            && let Ok(namespaces) = fs::read_dir(&assets)
-        {
+        // Every other namespace's walked texture folders: content mods'
+        // entity, mob_effect and GUI textures, a native mod's particle
+        // textures and Java mods' assets, all named `<namespace>:<path>`.
+        if let Ok(namespaces) = fs::read_dir(&assets) {
             for ns in namespaces.flatten() {
-                if ns.file_name() != "minecraft" {
-                    walk(&ns.path().join("textures/particle"), &mut files);
+                if ns.file_name() == "minecraft" {
+                    continue;
                 }
-            }
-        }
-        // Content mods' GUI textures, for their screens: `<namespace>:gui/...`.
-        if full && let Ok(namespaces) = fs::read_dir(&assets) {
-            for ns in namespaces.flatten() {
-                if ns.file_name() != "minecraft" {
-                    walk(&ns.path().join("textures/gui"), &mut files);
+                let ns_textures = ns.path().join("textures");
+                for folder in folders {
+                    walk(&ns_textures.join(folder), &mut files);
                 }
             }
         }
@@ -1232,7 +1212,8 @@ impl HudAtlas {
                     .ok();
             let animation = animation_of(mcmeta.as_deref());
             // An animated strip keeps its first frame.
-            let frames = name.starts_with("block/") || name.starts_with("item/");
+            let bare = name.split_once(':').map_or(name.as_str(), |(_, p)| p);
+            let frames = bare.starts_with("block/") || bare.starts_with("item/");
             let (w, h, pixels) = if frames {
                 first_frame(image, animation.as_ref())
             } else {
@@ -1250,12 +1231,8 @@ impl HudAtlas {
             let flags = mcmeta.as_deref().and_then(TextureFlags::from_mcmeta);
             let animated = frames && animation.is_some();
             let (gw, gh) = gui_size.unwrap_or((w, h));
-            (gw <= 1024 && (gh <= 512 || name.starts_with("font/"))).then_some((
-                (name, w, h, pixels),
-                flags,
-                gui_size,
-                animated,
-            ))
+            let fits = gw <= 1024 && (gh <= 512 || bare.starts_with("font/"));
+            fits.then_some(((name, w, h, pixels), flags, gui_size, animated))
         };
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
         let chunk = files.len().div_ceil(threads).max(1);
@@ -1667,6 +1644,19 @@ impl HudBatch {
                 pos: p[i],
                 uv: uv[i],
                 color,
+                depth: 0.0,
+                glint_uv: [0.0, 0.0],
+                text: 0,
+            });
+        }
+    }
+    /// A quad with a colour per corner (in the same `[0, 1, 2, 0, 2, 3]` order).
+    pub fn quad_colors(&mut self, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], colors: [u32; 4]) {
+        for i in [0, 1, 2, 0, 2, 3] {
+            self.vertices.push(HudVertex {
+                pos: p[i],
+                uv: uv[i],
+                color: colors[i],
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
                 text: 0,
@@ -2888,6 +2878,37 @@ impl HudRenderer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn other_namespaces_texture_folders_pack_under_their_namespace() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-atlas-java-mod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |rel: &str, w: u32, h: u32| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut encoder = png::Encoder::new(fs::File::create(&path).unwrap(), w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let pixels = vec![255u8; (w * h * 4) as usize];
+            writer.write_image_data(&pixels).unwrap();
+        };
+        write(
+            "assets/minihud/textures/misc/light_level_numbers.png",
+            16,
+            16,
+        );
+        write("assets/malilib/textures/gui/gui_widgets.png", 16, 16);
+        let atlas = HudAtlas::build(&root).unwrap();
+        assert!(
+            atlas
+                .sprites
+                .contains_key("minihud:misc/light_level_numbers")
+        );
+        assert!(atlas.sprites.contains_key("malilib:gui/gui_widgets"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// The mod image slot is paid only by a game with a native mod loaded.
     #[test]
     fn the_mod_image_slot_exists_only_when_a_mod_is_loaded() {
@@ -3197,7 +3218,7 @@ mod tests {
         assert_eq!(rect.texels((atlas.width, atlas.height)), (32, 32));
         assert_eq!(texel_at(&atlas, rect, 0, 0), [0, 0, 200, 255]);
         // Only entity textures: the mods' others reach the atlas through atlas definitions.
-        assert!(!atlas.sprites.contains_key("gems:item/ruby"));
+        assert!(atlas.sprites.contains_key("gems:item/ruby"));
         fs::remove_dir_all(&root).unwrap();
     }
     /// OptiFine random entity variants outside `textures/` pack under the names
@@ -3802,7 +3823,7 @@ texture=wide",
         let _ = fs::remove_dir_all(&root);
         assert_eq!(atlas.sprites["mymod:gui/container/machine"].w, 176);
         assert!(atlas.sprites.contains_key("gui/container/furnace"));
-        assert!(!atlas.sprites.contains_key("mymod:block/machine"));
+        assert!(atlas.sprites.contains_key("mymod:block/machine"));
     }
     #[test]
     fn the_default_textures_keep_a_4096_wide_atlas() {
@@ -4133,8 +4154,14 @@ texture=wide",
         for (name, size) in [
             ("mob_effect/levitation", 18),
             ("gui/sprites/hud/effect_background", 24),
-            ("gui/sprites/container/inventory/effect_background_large", 32),
-            ("gui/sprites/container/inventory/effect_background_small", 32),
+            (
+                "gui/sprites/container/inventory/effect_background_large",
+                32,
+            ),
+            (
+                "gui/sprites/container/inventory/effect_background_small",
+                32,
+            ),
         ] {
             let path = root.join(format!("assets/minecraft/textures/{name}.png"));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4173,8 +4200,12 @@ texture=wide",
         let (px, py) = (panels[0].x as f32, panels[0].y as f32);
         assert!(panels[0].width < 120);
         batch.vertices.clear();
-        let tooltip =
-            inventory_effects::paint(&mut batch, &atlas, &panels, [panels[0].x + 5, panels[0].y + 5]);
+        let tooltip = inventory_effects::paint(
+            &mut batch,
+            &atlas,
+            &panels,
+            [panels[0].x + 5, panels[0].y + 5],
+        );
         assert_eq!(tooltip.unwrap()[0].0, "levitation");
         assert_eq!(batch.vertices.len(), 12);
         let small = atlas.sprites["gui/sprites/container/inventory/effect_background_small"];

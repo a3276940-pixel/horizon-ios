@@ -25,10 +25,11 @@ impl Aabb {
             && self.lo.z < o.hi.z && self.hi.z > o.lo.z
     }
 }
-struct ExperienceOrb { id: u32, x: f64, value: u32, count: u32, age: u32, ticks: u32 }
+struct ExperienceOrb { id: u32, position: Vec3, value: u32, count: u32, age: u32, ticks: u32 }
 impl ExperienceOrb {
     fn bounds(&self) -> Aabb {
-        Aabb::new(Vec3::new(self.x - 0.25, 0.0, -0.25), Vec3::new(self.x + 0.25, 0.5, 0.25))
+        let p = self.position;
+        Aabb::new(Vec3::new(p.x - 0.25, p.y, p.z - 0.25), Vec3::new(p.x + 0.25, p.y + 0.5, p.z + 0.25))
     }
     fn can_merge(&self, id: u32, value: u32) -> bool {
         self.value == value && (self.id as i32).wrapping_sub(id as i32) % 40 == 0
@@ -36,6 +37,16 @@ impl ExperienceOrb {
 }
 struct Dim;
 impl Dim { fn id(&self) -> &'static str { "minecraft:overworld" } }
+mod horizon_server_mods {
+    pub mod tis_lifetime {
+        pub enum RemovalReason { Merge }
+    }
+}
+mod server_mods {
+    pub mod lifetime {
+        pub fn on_remove(_id: u32, _dim: &str, _reason: crate::horizon_server_mods::tis_lifetime::RemovalReason, _pos: Option<[f64; 3]>) {}
+    }
+}
 struct Game { orbs: Vec<ExperienceOrb>, remote: Option<()>, dim: Dim, added: Vec<u32>,
               flip: bool, cancel: bool, asked: Vec<(u32, u32, u32, u32)>, merged: Vec<(u32, u32)> }
 impl Game {
@@ -55,7 +66,7 @@ impl Game {
     MERGE_ORBS
 }
 fn orb(id: u32, x: f64, value: u32, ticks: u32) -> ExperienceOrb {
-    ExperienceOrb { id, x, value, count: 1, age: 10, ticks }
+    ExperienceOrb { id, position: Vec3::new(x, 0.0, 0.0), value, count: 1, age: 10, ticks }
 }
 fn game(orbs: Vec<ExperienceOrb>, flip: bool, cancel: bool) -> Game {
     Game { orbs, remote: None, dim: Dim, added: vec![], flip, cancel, asked: vec![], merged: vec![] }

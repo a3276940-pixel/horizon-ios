@@ -54,13 +54,20 @@ pub const PROFESSIONS: &[&str] = &[
 pub struct Trader {
     pub xp: i32,
     pub offers: Vec<MerchantOffer>,
-    /// `lastRestockGameTime`, `numberOfRestocksToday` and `lastRestockCheckDay`.
+    /// `lastRestockGameTime`, `numberOfRestocksToday` and
+    /// `lastRestockCheckDayTime` (the level's full day time, not its day count).
     pub last_restock: i64,
     pub restocks_today: i32,
     pub check_day: i64,
     /// The offers are not made yet (vanilla's `offers` is null): they are
     /// generated when first asked for, keeping the experience.
     pub unset: bool,
+    /// `Villager.updateMerchantTimer`: ticks left before a trade-earned
+    /// level-up happens in `customServerAiStep` (0: none pending).
+    pub update_merchant_timer: i32,
+    /// `Villager.increaseProfessionLevelOnUpdate`: the timer's level-up adds
+    /// the next level's offers.
+    pub increase_profession_level_on_update: bool,
 }
 impl Trader {
     fn update_demand(&mut self) {
@@ -68,11 +75,28 @@ impl Trader {
             o.update_demand();
         }
     }
+    /// `Villager.shouldRestock`'s new-day test, before `lastRestockCheckDayTime`
+    /// is stamped. Both times are the level's full day times.
+    pub fn restock_is_new_day(&self, game_time: i64, day_time: i64) -> bool {
+        game_time > self.last_restock + 12000
+            || (self.check_day > 0
+                && day_time.div_euclid(24000) > self.check_day.div_euclid(24000))
+    }
+    /// `Villager.allowedToRestock`.
+    pub fn allowed_to_restock(&self, game_time: i64) -> bool {
+        self.restocks_today == 0 || self.restocks_today < 2 && game_time > self.last_restock + 2400
+    }
+    /// Whether `shouldRestock` asks for the offers (`getOffers`, rolling a
+    /// not-yet-made list): catch-up demand on a new day, or `needsToRestock`
+    /// when restocking is allowed. When neither holds it returns without
+    /// asking, so a never-traded villager's offers stay unrolled.
+    pub fn restock_rolls_offers(&self, game_time: i64, day_time: i64) -> bool {
+        self.restock_is_new_day(game_time, day_time) || self.allowed_to_restock(game_time)
+    }
     /// `Villager.shouldRestock`.
-    pub fn should_restock(&mut self, game_time: i64, day: i64) -> bool {
-        let mut new_day = game_time > self.last_restock + 12000;
-        new_day |= self.check_day > 0 && day > self.check_day;
-        self.check_day = day;
+    pub fn should_restock(&mut self, game_time: i64, day_time: i64) -> bool {
+        let new_day = self.restock_is_new_day(game_time, day_time);
+        self.check_day = day_time;
         if new_day {
             self.last_restock = game_time;
             // resetNumberOfRestocks / catchUpDemand.
@@ -87,9 +111,7 @@ impl Trader {
             }
             self.restocks_today = 0;
         }
-        let allowed = self.restocks_today == 0
-            || self.restocks_today < 2 && game_time > self.last_restock + 2400;
-        allowed && self.offers.iter().any(|o| o.uses > 0)
+        self.allowed_to_restock(game_time) && self.offers.iter().any(|o| o.uses > 0)
     }
     /// `Villager.restock`.
     pub fn restock(&mut self, game_time: i64) {
@@ -318,6 +340,10 @@ pub struct Session {
     pub ambient_sound_time: i32,
     /// `Villager.lastTradedPlayer` is set: the TRADE reputation event is due.
     pub last_traded: bool,
+    /// `Villager.updateMerchantTimer`: ticks left before the pending level-up.
+    pub update_merchant_timer: i32,
+    /// `Villager.increaseProfessionLevelOnUpdate`.
+    pub increase_profession_level_on_update: bool,
     pub events: Vec<Event>,
 }
 impl Session {
@@ -339,6 +365,8 @@ impl Session {
             future_xp: 0,
             ambient_sound_time: 0,
             last_traded: false,
+            update_merchant_timer: 0,
+            increase_profession_level_on_update: false,
             events: Vec::new(),
         }
     }
@@ -359,14 +387,14 @@ impl Session {
             update_special_prices(&mut self.offers, self.reputation, self.hero);
         }
     }
-    /// `AbstractVillager.notifyTrade`: the offer's use, then `rewardTradeXp`
-    /// (and a level-up with its offers). True when the special prices were
-    /// recomputed (the menu then updates its result).
+    /// `AbstractVillager.notifyTrade`: the offer's use, then `rewardTradeXp`.
+    /// A level-up is deferred to the villager's `customServerAiStep` timer
+    /// (40 ticks), so no prices are recomputed here; always false.
     pub fn notify_trade(
         &mut self,
         index: usize,
-        env: Option<&TradeEnv<'_>>,
-        items: &Items,
+        _env: Option<&TradeEnv<'_>>,
+        _items: &Items,
     ) -> bool {
         let Some(offer) = self.offers.get_mut(index) else {
             return false;
@@ -376,43 +404,13 @@ impl Session {
         self.ambient_sound_time = -80;
         self.events
             .push(Event::Traded(index, Box::new(offer.clone())));
-        let mut prices = false;
         if self.villager {
             let mut pop = 3 + self.random.next_int_bound(4).unwrap_or(0);
             self.xp += offer.xp;
             self.last_traded = true;
             if can_level_up(self.level) && self.xp >= max_xp(self.level) {
-                self.level += 1;
-                if let Some(env) = env {
-                    let set = Trades::set_for(&self.profession, self.level);
-                    if env.trades.is_legacy() {
-                        // Villager.increaseMerchantCareer: updateTrades with the
-                        // villager's own random.
-                        let variant = self.variant.clone();
-                        let ctx = TradeContext {
-                            items,
-                            enchantments: env.enchantments,
-                            variant: &variant,
-                            origin: self.origin,
-                            maps: env.maps,
-                        };
-                        let more = env.trades.legacy_level_offers(
-                            &ctx,
-                            &self.profession,
-                            self.level,
-                            &mut self.random,
-                        );
-                        self.offers.extend(more);
-                        self.update_special_prices();
-                        prices = true;
-                    } else if env.trades.sets.contains_key(&set) {
-                        let more = self.offers_from_set(env, items, &set);
-                        self.offers.extend(more);
-                        self.update_special_prices();
-                        prices = true;
-                    }
-                }
-                self.events.push(Event::LevelUp(self.level));
+                self.update_merchant_timer = 40;
+                self.increase_profession_level_on_update = true;
                 pop += 5;
             }
             if offer.reward_exp {
@@ -422,30 +420,7 @@ impl Session {
             let pop = 3 + self.random.next_int_bound(4).unwrap_or(0);
             self.events.push(Event::Orb(pop));
         }
-        prices
-    }
-    fn offers_from_set(
-        &mut self,
-        env: &TradeEnv<'_>,
-        items: &Items,
-        set: &str,
-    ) -> Vec<MerchantOffer> {
-        let Some(sequence) = env.trades.sequence(set) else {
-            return Vec::new();
-        };
-        let Some(mut random) = self.sequences.remove(&sequence) else {
-            return Vec::new();
-        };
-        let ctx = TradeContext {
-            items,
-            enchantments: env.enchantments,
-            variant: &self.variant,
-            origin: self.origin,
-            maps: env.maps,
-        };
-        let out = env.trades.offers_from_set(&ctx, set, &mut random);
-        self.sequences.insert(sequence, random);
-        out
+        false
     }
     /// `AbstractVillager.notifyTradeUpdated`.
     pub fn notify_trade_updated(&mut self, has_result: bool) {
@@ -1015,7 +990,8 @@ impl Trades {
         random: &mut R,
     ) -> Vec<MerchantOffer> {
         let profession = profession.trim_start_matches("minecraft:");
-        let Some(listings) = legacy_table()["professions"][profession][level.to_string()].as_array()
+        let Some(listings) =
+            legacy_table()["professions"][profession][level.to_string()].as_array()
         else {
             return Vec::new();
         };
@@ -1353,9 +1329,10 @@ mod tests {
             offers: vec![offer(4, None)],
             ..Default::default()
         };
-        assert!(!t.should_restock(100, 0), "nothing used yet");
+        assert!(!t.should_restock(100, 1000), "nothing used yet");
+        assert_eq!(t.check_day, 1000, "the full day time is stamped");
         t.offers[0].uses = 12;
-        assert!(t.should_restock(100, 0));
+        assert!(t.should_restock(100, 1000));
         t.restock(100);
         assert_eq!(
             (t.offers[0].uses, t.offers[0].demand, t.restocks_today),
@@ -1363,14 +1340,84 @@ mod tests {
         );
         t.offers[0].uses = 1;
         // The second restock needs 2400 ticks since the first.
-        assert!(!t.should_restock(2000, 0));
-        assert!(t.should_restock(2600, 0));
+        assert!(!t.should_restock(2000, 2000));
+        assert!(t.should_restock(2600, 2600));
         t.restock(2600);
         t.offers[0].uses = 1;
-        assert!(!t.should_restock(6000, 0), "two a day");
+        assert!(!t.should_restock(6000, 6000), "two a day");
         // A new day resets the count and catches up on demand.
-        assert!(t.should_restock(30000, 1));
+        assert!(t.should_restock(30000, 24000));
         assert_eq!(t.restocks_today, 0);
+    }
+
+    /// 1.21.5 stamps `lastRestockCheckDayTime` with the level's full day time
+    /// and compares the day of `div_euclid(24000)`, not raw times or a day
+    /// number passed in place of the time.
+    #[test]
+    fn restock_day_check_uses_full_day_times() {
+        let mut t = Trader {
+            last_restock: 40_000,
+            check_day: 25_000,
+            ..Default::default()
+        };
+        // Same day (day 1): neither 12 000 ticks nor a new day.
+        assert!(!t.restock_is_new_day(40_000, 30_000));
+        // Day 2 is a new day even before the 12 000-tick mark.
+        assert!(t.restock_is_new_day(40_000, 49_000));
+        // `should_restock` stamps the full time even when it does not restock.
+        let mut t = Trader {
+            offers: vec![offer(4, None)],
+            last_restock: 40_000,
+            check_day: 25_000,
+            ..Default::default()
+        };
+        assert!(!t.should_restock(40_000, 30_000));
+        assert_eq!(t.check_day, 30_000);
+    }
+
+    /// `Villager.rewardTradeXp` with the threshold reached: the 40-tick
+    /// `updateMerchantTimer` and `increaseProfessionLevelOnUpdate` are set
+    /// (with +5 to the orb), but the level and offers stay as they are until
+    /// the deferred career increase.
+    #[test]
+    fn trade_xp_defers_the_level_up_to_the_custom_ai_timer() {
+        let items = items();
+        let mut s = Session::new(vec![offer(4, None)], true);
+        s.xp = 9;
+        let mut expected_pop = {
+            let mut r = s.random.clone();
+            3 + r.next_int_bound(4).unwrap_or(0)
+        };
+        assert!(!s.notify_trade(0, None, &items));
+        assert_eq!(
+            (
+                s.xp,
+                s.level,
+                s.update_merchant_timer,
+                s.increase_profession_level_on_update
+            ),
+            (10, 1, 40, true)
+        );
+        assert_eq!(s.offers.len(), 1, "no next-level offers yet");
+        assert!(
+            !s.events
+                .iter()
+                .any(|e| matches!(e, Event::LevelUp(_))),
+            "no immediate level-up event"
+        );
+        expected_pop += 5;
+        assert!(matches!(
+            s.events.as_slice(),
+            [Event::Traded(0, _), Event::Orb(pop)] if *pop == expected_pop
+        ));
+        // A second trade while the level-up is still pending sets the timer
+        // again and takes the +5 orb bonus again (the level has not moved).
+        let mut r = s.random.clone();
+        let second_pop = 3 + r.next_int_bound(4).unwrap_or(0) + 5;
+        assert!(!s.notify_trade(0, None, &items));
+        assert_eq!((s.xp, s.level, s.update_merchant_timer), (11, 1, 40));
+        assert!(s.events.iter().any(|e| matches!(e, Event::Orb(v) if *v == second_pop)));
+        assert_eq!(s.offers.len(), 1);
     }
 
     #[test]
@@ -1489,7 +1536,9 @@ mod tests {
             assert!(o.max_uses == 16);
         }
         // Level 5 fisherman: the boat follows the villager type.
-        let fisher = legacy_table()["professions"]["fisherman"]["5"].as_array().unwrap();
+        let fisher = legacy_table()["professions"]["fisherman"]["5"]
+            .as_array()
+            .unwrap();
         let boat = fisher
             .iter()
             .find(|l| l["type"] == "EmeraldsForVillagerTypeItem")

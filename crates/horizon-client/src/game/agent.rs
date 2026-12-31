@@ -430,7 +430,6 @@ impl Game<'_> {
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",
             Screen::Mod => "mod",
-            Screen::Mods => "mods",
         }
     }
     pub(super) fn inventory_counts(&self) -> BTreeMap<String, i64> {
@@ -658,6 +657,9 @@ impl Game<'_> {
             }
             Mode::Error { message, .. } => {
                 json!({ "mode": "world-operation-error", "message": message })
+            }
+            Mode::DatapackFailure { folder, .. } => {
+                json!({ "mode": "datapack-failure", "folder": folder })
             }
             Mode::Multiplayer(horizon_client::multiplayer::Screen::Disconnected {
                 reason, ..

@@ -40,12 +40,12 @@ ItemEntity.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::
 ItemEntity.getName	inline	crates/horizon-client/src/game/commands.rs::Game::target_name	the command target's name for a dropped item: its saved CustomName, else the stack's `item_name` (minecraft:item_name), else the item's display name
 ItemEntity.teleport	inline	crates/horizon-client/src/entities.rs::merge_with_neighbours	the arrival merge is the normal per-tick merge, not a teleport step
 ItemEntity.getVisualRotationYInDegrees	inline	crates/horizon-client/src/game/item_draw.rs::Game::dropped_item_geometry	spin is applied in radians there; no degree conversion
-ItemEntity.getSlot	missing		a dropped item is not addressable as an entity slot: `game/commands.rs` has no item entity case
+ItemEntity.getSlot	inline	crates/horizon-client/src/game/commands/items.rs::Game::slots_named	slot 0 (`contents`, `container.0`) is the dropped stack; slot_get reads it, slot_set replaces it and discards the item on an empty stack
 PrimedTnt.defineSynchedData	skip:other		fuse and block state are struct fields; spawn sets fuse 80; the block is always TNT
-PrimedTnt.explode	inline	crates/horizon-client/src/game/tnt.rs::Game::tick_tnt	the power is the tnt's own field (`explosion_power`, 4 by default); gap: minor: no used-portal damage calculator
+PrimedTnt.explode	inline	crates/horizon-client/src/game/tnt.rs::Game::tick_one_tnt	the power is the tnt's own field (`explosion_power`, 4 by default); a TNT that used a portal selects the portal-sparing damage calculator in game/explosion.rs::exploded_positions
 PrimedTnt.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::tnt_to_nbt	the fuse and the block state are saved
-PrimedTnt.restoreFrom	missing		`PrimedTnt` has no owner field, so the igniter is not kept through a dimension change
-PrimedTnt.teleport	missing		`PrimedTnt` carries no used-portal flag and the portal damage calculator is not applied to it
+PrimedTnt.restoreFrom	port	crates/horizon-client/src/game/tnt.rs::tnt_restore_from	portal arrivals carry the igniter and guest through the arrival tag, and load_tnt restores them; world NBT still saves no owner, as in vanilla
+PrimedTnt.teleport	port	crates/horizon-client/src/game/tnt.rs::tnt_after_teleport	portal arrival marks usedPortal and the igniter; the arrival loader sets PrimedTnt.used_portal, and game/explosion.rs spares nether portals when it is set
 Blaze.registerGoals	port	crates/horizon-client/src/mobs/nether.rs::register_blaze	gap: minor: MoveTowardsRestriction goal (priority 5) is not registered
 Blaze.createAttributes	skip:data		attribute defaults come from data tables
 Blaze.isCharged	inline	crates/horizon-client/src/mobs/nether.rs::BlazeAttack::tick	the charged state is m.extra.flag, set in the attack goal tick
@@ -110,7 +110,7 @@ Ravager.createAttributes	skip:data		attribute defaults come from data tables
 Ravager.addAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	AttackTick, StunTick and RoarTick are written there
 Ravager.readAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	the same three tick values are read there
 Ravager.stunEffect	port	crates/horizon-client/src/mobs/ravager.rs::ai_step	the stun particle is emitted from ai_step
-Ravager.hasLineOfSight	missing		`ravager::immobile` knows the biting, stunned and roaring states, but no target goal is gated on it, so an immobile ravager still sees and takes targets
+Ravager.hasLineOfSight	port	crates/horizon-client/src/mobs/ravager.rs::has_line_of_sight	a stunned (counter2) or roaring (anim_ticks) ravager sees no target; Mob::sees checks it before the line-of-sight cache
 Ravager.applyRoarKnockbackClient	inline	crates/horizon-client/src/mobs/ravager.rs::roar	the roar push is applied in roar
 Ravager.strongKnockback	inline	crates/horizon-client/src/mobs/ravager.rs::roar	the push of 4 along the direction is in roar
 Ravager.addRoarParticleEffects	inline	crates/horizon-client/src/mobs/ravager.rs::roar	the poof particles are emitted in roar
@@ -123,16 +123,16 @@ Shulker.makeBoundingBox	port	crates/horizon-client/src/mobs/shulker.rs::progress
 Shulker.getDefaultDimensions	port	crates/horizon-client/src/mobs/shulker.rs::peek_height_scale	a shell on Direction.DOWN grows `(1, 1 + currentPeekAmount)` tall as its lid opens, applied last in Mob::awake_dims_in
 Shulker.startRiding	port	crates/horizon-client/src/mobs/shulker.rs::on_start_riding	the attach face goes back to DOWN before the ride is decided, from `riders::start_riding` and `riders::link`; the client's teleport-interpolation reset has no counterpart (there is no slide to clear)
 Shulker.stopRiding	inline	crates/horizon-client/src/mobs/shulker.rs::tick	the body yaw is pinned to 0 on every tick (`shulker::tick`, and `client_tick` for a remote one), so a dismounted shulker shows no leftover body yaw without a reset of its own
-Shulker.move	missing		the `SHULKER_BOX` mover type has no counterpart: `shulker::teleport` runs from the tick and the bullet hit only, so a shulker box pushed by a piston never takes its shulker along
+Shulker.move	port	crates/horizon-client/src/mobs/shulker.rs::on_shulker_box_move	`MoverType.SHULKER_BOX` is the opening shulker box lid's push; a swept shulker queues teleportSomewhere (ai_step) instead of being moved (game/piston_push.rs::push_for_shulker)
 Shulker.findAttachableSurface	port	crates/horizon-client/src/mobs/shulker.rs::attachable	
 Shulker.isPositionBlocked	inline	crates/horizon-client/src/mobs/shulker.rs::can_stay_at	the blocked-position check is part of can_stay_at
 Shulker.onSyncedDataUpdated	skip:other		network sync hook; the box is computed from the face on demand
-Shulker.getRenderPosition	missing		no render slide: `client_tick` eases the lid and squares the body, and nothing interpolates the position across a teleport
+Shulker.getRenderPosition	port	crates/horizon-client/src/mobs/shulker.rs::render_offset	while the 6-tick teleport slide has ticks left, the model is pulled back toward the block it left by ((ticks - partial) / 6)^2 times the scale; applied in mobs/render.rs (no slide is zero offset)
 Shulker.setVariant	inline	crates/horizon-client/src/mobs/shulker.rs::register	colour comes from spawn data; NO_COLOR when unset
 Shulker.getColor	inline	crates/horizon-client/src/mobs/shulker.rs::texture	colour is read from extra.color for the texture
 Shulker.get	skip:other		component getter; Horizon reads extra.color directly
-Shulker.applyImplicitComponent	missing		a shulker spawned from a shulker box item ignores its colour: the implicit components are applied to a mob coming out of a bucket only (`entity_nbt::bucket_components`)
-Shulker.ShulkerDefenseAttackGoal.getTargetSearchArea	missing		no defense target goal: `mobs/shulker.rs::register` gives the shulker `HurtByTarget` with `alert` (a hurt shulker wakes the targetless ones around it) and a player search box 4 deep along the attach axis, nothing that defends another shulker
+Shulker.applyImplicitComponent	inline	crates/horizon-client/src/entity_nbt.rs::apply_item_components	the `minecraft:shulker/color` DyeColor name sets extra.color when a shulker is spawned from an item (spawn egg / bucket components); absent leaves the colour alone
+Shulker.ShulkerDefenseAttackGoal.getTargetSearchArea	port	crates/horizon-client/src/mobs/shulker.rs::in_target_search_band	the search box reaches four blocks along the attach face's axis; ShulkerDefenseAttackGoal (priority 3) targets hostile mobs outside its team when the shulker is on a team (interval 10, mustSee)
 Shulker.ShulkerNearestAttackGoal.getTargetSearchArea	inline	crates/horizon-client/src/mobs/shulker.rs::register	the 4-deep search box is the when filter in register
 Shulker.ShulkerPeekGoal.canContinueToUse	port	crates/horizon-client/src/mobs/shulker.rs::Peek::can_continue	
 Silverfish.registerGoals	port	crates/horizon-client/src/mobs/hostile.rs::register	

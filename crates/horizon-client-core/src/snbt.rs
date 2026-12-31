@@ -94,7 +94,7 @@ impl Pretty {
             Tag::String(s) => self.quoted(&string_of(s), text::GREEN),
             Tag::ByteArray(a) => {
                 let v: Vec<i8> = a.iter().map(|b| *b as i8).collect();
-                self.array("B", &v, "b");
+                self.array("B", &v, "B");
             }
             Tag::IntArray(a) => self.array("I", a, ""),
             Tag::LongArray(a) => self.array("L", a, "L"),
@@ -440,5 +440,8 @@ mod tests {
         assert!(colors.contains(&text::GOLD));
         let long = parse_snbt("{l:[{a:1},{b:2}]}").unwrap().0;
         assert_eq!(pretty(&long).plain(), "{l: [{a: 1}, {b: 2}]}");
+        // Pretty SNBT byte arrays use the uppercase `B` suffix.
+        let bytes = parse_snbt("[B;1b,2b]").unwrap().0;
+        assert_eq!(pretty(&bytes).plain(), "[B; 1B, 2B]");
     }
 }

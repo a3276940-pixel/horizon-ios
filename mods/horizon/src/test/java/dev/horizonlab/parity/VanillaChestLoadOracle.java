@@ -8,12 +8,10 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.TagParser;
-import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
-import net.minecraft.world.level.storage.TagValueInput;
 
 /** Original oracle: load real chest NBT without opening or unpacking its loot. */
 public final class VanillaChestLoadOracle {
@@ -26,8 +24,7 @@ public final class VanillaChestLoadOracle {
             for (String line : (Iterable<String>) lines::iterator) {
                 var chest = new ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState());
                 chest.setItem(0, new ItemStack(Items.GOLD_INGOT, 5));
-                chest.loadWithComponents(TagValueInput.create(ProblemReporter.DISCARDING,
-                    ParityData.lookup, TagParser.parseCompoundFully(line)));
+                chest.loadWithComponents(TagParser.parseCompoundFully(line), ParityData.lookup);
                 @SuppressWarnings("unchecked")
                 var slots = (NonNullList<ItemStack>) itemsField.get(chest);
                 var result = new StringBuilder();

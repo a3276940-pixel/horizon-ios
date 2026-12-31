@@ -740,6 +740,56 @@ mod tests {
     }
 
     #[test]
+    fn cycling_to_the_same_display_item_does_not_resend_shared_data() {
+        let mut v = Vault::default();
+        v.state_updating_resumes_at = 100;
+        let mut random = LegacyRandom::new(1);
+        let mut events = Vec::new();
+        let mut rolls = 0;
+        let mut roll = |_: &str, _: &mut LegacyRandom, _: bool| {
+            let mut item = ItemStack::new("minecraft:diamond_axe", 1);
+            if rolls == 0 {
+                item.enchant("minecraft:efficiency", 2);
+                item.enchant("minecraft:unbreaking", 2);
+            } else {
+                item.enchant("minecraft:unbreaking", 2);
+                item.enchant("minecraft:efficiency", 2);
+            }
+            rolls += 1;
+            vec![item]
+        };
+        let state = v.server_tick(
+            &Level {
+                time: 20,
+                players: Vec::new(),
+            },
+            &mut random,
+            [0, 0, 0],
+            VaultState::Active,
+            false,
+            &mut roll,
+            &mut events,
+        );
+        assert_eq!(state, VaultState::Active);
+        assert_eq!(events, [VaultEvent::BlockUpdated]);
+        events.clear();
+        let state = v.server_tick(
+            &Level {
+                time: 40,
+                players: Vec::new(),
+            },
+            &mut random,
+            [0, 0, 0],
+            VaultState::Active,
+            false,
+            &mut roll,
+            &mut events,
+        );
+        assert_eq!(state, VaultState::Active);
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
     fn saved_data_round_trips() {
         let v = Vault::load(&tag(
             r#"{server_data:{rewarded_players:[[I;0,0,0,1]],state_updating_resumes_at:40L,items_to_eject:[{id:"minecraft:emerald",count:3}]},shared_data:{display_item:{id:"minecraft:emerald",count:3}}}"#,

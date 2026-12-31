@@ -23,13 +23,17 @@ def corpus():
     conditions=[["hole"],["steep"]]
     for multiplier in [-2**31,-20,-1,0,1,20,2**31-1]:
         for add in [False,True]:
-            for kind in range(4):conditions.append(["y",[kind,[-64,0,63,2**31-1][kind]],multiplier,add])
+            # 1.21.5 VerticalAnchor has no relative_to_sea_level (kind 3).
+            for kind in range(3):conditions.append(["y",[kind,[-64,0,63][kind]],multiplier,add])
             conditions.append(["water",edges[(multiplier+3)%len(edges)],multiplier,add])
     for secondary in [-2**31,-100,-1,0,1,2,12,2**31-1]:
         for add in [False,True]:
             for ceiling in [False,True]:conditions.append(["stone",edges[(secondary+7)%len(edges)],add,secondary,ceiling])
     for name in ["bedrock_floor","minecraft:bedrock_floor",":bedrock_roof","horizon:test",""]:
-        for low,high in [([0,-64],[0,64]),([1,0],[1,5]),([2,5],[2,0]),([3,-5],[3,5]),([0,0],[0,0]),([0,64],[0,-64]),([0,-2**31],[0,2**31-1])]:
+        # 1.21.5 VerticalAnchor has absolute, above_bottom and below_top only
+        # (relative_to_sea_level is a 26.3-only anchor; its codec rejection is
+        # covered by codec_corpus).
+        for low,high in [([0,-64],[0,64]),([1,0],[1,5]),([2,5],[2,0]),([0,0],[0,0]),([0,64],[0,-64]),([0,-2**31],[0,2**31-1])]:
             conditions.append(["gradient",name,low,high])
     conditions += [["not",["hole"]],["not",["not",["stone",0,True,12,False]]]]
     secondary_bits=[0,0x80000000,1,0x80000001,0x3f000000,0xbf000000,0x3f800000,0xbf800000,0x40000000,0xc0000000,0x7f7fffff,0xff7fffff,0x7f800000,0xff800000,0x7fc00000]+[rng.getrandbits(32) for _ in range(81)]
@@ -51,16 +55,36 @@ def corpus():
 
 
 def condition_resources(jar):
-    prefix="data/minecraft/worldgen/material_condition/"
+    # 1.21.5 has no material_condition registry: conditions are inline in each
+    # noise_settings surface_rule. Derive the distinct condition trees from the
+    # native definitions so both runtimes exercise real 1.21.5 condition JSON.
+    prefix="data/minecraft/worldgen/noise_settings/"
+    found=set()
+    def walk_condition(condition):
+        if isinstance(condition,dict):
+            found.add(json.dumps(condition,sort_keys=True,separators=(",",":")))
+            if condition.get("type") in ("minecraft:not","not"):
+                walk_condition(condition.get("invert"))
+    def walk_rule(rule):
+        if not isinstance(rule,dict):return
+        kind=rule.get("type")
+        if kind in ("minecraft:condition","condition"):
+            walk_condition(rule.get("if_true"));walk_rule(rule.get("then_run"))
+        elif kind in ("minecraft:sequence","sequence"):
+            for child in rule.get("sequence",[]):walk_rule(child)
     with zipfile.ZipFile(jar) as archive:
-        return {"minecraft:"+name[len(prefix):-5]:archive.read(name).decode("utf-8") for name in sorted(archive.namelist()) if name.startswith(prefix) and name.endswith(".json")}
+        for name in sorted(archive.namelist()):
+            if name.startswith(prefix) and name.endswith(".json"):
+                walk_rule(json.loads(archive.read(name)).get("surface_rule"))
+    return {f"minecraft:vanilla_condition_{index:03}":value for index,value in enumerate(sorted(found))}
 
 
 def codec_corpus(definitions):
     templates=[
         {"type":"hole"},{"type":"steep"},{"type":"temperature"},
         {"type":"biome","biome_is":["minecraft:plains"]},
-        {"type":"noise_threshold","noise":"surface","min_threshold":-1.0,"max_threshold":1.0,"is_3d":False},
+        # 1.21.5's noise_threshold condition has no is_3d field (2D only).
+        {"type":"noise_threshold","noise":"surface","min_threshold":-1.0,"max_threshold":1.0},
         {"type":"y_above","anchor":{"absolute":0},"surface_depth_multiplier":0,"add_stone_depth":False},
         {"type":"water","offset":0,"surface_depth_multiplier":0,"add_stone_depth":False},
         {"type":"stone_depth","offset":0,"add_surface_depth":False,"secondary_depth_range":0,"surface_type":"floor"},
@@ -68,8 +92,9 @@ def codec_corpus(definitions):
         {"type":"not","invert":{"type":"hole"}},
     ]
     cases=['null','false','0','[]','{}','"minecraft:unknown"']
-    cases += list(definitions.values())+[json.dumps(name) for name in definitions]
-    cases += [json.dumps({"type":"not","invert":name}) for name in definitions]
+    # 1.21.5 conditions are inline only: holder/reference inputs are excluded
+    # (the codec is a dispatch on the condition object itself).
+    cases += list(definitions.values())
     tokens=['null','true','false','0','1','-1','-21','-20','20','21','2147483647','-2147483648','4294967296','4294967295','0.99','-0.99','1e100','1e1000','-1e1000','1e-100','""','"floor"','"ceiling"','"FLOOR"','"true"','"a:b:c"','[]','{}','{"absolute":0}','{"above_bottom":0,"below_top":0,"relative_to_sea_level":0}']
     for template in templates:
         cases.append(json.dumps(template,separators=(",",":")))
@@ -91,7 +116,7 @@ def codec_corpus(definitions):
 def rule_corpus(definitions):
     rng=random.Random(0x484f52495a4f4e52554c45)
     base=next(corpus())
-    choices=base["conditions"]+[["json",json.dumps(name)] for name in sorted(definitions)]
+    choices=base["conditions"]+[["json",raw] for raw in sorted(definitions.values())]
     def tree(depth):
         kind=rng.randrange(4 if depth else 2)
         if kind==0:return ["block",rng.randrange(10)]
@@ -124,14 +149,14 @@ def noise_corpus(noises):
     bounds=[(-1.,1.),(0.,0.),(-0.,0.),(1.,-1.),(float('-inf'),float('inf')),(float('nan'),1.),(-1.,float('nan'))]
     conditions=[]
     for name in ['surface','minecraft:surface',':surface_secondary','minecraft:clay_bands_offset']:
-        for is3d in [False,True]:
-            for low,high in bounds:conditions.append(['noise',name,bits(low),bits(high),is3d])
+        # 1.21.5 NoiseThresholdConditionSource is always 2D.
+        for low,high in bounds:conditions.append(['noise',name,bits(low),bits(high)])
     conditions += [['not',c] for c in conditions[:14]]
     random=__import__('random').Random(0x484f52495a4f4e4e4f495345)
     noise_bits=[0,0x80000000,0x3f800000,0xbf800000,0x3f800001,0xbf800001,0x3f7fffff,0xbf7fffff,0x7f800000,0xff800000,0x7fc00000]+[random.getrandbits(32) for _ in range(85)]
     edges=[-2**31,-1000,-64,-1,0,1,63,319,2**31-1]
     for real in [False,True]:
-        selected=conditions if not real else [['noise',name,bits(-0.25),bits(0.25),is3d] for name in sorted(noises) for is3d in [False,True]]
+        selected=conditions if not real else [['noise',name,bits(-0.25),bits(0.25)] for name in sorted(noises)]
         for seed in [0,1,-1,-2**63,2**63-1,87654321]:
             operations=[['eval'],['eval']]
             for i,b in enumerate(noise_bits):
@@ -158,7 +183,9 @@ def biome_corpus(biomes):
     ops += [['biome','#throw'],['y',0,0,0,0],['eval'],['eval'],['add',['biome',['minecraft:plains']]],['eval'],['eval'],
             ['biome','minecraft:plains'],['eval'],['y',0,0,0,0],['eval'],['biome',None],['y',0,0,0,81],['eval'],['eval'],
             ['biome','minecraft:desert'],['xz',7,9,0,0],['eval'],['y',0,0,0,81],['eval']]
-    for possible in choices:
+    # 1.21.5 SurfaceRules.Context has no possible-biome set: biome conditions
+    # always query the context biome, so fixtures supply no possible-biome set.
+    for possible in [None]:
         for sea in [63,-1000,2**31-1]:
             yield {'seed':0,'legacy':False,'context':[-64,384,sea],'possible_biomes':possible,'conditions':conditions,'ops':ops}
 
@@ -279,7 +306,8 @@ def main():
     conditions=condition_resources(jars["server"])
     if not conditions or conditions!=condition_resources(jars["client"]):raise ValueError("client/server material-condition resources differ")
     resource_count=len(conditions)
-    conditions.update({"horizon:aa_forward":'{"type":"not","invert":"horizon:zz_leaf"}',"horizon:zz_leaf":'{"type":"hole"}',"horizon:chain":'{"type":"not","invert":"horizon:aa_forward"}',"horizon:":'{"type":"steep"}'})
+    # 1.21.5 has no named condition holders or cycles; the derived definitions
+    # are the real inline condition trees used by the native noise settings.
     (build/"conditions.json").write_text(json.dumps(conditions,separators=(",",":")),encoding="utf-8")
     oracle=lab.ROOT/"mods/horizon/src/test/java/dev/horizonlab/parity/VanillaMaterialConditionOracle.java"
     anchor_oracle=oracle.with_name("VanillaAnchorOracle.java")
@@ -287,15 +315,17 @@ def main():
     sources=[oracle,anchor_oracle,biome_oracle,lab.ROOT/"tools/test_biome_temperature_parity.py",Path(__file__),lab.ROOT/"tools/test_worldgen_parity.py",lab.ROOT/"tools/test_rust_parity.py",lab.ROOT/"tools/lab.py",lab.ROOT/"Cargo.toml",lab.ROOT/"Cargo.lock",lab.ROOT/"crates/horizon-core/Cargo.toml",lab.ROOT/"crates/horizon-world/Cargo.toml",
              *sorted((lab.ROOT/"crates/horizon-core/src").rglob("*.rs")),*sorted((lab.ROOT/"crates/horizon-world/src").rglob("*.rs")),lab.ROOT/"crates/horizon-world/examples/probe/material_condition_fixture.rs"]
     tested_sources=base.source_hashes(sources)
-    fixtures=[*corpus(),*codec_corpus(conditions),*rule_corpus(conditions),*noise_corpus(noises),*biome_corpus(biomes),*biome_tag_corpus(biomes,biome_tags),*preliminary_corpus(),*ore_corpus()];inputs=build/"inputs.txt";inputs.write_text("".join(json.dumps(f,separators=(",",":"))+"\n" for f in fixtures),encoding="utf-8")
+    # 1.21.5 SurfaceRules has no ore_vein rule (OreVeinifier is separate) and no
+    # biome-tag condition holder; both 26.3-only features are excluded here.
+    fixtures=[*corpus(),*codec_corpus(conditions),*rule_corpus(conditions),*noise_corpus(noises),*biome_corpus(biomes),*preliminary_corpus()];inputs=build/"inputs.txt";inputs.write_text("".join(json.dumps(f,separators=(",",":"))+"\n" for f in fixtures),encoding="utf-8")
     fixture_paths=[inputs,build/"noises.json",build/"conditions.json",build/"biomes.json",build/"biome_tags.json"];tested_fixtures=base.source_hashes(fixture_paths);classes=build/"classes";classes.mkdir(exist_ok=True)
     def run(command,name):
         with (build/(name+".log")).open("w",encoding="utf-8") as log:base.run(list(map(str,command)),stdout=log,stderr=subprocess.STDOUT)
     dependency_path=os.pathsep.join(map(str,libraries))
-    run(["javac","--release",lock["minecraft"]["java_major"],"-proc:none","-cp",str(jars["server"])+os.pathsep+dependency_path,"-d",classes,oracle,anchor_oracle,biome_oracle],"compile-java")
-    run(["cargo","build","--release","-p","horizon-world","--example","world_probe"],"compile-rust")
+    run(["javac","--release",lock["minecraft"]["java_major"],"-proc:none","-sourcepath",str(lab.ROOT/"mods/horizon/src/test/java"),"-cp",str(jars["server"])+os.pathsep+dependency_path,"-d",classes,oracle,anchor_oracle,biome_oracle],"compile-java")
+    run(["cargo","build","--profile","fast","-p","horizon-world","--example","world_probe"],"compile-rust")
     metadata=json.loads(subprocess.check_output(["cargo","metadata","--no-deps","--format-version","1"],cwd=lab.ROOT,text=True))
-    binary=Path(metadata["target_directory"])/"release/examples"/("world_probe.exe" if os.name=="nt" else "world_probe")
+    binary=Path(metadata["target_directory"])/"fast/examples"/("world_probe.exe" if os.name=="nt" else "world_probe")
     run([binary,"material_condition_fixture",build],"rust")
     references=[]
     for side,jar in jars.items():
@@ -309,7 +339,7 @@ def main():
             "java":subprocess.check_output(["java","--version"],text=True).splitlines()[0],"rustc":subprocess.check_output(["rustc","--version"],text=True).strip(),
             "fixtures":len(fixtures),"initial_conditions":sum(len(f["conditions"]) for f in fixtures),"context_operations":sum(len(f["ops"]) for f in fixtures),"noise_resources":len(noises),"condition_resources":resource_count,"biome_resources":len(biomes),"biome_tag_resources":biome_tag_count,"biome_fixtures":sum("possible_biomes" in f for f in fixtures),"preliminary_fixtures":len(list(preliminary_corpus())),"ore_fixtures":sum("ore_values" in f for f in fixtures),"noise_fixtures":sum("real_noise" in f for f in fixtures),"initial_rules":sum(len(f.get("rules",[])) for f in fixtures),"codec_inputs":sum(len(f.get("json",[])) for f in fixtures),
             "sources_sha256":tested_sources,"fixtures_sha256":tested_fixtures,"rust_output_sha256":lab.digest(build/"rust.txt","sha256"),"references":references,
-            "scope":"Actual runtime constructors and compiled evaluators for hole, steep, Y, water, stone-depth, vertical-gradient, noise-threshold, biome-membership, temperature and negated conditions, with actual MaterialRuleContext updates and secondary-noise caching. Both world random algorithms and named positional gradient factories, boundary/overflow arithmetic, floor/ceiling selection, reversed/equal gradient bounds, late compilation and repeated/changed context evaluations. Context surfaceDepth is injected after native updateXZ and the secondary sampler is a traced constant-noise override; these supplied inputs isolate condition behavior, with full MaterialSystem surface inputs checked separately. Direct and holder condition codecs cover all eight bundled definitions, canonical encoding, forward and nested references, default namespaces, numeric wrapping/truncation, required fields, invalid types and nested anchor alternatives. Cycles and bounded resource limits are typed Rust errors, not compared to native stack overflow. Actual BlockRule, SequenceRule, ConditionRule and BandlandsRule compilation/application additionally cover ordered short circuiting, nested and empty/singleton sequences, independent context versus application coordinates, late compilation and seeded band results/failures. Noise-threshold conditions additionally cover shared/separate XZ and XYZ cached suppliers, all bundled named noise resources under both random modes, traced changing source inputs, repeated coordinates/updates, late binding, float promotion, NaN/infinite thresholds and values. Encoded JSON numbers are compared as canonical double bits, including nonfinite Gson output tokens. Biome membership and temperature conditions additionally cover all bundled biome climate settings, possible-biome constant folding (including empty sets), context biome caching and XZ/Y invalidation, shared temperature caches across contexts, null biome results, query failures and lazy-condition retry behavior. Named biome-tag holders additionally cover every bundled biome tag, native TagLoader resolution/binding versus Rust TagDefinitions, encoded tag identity, namespace aliases, empty/duplicate/nested/optional entries, membership and possible-biome folding, predicate errors and conditional-rule application. Preliminary-surface conditions additionally cover lazy unit-spaced XZ plane sampling versus scalar fallback, traced sample order, ignored source-volume strides/Y extent, column minimum caching, block-height changes, partial density failures and retained buffers, same-column failure retries, floor/nonfinite conversions and wrapping arithmetic. Provider error occurrence is compared, not exception class or message. Preliminary planes are bounded to 1,048,576 samples in Rust. Ore-vein rules additionally cover eager density/richness volumes, lazy gap sampling, exact strided lattice hits and scalar misses, shared context versus independent application/random coordinates, both positional random modes, ordered draws and short circuiting, mutable/NaN/infinite sources, raw-ore chances, failed compilation and provider retries. Rust requires precompiled density roots for the same world context; live registry/tag reloads, rule codecs, registry-owner validation, arbitrary provider failures and full surface-stage application remain pending."}
+            "scope":"Minecraft 1.21.5 parity: actual SurfaceRules condition constructors/compiled evaluators for hole, steep, height, water, stone-depth, vertical-gradient, noise-threshold, biome-membership, temperature, above-preliminary-surface and negated conditions, with actual SurfaceRules.Context updates, 1.21.5 steep heightmap queries, 1.21.5 four-corner NoiseChunk.preliminarySurfaceLevel queries, shared context temperature cache, memoized biome supplier, column/block revision caching and secondary-noise caching. Both world random algorithms and named positional gradient factories, boundary/overflow arithmetic, floor/ceiling selection, reversed/equal gradient bounds, late compilation and repeated/changed context evaluations. Context surfaceDepth is injected after native updateXZ and the secondary sampler is a traced constant-noise NormalNoise override; these supplied inputs isolate condition behavior, with full SurfaceSystem surface inputs checked separately. Direct condition codecs cover all 86 distinct inline condition trees extracted from the pinned 1.21.5 noise_settings, canonical encoding, default namespaces, numeric wrapping/truncation, required fields, invalid types and nested anchor alternatives; 1.21.5 has no condition holders, cycles, forward/nested references or biome-tag conditions (26.3-only features excluded) and no relative_to_sea_level anchor. Actual BlockRule, SequenceRule, ConditionRule and BandlandsRule compilation/application cover ordered short circuiting, nested and empty/singleton sequences, independent context versus application coordinates, late compilation and seeded band results/failures. Noise-threshold conditions cover 2D-only 1.21.5 conditions, all bundled named noise resources under both random modes, traced changing source inputs, repeated coordinates/updates, late binding, float promotion, NaN/infinite thresholds and values. Encoded JSON numbers are compared as canonical double bits, including nonfinite Gson output tokens. Biome membership and temperature conditions cover all bundled biome climate settings, context biome caching and XZ/Y invalidation, shared temperature caches, null biome results, query failures and lazy-condition retry behavior. Preliminary-surface conditions cover 1.21.5 per-corner traced density queries, column minimum caching, block-height changes, partial density failures, same-column failure retries, floor/nonfinite conversions and wrapping arithmetic; 26.3-only plane sampling/volume-stride transport excluded. Provider error occurrence is compared, not exception class or message. Ore-vein rules and 26.3 possible-biome constant folding are excluded because 1.21.5 SurfaceRules has no ore_vein rule (OreVeinifier is separate) and no possible-biome set; they remain covered by Rust unit tests and other suites. Rust requires precompiled density roots for the same world context; live registry/tag reloads, rule codecs, registry-owner validation, arbitrary provider failures and full surface-stage application remain pending."}
     lab.write_json(report_path,report);print(f"Scoped material-condition parity passed: {report_path}")
 
 

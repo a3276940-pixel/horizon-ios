@@ -5,8 +5,7 @@ use super::{
 };
 use crate::{registry::BlockStateId, worldgen::DecodeError};
 use horizon_core::{
-    density::DensitySampler,
-    noise::Noise,
+    density::{DensitySampler, NoiseSource},
     position::BlockPos,
     random::{PositionalRandom, RandomSource},
 };
@@ -186,11 +185,11 @@ impl<R: RandomSource> CompiledRule<R> {
                     return Ok(None);
                 }
                 let mut random = random.at(position);
-                if random.next_float() > density {
+                if f64::from(random.next_float()) > density {
                     return Ok(None);
                 }
                 let richness = context.surface.density(densities[1], context.position)?;
-                if random.next_float() < richness
+                if f64::from(random.next_float()) < richness
                     && context.surface.density(densities[2], context.position)? < 0.0
                 {
                     Ok(Some(if random.next_float() < *raw_ore_chance {
@@ -517,7 +516,7 @@ where
 /// the order it bound them.
 pub struct CompiledSurfaceRule<R: RandomSource> {
     rule: CompiledRule<R>,
-    noises: Vec<((String, bool), Arc<dyn Noise>)>,
+    noises: Vec<((String, bool), Arc<dyn NoiseSource>)>,
     densities: Vec<(Arc<dyn DensitySampler>, bool)>,
 }
 /// The densities `CompiledRule::compile` binds for `rule`, in its order,
@@ -584,13 +583,6 @@ where
                     self.context.noises.push(CachedNoise {
                         sampler: Arc::clone(sampler),
                         is_3d,
-                        revision: if is_3d {
-                            self.context.block_revision
-                        } else {
-                            self.context.column_revision
-                        }
-                        .wrapping_sub(1),
-                        value: 0.0,
                     });
                     self.context.noise_indices.insert(key.clone(), index);
                 }

@@ -1009,7 +1009,8 @@ impl Entity for Mob {
         game.mob_can_use_portal(self)
     }
     fn selector_target(&self) -> Option<Target> {
-        (self.death_time == 0).then_some(Target::Mob(self.id))
+        // LivingEntity.isAlive: a dead body is no selector target.
+        (!self.removed && self.alive()).then_some(Target::Mob(self.id))
     }
     fn bounds(&self) -> Aabb {
         Mob::bounds(self)
@@ -1613,10 +1614,11 @@ impl Entity for Projectile {
                 game.load_arrow(tag, uuid, player_uuid)
             }
             "minecraft:llama_spit" | "minecraft:shulker_bullet" => {
-                game.load_spit_or_bullet(tag, player_uuid)
+                game.load_spit_or_bullet(tag, uuid, player_uuid)
             }
             "minecraft:fireball"
             | "minecraft:small_fireball"
+            | "minecraft:wither_skull"
             | "minecraft:wind_charge"
             | "minecraft:breeze_wind_charge" => game.load_fireball(tag, uuid, player_uuid),
             id if horizon_client::entity_nbt::throwable_kind(id).is_some() => {
@@ -1921,6 +1923,21 @@ mod trident_selector_tests {
     fn a_thrown_trident_is_a_selector_target() {
         let t = ThrownTrident::remote(9, Vec3::new(0.5, 100.0, 0.5), 0.0, 0.0);
         assert_eq!(t.selector_target(), Some(Target::Trident(9)));
+    }
+
+    /// A drowned's thrown trident (`ProjectileKind::Trident`) is saved with
+    /// its chunk and is selectable like a player's.
+    #[test]
+    fn a_drowned_trident_projectile_is_a_selector_target() {
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        let mut p = Projectile::new(
+            ProjectileKind::Trident,
+            Vec3::new(0.5, 100.0, 0.5),
+            Some(horizon_client::mobs::Who::Mob(7)),
+        );
+        p.id = 12;
+        assert!(horizon_client::entity_nbt::saved_with_chunk(&p));
+        assert_eq!(p.selector_target(), Some(Target::Projectile(12)));
     }
 }
 

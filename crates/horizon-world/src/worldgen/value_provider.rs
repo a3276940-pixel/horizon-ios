@@ -66,6 +66,25 @@ impl FloatProvider {
             _ => Err(DecodeError::Field("float provider type")),
         }
     }
+    /// `FloatProvider.codec`: checks a provider's bounds against `low` and
+    /// `high`.
+    pub fn validate(value: &Self, low: f32, high: f32) -> Result<(), DecodeError> {
+        let [min, max] = value.bounds();
+        if min < low {
+            return Err(DecodeError::Field("float provider too low"));
+        }
+        if max > high {
+            return Err(DecodeError::Field("float provider too high"));
+        }
+        Ok(())
+    }
+    /// `FloatProvider.codec` (26.3: `FloatProviders.codec`): parses a provider
+    /// and rejects one whose minimum is below `low` or maximum above `high`.
+    pub fn from_json_bounded(json: &str, low: f32, high: f32) -> Result<Self, DecodeError> {
+        let value = Self::from_json(json)?;
+        Self::validate(&value, low, high)?;
+        Ok(value)
+    }
     pub fn bounds(&self) -> [f32; 2] {
         match *self {
             Self::Constant(value) => [value; 2],
@@ -194,6 +213,36 @@ impl IntProvider {
             _ => Err(DecodeError::Field("integer provider type")),
         }
     }
+    /// `IntProvider.validate`: rejects a provider whose minimum is below
+    /// `low` or whose maximum is above `high`.
+    pub fn validate(low: i32, high: i32, value: &Self) -> Result<(), DecodeError> {
+        let [min, max] = value.bounds();
+        if min < low {
+            return Err(DecodeError::Field("integer provider too low"));
+        }
+        if max > high {
+            return Err(DecodeError::Field("integer provider too high"));
+        }
+        Ok(())
+    }
+    /// `IntProvider.validateCodec` (26.3: `IntProviders.validateCodec`):
+    /// decodes a provider and validates its bounds.
+    pub(crate) fn decode_bounded(
+        raw: &RawValue,
+        depth: usize,
+        remaining: &mut usize,
+        low: i32,
+        high: i32,
+    ) -> Result<Self, DecodeError> {
+        let value = Self::decode(raw, depth, remaining)?;
+        Self::validate(low, high, &value)?;
+        Ok(value)
+    }
+    pub fn from_json_bounded(json: &str, low: i32, high: i32) -> Result<Self, DecodeError> {
+        let value = Self::from_json(json)?;
+        Self::validate(low, high, &value)?;
+        Ok(value)
+    }
     pub fn bounds(&self) -> [i32; 2] {
         match self {
             Self::Weighted(list) => {
@@ -272,4 +321,60 @@ fn kind(object: &Object) -> Result<String, DecodeError> {
     identifier(&serde_json::from_str::<String>(
         required(object, "type")?.get(),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_codec_range_checks_min_and_max() {
+        assert!(FloatProvider::from_json_bounded("-1.0", -1.0, 1.0).is_ok());
+        assert!(FloatProvider::from_json_bounded("1.0", -1.0, 1.0).is_ok());
+        assert!(FloatProvider::from_json_bounded("-1.01", -1.0, 1.0).is_err());
+        assert!(FloatProvider::from_json_bounded("1.01", -1.0, 1.0).is_err());
+        // A uniform provider's maximum is max_exclusive, so max == high is accepted.
+        let uniform = r#"{"type":"minecraft:uniform","min_inclusive":0.1,"max_exclusive":2.0}"#;
+        assert!(FloatProvider::from_json_bounded(uniform, 0.1, 2.0).is_ok());
+        assert!(FloatProvider::from_json_bounded(uniform, 0.11, 2.0).is_err());
+        assert!(FloatProvider::from_json_bounded(uniform, 0.1, 1.99).is_err());
+    }
+
+    #[test]
+    fn int_validate_checks_min_and_max() {
+        let constant = |value| IntProvider::Constant(value);
+        assert!(IntProvider::validate(-16, 16, &constant(-16)).is_ok());
+        assert!(IntProvider::validate(-16, 16, &constant(16)).is_ok());
+        assert!(IntProvider::validate(-16, 16, &constant(-17)).is_err());
+        assert!(IntProvider::validate(-16, 16, &constant(17)).is_err());
+        assert!(IntProvider::validate(0, i32::MAX, &constant(0)).is_ok());
+        assert!(IntProvider::validate(1, i32::MAX, &constant(0)).is_err());
+        // A clamped provider's effective bounds are its own intersected with its source's.
+        let clamped = IntProvider::Clamped {
+            source: Box::new(IntProvider::Uniform { min: 4, max: 5 }),
+            min: 0,
+            max: 10,
+        };
+        assert_eq!(clamped.bounds(), [4, 5]);
+        assert!(IntProvider::validate(4, 5, &clamped).is_ok());
+        assert!(IntProvider::validate(5, 10, &clamped).is_err());
+    }
+
+    #[test]
+    fn int_bounded_decoders_reject_out_of_range_and_nested_entries() {
+        assert!(IntProvider::from_json_bounded("3", 0, 3).is_ok());
+        assert!(IntProvider::from_json_bounded("4", 0, 3).is_err());
+        let uniform = r#"{"type":"minecraft:uniform","min_inclusive":-1,"max_inclusive":1}"#;
+        assert!(IntProvider::from_json_bounded(uniform, -1, 1).is_ok());
+        assert!(IntProvider::from_json_bounded(uniform, 0, 1).is_err());
+        assert!(IntProvider::from_json_bounded(uniform, -1, 0).is_err());
+        let weighted = r#"{"type":"minecraft:weighted_list","distribution":[
+            {"data":1,"weight":1},{"data":2,"weight":1}]}"#;
+        // The weighted list's effective bounds are the union of its entries.
+        assert!(IntProvider::from_json_bounded(weighted, 1, 2).is_ok());
+        assert!(IntProvider::from_json_bounded(weighted, 1, 1).is_err());
+        let raw: Box<RawValue> = serde_json::from_str(uniform).unwrap();
+        assert!(IntProvider::decode_bounded(&raw, 0, &mut 65536, 0, 1).is_err());
+        assert!(IntProvider::decode_bounded(&raw, 0, &mut 65536, -1, 1).is_ok());
+    }
 }

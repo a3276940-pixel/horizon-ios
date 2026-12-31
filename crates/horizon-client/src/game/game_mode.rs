@@ -65,6 +65,9 @@ impl Game<'_> {
             if let Some(p) = self.player.as_mut() {
                 p.flying = true;
                 p.spectator = true;
+                // LocalPlayer.onGameModeChanged: deltaMovement Y is zeroed, so
+                // a jump does not carry into spectator flight.
+                p.velocity.y = 0.0;
             }
         } else if let Some(p) = self.player.as_mut() {
             p.spectator = false;
@@ -221,7 +224,9 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::loads_chunks;
+    use super::{GameMode, loads_chunks};
+    use crate::game::native_machines::tests::server_game;
+    use horizon_core::geometry::Vec3;
 
     /// `ChunkMap.skipPlayer`: only a spectator with `spectators_generate_chunks`
     /// off stops loading chunks around itself.
@@ -237,5 +242,29 @@ mod tests {
             loads_chunks(true, false),
             "survival, creative or adventure, rule on"
         );
+    }
+
+    /// `LocalPlayer.onGameModeChanged`: entering spectator zeroes the
+    /// local player's vertical delta movement, so a jump does not carry into
+    /// flight; other mode changes keep it.
+    #[test]
+    fn switching_with_upward_velocity_zeroes_y() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut game = server_game();
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5))
+                .unwrap(),
+        );
+        game.player.as_mut().unwrap().velocity.y = 0.5;
+        game.set_mode(GameMode::Adventure);
+        assert_eq!(
+            game.player.as_ref().unwrap().velocity.y,
+            0.5,
+            "a non-spectator mode keeps the jump"
+        );
+        game.set_mode(GameMode::Spectator);
+        assert_eq!(game.player.as_ref().unwrap().velocity.y, 0.0);
     }
 }

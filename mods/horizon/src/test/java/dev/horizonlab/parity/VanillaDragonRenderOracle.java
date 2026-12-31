@@ -28,19 +28,19 @@ public final class VanillaDragonRenderOracle {
         @Override public VertexConsumer setUv(float u, float v) { return this; }
         @Override public VertexConsumer setUv1(int u, int v) { return this; }
         @Override public VertexConsumer setUv2(int u, int v) { return this; }
-        @Override public VertexConsumer setUv3(float u, float v) { return this; }
+        public VertexConsumer setUv3(float u, float v) { return this; }
         @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
-        @Override public VertexConsumer setLineWidth(float width) { return this; }
+        public VertexConsumer setLineWidth(float width) { return this; }
     }
 
     public static void main(String[] args) throws Exception {
         Method rays = EnderDragonRenderer.class.getDeclaredMethod(
-            "lambda$submitRays$0", float.class, PoseStack.Pose.class, VertexConsumer.class);
+            "renderRays", PoseStack.class, float.class, VertexConsumer.class);
         rays.setAccessible(true);
         var cases = new ArrayList<List<double[]>>();
         for (float t : new float[] {0, .05F, .25F, .5F, .8F, .9F, .95F, 1}) {
             var capture = new Capture();
-            rays.invoke(null, t, new PoseStack().last(), capture);
+            rays.invoke(null, new PoseStack(), t, capture);
             cases.add(capture.vertices);
         }
         Files.writeString(Path.of(args[0]), new Gson().toJson(cases));

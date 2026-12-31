@@ -316,6 +316,120 @@ impl WorldgenOverrides {
     }
 }
 
+/// Adapts native 1.21.5 `noise_settings` overrides to the prepared form
+/// the chunk generator reads (`material_rule`, `aquifers`, and the
+/// `final_density` beardifier add that 1.21.5 `NoiseChunk` wraps around the
+/// router root). Native 1.21.5
+/// settings carry an inline `surface_rule` and `aquifers_enabled`,
+/// `ore_veins_enabled` flags instead; the prepared 26.3 bundle splits the
+/// surface rule into named material rules and spells the aquifer densities
+/// out as an object. Settings already in the prepared form (`material_rule`)
+/// are left untouched, so both shapes load. `ore_veins_enabled` stays in the
+/// adapted JSON: the generator applies 1.21.5's OreVeinifier during noise
+/// fill from the router's vein densities, not as material rules.
+pub fn adapt_native_settings(
+    settings: &mut BTreeMap<String, String>,
+    rules: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (id, json) in settings.iter_mut() {
+        let mut value: Value =
+            serde_json::from_str(json).map_err(|e| format!("noise settings {id}: {e}"))?;
+        let native = value.get("surface_rule").is_some() && value.get("material_rule").is_none();
+        if !native {
+            continue;
+        }
+        adapt_native_setting(id, &mut value, rules)?;
+        *json = value.to_string();
+    }
+    Ok(())
+}
+
+fn adapt_native_setting(
+    id: &str,
+    value: &mut Value,
+    rules: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| format!("noise settings {id}: not an object"))?;
+    let router = object
+        .get("noise_router")
+        .cloned()
+        .ok_or_else(|| format!("noise settings {id}: missing noise_router"))?;
+    let router_field = |name: &str| -> Result<Value, String> {
+        router
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("noise settings {id}: noise_router.{name} is required"))
+    };
+    let aquifers_enabled = object
+        .get("aquifers_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // 1.21.5 `NoiseChunk` wraps the router's `final_density` with
+    // `DensityFunctions.add(router.finalDensity(), BeardifierMarker.INSTANCE)`;
+    // the prepared 26.3 bundle spells that add inside `final_density` itself.
+    // Without the wrap, structures whose pieces shape terrain (trial chambers,
+    // mineshafts, ...) have no beardifier on native data.
+    if let Some(final_density) = router.get("final_density").cloned() {
+        object
+            .get_mut("noise_router")
+            .and_then(Value::as_object_mut)
+            .expect("noise_router is an object")
+            .insert(
+                "final_density".to_owned(),
+                serde_json::json!({
+                    "type": "minecraft:add",
+                    "argument1": final_density,
+                    "argument2": {"type": "minecraft:beardifier"},
+                }),
+            );
+    }
+    if aquifers_enabled {
+        // 1.21.5 `NoiseBasedAquifer` reads barrier, fluid level floodedness,
+        // spread and lava from the router, and computes its deep-dark
+        // exclusion from `OverworldBiomeBuilder.isDeepDarkRegion` over the
+        // erosion and depth fields (float literals promoted to double). The
+        // surface level is replaced by the chunk's preliminary surface sampler
+        // at generation time, so a constant placeholder decodes it.
+        let exclusion = serde_json::json!({
+            "type": "minecraft:min",
+            "left": {
+                "type": "minecraft:sub",
+                "left": -0.22499999403953552,
+                "right": router_field("erosion")?,
+            },
+            "right": {
+                "type": "minecraft:max",
+                "left": {
+                    "type": "minecraft:sub",
+                    "left": router_field("depth")?,
+                    "right": 0.8999999761581421,
+                },
+                "right": 0.0,
+            },
+        });
+        let aquifers = serde_json::json!({
+            "barrier": router_field("barrier")?,
+            "exclusion": exclusion,
+            "fluid_level_floodedness": router_field("fluid_level_floodedness")?,
+            "fluid_level_spread": router_field("fluid_level_spread")?,
+            "lava": router_field("lava")?,
+            "surface_level": 0.0,
+        });
+        object.insert("aquifers".to_owned(), aquifers);
+    } else {
+        object.remove("aquifers");
+    }
+    let surface = object
+        .remove("surface_rule")
+        .ok_or_else(|| format!("noise settings {id}: missing surface_rule"))?;
+    let rule_name = format!("horizon:pack_surface/{}", id.replace(':', "/"));
+    rules.insert(rule_name.clone(), surface.to_string());
+    object.insert("material_rule".to_owned(), Value::String(rule_name));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +598,102 @@ mod tests {
         );
         let open = o.level_height("minecraft:overworld").unwrap();
         assert!((open.height, open.has_skylight, open.has_ceiling) == (384, true, false));
+    }
+
+    #[test]
+    fn native_1215_settings_are_adapted_to_the_prepared_form() {
+        let mut rules = BTreeMap::from([
+            (
+                "minecraft:overworld/copper_ore_vein".to_owned(),
+                "{}".to_owned(),
+            ),
+            (
+                "minecraft:overworld/iron_ore_vein".to_owned(),
+                "{}".to_owned(),
+            ),
+        ]);
+        let native = serde_json::json!({
+            "aquifers_enabled": true,
+            "ore_veins_enabled": true,
+            "noise": {"min_y": -64, "height": 384, "size_horizontal": 1, "size_vertical": 2},
+            "noise_router": {
+                "barrier": 0.25,
+                "fluid_level_floodedness": 0.5,
+                "fluid_level_spread": 0.75,
+                "lava": 0.125,
+                "erosion": "minecraft:overworld/erosion",
+                "depth": "minecraft:overworld/depth",
+                "final_density": {"type": "minecraft:constant", "argument": 1.0}
+            },
+            "surface_rule": {
+                "type": "minecraft:sequence",
+                "sequence": [
+                    {
+                        "type": "minecraft:condition",
+                        "if_true": {
+                            "type": "minecraft:vertical_gradient",
+                            "random_name": "minecraft:bedrock_floor"
+                        },
+                        "then_run": {"type": "minecraft:block", "result_state": {"Name": "minecraft:bedrock"}}
+                    },
+                    {"type": "minecraft:block", "result_state": {"Name": "minecraft:dirt"}}
+                ]
+            }
+        });
+        let prepared = r#"{"material_rule":"minecraft:end","aquifers":null}"#;
+        let mut settings = BTreeMap::from([
+            ("minecraft:overworld".to_owned(), native.to_string()),
+            ("pack:prepared".to_owned(), prepared.to_owned()),
+        ]);
+        adapt_native_settings(&mut settings, &mut rules).unwrap();
+        let adapted: Value = serde_json::from_str(&settings["minecraft:overworld"]).unwrap();
+        assert_eq!(
+            adapted["material_rule"],
+            "horizon:pack_surface/minecraft/overworld"
+        );
+        assert!(adapted.get("surface_rule").is_none());
+        // 1.21.5 `isDeepDarkRegion` float literals promoted to double.
+        let aquifers = &adapted["aquifers"];
+        assert_eq!(aquifers["barrier"], 0.25);
+        assert_eq!(aquifers["exclusion"]["left"]["left"], -0.22499999403953552);
+        assert_eq!(
+            aquifers["exclusion"]["right"]["left"]["right"],
+            0.8999999761581421
+        );
+        assert_eq!(aquifers["surface_level"], 0.0);
+        // Native `final_density` has no beardifier; 1.21.5 `NoiseChunk` adds
+        // the marker, so adaptation wraps it the way prepared 26.3 spells it.
+        let final_density = &adapted["noise_router"]["final_density"];
+        assert_eq!(final_density["type"], "minecraft:add");
+        assert_eq!(final_density["argument1"]["type"], "minecraft:constant");
+        assert_eq!(
+            final_density["argument2"]["type"],
+            "minecraft:beardifier"
+        );
+        // 1.21.5 ore veins run during noise fill (OreVeinifier), not as material rules,
+        // even when a pack supplies 26.3 ore vein rules.
+        let rule: Value =
+            serde_json::from_str(&rules["horizon:pack_surface/minecraft/overworld"]).unwrap();
+        let sequence = rule["sequence"].as_array().unwrap();
+        assert_eq!(sequence.len(), 2);
+        assert!(sequence.iter().all(|item| !item.is_string()));
+        // Prepared 26.3 settings pass through unchanged.
+        assert_eq!(settings["pack:prepared"], prepared);
+
+        // Disabled aquifers and ore veins produce neither.
+        let mut plain = native.clone();
+        plain["aquifers_enabled"] = Value::Bool(false);
+        plain["ore_veins_enabled"] = Value::Bool(false);
+        let mut settings = BTreeMap::from([("minecraft:overworld".to_owned(), plain.to_string())]);
+        let mut rules = BTreeMap::new();
+        adapt_native_settings(&mut settings, &mut rules).unwrap();
+        let adapted: Value = serde_json::from_str(&settings["minecraft:overworld"]).unwrap();
+        assert!(adapted.get("aquifers").is_none());
+        let rule: Value =
+            serde_json::from_str(&rules["horizon:pack_surface/minecraft/overworld"]).unwrap();
+        let sequence = rule["sequence"].as_array().unwrap();
+        assert_eq!(sequence.len(), 2);
+        assert!(sequence.iter().all(|item| !item.is_string()));
     }
 
     #[test]

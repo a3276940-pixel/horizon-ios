@@ -58,7 +58,7 @@ public final class VanillaFireStarterSoundOracle {
     /** The player a use is made by: only its level and its empty hand are read. */
     static final class Shell extends LocalPlayer {
         Shell() {
-            super(null, null, null, null, null, Input.EMPTY, false, null, null);
+            super(null, null, null, null, null, false, false);
         }
         @Override public ItemStack getMainHandItem() { return ItemStack.EMPTY; }
         @Override public ItemStack getItemBySlot(EquipmentSlot slot) { return ItemStack.EMPTY; }
@@ -95,7 +95,7 @@ public final class VanillaFireStarterSoundOracle {
                 };
                 RandomSource random = RandomSource.create(Long.parseLong(parts[2]));
                 put(unsafe, world, "random", random);
-                put(unsafe, world, "soundSeedGenerator", RandomSource.create(0));
+                put(unsafe, world, "threadSafeRandom", RandomSource.create(0));
                 sounds.setLength(0);
                 var context = new UseOnContext((net.minecraft.world.entity.player.Player) shell, InteractionHand.MAIN_HAND, hit);
                 (fireCharge ? Items.FIRE_CHARGE : Items.FLINT_AND_STEEL).useOn(context);

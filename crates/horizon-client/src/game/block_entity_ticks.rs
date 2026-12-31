@@ -195,14 +195,39 @@ impl Game<'_> {
                 .shulkers
                 .get_mut(&pos)
                 .map(|shulker| shulker.tick(pos, facing));
-            if let Some(push) = tick.and_then(|tick| tick.push) {
-                pushes.push((pos, facing, push));
+            if let Some(tick) = tick {
+                if tick.neighbor_updates > 0 {
+                    self.shulker_neighbor_updates(pos);
+                }
+                if let Some(push) = tick.push {
+                    pushes.push((pos, facing, push));
+                }
             }
         }
         for pos in gone {
             self.be_anims.shulkers.remove(&pos);
         }
         pushes
+    }
+    /// `ShulkerBoxBlockEntity.doNeighborUpdates`: after a lid step starts or
+    /// stops at either end, shape updates to the six neighbours (flags 3) and
+    /// neighbour updates around the box. Both the server's `tick_shulkers`
+    /// and the client's shulker ticker call it.
+    pub(super) fn shulker_neighbor_updates(&mut self, pos: [i32; 3]) {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let p = BlockPos::new(pos[0], pos[1], pos[2]);
+        self.with_level(|b, level, ticks| {
+            let block = b.block(state);
+            b.update_neighbour_shapes(
+                level,
+                ticks,
+                state,
+                p,
+                3,
+                horizon_world::level::flags::UPDATE_LIMIT,
+            );
+            b.update_neighbors_at(level, ticks, p, block);
+        });
     }
     /// Copies the shulker box lids into the world, where the collision queries
     /// read them (`SceneCollisions::shulker_collision_state`), as

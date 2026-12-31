@@ -5,6 +5,7 @@ import java.io.*;
 import java.lang.reflect.*;
 import java.nio.file.*;
 import java.util.*;
+import net.minecraft.client.OptionInstance;
 import net.minecraft.client.Options;
 import net.minecraft.client.resources.sounds.*;
 import net.minecraft.client.sounds.*;
@@ -51,7 +52,13 @@ public final class VanillaSoundEventOracle {
         ResourceManager resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(new PathPackResources(info, root)));
         var u = Class.forName("sun.misc.Unsafe");
         Object unsafe = field(u, "theUnsafe").get(null);
-        Options options = (Options) u.getMethod("allocateInstance", Class.class).invoke(unsafe, Options.class);
+        var allocate = u.getMethod("allocateInstance", Class.class);
+        Options options = (Options) allocate.invoke(unsafe, Options.class);
+        // 1.21.5 SoundEngine.shouldChangeDevice reads options.soundDevice().get();
+        // an Unsafe-allocated Options has its final soundDevice field null.
+        OptionInstance<String> soundDevice = (OptionInstance<String>) allocate.invoke(unsafe, OptionInstance.class);
+        field(OptionInstance.class, "value").set(soundDevice, Options.DEFAULT_SOUND_DEVICE);
+        field(Options.class, "soundDevice").set(options, soundDevice);
         var manager = new SoundManager(options);
         Method prepare = SoundManager.class.getDeclaredMethod("prepare", ResourceManager.class, net.minecraft.util.profiling.ProfilerFiller.class);
         prepare.setAccessible(true);
@@ -80,7 +87,7 @@ public final class VanillaSoundEventOracle {
                 RandomSource random = RandomSource.create(seed);
                 var instance = new SimpleSoundInstance(ResourceLocation.parse(f[0]), SoundSource.MASTER, volume, pitch, random, false, 0,
                     SoundInstance.Attenuation.LINEAR, 0.0, 0.0, 0.0, false);
-                WeighedSoundEvents event = instance.getOrResolve(manager);
+                WeighedSoundEvents event = instance.resolve(manager);
                 Sound sound = instance.getSound();
                 StringBuilder sb = new StringBuilder(line);
                 if (event == null) {
@@ -101,7 +108,7 @@ public final class VanillaSoundEventOracle {
                     .append(" attenuation=").append(sound.getAttenuationDistance())
                     .append(" volume=").append(bits(v))
                     .append(" pitch=").append(bits(p))
-                    .append(" range=").append(bits(sound.getAttenuationDistance(v)))
+                    .append(" range=").append(bits(Math.max(1.0F, v) * sound.getAttenuationDistance()))
                     .append(" next=").append(random.nextLong());
                 out.println(sb);
             }

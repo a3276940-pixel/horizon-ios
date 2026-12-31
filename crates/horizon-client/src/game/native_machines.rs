@@ -381,7 +381,9 @@ pub(super) mod tests {
             .expect("loaded server block");
 
         assert!(
-            drops.iter().any(|stack| stack.item.as_ref() == "minecraft:diamond_ore"),
+            drops
+                .iter()
+                .any(|stack| stack.item.as_ref() == "minecraft:diamond_ore"),
             "silk touch preserves the ore block"
         );
         assert_eq!(game.orbs.len(), orbs_before, "silk touch suppresses ore XP");
@@ -418,17 +420,17 @@ pub(super) mod tests {
         let diamonds = Some(ItemStack::new("minecraft:diamond", 5));
         let mut vehicles = Vec::new();
         for kind in [CartKind::Chest, CartKind::Hopper] {
-            game.next_entity += 1;
-            let mut cart = Minecart::new(game.next_entity, kind, at);
+            let id = game.next_entity.alloc_one();
+            let mut cart = Minecart::new(id, kind, at);
             cart.items[3] = diamonds.clone();
-            vehicles.push((game.next_entity, false));
+            vehicles.push((id, false));
             game.carts.push(cart);
         }
-        game.next_entity += 1;
-        let mut boat = Boat::new(game.next_entity, "oak".into(), at, 0.0).with_chest();
+        let id = game.next_entity.alloc_one();
+        let mut boat = Boat::new(id, "oak".into(), at, 0.0).with_chest();
         boat.items[3] = diamonds.clone();
         // ChestBoat.interact opens the chest for a sneaking player.
-        vehicles.push((game.next_entity, true));
+        vehicles.push((id, true));
         game.boats.push(boat);
 
         for (id, sneaking) in vehicles {

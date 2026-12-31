@@ -9,7 +9,7 @@
 //! [--world SAVE --leaf-culling MODE] [--memory on]`
 //! `--screenshot` saves the first view's last frame, after the timed frames.
 //! `--world` meshes the captured sections again from that save's region files
-//! (blocks, biomes and saved light; `ao`, `biomeBlendRadius` and `cutoutLeaves`
+//! (blocks, biomes and saved light; `ao`, `biomeBlendRadius` and `graphicsMode`
 //! from `./options.txt`) with `--leaf-culling` (default `off`), so a mesher
 //! change can be measured on the captured view. A section whose 3x3 columns are
 //! not all saved keeps its captured mesh.
@@ -575,7 +575,10 @@ fn remesh(
             .find_map(|l| l.strip_prefix(key)?.strip_prefix(':').map(str::to_owned))
     };
     let smooth_lighting = option("ao").is_none_or(|v| v == "true");
-    let cutout_leaves = option("cutoutLeaves").is_none_or(|v| v == "true");
+    let cutout_leaves = match option("graphicsMode").and_then(|v| v.parse::<i32>().ok()) {
+        Some(mode) => mode >= 1,
+        None => true,
+    };
     let blend_radius = option("biomeBlendRadius")
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);

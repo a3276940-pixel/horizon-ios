@@ -8,6 +8,7 @@ use super::{
 };
 use horizon_core::random::java_string_hash;
 use horizon_protocol::crypto::md5;
+use horizon_world::compression::Compression;
 
 /// MinecraftServer.ServerResourcePackInfo.
 #[derive(Clone, Debug, PartialEq)]
@@ -245,16 +246,17 @@ impl Reader {
     /// `get(key, int)`: vanilla clamps neither permission level when it parses them (the levels are
     /// bounded where they are used: a permission check, the entity event for the level).
     fn permission(&mut self, key: &str, default: i32) -> i32 {
-        self.get(
-            key,
-            |s| s.parse::<i32>().ok(),
-            i32::to_string,
-            default,
-        )
+        self.get(key, |s| s.parse::<i32>().ok(), i32::to_string, default)
     }
 }
 
 impl ServerProperties {
+    /// `RegionFileVersion.configure`: the codec `region-file-compression`
+    /// selects. An unknown value logs vanilla's error and keeps deflate.
+    pub fn region_compression(&self) -> Compression {
+        Compression::configure(&self.region_file_compression, Compression::Zlib)
+    }
+
     /// DedicatedServerProperties.fromFile; a file that cannot be read is an
     /// empty set (Settings.loadFromFile logs and continues).
     pub fn from_file(path: &std::path::Path, entropy: &mut dyn Entropy) -> Result<Self, String> {
@@ -733,5 +735,25 @@ mod tests {
             parse_uuid("1-2-3-4-5"),
             Some(0x0000_0001_0002_0003_0004_0000_0000_0005)
         );
+    }
+    #[test]
+    fn region_file_compression_property_selects_the_region_codec() {
+        let codec = |value: &str| {
+            let mut raw = Properties::default();
+            raw.put("region-file-compression", value.into());
+            ServerProperties::new(raw, &mut Fixed)
+                .unwrap()
+                .region_compression()
+        };
+        assert_eq!(codec("deflate"), Compression::Zlib);
+        assert_eq!(codec("gzip"), Compression::Gzip);
+        assert_eq!(codec("lz4"), Compression::Lz4);
+        assert_eq!(codec("none"), Compression::None);
+        // An unknown value logs vanilla's error and keeps the default, deflate.
+        assert_eq!(codec("zlib"), Compression::Zlib);
+        assert_eq!(codec("brotli"), Compression::Zlib);
+        // A missing property defaults to deflate.
+        let default = ServerProperties::new(Properties::default(), &mut Fixed).unwrap();
+        assert_eq!(default.region_compression(), Compression::Zlib);
     }
 }

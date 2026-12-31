@@ -153,7 +153,8 @@ pub(super) fn acts_on_player(e: &MobEvent) -> bool {
 /// helps whoever owns it (`OwnerHurtByTargetGoal`, `OwnerHurtTargetGoal`), and
 /// the window's own player is a guest of its server thread.
 fn guest_view(mut v: PlayerView, uuid: u128, moved: [f64; 3]) -> PlayerView {
-    v.hero = false;
+    // Hero of the Village stays: villagers see the guest's own effect
+    // (`GiveGiftToHero`), not a cleared one.
     v.velocity = Vec3::new(moved[0], moved[1], moved[2]);
     v.uuid = horizon_client::lan::playerdata::uuid_ints(uuid);
     v.allies = Default::default();
@@ -456,9 +457,12 @@ mod tests {
         let mut v = view(0.0, false);
         v.hurt_by = Some((Who::Mob(7), 90));
         v.last_hurt = Some((Who::Mob(8), 95));
+        v.hero = true;
         let seen = guest_view(v, 5, [1.0, 0.0, 0.0]);
         assert_eq!(seen.hurt_by, Some((Who::Mob(7), 90)));
         assert_eq!(seen.last_hurt, Some((Who::Mob(8), 95)));
+        // The guest's Hero of the Village stays visible to villager goals.
+        assert!(seen.hero);
         assert!(seen.remote);
         assert_eq!(seen.velocity, Vec3::new(1.0, 0.0, 0.0));
     }

@@ -49,11 +49,12 @@ public final class VanillaRaiderCelebrationOracle {
         try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[1]), StandardCharsets.UTF_8))) {
             for (String line : Files.readAllLines(Path.of(args[0]))) {
                 var parts = line.split(" ");
+                // 1.21.5 orders illagers/raiders directly under monster.
                 String name = switch (parts[0]) {
-                    case "pillager" -> "illager.Pillager";
-                    case "vindicator" -> "illager.Vindicator";
-                    case "evoker" -> "illager.Evoker";
-                    case "illusioner" -> "illager.Illusioner";
+                    case "pillager" -> "Pillager";
+                    case "vindicator" -> "Vindicator";
+                    case "evoker" -> "Evoker";
+                    case "illusioner" -> "Illusioner";
                     case "witch" -> "Witch";
                     case "ravager" -> "Ravager";
                     default -> throw new IllegalArgumentException(parts[0]);

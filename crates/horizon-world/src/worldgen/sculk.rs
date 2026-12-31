@@ -67,6 +67,7 @@ pub struct SculkPatchFeature {
     water: BlockStateId,
     air: BlockStateId,
     replaceable_world_gen: Arc<BTreeSet<BlockStateId>>,
+    world_gen: bool,
     replaceable: Arc<BTreeSet<BlockStateId>>,
     inhibitors: Arc<BTreeSet<BlockStateId>>,
     blocks: Arc<TreeBlocks>,
@@ -125,6 +126,7 @@ impl SculkPatchFeature {
             water: default("minecraft:water")?,
             air: default("minecraft:air")?,
             replaceable_world_gen: tag("minecraft:sculk_replaceable_world_gen"),
+            world_gen: true,
             replaceable: tag("minecraft:sculk_replaceable"),
             inhibitors: tag("minecraft:sculk_growth_inhibitors"),
             blocks,
@@ -305,17 +307,21 @@ impl SculkPatchFeature {
             self.on_discharged(world, behaviour, state, cursor.pos)?;
             return Ok(());
         }
-        match self.valid_movement(world, random, cursor.pos, origin)? {
-            Some(target) => {
-                self.on_discharged(world, behaviour, state, cursor.pos)?;
-                cursor.pos = target;
-                state = read(world, target)?;
-            }
-            None => {
-                self.on_discharged(world, behaviour, state, cursor.pos)?;
+        if let Some(target) = self.valid_movement(world, random, cursor.pos)? {
+            self.on_discharged(world, behaviour, state, cursor.pos)?;
+            cursor.pos = target;
+            // Worldgen cursors die once they move outside a 15-block horizontal
+            // radius of the patch origin, before refreshing state or delays.
+            let dx = i64::from(target[0]) - i64::from(origin[0]);
+            let dz = i64::from(target[2]) - i64::from(origin[2]);
+            if self.world_gen && dx * dx + dz * dz >= 15 * 15 {
                 cursor.charge = 0;
                 return Ok(());
             }
+            state = read(world, target)?;
+        } else {
+            // Java keeps the cursor, its charge and state when no movement is
+            // possible; only discharge/move paths call onDischarged.
         }
         if self.behaviour(state) != Behaviour::Default {
             cursor.facings = Some(
@@ -684,7 +690,6 @@ impl SculkPatchFeature {
         world: &mut W,
         random: &mut R,
         pos: [i32; 3],
-        origin: [i32; 3],
     ) -> TreeResult<Option<[i32; 3]>, W::Error> {
         // NON_CORNER_NEIGHBOURS in betweenClosed order (x, then y, then z).
         let mut offsets = Vec::with_capacity(18);
@@ -701,11 +706,6 @@ impl SculkPatchFeature {
         let mut best = pos;
         for o in offsets {
             let neighbour = tb::offset(pos, o[0], o[1], o[2]);
-            let dx = origin[0].wrapping_sub(neighbour[0]);
-            let dz = origin[2].wrapping_sub(neighbour[2]);
-            if dx.wrapping_mul(dx).wrapping_add(dz.wrapping_mul(dz)) > 144 {
-                continue;
-            }
             let transferee = read(world, neighbour)?;
             if self.behaviour(transferee) == Behaviour::Default
                 || !self.unobstructed_move(world, pos, neighbour)?

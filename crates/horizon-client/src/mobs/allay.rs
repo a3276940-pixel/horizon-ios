@@ -385,6 +385,7 @@ pub fn listen(
 /// it travel to the eyes at a block a tick (the particle starts there) and
 /// hands it over on arrival.
 pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    let eye = [m.position.x, m.eye_y(), m.position.z];
     let tick = m
         .extra
         .allay
@@ -397,9 +398,26 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if let Some((info, travel)) = tick.started {
         events.push(MobEvent::Vibration {
             from: info.pos,
-            to: [m.position.x, m.eye_y(), m.position.z],
+            to: eye,
             ticks: travel,
         });
+    }
+    if let Some(reload) = tick.reload {
+        // `VibrationSystem.Ticker.tryReloadVibrationParticle`: a saved trip
+        // sends its particle again each tick until a player is in range.
+        let from = reload.start(eye);
+        if w.nearest_player
+            .is_some_and(|p| sculk::reaches_player([[p.x, p.y, p.z]], from))
+        {
+            events.push(MobEvent::Vibration {
+                from,
+                to: eye,
+                ticks: reload.ticks,
+            });
+            if let Some(st) = m.extra.allay.as_mut() {
+                st.vibration.set_reload_vibration_particle(false);
+            }
+        }
     }
     if let Some(info) = tick.received {
         receive_vibration(m, dimension(w), info);

@@ -63,7 +63,13 @@ fn modifier_change(held: &HashSet<PhysicalKey>, key: KeyCode) -> Option<Modifier
     use KeyCode::*;
     if !matches!(
         key,
-        ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft
+        ShiftLeft
+            | ShiftRight
+            | ControlLeft
+            | ControlRight
+            | AltLeft
+            | AltRight
+            | SuperLeft
             | SuperRight
     ) {
         return None;

@@ -12,6 +12,23 @@
 //! S on the side of `[A, r0, r1]`, so only the triangles whose rim normals'
 //! dots change sign there are tested in full.
 use glam::Vec3;
+use horizon_core::geometry::trig;
+
+/// `org.joml.Math.sin(float)`: `java.lang.Math.sin` narrowed to float.
+fn joml_sin(rad: f32) -> f32 {
+    f64::from(rad).sin() as f32
+}
+/// `org.joml.Math.cosFromSin(float, float)`.
+fn joml_cos_from_sin(sin: f32, angle: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let cos = (1.0 - sin * sin).sqrt();
+    let a = angle + FRAC_PI_2;
+    let mut b = a - (a / TAU) as i32 as f32 * TAU;
+    if f64::from(b) < 0.0 {
+        b += TAU;
+    }
+    if b >= PI { -cos } else { cos }
+}
 
 pub const TRIANGLES: usize = 16;
 
@@ -53,12 +70,19 @@ pub fn mesh(alpha: f32, sun: Vec3) -> [[f32; 4]; VERTICES] {
 fn vertices(alpha: f32, sun: Vec3) -> (Vec3, [Vec3; TRIANGLES]) {
     // sin(sunAngle) < 0 flips the fan to the other horizon; sun.z = -sin(sunAngle).
     let flip = if -sun.z < 0.0 { 180f32 } else { 0.0 };
-    let (s, c) = (flip + 90.0).to_radians().sin_cos();
+    // PoseStack's Z rotations are JOML (full-angle JOML sin/cos).
+    let theta = (flip + 90.0) * trig::DEG_TO_RAD;
+    let s = joml_sin(theta);
+    let c = joml_cos_from_sin(s, theta);
     let rotate_x90 = |v: Vec3| Vec3::new(v.x, -v.z, v.y);
     let apex = rotate_x90(Vec3::new(-100.0 * s, 100.0 * c, 0.0));
     let rim = std::array::from_fn(|i| {
+        // SkyRenderer.renderSunriseAndSunset: the rim angles go through
+        // Mth.sin/Mth.cos (the quantized float table).
         let a = i as f32 * std::f32::consts::TAU / TRIANGLES as f32;
-        let l = Vec3::new(a.sin() * 120.0, a.cos() * 120.0, -a.cos() * 40.0 * alpha);
+        let a = f64::from(a);
+        let (sin_a, cos_a) = (trig::sin(a), trig::cos(a));
+        let l = Vec3::new(sin_a * 120.0, cos_a * 120.0, -cos_a * 40.0 * alpha);
         rotate_x90(Vec3::new(l.x * c - l.y * s, l.x * s + l.y * c, l.z))
     });
     (apex, rim)
@@ -241,6 +265,15 @@ mod tests {
         }
     }
 
+    /// `SkyRenderer.renderSunriseAndSunset` takes the rim angle through
+    /// `Mth.sin`/`Mth.cos`: 22.5 degrees is 0.382683426 / 0.923879504 from
+    /// 1.21.5's table (the `f32` libm values differ in the last bits).
+    #[test]
+    fn the_rim_uses_the_mth_sine_table() {
+        let (_, rim) = vertices(0.0, Vec3::new(0.0, 1.0, 0.0));
+        let expected = Vec3::new(-120.0 * 0.923_879_504, 0.0, 120.0 * 0.382_683_426);
+        assert_eq!(rim[1], expected);
+    }
     #[test]
     fn normals_weigh_every_ray_as_the_per_pixel_fan_did() {
         let mut hits = 0;

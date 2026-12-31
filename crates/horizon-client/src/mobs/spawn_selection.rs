@@ -384,9 +384,8 @@ pub fn heightmap_blocks<L: SpawnLevel>(l: &L, kind: Heightmap, x: i32, y: i32, z
     let state = l.state(x, y, z);
     let f = l.facts().get(state);
     let fluid = f.fluid != crate::blocks::Fluid::None;
-    let motion = f.legacy_solid
-        && &*f.name != "minecraft:cobweb"
-        && &*f.name != "minecraft:bamboo_sapling";
+    let motion =
+        f.legacy_solid && &*f.name != "minecraft:cobweb" && &*f.name != "minecraft:bamboo_sapling";
     match kind {
         Heightmap::WorldSurface => !l.facts().is_air(state),
         Heightmap::OceanFloor => motion,

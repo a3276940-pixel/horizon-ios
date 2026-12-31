@@ -43,6 +43,24 @@ impl Choice<Variant> {
     }
 }
 impl<T> Choice<T> {
+    /// Single choices have weight 0 (no random draw); weighted choices have positive weights.
+    pub fn entries(&self) -> Vec<(&T, i32)> {
+        match self {
+            Self::Single(value) => vec![(value, 0)],
+            Self::Weighted { variants, ends, .. } => {
+                let mut previous = 0;
+                variants
+                    .iter()
+                    .zip(ends)
+                    .map(|(variant, end)| {
+                        let weight = *end - previous;
+                        previous = *end;
+                        (variant, weight)
+                    })
+                    .collect()
+            }
+        }
+    }
     fn map<U>(&self, f: &mut impl FnMut(&T) -> U) -> Choice<U> {
         match self {
             Self::Single(value) => Choice::Single(f(value)),
@@ -130,6 +148,16 @@ impl<T> CompiledChoices<T> {
     ) -> Result<()> {
         self.for_each(selected, random, |v| output.push(v))
     }
+    /// The entries of variant choice `index`: each variant and its weight (0 for a single
+    /// choice, the positive weight for a weighted one). None when `index` is out of range.
+    pub fn variant_entries(&self, index: usize) -> Option<Vec<(&T, i32)>> {
+        self.variants.get(index).map(Choice::entries)
+    }
+    /// The entries of multipart choice `index`: each variant and its weight (0 for a single
+    /// choice, the positive weight for a weighted one). None when `index` is out of range.
+    pub fn multipart_entries(&self, index: usize) -> Option<Vec<(&T, i32)>> {
+        self.multipart.get(index).map(Choice::entries)
+    }
     /// Each selected variant, in order. A multipart root consumes nextLong
     /// even for an empty selected subset, then resets the same random source
     /// to that seed before each selected part.
@@ -159,5 +187,75 @@ impl<T> CompiledChoices<T> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blockstate::Selector;
+
+    fn variant(model: &str) -> Variant {
+        Variant {
+            model: model.to_owned(),
+            rotations: [0; 3],
+            uv_lock: false,
+        }
+    }
+
+    #[test]
+    fn entries_report_single_weight_zero_and_weighted_prefix_differences() {
+        let definition = BlockStateDefinition {
+            variants: Some(vec![
+                ("".into(), VariantSet::Single(variant("a"))),
+                (
+                    "x=1".into(),
+                    VariantSet::Weighted(vec![(variant("b"), 3), (variant("c"), 1)]),
+                ),
+            ]),
+            multipart: None,
+        };
+        let compiled: CompiledChoices<Variant> = CompiledChoices::new(&definition).unwrap();
+        let single = compiled.variant_entries(0).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!((single[0].0.model.as_str(), single[0].1), ("a", 0));
+        let weighted = compiled.variant_entries(1).unwrap();
+        assert_eq!(
+            weighted
+                .iter()
+                .map(|(variant, weight)| (variant.model.as_str(), *weight))
+                .collect::<Vec<_>>(),
+            vec![("b", 3), ("c", 1)]
+        );
+        assert!(compiled.variant_entries(2).is_none());
+        assert!(compiled.multipart_entries(0).is_none());
+
+        let multipart_definition = BlockStateDefinition {
+            variants: None,
+            multipart: Some(vec![
+                Selector {
+                    condition: None,
+                    variant: VariantSet::Single(variant("a")),
+                },
+                Selector {
+                    condition: None,
+                    variant: VariantSet::Weighted(vec![(variant("b"), 2), (variant("c"), 5)]),
+                },
+            ]),
+        };
+        let multipart: CompiledChoices<Variant> =
+            CompiledChoices::new(&multipart_definition).unwrap();
+        assert!(multipart.variant_entries(0).is_none());
+        let single = multipart.multipart_entries(0).unwrap();
+        assert_eq!((single[0].0.model.as_str(), single[0].1), ("a", 0));
+        let weighted = multipart.multipart_entries(1).unwrap();
+        assert_eq!(
+            weighted
+                .iter()
+                .map(|(variant, weight)| (variant.model.as_str(), *weight))
+                .collect::<Vec<_>>(),
+            vec![("b", 2), ("c", 5)]
+        );
+        assert!(multipart.multipart_entries(2).is_none());
     }
 }

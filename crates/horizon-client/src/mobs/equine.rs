@@ -189,49 +189,59 @@ pub fn register(m: &mut Mob) {
         g.add(3, Tempt::new(1.25, tempt, false));
     }
 }
-/// `randomizeAttributes` of each class: horses roll health, speed and jump,
-/// donkeys and mules only health (their jump stays 0.5), skeleton horses only
-/// the jump, zombie horses a smaller jump and their own speed. The health and
+/// `randomizeAttributes` of each class (1.21.5): horses roll a coat and
+/// markings, then health, speed and jump; donkeys and mules only health (their
+/// jump stays 0.5), skeleton and zombie horses only the jump. The health and
 /// speed are attribute bases (`setBaseValue`), so the server syncs them to
 /// the clients that draw the mount's hearts.
 pub fn finalize(m: &mut Mob) {
     let species = m.species();
     let r = &mut m.random;
+    if species == Species::Horse {
+        m.extra.variant = r.next_int_bound(7).unwrap_or(0) as u8;
+        m.extra.variant2 = r.next_int_bound(5).unwrap_or(0) as u8;
+    }
     let health = matches!(species, Species::Horse | Species::Donkey | Species::Mule).then(|| {
         15.0 + r.next_int_bound(8).unwrap_or(0) as f32 + r.next_int_bound(9).unwrap_or(0) as f32
     });
     let mut speed = None;
+    let mut jump = None;
     match species {
         Species::Horse => {
             speed = Some(
-                (0.45 + r.next_double() * 0.3 + r.next_double() * 0.3 + r.next_double() * 0.3)
+                (f64::from(0.45f32)
+                    + r.next_double() * 0.3
+                    + r.next_double() * 0.3
+                    + r.next_double() * 0.3)
                     * 0.25,
             );
-            m.extra.vector[0] =
-                0.4 + r.next_double() * 0.2 + r.next_double() * 0.2 + r.next_double() * 0.2;
-            m.extra.variant = r.next_int_bound(7).unwrap_or(0) as u8;
-            m.extra.variant2 = r.next_int_bound(5).unwrap_or(0) as u8;
-        }
-        Species::Donkey | Species::Mule => m.extra.vector[0] = 0.5,
-        Species::ZombieHorse => {
-            // ZombieHorse.generateZombieHorseJumpStrength and ...Speed.
-            let d = 0.066_666_666_666_666_67;
-            m.extra.vector[0] =
-                0.5 + r.next_double() * d + r.next_double() * d + r.next_double() * d;
-            speed = Some(
-                (9.0 + r.next_double() + r.next_double() + r.next_double()) / f64::from(42.16f32),
+            jump = Some(
+                f64::from(0.4f32)
+                    + r.next_double() * 0.2
+                    + r.next_double() * 0.2
+                    + r.next_double() * 0.2,
             );
         }
-        _ => {
-            m.extra.vector[0] =
-                0.4 + r.next_double() * 0.2 + r.next_double() * 0.2 + r.next_double() * 0.2
+        Species::Donkey | Species::Mule => m.extra.vector[0] = 0.5,
+        Species::SkeletonHorse | Species::ZombieHorse => {
+            jump = Some(
+                f64::from(0.4f32)
+                    + r.next_double() * 0.2
+                    + r.next_double() * 0.2
+                    + r.next_double() * 0.2,
+            );
         }
+        _ => {}
     }
     if let Some(health) = health {
         set_base(m, Attr::MaxHealth, f64::from(health));
     }
     if let Some(speed) = speed {
         set_base(m, Attr::MovementSpeed, speed);
+    }
+    if let Some(jump) = jump {
+        set_base(m, Attr::JumpStrength, jump);
+        m.extra.vector[0] = jump;
     }
     m.health = m.attrs.max_health;
 }
@@ -450,6 +460,11 @@ pub fn held_item(
         || (checks_dandelion && m.is_baby() && dandelion)
         || item.is_empty()
     {
+        return None;
+    }
+    // ZombieHorse.mobInteract returns PASS while untamed in 1.21.5:
+    // super.mobInteract runs only for a tamed zombie horse.
+    if species == Species::ZombieHorse && !m.extra.tame {
         return None;
     }
     // ZombieHorse.isFood: the zombie_horse_food tag.
@@ -948,16 +963,13 @@ pub fn saddle_texture(s: Species) -> &'static str {
         _ => "entity/equipment/horse_saddle/saddle",
     }
 }
-/// `AbstractEquineModel.setupAnim` with the adult and baby offsets.
+/// `AbstractEquineModel.setupAnim` with the baby age scale (0.5).
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
-    let baby = m.is_baby();
-    let donkey = matches!(m.species(), Species::Donkey | Species::Mule);
-    // Leg/tail/head parameters (getLeg*, getTailXRotOffset).
-    let (stand_angle, stand_y, stand_z, stand_x_off, tail_off) = match (baby, donkey) {
-        (false, _) => (PI / 12.0, 12.0, 4.0, -PI / 3.0, 0.0),
-        (true, false) => (PI / 12.0, 4.0, 0.0, -PI / 3.0, -PI / 2.0),
-        (true, true) => (PI / 3.0, 1.0, 0.5, 0.0, -PI / 4.0),
-    };
+    // 1.21.5 AbstractEquineModel.setupAnim: baby layers are baked baby geometry;
+    // the same pose formula uses state.ageScale (0.5 baby, 1.0 adult).
+    let age_scale = if m.is_baby() { 0.5_f32 } else { 1.0_f32 };
+    let (stand_angle, stand_y, stand_z, stand_x_off) =
+        (PI / 12.0, 12.0 * age_scale, 4.0 * age_scale, -PI / 3.0);
     let clamped = s.y_rot.clamp(-20.0, 20.0);
     let mut head_x = s.x_rot.to_radians();
     let (speed, pos) = (s.speed, s.pos);
@@ -984,16 +996,8 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     {
         let hp = p.get("head_parts");
         let lerp = |t: f32, a: f32, b: f32| a + (b - a) * t;
-        if baby && donkey {
-            hp[1] = lerp(eating, hp[1], -1.2);
-            hp[2] = lerp(standing, hp[2], -3.6);
-        } else if baby {
-            hp[1] += lerp(eating, lerp(standing, 0.0, -2.0), 2.0);
-            hp[2] = lerp(standing, hp[2], -4.0);
-        } else {
-            hp[1] += lerp(eating, lerp(standing, 0.0, -8.0), 7.0);
-            hp[2] = lerp(standing, hp[2], -4.0);
-        }
+        hp[1] += lerp(eating, lerp(standing, 0.0, -8.0 * age_scale), 7.0 * age_scale);
+        hp[2] = lerp(standing, hp[2], -4.0 * age_scale);
     }
     let body_x = p.get("body")[3];
     p.xrot("body", standing * (-PI / 4.0) + istand * body_x);
@@ -1014,19 +1018,11 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     p.xrot("right_hind_leg", stand + leg1 * 0.5 * speed * istand);
     p.xrot("left_front_leg", rleg);
     p.xrot("right_front_leg", lleg);
-    if baby && donkey {
-        let lerp = |t: f32, a: f32, b: f32| a + (b - a) * t;
-        // BabyDonkeyModel lerps the right leg from the left leg's new height.
-        let y = lerp(standing, p.get("left_hind_leg")[1], -0.3);
-        p.get("left_hind_leg")[1] = y;
-        p.get("right_hind_leg")[1] = lerp(standing, y, -0.3);
-    }
-    let age = if baby { 0.5 } else { 1.0 };
-    p.xrot("tail", tail_off + PI / 6.0 + speed * 0.75);
+    p.xrot("tail", PI / 6.0 + speed * 0.75);
     {
         let t = p.get("tail");
-        t[1] += speed * age;
-        t[2] += speed * 2.0 * age;
+        t[1] += speed * age_scale;
+        t[2] += speed * 2.0 * age_scale;
     }
     // animateTail: the tail swings while the counter runs.
     p.yrot(
@@ -1037,23 +1033,13 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
             0.0
         },
     );
-    if baby && donkey {
-        // BabyDonkeyModel overrides the state's pitch with -30 degrees and
-        // sets the head parts again.
-        let head_x = -30.0f32 * horizon_core::geometry::trig::DEG_TO_RAD;
-        let base =
-            (1.0 - standing.max(eating)) * (PI / 6.0 + head_x + feeding * s.age.msin() * 0.05);
-        p.xrot(
-            "head_parts",
-            standing * (PI / 12.0 + head_x) + eating * (PI / 2.0 + s.age.msin() * 0.05) + base,
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mobs::Damage;
+    use crate::mobs::Part;
     use crate::mobs::finalize::base_value;
     use crate::mobs::sensor_scan_tests::kind;
     use horizon_core::geometry::Vec3;
@@ -1184,6 +1170,236 @@ mod tests {
         let mut horse = equine(2, Species::Horse, "minecraft:horse");
         horse.on_ground = false;
         assert_eq!(swim_volume(&horse, 0.35), 0.35);
+    }
+
+    fn close(got: f32, want: f32, label: &str) {
+        assert!(
+            (got - want).abs() < 1.0e-5,
+            "{label}: got {got}, want {want}"
+        );
+    }
+
+    /// One baked part of the 1.21.5 baby equine model (`horse_baby`/`donkey_baby`).
+    fn model_part(name: &str, pose: [f32; 9], children: Vec<Part>) -> Part {
+        Part {
+            name: name.into(),
+            pose,
+            polygons: Vec::new(),
+            children,
+        }
+    }
+
+    /// The baked baby equine geometry shared by horses, donkeys, mules and the
+    /// undead horses in 1.21.5.
+    fn baby_model() -> Part {
+        model_part(
+            "root",
+            [0.0, 3.12208, 0.0, 0.0, 0.0, 0.0, 0.87, 0.87, 0.87],
+            vec![
+                model_part(
+                    "head_parts",
+                    [
+                        0.0, 11.110297, -5.852156, 0.5235988, 0.0, 0.0, 0.5500147, 0.5500147,
+                        0.5500147,
+                    ],
+                    Vec::new(),
+                ),
+                model_part(
+                    "body",
+                    [0.0, 15.5, 2.5, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5],
+                    vec![model_part(
+                        "tail",
+                        [0.0, -5.0, 2.0, 0.5235988, 0.0, 0.0, 1.0, 1.0, 1.0],
+                        Vec::new(),
+                    )],
+                ),
+                model_part(
+                    "left_front_leg",
+                    [2.0, 17.0, -5.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5],
+                    Vec::new(),
+                ),
+                model_part(
+                    "right_front_leg",
+                    [-2.0, 17.0, -5.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5],
+                    Vec::new(),
+                ),
+                model_part(
+                    "left_hind_leg",
+                    [2.0, 17.0, 3.5, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5],
+                    Vec::new(),
+                ),
+                model_part(
+                    "right_hind_leg",
+                    [-2.0, 17.0, 3.5, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5],
+                    Vec::new(),
+                ),
+            ],
+        )
+    }
+
+    const BABY_SPECIES: [Species; 5] = [
+        Species::Horse,
+        Species::Donkey,
+        Species::Mule,
+        Species::SkeletonHorse,
+        Species::ZombieHorse,
+    ];
+
+    fn baby(species: Species) -> Mob {
+        let mut m = horse(species);
+        m.extra.age = -24_000;
+        assert!(m.is_baby());
+        m
+    }
+
+    /// 1.21.5 has no separate baby `setupAnim`: the baked baby geometry uses
+    /// the same `AbstractEquineModel` formula with `ageScale` 0.5. At rest the
+    /// head parts and tail keep their baked +30 degrees and every leg is
+    /// straight.
+    #[test]
+    fn baby_equines_at_rest_keep_the_baked_baby_pose() {
+        let model = baby_model();
+        for species in BABY_SPECIES {
+            let m = baby(species);
+            let mut p = Poses::new(&model);
+            let s = State {
+                pos: 0.0,
+                speed: 0.0,
+                age: 0.0,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                swing: 0.0,
+                baby: true,
+                partial: 0.0,
+            };
+            anim(&m, &s, &mut p);
+            let hp = *p.get("head_parts");
+            close(hp[3], PI / 6.0, "head_parts xRot");
+            close(hp[1], 11.110297, "head_parts y");
+            close(hp[2], -5.852156, "head_parts z");
+            close(hp[4], 0.0, "head_parts yRot");
+            let body = *p.get("body");
+            close(body[3], 0.0, "body xRot");
+            let tail = *p.get("tail");
+            close(tail[3], PI / 6.0, "tail xRot");
+            close(tail[1], -5.0, "tail y");
+            close(tail[2], 2.0, "tail z");
+            for (name, y, z, x0) in [
+                ("left_front_leg", 17.0, -5.0, 2.0),
+                ("right_front_leg", 17.0, -5.0, -2.0),
+                ("left_hind_leg", 17.0, 3.5, 2.0),
+                ("right_hind_leg", 17.0, 3.5, -2.0),
+            ] {
+                let leg = *p.get(name);
+                close(leg[0], x0, name);
+                close(leg[1], y, name);
+                close(leg[2], z, name);
+                close(leg[3], 0.0, name);
+            }
+        }
+    }
+
+    /// `standAnimation` 0.5: the baby's `ageScale` 0.5 halves the adult stand
+    /// offsets (legs 3 up and 1 forward, head parts 2 down, tail 0.3 up and
+    /// 0.6 back) while the leg swing uses the full walk.
+    #[test]
+    fn baby_equines_standing_match_the_scaled_adult_pose() {
+        let model = baby_model();
+        for species in BABY_SPECIES {
+            let mut m = baby(species);
+            m.anim.v[STAND] = 0.5;
+            m.anim.vo[STAND] = 0.5;
+            let mut p = Poses::new(&model);
+            let s = State {
+                pos: 3.7,
+                speed: 0.6,
+                age: 57.3,
+                y_rot: 20.0,
+                x_rot: -15.0,
+                swing: 0.0,
+                baby: true,
+                partial: 0.0,
+            };
+            anim(&m, &s, &mut p);
+            let hp = *p.get("head_parts");
+            close(hp[3], 0.04238096, "head_parts xRot");
+            close(hp[1], 9.110297, "head_parts y");
+            close(hp[2], -3.926078, "head_parts z");
+            close(hp[4], 0.34906584, "head_parts yRot");
+            let body = *p.get("body");
+            close(body[3], -0.3926991, "body xRot");
+            let tail = *p.get("tail");
+            close(tail[3], 0.97359884, "tail xRot");
+            close(tail[1], -4.7, "tail y");
+            close(tail[2], 2.6, "tail z");
+            let lf = *p.get("left_front_leg");
+            close(lf[1], 14.0, "left_front_leg y");
+            close(lf[2], -4.0, "left_front_leg z");
+            close(lf[3], 0.15565802, "left_front_leg xRot");
+            let rf = *p.get("right_front_leg");
+            close(rf[1], 14.0, "right_front_leg y");
+            close(rf[2], -4.0, "right_front_leg z");
+            close(rf[3], -1.2028556, "right_front_leg xRot");
+            let lh = *p.get("left_hind_leg");
+            close(lh[1], 17.0, "left_hind_leg y");
+            close(lh[2], 3.5, "left_hind_leg z");
+            close(lh[3], 0.013951033, "left_hind_leg xRot");
+            let rh = *p.get("right_hind_leg");
+            close(rh[1], 17.0, "right_hind_leg y");
+            close(rh[2], 3.5, "right_hind_leg z");
+            close(rh[3], 0.24784836, "right_hind_leg xRot");
+        }
+    }
+
+    /// `eatAnimation` 0.6: the head parts rise 2.1 and the head turns 8
+    /// degrees, while the tail and swinging legs follow the scaled formula.
+    #[test]
+    fn baby_equines_eating_match_the_scaled_adult_pose() {
+        let model = baby_model();
+        for species in BABY_SPECIES {
+            let mut m = baby(species);
+            m.anim.v[EAT] = 0.6;
+            m.anim.vo[EAT] = 0.6;
+            let mut p = Poses::new(&model);
+            let s = State {
+                pos: 3.7,
+                speed: 0.6,
+                age: 57.3,
+                y_rot: 20.0,
+                x_rot: -15.0,
+                swing: 0.0,
+                baby: true,
+                partial: 0.0,
+            };
+            anim(&m, &s, &mut p);
+            let hp = *p.get("head_parts");
+            close(hp[3], 1.3987862, "head_parts xRot");
+            close(hp[1], 13.210298, "head_parts y");
+            close(hp[2], -5.852156, "head_parts z");
+            close(hp[4], 0.13962632, "head_parts yRot");
+            let body = *p.get("body");
+            close(body[3], 0.0, "body xRot");
+            let tail = *p.get("tail");
+            close(tail[3], 0.97359884, "tail xRot");
+            close(tail[1], -4.7, "tail y");
+            close(tail[2], 2.6, "tail z");
+            let lf = *p.get("left_front_leg");
+            close(lf[1], 17.0, "left_front_leg y");
+            close(lf[2], -5.0, "left_front_leg z");
+            close(lf[3], 0.37423572, "left_front_leg xRot");
+            let rf = *p.get("right_front_leg");
+            close(rf[1], 17.0, "right_front_leg y");
+            close(rf[2], -5.0, "right_front_leg z");
+            close(rf[3], -0.37423572, "right_front_leg xRot");
+            let lh = *p.get("left_hind_leg");
+            close(lh[1], 17.0, "left_hind_leg y");
+            close(lh[2], 3.5, "left_hind_leg z");
+            close(lh[3], -0.23389733, "left_hind_leg xRot");
+            let rh = *p.get("right_hind_leg");
+            close(rh[1], 17.0, "right_hind_leg y");
+            close(rh[2], 3.5, "right_hind_leg z");
+            close(rh[3], 0.23389733, "right_hind_leg xRot");
+        }
     }
 }
 

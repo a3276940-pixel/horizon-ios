@@ -307,6 +307,7 @@ impl Game<'_> {
                 guest: None,
                 power: 4.0,
                 block_state: None,
+                used_portal: false,
             }),
             // FallingBlockEntity.recreateFromPacket: the block state is the data.
             "minecraft:falling_block" => self.falling.push(FallingBlock {
@@ -320,11 +321,13 @@ impl Game<'_> {
                 velocity,
                 age: 0,
                 no_gravity: false,
+                on_ground: false,
                 portal: Default::default(),
                 drop_item: false,
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 damage: Default::default(),
+                tile_entity_data: None,
                 saved: None,
             }),
             "minecraft:trident" => {

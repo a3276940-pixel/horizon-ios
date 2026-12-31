@@ -129,12 +129,12 @@ pub(super) fn blast_spares_decorations(
 }
 
 /// How far the blast's `center` is from `p`.
-fn blast_distance(center: [f64; 3], p: [f64; 3]) -> f64 {
+pub(super) fn blast_distance(center: [f64; 3], p: [f64; 3]) -> f64 {
     ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt()
 }
 
 /// The unit vector from `center` to `origin`, 0 when they coincide.
-fn blast_direction(center: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
+pub(super) fn blast_direction(center: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
     let d = [
         origin[0] - center[0],
         origin[1] - center[1],
@@ -146,6 +146,24 @@ fn blast_direction(center: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
     } else {
         [d[0] / l, d[1] / l, d[2] / l]
     }
+}
+
+/// The push a blast at `center` of `radius` gives a target standing at `pos`
+/// whose eye is `eye_height` above its feet, with `exposure` seen:
+/// `(1 - distance / diameter) * exposure` along the unit vector from the
+/// centre to the eye (`ServerExplosion.hurtEntities`).
+pub(super) fn blast_push(
+    center: [f64; 3],
+    radius: f32,
+    pos: [f64; 3],
+    eye_height: f64,
+    exposure: f32,
+) -> [f64; 3] {
+    let diameter = f64::from(radius * 2.0);
+    let dist = blast_distance(center, pos) / diameter;
+    let dir = blast_direction(center, [pos[0], pos[1] + eye_height, pos[2]]);
+    let power = (1.0 - dist) * f64::from(exposure);
+    [dir[0] * power, dir[1] * power, dir[2] * power]
 }
 
 /// The blast as `native_explosion_knockback` tells it: its centre and the
@@ -343,23 +361,31 @@ impl Game<'_> {
                         let spared = self.combat.rail_proof_blast
                             && (self.rail(pos[0], pos[1], pos[2]).is_some()
                                 || self.rail(pos[0], pos[1] + 1, pos[2]).is_some());
-                        match resists {
-                            Some((at, resistance)) if at == pos => {
-                                power -= (resistance + 0.3) * 0.3;
+                        // `PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR`: the nether
+                        // portal gives no resistance and is never destroyed, for
+                        // a TNT that used a portal.
+                        let portal =
+                            self.combat.portal_proof_blast && &*f.name == "minecraft:nether_portal";
+                        if !portal {
+                            match resists {
+                                Some((at, resistance)) if at == pos => {
+                                    power -= (resistance + 0.3) * 0.3;
+                                }
+                                _ if !self.res.facts().is_air(state) || f.fluid != Fluid::None => {
+                                    let base = if spared {
+                                        0.0
+                                    } else {
+                                        f.explosion_resistance.max(fluid)
+                                    };
+                                    let immune = wither_immune
+                                        .as_ref()
+                                        .is_some_and(|t| t.contains(&*f.name));
+                                    power -= (blast_resistance(base, cap, immune) + 0.3) * 0.3;
+                                }
+                                _ => {}
                             }
-                            _ if !self.res.facts().is_air(state) || f.fluid != Fluid::None => {
-                                let base = if spared {
-                                    0.0
-                                } else {
-                                    f.explosion_resistance.max(fluid)
-                                };
-                                let immune =
-                                    wither_immune.as_ref().is_some_and(|t| t.contains(&*f.name));
-                                power -= (blast_resistance(base, cap, immune) + 0.3) * 0.3;
-                            }
-                            _ => {}
                         }
-                        if power > 0.0 && !spared {
+                        if power > 0.0 && !spared && !portal {
                             set.put(Key(pos), ());
                         }
                         xp += xd * f64::from(0.3f32);
@@ -575,6 +601,10 @@ impl Game<'_> {
         let attacker = self.blast_attacker();
         let blast_source = self.combat.explosion_cause.clone();
         let context = ExplosionHookContext { center, blocks };
+        let own_pos = self
+            .player
+            .as_ref()
+            .map(|p| [p.position.x, p.position.y, p.position.z]);
         let own = self.explosion_hurt_player(
             &context,
             radius,
@@ -583,16 +613,21 @@ impl Game<'_> {
             attacker.as_ref(),
             blast_source.as_ref(),
         );
+        if let Some(push) = own
+            && let Some(pos) = own_pos
+        {
+            super::server_mods::loggers::explosion_impact("minecraft:player", pos, push, false);
+        }
         let mut pushed: Vec<_> = self.lan_acting.zip(own).into_iter().collect();
         if let Some(mut host) = self.lan.take() {
-            let guests: Vec<u32> = host
+            let guests: Vec<(u32, [f64; 3])> = host
                 .hub
                 .guests
                 .iter()
                 .filter(|g| host.hub.here(g) && g.loaded && !g.dead)
-                .map(|g| g.conn)
+                .map(|g| (g.conn, g.position))
                 .collect();
-            for conn in guests {
+            for (conn, pos) in guests {
                 let push = self.as_guest(&mut host, conn, |g| {
                     g.explosion_hurt_player(
                         &context,
@@ -605,6 +640,12 @@ impl Game<'_> {
                 });
                 if let Some(Some(push)) = push {
                     pushed.push((conn, push));
+                    super::server_mods::loggers::explosion_impact(
+                        "minecraft:player",
+                        pos,
+                        push,
+                        false,
+                    );
                 }
             }
             self.lan = Some(host);
@@ -648,6 +689,10 @@ impl Game<'_> {
             }) = hit
             {
                 let amount = damage(dist, exposure);
+                let (entity_label, entity_pos) = with_entity!(self, handle, e => {
+                    let at = e.position();
+                    (e.native_type().into_owned(), [at.x, at.y, at.z])
+                });
                 let entity = with_entity!(self, handle, e => e.id());
                 match handle {
                     EntityHandle::Mob(i) => {
@@ -687,13 +732,17 @@ impl Game<'_> {
                     EntityHandle::Cart(i) => {
                         let len = self.carts.len();
                         self.hurt_cart(i, amount, false, true);
-                        carts_gone += len - self.carts.len();
+                        let gone = len - self.carts.len();
+                        carts_gone += gone;
+                        destroyed = gone > 0;
                     }
                     // `VehicleEntity.hurtServer`: damage * 10, broken past 40.
                     EntityHandle::Boat(i) => {
                         let len = self.boats.len();
                         self.hurt_boat(i, amount, false);
-                        boats_gone += len - self.boats.len();
+                        let gone = len - self.boats.len();
+                        boats_gone += gone;
+                        destroyed = gone > 0;
                     }
                     // `hurtServer` does nothing to the rest.
                     _ => {}
@@ -706,20 +755,40 @@ impl Game<'_> {
                     Some(entity),
                     &mut velocity,
                 );
-                let push = Vec3::new(velocity[0], velocity[1], velocity[2]);
+                let push_vec = [velocity[0], velocity[1], velocity[2]];
+                let push = Vec3::new(push_vec[0], push_vec[1], push_vec[2]);
+                // Carpet's `ExplosionLogHelper.onEntityImpacted` sees each push
+                // the blast applies, before squeezed-out entities vanish:
+                // destroyed items, orbs, boats and carts are logged too with the
+                // push vector the blast would apply. Frames, paintings, cushions
+                // and armour stands are logged by `explosion_breaks_*` below.
+                let mut impact_applied = false;
                 match handle {
                     EntityHandle::Item(_) | EntityHandle::Orb(_) if destroyed => {}
                     EntityHandle::Cart(_) => {
                         if let Some(c) = self.carts.iter_mut().find(|c| c.id == entity) {
                             c.push_from_explosion(push);
+                            impact_applied = true;
                         }
                     }
                     EntityHandle::Boat(_) => {
                         if let Some(b) = self.boats.iter_mut().find(|b| b.id == entity) {
                             b.push_from_explosion(push);
+                            impact_applied = true;
                         }
                     }
-                    other => with_entity_mut!(self, other, e => e.push_from_explosion(push)),
+                    other => {
+                        with_entity_mut!(self, other, e => e.push_from_explosion(push));
+                        impact_applied = true;
+                    }
+                }
+                if impact_applied || destroyed {
+                    super::server_mods::loggers::explosion_impact(
+                        &entity_label,
+                        entity_pos,
+                        push_vec,
+                        entity_label.as_str() == "minecraft:tnt",
+                    );
                 }
             }
             match handle {
@@ -795,6 +864,14 @@ impl Game<'_> {
             if !super::armor_stands::spared_by_blast(a)
                 && blast_reaches(center, diameter, [p.x, p.y, p.z])
             {
+                // Carpet's `ExplosionLogHelper` logs the entity with a zero
+                // push: an armour stand is killed, not pushed, by the blast.
+                super::server_mods::loggers::explosion_impact(
+                    "minecraft:armor_stand",
+                    [p.x, p.y, p.z],
+                    [0.0; 3],
+                    false,
+                );
                 self.break_armor_stand_by_anything(i);
             } else {
                 i += 1;
@@ -810,7 +887,15 @@ impl Game<'_> {
             let (lo, hi) = self.paintings[i].bounds();
             let at = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
             // A painting a mod keeps stays at `i`.
-            if !(blast_reaches(center, diameter, at) && self.break_painting(i, false)) {
+            if blast_reaches(center, diameter, at) && self.break_painting(i, false) {
+                // Hanging entities are killed, not pushed (`[0, 0, 0]`).
+                super::server_mods::loggers::explosion_impact(
+                    "minecraft:painting",
+                    at,
+                    [0.0; 3],
+                    false,
+                );
+            } else {
                 i += 1;
             }
         }
@@ -818,6 +903,12 @@ impl Game<'_> {
         while i < self.cushions.len() {
             let p = self.cushions[i].position;
             if blast_reaches(center, diameter, [p.x, p.y, p.z]) {
+                super::server_mods::loggers::explosion_impact(
+                    "minecraft:cushion",
+                    [p.x, p.y, p.z],
+                    [0.0; 3],
+                    false,
+                );
                 self.break_cushion(i, false);
             } else {
                 i += 1;
@@ -888,6 +979,22 @@ impl Game<'_> {
         self.native_explosion_detonate(dimension, center, &mut targets);
         let pushed =
             self.explosion_hurt_entities(center, radius, damage_type, interaction, &targets);
+        // Carpet's `explosions` logger logs the blast once it has hurt and
+        // pushed entities, before the blocks are removed.
+        let affects_blocks = !targets.is_empty();
+        let interaction_name = match interaction {
+            BlockInteraction::Keep => "KEEP",
+            BlockInteraction::Destroy => "DESTROY",
+            BlockInteraction::DestroyWithDecay => "DESTROY_WITH_DECAY",
+        };
+        super::server_mods::loggers::explosion_done(
+            center,
+            radius,
+            fire,
+            interaction_name,
+            affects_blocks,
+            self.world.game_time,
+        );
         if interaction != BlockInteraction::Keep {
             // Util.shuffle(list, level.random)
             for i in (2..=targets.len()).rev() {
@@ -1122,6 +1229,29 @@ mod tests {
         assert!(blast_reaches(center, 8.0, [8.5, 64.0, 0.5]));
         assert!(blast_reaches(center, 8.0, [-3.5, 68.0, 4.5]));
         assert!(!blast_reaches(center, 8.0, [8.6, 64.0, 0.5]));
+    }
+
+    /// `blast_push`: `(1 - dist) * exposure` along the vector from the centre
+    /// to the target's eye (`feet + eye_height`).
+    #[test]
+    fn blast_push_scales_one_minus_distance_by_exposure_towards_the_eye() {
+        // radius 4: diameter 8; a target 4 blocks away is halfway out.
+        let push = blast_push([0.0; 3], 4.0, [4.0, 0.0, 0.0], 3.0, 0.5);
+        // Eye offset (4, 3, 0) normalised is (0.8, 0.6, 0), power 0.25.
+        assert!((push[0] - 0.2).abs() < 1e-12, "{push:?}");
+        assert!((push[1] - 0.15).abs() < 1e-12, "{push:?}");
+        assert_eq!(push[2], 0.0);
+        // At the centre with the eye on the centre the direction is zero; a
+        // raised eye still points up; exposure 0 gives no push.
+        assert_eq!(blast_push([0.0; 3], 4.0, [0.0; 3], 0.0, 1.0), [0.0; 3]);
+        assert_eq!(
+            blast_push([0.0; 3], 4.0, [0.0; 3], 1.0, 1.0),
+            [0.0, 1.0, 0.0]
+        );
+        assert_eq!(
+            blast_push([0.0; 3], 4.0, [1.0, 0.0, 0.0], 0.0, 0.0),
+            [0.0; 3]
+        );
     }
 
     /// A zombie's type with only what a hurt and a push read.

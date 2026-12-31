@@ -7,8 +7,8 @@ ContinuationTask.schedule	inline	crates/horizon-client/src/game/commands/execute
 net/minecraft/commands/execution/tasks/ExecuteCommand#execute	port	crates/horizon-client/src/game/commands/execute.rs::Game::run_execute	gap: minor: profiler and tracer.onReturn are not reported; forked errors are silenced in the run branch
 IsolatedCall.execute	inline	crates/horizon-client/src/game/functions.rs::Game::run_function	the new depth and the isolated return slot are set up in run_function; if function reaches it through call_function_ref
 CommandFunction.shouldConcatenateNextLine	inline	crates/horizon-client-render/src/datapack.rs::parse_function	the trailing-backslash join is the continuation loop in parse_function
-CommandFunction.checkCommandLineLength	missing		minor: no 2,000,000-character limit on a command line; a longer line is not refused
-CommandFunction.parseCommand	missing		minor: lines are parsed when they run (execute_line), not when the datapack loads; a syntax error fails at run time
+CommandFunction.checkCommandLineLength	port	crates/horizon-client-render/src/datapack.rs::check_command_line_length	a line over 2,000,000 UTF-16 characters is refused with "Command too long: N characters, contents: <first 512>..."
+CommandFunction.parseCommand	port	crates/horizon-client/src/game/commands/execute.rs::Game::execute_line	gap: minor: lines are parsed by execute_line when the function runs, not at datapack load in fromLines; a syntax error fails at run time rather than failing the function load with "Whilst parsing command on line N"
 FunctionBuilder.addCommand	inline	crates/horizon-client-render/src/datapack.rs::parse_function	plain lines are collected in parse_function
 FunctionBuilder.getArgumentIndex	inline	crates/horizon-client-render/src/datapack.rs::parse_function	macro parameter names are collected in order without duplicates; names, not indices
 FunctionBuilder.convertToIndices	inline	crates/horizon-client-render/src/datapack.rs::Function::instantiate	parameters are looked up by name in instantiate; there is no index list
@@ -72,7 +72,7 @@ BlockPos.MutableBlockPos.move	skip:java		a reusable cursor; Horizon's BlockPos i
 BlockPos.MutableBlockPos.clamp	skip:java		a reusable cursor; Horizon's BlockPos is a copied value
 Cloner.clone	skip:data		codec copy between registry layers; Horizon reads data from tables
 Cloner.Factory.addCodec	skip:data		codec registration for the copy above
-CompositeDirection.compose	missing		minor: Horizon has no old-world chunk upgrade (UpgradeData) and no worldgen blending (BlendingData, Blender)
+CompositeDirection.compose	skip:java		26.3-only: CompositeDirection is absent from the 1.21.5 named client and server-game jars; 1.21.5's Blender and UpgradeData use top-level Direction8 sets directly, and Horizon's blending module keeps its own Direction8 and Sides
 Cursor3D.advance	port	crates/horizon-world/src/block_collision_scan.rs::BlockCollisionScan::find_next	steps the cursor in x, y, z order and stops at the end
 Cursor3D.getNextType	inline	crates/horizon-world/src/block_collision_scan.rs::BlockCollisionScan::find_next	the boundary count is computed inside find_next, which skips corners and gates edges and pistons
 DefaultedMappedRegistry.register	skip:data		registry bookkeeping; Horizon's tables fix the registry contents
@@ -146,4 +146,4 @@ MappedRegistry.bindAllTagsToEmpty	skip:data		registry bookkeeping; Horizon's tab
 MappedRegistry.prepareTagReload	skip:data		registry bookkeeping; Horizon's tables fix the registry contents
 NonNullList.withSize	skip:java		a list filled with a default value
 NonNullList.clear	skip:java		a list reset to its default values
-PositionAndRotation.Mutable.addRotation	missing		minor: when an entity turns itself while steps are pending, vanilla shifts those steps by the same delta (AbstractInterpolationHandler); Horizon does not
+PositionAndRotation.Mutable.addRotation	skip:java		26.3-only: PositionAndRotation is absent from the 1.21.5 named client and server-game jars; 1.21.5 applies the same rotation delta in InterpolationHandler.InterpolationData.addRotation (called by InterpolationHandler.interpolate), and Horizon skips the delta adjustment as recorded in game-004 and game-007

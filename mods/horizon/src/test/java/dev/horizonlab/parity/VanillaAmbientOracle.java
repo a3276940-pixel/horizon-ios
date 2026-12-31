@@ -20,10 +20,16 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.util.RandomSource;
-import net.minecraft.world.attribute.*;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.AmbientAdditionsSettings;
+import net.minecraft.world.level.biome.AmbientMoodSettings;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeGenerationSettings;
+import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.biome.BiomeSpecialEffects;
+import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.BubbleColumnBlock;
 import net.minecraft.world.level.block.state.BlockState;
@@ -47,7 +53,7 @@ public final class VanillaAmbientOracle {
         boolean eyeInWater, spectator;
 
         Actor() {
-            super(null, null, null, null, null, null, false, null, null);
+            super(null, null, null, null, null, false, false);
         }
 
         @Override
@@ -114,20 +120,27 @@ public final class VanillaAmbientOracle {
         return Holder.direct(SoundEvent.createVariableRangeEvent(ResourceLocation.parse(id)));
     }
 
-    /** "loop|- mood|- addition..." with mood "sound,delay,extent,offsetbits" and additions "sound,chancebits". */
-    static AmbientSounds sounds(String[] a) {
-        Optional<Holder<SoundEvent>> loop = a[1].equals("-") ? Optional.empty() : Optional.of(event(a[1]));
-        Optional<AmbientMoodSettings> mood = Optional.empty();
-        if (!a[2].equals("-")) {
-            String[] m = a[2].split(",");
-            mood = Optional.of(new AmbientMoodSettings(event(m[0]), Integer.parseInt(m[1]), Integer.parseInt(m[2]), d(m[3])));
-        }
-        var additions = new ArrayList<AmbientAdditionsSettings>();
-        for (int i = 3; i < a.length; i++) {
-            String[] p = a[i].split(",");
-            additions.add(new AmbientAdditionsSettings(event(p[0]), d(p[1])));
-        }
-        return new AmbientSounds(loop, mood, additions);
+    static final Map<String, Holder<Biome>> BIOMES = new HashMap<>();
+
+    /** "sounds loop mood addition..." with mood "sound,delay,extent,offsetbits" and an addition "sound,chancebits". */
+    static Holder<Biome> sounds(String[] a) {
+        return BIOMES.computeIfAbsent(String.join(" ", a), key -> {
+            var effects = new BiomeSpecialEffects.Builder().fogColor(0).waterColor(0).waterFogColor(0).skyColor(0);
+            if (!a[1].equals("-")) effects.ambientLoopSound(event(a[1]));
+            if (!a[2].equals("-")) {
+                String[] m = a[2].split(",");
+                effects.ambientMoodSound(new AmbientMoodSettings(event(m[0]), Integer.parseInt(m[1]), Integer.parseInt(m[2]), d(m[3])));
+            }
+            // 1.21.5 Biomes hold a single AmbientAdditionsSettings (26.3 AmbientSounds holds a list).
+            if (a.length > 3) {
+                String[] p = a[3].split(",");
+                effects.ambientAdditionsSound(new AmbientAdditionsSettings(event(p[0]), d(p[1])));
+            }
+            var biome = new Biome.BiomeBuilder().hasPrecipitation(false).temperature(0.8f).downfall(0.4f)
+                .specialEffects(effects.build()).mobSpawnSettings(MobSpawnSettings.EMPTY)
+                .generationSettings(BiomeGenerationSettings.EMPTY).build();
+            return Holder.direct(biome);
+        });
     }
 
     /** LegacyRandomSource's next nextLong(), read from its state. */
@@ -163,6 +176,7 @@ public final class VanillaAmbientOracle {
         UnderwaterAmbientSoundHandler underwater = null;
         BiomeAmbientSoundsHandler biome = null;
         BubbleColumnAmbientSoundHandler bubble = null;
+        Holder<Biome>[] currentBiome = new Holder[1];
         try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[2])))) {
             for (String line : Files.readAllLines(Path.of(args[1]))) {
                 out.println(line);
@@ -174,23 +188,21 @@ public final class VanillaAmbientOracle {
                         level = VanillaSoundRig.make(Lvl.class);
                         VanillaSoundRig.set(level, Level.class, "random", RandomSource.create(Long.parseLong(a[1])));
                         VanillaSoundRig.set(level, ClientLevel.class, "minecraft", mc);
-                        VanillaSoundRig.set(level, ClientLevel.class, "environmentAttributes", EnvironmentAttributeSystem.builder().build());
+                        currentBiome[0] = sounds(new String[]{"sounds", "-", "-"});
+                        var biomeManager = new BiomeManager((x, y, z) -> currentBiome[0], 0L);
                         actor = VanillaSoundRig.make(Actor.class);
                         VanillaSoundRig.set(actor, Entity.class, "level", level);
                         VanillaSoundRig.set(actor, Entity.class, "position", Vec3.ZERO);
+                        VanillaSoundRig.set(actor, Entity.class, "blockPosition", BlockPos.ZERO);
                         VanillaSoundRig.set(actor, Entity.class, "bb", box(Vec3.ZERO, 1.8F));
                         VanillaSoundRig.set(level, Lvl.class, "columns", new HashMap<BlockPos, Boolean>());
                         VanillaSoundRig.set(actor, LocalPlayer.class, "minecraft", mc);
                         underwater = new UnderwaterAmbientSoundHandler(actor, rig.manager);
                         bubble = new BubbleColumnAmbientSoundHandler(actor);
-                        biome = new BiomeAmbientSoundsHandler(actor, rig.manager);
+                        biome = new BiomeAmbientSoundsHandler(actor, rig.manager, biomeManager);
                     }
                     case "sounds" -> {
-                        AmbientSounds value = sounds(a);
-                        var system = EnvironmentAttributeSystem.builder()
-                            .addConstantLayer(EnvironmentAttributes.AMBIENT_SOUNDS, base -> value)
-                            .build();
-                        VanillaSoundRig.set(level, ClientLevel.class, "environmentAttributes", system);
+                        currentBiome[0] = sounds(a);
                     }
                     case "player" -> {
                         // player x y z eyeHeight eyeInWater spectator removed lightMode
@@ -201,6 +213,7 @@ public final class VanillaAmbientOracle {
                         VanillaSoundRig.set(actor, Entity.class, "removalReason", a[7].equals("1") ? Entity.RemovalReason.DISCARDED : null);
                         level.mode = Integer.parseInt(a[8]);
                         var at = new Vec3(d(a[1]), d(a[2]), d(a[3]));
+                        VanillaSoundRig.set(actor, Entity.class, "blockPosition", BlockPos.containing(at));
                         VanillaSoundRig.set(actor, Entity.class, "bb", box(at, f(a[9])));
                         level.columns.clear();
                         for (int i = 10; i < a.length; i++) {
@@ -210,7 +223,7 @@ public final class VanillaAmbientOracle {
                     }
                     case "volume" -> {
                         rig.volume(SoundSource.values()[Integer.parseInt(a[1])], f(a[2]));
-                        rig.manager.refreshCategoryVolume(SoundSource.values()[Integer.parseInt(a[1])]);
+                        rig.manager.updateSourceVolume(SoundSource.values()[Integer.parseInt(a[1])], rig.options.getSoundSourceVolume(SoundSource.values()[Integer.parseInt(a[1])]));
                     }
                     case "tick" -> {
                         update.invoke(actor);
@@ -223,11 +236,11 @@ public final class VanillaAmbientOracle {
                 }
                 out.printf("  rand=%d mood=%08x underwater=%s delay=%d%n", peek(level.getRandom()), Float.floatToRawIntBits(biome.getMoodiness()),
                     actor.isUnderWater(), (int) VanillaSoundRig.get(underwater, UnderwaterAmbientSoundHandler.class, "tickDelay"));
-                var loops = (Map<Holder<SoundEvent>, BiomeAmbientSoundsHandler.LoopSoundInstance>) VanillaSoundRig.get(biome,
+                var loops = (Map<Holder<Biome>, BiomeAmbientSoundsHandler.LoopSoundInstance>) VanillaSoundRig.get(biome,
                     BiomeAmbientSoundsHandler.class, "loopSounds");
                 for (var e : loops.entrySet()) {
                     var loop = e.getValue();
-                    out.printf("  loop %s fade=%d direction=%d stopped=%s active=%s%n", e.getKey().value().location(),
+                    out.printf("  loop %s fade=%d direction=%d stopped=%s active=%s%n", loop.getLocation(),
                         (int) VanillaSoundRig.get(loop, BiomeAmbientSoundsHandler.LoopSoundInstance.class, "fade"),
                         (int) VanillaSoundRig.get(loop, BiomeAmbientSoundsHandler.LoopSoundInstance.class, "fadeDirection"), loop.isStopped(),
                         rig.manager.isActive(loop));
@@ -235,7 +248,7 @@ public final class VanillaAmbientOracle {
                 var playing = new ArrayList<String>();
                 for (SoundInstance i : ((Map<SoundInstance, ChannelAccess.ChannelHandle>) instanceToChannel.get(rig.engine)).keySet()) {
                     float volume = (float) VanillaSoundRig.get(i, AbstractSoundInstance.class, "volume");
-                    playing.add(String.format("  playing %s volume=%08x looping=%s relative=%s at=%s,%s,%s stopped=%s", i.getIdentifier(),
+                    playing.add(String.format("  playing %s volume=%08x looping=%s relative=%s at=%s,%s,%s stopped=%s", i.getLocation(),
                         Float.floatToRawIntBits(volume), i.isLooping(), i.isRelative(), bits(i.getX()), bits(i.getY()), bits(i.getZ()),
                         i instanceof TickableSoundInstance t && t.isStopped()));
                 }

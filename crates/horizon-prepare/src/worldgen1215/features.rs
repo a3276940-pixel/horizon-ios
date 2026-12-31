@@ -382,7 +382,7 @@ fn rename_field(value: &mut Value, from: &str, to: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pyjson::{dumps, loads, COMPACT};
+    use crate::pyjson::{COMPACT, dumps, loads};
 
     fn run(json: &str) -> String {
         let mut value = loads(json).unwrap();

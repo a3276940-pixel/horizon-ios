@@ -52,6 +52,15 @@ pub enum Event {
     FarTerrain(crate::lod_net::Offer),
     /// ClientConfigurationPacketListenerImpl.handleEnabledFeatures.
     Features(Vec<String>),
+    /// The connection entered configuration (`configure`): packets the mods
+    /// send now are configuration-phase payloads.
+    Configuring,
+    /// A configuration-phase custom payload the server sent, for Fabric mods'
+    /// configuration channels (brand included).
+    ConfigPayload {
+        channel: String,
+        data: Vec<u8>,
+    },
     /// Configuration finished: the play state begins with these registries.
     Joined {
         registries: Arc<Dynamic>,
@@ -353,6 +362,24 @@ impl Session {
             cfg::Serverbound::ResourcePack(status).encode()
         } else {
             play::Serverbound::ResourcePack(status).encode()
+        };
+        if let Some(w) = writer.as_mut()
+            && w.send(&body).is_err()
+        {
+            w.shutdown();
+        }
+    }
+    /// ServerboundCustomPayloadPacket, in whichever phase the connection is.
+    pub fn send_custom_payload(&self, channel: &str, data: &[u8]) {
+        let payload = cfg::CustomPayload {
+            channel: channel.to_owned(),
+            data: data.to_vec(),
+        };
+        let mut writer = self.writer.lock().unwrap();
+        let body = if self.configuring.load(Ordering::Relaxed) {
+            cfg::Serverbound::CustomPayload(payload).encode()
+        } else {
+            play::Serverbound::CustomPayload(payload).encode()
         };
         if let Some(w) = writer.as_mut()
             && w.send(&body).is_err()
@@ -987,6 +1014,7 @@ fn configure(
 ) -> Result<Dynamic, Reason> {
     let mut registries = Dynamic::default();
     let mut content_verified = false;
+    let _ = send.send(Event::Configuring);
     let reply = |p: cfg::Serverbound| -> Result<(), Reason> {
         match writer.lock().unwrap().as_mut() {
             Some(w) => w
@@ -1041,6 +1069,10 @@ fn configure(
                     }))?;
                 }
                 receive_brand(&p, send);
+                let _ = send.send(Event::ConfigPayload {
+                    channel: p.channel.clone(),
+                    data: p.data.clone(),
+                });
             }
             cfg::Clientbound::Ping(p) => reply(cfg::Serverbound::Pong(p))?,
             cfg::Clientbound::SelectKnownPacks(p) => {
@@ -1488,7 +1520,7 @@ mod tests {
                 salt: 4,
                 last_seen: vec![],
                 unsigned_content: None,
-                filter: (0, vec![]),
+                filter: play::FilterMask::PASS_THROUGH,
                 chat_type: ChatTypeBound {
                     chat_type: 0,
                     name: Tag::String("PlayerName".into()),
@@ -1871,6 +1903,81 @@ mod tests {
     }
 
     #[test]
+    fn configuration_forwards_custom_payloads_and_starts_with_configuring() {
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Mutex::new(Some(writer));
+        let (send, events) = channel();
+        let thread = std::thread::spawn(move || {
+            configure(
+                &mut reader,
+                &writer,
+                &AtomicBool::new(true),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                Path::new("."),
+            )
+        });
+        let mut server = Connection::local(server);
+        let example = cfg::CustomPayload {
+            channel: "example:hello".into(),
+            data: vec![1, 2, 3],
+        };
+        server
+            .send(&cfg::Clientbound::CustomPayload(example.clone()).encode())
+            .unwrap();
+        let mut brand_data = horizon_protocol::buf::Writer::new();
+        brand_data.string("vanilla");
+        let brand = cfg::CustomPayload {
+            channel: "minecraft:brand".into(),
+            data: brand_data.data,
+        };
+        server
+            .send(&cfg::Clientbound::CustomPayload(brand.clone()).encode())
+            .unwrap();
+        server
+            .send(&cfg::Clientbound::Ping(cfg::Ping { id: 7 }).encode())
+            .unwrap();
+        // Only the ping is answered; the custom payloads get no reply.
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::Pong(cfg::Ping { id: 7 })
+        );
+        server
+            .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+            .unwrap();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::FinishConfiguration(Empty)
+        );
+        assert!(thread.join().unwrap().is_ok());
+        let events: Vec<Event> = events.try_iter().collect();
+        assert!(
+            matches!(events.first(), Some(Event::Configuring)),
+            "configuration starts with Configuring: {:?}",
+            events.len()
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ConfigPayload { channel, data }
+                if channel == "example:hello" && data == &vec![1u8, 2, 3]
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Brand(brand) if brand == "vanilla"))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ConfigPayload { channel, data }
+                if channel == "minecraft:brand" && data == &brand.data
+        )));
+    }
+
+    #[test]
     fn disconnect_and_drop_do_not_wait_for_a_stalled_reader() {
         // A reader can remain stalled after Windows socket shutdown. It must
         // not delay either an explicit leave or Session's Drop on the UI thread.
@@ -2045,6 +2152,46 @@ mod tests {
         assert_eq!(play::Serverbound::decode(id, &body).unwrap(), tick_end);
         drop(session);
         assert!(thread.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn session_custom_payload_follows_the_connection_phase() {
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (_reader, writer) = Connection::local(client).split();
+        let (_send, events) = channel();
+        let session = Session {
+            events,
+            writer: Arc::new(Mutex::new(Some(writer))),
+            configuring: Arc::new(AtomicBool::new(true)),
+            thread: None,
+            address: "local".into(),
+            name: "Player".into(),
+            counters: Arc::new(Mutex::new(None)),
+            cookies: Cookies::default(),
+            debug: false,
+            far: Arc::default(),
+            recorder: Arc::new(Mutex::new(None)),
+        };
+        let mut server = Connection::local(server);
+        session.send_custom_payload("example:config", &[1, 2, 3]);
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+                channel: "example:config".into(),
+                data: vec![1, 2, 3],
+            })
+        );
+        session.configuring.store(false, Ordering::Relaxed);
+        session.send_custom_payload("example:play", &[4, 5]);
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::CustomPayload(cfg::CustomPayload {
+                channel: "example:play".into(),
+                data: vec![4, 5],
+            })
+        );
     }
 
     #[test]

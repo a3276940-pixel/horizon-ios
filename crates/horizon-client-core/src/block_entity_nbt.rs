@@ -1,7 +1,8 @@
-//! Vanilla 26.3 block entity NBT for every block entity type.
+//! Block entity NBT for every block entity type, in the form vanilla 1.21.5 saves
+//! (with 26.3's types still known).
 //!
-//! [`canonical`] is `loadAdditional` followed by `saveWithFullMetadata` for each of
-//! the 47 `BlockEntityType`s: it reads the fields the type reads (with vanilla's
+//! [`canonical`] is `loadAdditional` followed by `saveWithFullMetadata` for every
+//! type in [`TYPES`] and [`NEWEST`]: it reads the fields the type reads (with vanilla's
 //! defaults and clamps), drops everything else and writes the fields `saveAdditional`
 //! writes (including its omit-when-empty rules). Nested codec values that Horizon does
 //! not simulate (spawner entity data, vibration listeners, trial spawner configuration,
@@ -34,6 +35,10 @@ fn int(tag: Option<&Tag>) -> Option<i32> {
         Tag::Double(b) => f64::from_bits(*b).floor() as i32,
         _ => return None,
     })
+}
+/// `CompoundTag.getIntOr(key, default)`.
+pub fn int_or(tag: &Tag, key: &str, default: i32) -> i32 {
+    int(tag.get(key)).unwrap_or(default)
 }
 fn long(tag: Option<&Tag>) -> Option<i64> {
     Some(match tag? {
@@ -308,7 +313,7 @@ pub fn id(tag: &Tag) -> Option<String> {
 }
 
 /// Every `BlockEntityType` id this module knows.
-pub const TYPES: [&str; 47] = [
+pub const TYPES: [&str; 48] = [
     "minecraft:furnace",
     "minecraft:chest",
     "minecraft:trapped_chest",
@@ -318,6 +323,7 @@ pub const TYPES: [&str; 47] = [
     "minecraft:dropper",
     "minecraft:sign",
     "minecraft:hanging_sign",
+    "minecraft:bed",
     "minecraft:mob_spawner",
     "minecraft:creaking_heart",
     "minecraft:piston",
@@ -432,6 +438,8 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
                 f.keep("Target", |t| matches!(t, Tag::IntArray(v) if v.len() == 4));
             }
         }
+        // 1.21.5's `BedBlockEntity` saves nothing but its type and position.
+        "minecraft:bed" => {}
         "minecraft:end_gateway" => {
             f.long("Age", 0);
             f.keep("exit_portal", |t| gateway_exit(t).is_some());
@@ -852,6 +860,13 @@ mod tests {
             assert_eq!(out.get("components"), None, "{id}");
         }
         assert!(canonical(&snbt("{id:\"minecraft:nope\",x:1,y:2,z:3}")).is_none());
+    }
+
+    /// 1.21.5's `BedBlockEntity` saves only its type, position and `keepPacked`.
+    #[test]
+    fn bed_saves_only_its_type_and_position() {
+        let out = canon("{id:\"minecraft:bed\",x:1,y:2,z:3,junk:1b}");
+        assert_eq!(out, snbt("{id:\"minecraft:bed\",x:1,y:2,z:3,keepPacked:0b}"));
     }
 
     #[test]

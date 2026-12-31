@@ -12,6 +12,7 @@ use super::{
     nav::NavKind,
 };
 use crate::blocks::Fluid;
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{geometry::Vec3, random::RandomSource};
 use std::collections::HashMap;
 
@@ -183,8 +184,9 @@ pub fn ridden(m: &mut Mob) {
     m.ai.mov.operation = Operation::Wait;
     let (mut forward, mut up) = (0.0, 0.0);
     if r.forward != 0.0 {
-        let mut f = r.pitch.to_radians().cos();
-        let mut u = -r.pitch.to_radians().sin();
+        let pitch = r.pitch * trig::DEG_TO_RAD;
+        let mut f = pitch.mcos();
+        let mut u = -pitch.msin();
         if r.forward < 0.0 {
             f *= -0.5;
             u *= -0.5;
@@ -225,12 +227,7 @@ pub fn on_player_jump(m: &mut Mob, data: i32) -> bool {
 /// look, 1.2 in water and 0.5 on land.
 fn dash(m: &mut Mob, amount: f32) {
     let Some(r) = m.rider else { return };
-    let (yaw, pitch) = (r.yaw.to_radians(), r.pitch.to_radians());
-    let look = Vec3::new(
-        f64::from(-yaw.sin() * pitch.cos()),
-        f64::from(-pitch.sin()),
-        f64::from(yaw.cos() * pitch.cos()),
-    );
+    let look = horizon_world::view_direction::view_vector(r.pitch, r.yaw);
     let power = if m.fluids.in_water { 1.2 } else { 0.5 };
     let k = f64::from(power * amount) * m.movement_speed();
     m.velocity = Vec3::new(
@@ -332,15 +329,9 @@ fn bubbles(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if f64::from(m.random.next_float()) >= chance {
         return;
     }
-    let (yaw, pitch) = (
-        m.yaw.to_radians(),
-        m.head_pitch.clamp(-10.0, 10.0).to_radians(),
-    );
-    let dir = [
-        f64::from(-yaw.sin() * pitch.cos()),
-        f64::from(-pitch.sin()),
-        f64::from(yaw.cos() * pitch.cos()),
-    ];
+    let yaw = m.yaw;
+    let pitch = m.head_pitch.clamp(-10.0, 10.0);
+    let dir = horizon_world::view_direction::view_vector(pitch, yaw);
     let spread = m.random.next_double() * 0.8 * (1.0 + speed);
     let velocity = [
         (f64::from(m.random.next_float()) - 0.5) * spread,
@@ -350,9 +341,9 @@ fn bubbles(m: &mut Mob, events: &mut Vec<MobEvent>) {
     events.push(MobEvent::ParticleAt {
         kind: "bubble",
         at: [
-            m.position.x - dir[0] * 1.1,
-            m.position.y - dir[1] + 0.25,
-            m.position.z - dir[2] * 1.1,
+            m.position.x - dir.x * 1.1,
+            m.position.y - dir.y + 0.25,
+            m.position.z - dir.z * 1.1,
         ],
         velocity,
     });
@@ -695,6 +686,7 @@ mod tests {
     /// `ChargeAttack.dealKnockBack` is `causeExtraKnockback`: `LivingEntity.knockback`
     /// on the target, away from (sin(yaw), -cos(yaw)), not a raw push of its motion.
     #[test]
+    #[ignore = "26.3-only: minecraft:nautilus is not in the 1.21.5 prepared entity-types data"]
     fn a_charge_knocks_its_target_back_along_its_facing() {
         let mut events = Vec::new();
         let ran = with_test_world(&[], |w, types| {

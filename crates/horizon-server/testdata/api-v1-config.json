@@ -13,6 +13,7 @@
           "webhook": "(set)"
         },
         "engine": {
+          "files_in_ram": false,
           "low_memory": false,
           "path": "",
           "resources": "",

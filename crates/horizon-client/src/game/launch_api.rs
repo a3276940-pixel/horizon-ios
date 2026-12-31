@@ -227,6 +227,16 @@ mod tests {
         assert!(parse(&["--no-such-option"]).is_err());
     }
 
+    #[test]
+    fn files_in_ram_flag_is_read() {
+        let on = parse(&["--files-in-ram"]).unwrap().unwrap();
+        assert!(on.files_in_ram);
+        if std::env::var_os("HORIZON_FILES_IN_RAM").is_none() {
+            let off = parse(&["--game-dir", "g"]).unwrap().unwrap();
+            assert!(!off.files_in_ram);
+        }
+    }
+
     /// A launcher shows the error to the player, so it names the option.
     #[test]
     fn launch_api_bad_value_names_its_option() {

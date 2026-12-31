@@ -19,7 +19,7 @@ public final class VanillaSwimmingOracle {
         @Override public boolean isSwimming(){return d.swimming();}@Override public boolean isInWater(){return d.water();}@Override public boolean isSprinting(){return d.sprint();}@Override public boolean isPassenger(){return d.passenger();}
         @Override public boolean isUnderWater(){d.query("under");return super.isUnderWater();}@Override public void setSwimming(boolean v){d.set(v);}
     }
-    static final class Human extends Player {Data d;Human(){super(null,null);}
+    static final class Human extends Player {Data d;Human(){super(null,null,0f,null);}
         @Override public GameType gameMode(){return GameType.SURVIVAL;}
         @Override public boolean isSwimming(){return d.swimming();}@Override public boolean isInWater(){return d.water();}@Override public boolean isSprinting(){return d.sprint();}@Override public boolean isPassenger(){return d.passenger();}
         @Override public boolean isUnderWater(){d.query("under");return super.isUnderWater();}@Override public void setSwimming(boolean v){d.set(v);}
@@ -30,7 +30,7 @@ public final class VanillaSwimmingOracle {
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt")));var lines=Files.lines(dir.resolve("inputs.txt"))){for(var line:(Iterable<String>)lines::iterator){var f=JsonParser.parseString(line).getAsJsonObject();int mask=f.get("water_mask").getAsInt();if(oldMask!=mask){var members=new ArrayList<Holder<Fluid>>();for(int i=0;i<5;i++)if((mask&(1<<i))!=0)members.add(fluids[i].builtInRegistryHolder());BuiltInRegistries.FLUID.prepareTagReload(new TagLoader.LoadResult<>(Registries.FLUID,Map.of(FluidTags.WATER,members))).apply();oldMask=mask;}
             var d=new Data();d.f=f;d.out=out;d.swimming=f.get("swimming").getAsBoolean();d.water=f.get("water").getAsBoolean();d.sprint=f.get("sprint").getAsBoolean();d.passenger=f.get("passenger").getAsBoolean();if(f.get("player").getAsBoolean()){var h=(Human)allocate.invoke(unsafe,Human.class);h.d=d;var a=new Abilities();a.flying=f.get("flying").getAsBoolean();abilities.set(h,a);d.entity=h;}else{var a=(Actor)allocate.invoke(unsafe,Actor.class);a.d=d;d.entity=a;}
             var w=(World)allocate.invoke(unsafe,World.class);w.d=d;w.fluid=fluids[f.get("fluid").getAsInt()].defaultFluidState();level.set(d.entity,w);position.set(d.entity,new BlockPos(17,-64,-33));eye.setBoolean(d.entity,f.get("eye").getAsBoolean());eyeHeight.setFloat(d.entity,single(f.get("eye_height")));
-            try{switch(f.get("mode").getAsString()){case "update":d.entity.updateSwimming();out.println("result ok");break;case "under":out.println("result "+d.entity.isUnderWater());break;case "shallow":out.println("result "+d.entity.isInShallowWater());break;case "threshold":out.printf("threshold %016x%n",Double.doubleToLongBits(d.entity.getFluidJumpThreshold()));break;default:throw new AssertionError();}}catch(Stop e){out.println("error");}
+            try{switch(f.get("mode").getAsString()){case "update":d.entity.updateSwimming();out.println("result ok");break;case "under":out.println("result "+d.entity.isUnderWater());break;case "shallow":out.println("result "+(d.entity.isInWater()&&!d.entity.isUnderWater()));break;case "threshold":out.printf("threshold %016x%n",Double.doubleToLongBits(d.entity.getFluidJumpThreshold()));break;default:throw new AssertionError();}}catch(Stop e){out.println("error");}
             out.println("final "+d.swimming+" "+eye.getBoolean(d.entity)+" "+pos((BlockPos)position.get(d.entity)));out.println("queries "+d.calls);
         }}
     }

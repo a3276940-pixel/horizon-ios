@@ -23,7 +23,6 @@ pub const RECORDS: usize = 2;
 pub const NEUTRAL: usize = 6;
 pub const PLAYERS: usize = 7;
 pub const AMBIENT: usize = 8;
-pub const UI: usize = 10;
 /// The pool sizes `Library.init` derives from OpenAL Soft's default 255 mono
 /// sources: `clamp((int) sqrt(255), 2, 8)` streaming, the rest static.
 pub const STATIC_CHANNELS: usize = 247;
@@ -281,7 +280,7 @@ impl SoundInstance {
     pub fn for_ui(id: &str, pitch: f32, volume: f32, random: LegacyRandom) -> Self {
         Self::new(
             id,
-            UI,
+            MASTER,
             volume,
             pitch,
             random,
@@ -888,7 +887,7 @@ pub struct SoundEngine {
     next_handle: u64,
     /// `instanceBySource`.
     instance_by_source: Vec<(usize, InstanceId)>,
-    gain_by_source: [f32; 11],
+    gain_by_source: [f32; 10],
     ticking: Vec<InstanceId>,
     /// `queuedSounds` (insertion order).
     queued: Vec<(InstanceId, i32)>,
@@ -897,7 +896,7 @@ pub struct SoundEngine {
     used: [usize; 2],
     pub limits: [usize; 2],
     /// `Options.getSoundSourceVolume` per source (index 0 is master).
-    pub source_volumes: [f32; 11],
+    pub source_volumes: [f32; 10],
     /// A `SoundEventListener` is registered.
     pub listening: bool,
     /// Static channels positional sounds leave free for the ones played to the
@@ -921,14 +920,14 @@ impl SoundEngine {
             handles: HashMap::new(),
             next_handle: 1,
             instance_by_source: Vec::new(),
-            gain_by_source: [1.0; 11],
+            gain_by_source: [1.0; 10],
             ticking: Vec::new(),
             queued: Vec::new(),
             delete_time: HashMap::new(),
             queued_tickable: Vec::new(),
             used: [0, 0],
             limits: [STATIC_CHANNELS, STREAMING_CHANNELS],
-            source_volumes: [1.0; 11],
+            source_volumes: [1.0; 10],
             listening: false,
             listener_reserve: 0,
             notifications: Vec::new(),
@@ -1088,7 +1087,7 @@ impl SoundEngine {
         self.instance_by_source.clear();
         self.delete_time.clear();
         self.queued_tickable.clear();
-        self.gain_by_source = [1.0; 11];
+        self.gain_by_source = [1.0; 10];
         for id in ids {
             self.collect(id);
         }
@@ -1482,25 +1481,12 @@ impl SoundEngine {
     }
     /// A fresh unseeded random (`RandomSource.create()`).
     pub fn unseeded() -> LegacyRandom {
-        LegacyRandom::new(unique_seed())
+        LegacyRandom::unseeded()
     }
 }
 /// `RandomSupport.generateUniqueSeed`.
 pub fn unique_seed() -> i64 {
-    use std::sync::atomic::{AtomicI64, Ordering};
-    static UNIQUIFIER: AtomicI64 = AtomicI64::new(8_682_522_807_148_012);
-    let mut current = UNIQUIFIER.load(Ordering::Relaxed);
-    let next = loop {
-        let next = current.wrapping_mul(1_181_783_497_276_652_981);
-        match UNIQUIFIER.compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break next,
-            Err(v) => current = v,
-        }
-    };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i64);
-    next ^ nanos
+    horizon_core::random::unique_seed()
 }
 /// The `SoundManager` calls game code makes.
 pub trait Sounds {

@@ -39,9 +39,9 @@ Mount.create	port	crates/horizon-client/src/mobs/piglin.rs::mount	with no walk u
 MoveToSkySeeingSpot.create	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::try_start	MoveToSkySeeingSpot arm: only when the villager cannot see the sky and has no walk target
 MoveToSkySeeingSpot.getOutdoorPosition	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::try_start	ten random spots within 10, 3 and 10 blocks, the first with no blocks above (no_blocks_above)
 MoveToTargetSink.checkExtraStartConditions	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::try_start	MoveToTargetSink arm: retry cooldown, reached, compute_path; the sniffer, ghastling, golem, breeze, creaking and warden brains carry the same arm
-MoveToTargetSink.canStillUse	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::tick_or_stop	gap: minor: no spectator check (see isWalkTargetSpectator)
+MoveToTargetSink.canStillUse	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::tick_or_stop	the still-using test drops a walk target on a spectator player (is_walk_target_spectator); the sniffer, ghastling, golem, breeze, creaking and warden brains carry the same arm
 MoveToTargetSink.start	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::try_start	the arm sets the PATH memory and starts the navigation as it starts
-MoveToTargetSink.isWalkTargetSpectator	missing		minor: a walk target on a player in spectator mode is not dropped
+MoveToTargetSink.isWalkTargetSpectator	port	crates/horizon-client/src/mobs/villager_brain.rs::is_walk_target_spectator, crates/horizon-client/src/mobs/animal_brain.rs::is_walk_target_spectator	shared by villager, monster and warden; animal_brain has its own Tracker copy; reads TargetInfo.spectator from the player/guest view; the MoveToTargetSink arms stop and clear the walk target
 PlayTagWithOtherKids.chaseKid	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::try_start	PlayTag arm sets interaction, look and walk target (speed 0.6, close 1)
 PlayTagWithOtherKids.findSomeoneBeingChased	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::try_start	the kid chased by the fewest chasers, one to five, else any friend; what a friend chases is its INTERACTION_TARGETrded but unused)
 PlayTagWithOtherKids.checkHowManyChasersEachFriendHas	inline	crates/horizon-client/src/mobs/villager_brain.rs::B::try_start	the chaser count per chased kid that picks the target
@@ -117,7 +117,7 @@ TransportItemsBetweenContainers.onTargetInteraction	inline	crates/horizon-client
 TransportItemsBetweenContainers.doReachedTargetInteraction	port	crates/horizon-client/src/mobs/transport_items.rs::reached_interaction	the dispatch on empty hand and chest contents; the 60 tick call is in on_reached
 TransportItemsBetweenContainers.getTransportTarget	port	crates/horizon-client/src/mobs/transport_items.rs::Transport::find_target	
 TransportItemsBetweenContainers.isTargetValidToPick	inline	crates/horizon-client/src/mobs/transport_items.rs::Transport::find_target	search box, container, wanted block and not visited
-TransportItemsBetweenContainers.isContainerLocked	missing		minor: a chest's lock is not stored or checked (only set by commands)
+TransportItemsBetweenContainers.isContainerLocked	skip:java		26.3-only: absent in 1.21.5; no lock check; chest lock NBT is preserved raw
 TransportItemsBetweenContainers.getPositionToReachTargetFrom	inline	crates/horizon-client/src/mobs/transport_items.rs::Transport::valid_travelling_path	path end or the golem's own position, raised by half its height
 TransportItemsBetweenContainers.getConnectedTargets	port	crates/horizon-client/src/mobs/transport_items.rs::connected	the other half of a double chest
 TransportItemsBetweenContainers.getTargetSearchArea	inline	crates/horizon-client/src/mobs/transport_items.rs::Transport::find_target	box of 32 across and 8 up and down (1 and 1 on a mount)

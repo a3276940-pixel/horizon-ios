@@ -121,7 +121,10 @@ class PerfBenchStatsTests(unittest.TestCase):
 
     def test_one_options_file_sets_the_render_distance(self):
         self.assertEqual(OPTIONS["renderDistance"].format(distance=16), "16")
-        self.assertEqual(OPTIONS["graphicsPreset"], '"custom"')
+        self.assertEqual(OPTIONS["graphicsMode"], "1")
+        for removed in ("graphicsPreset", "cloudRange", "cutoutLeaves", "improvedTransparency",
+                        "weatherRadius", "maxAnisotropyBit", "textureFiltering"):
+            self.assertNotIn(removed, OPTIONS)
 
     def test_table_distinguishes_missing_scene_load_from_zero(self):
         import contextlib

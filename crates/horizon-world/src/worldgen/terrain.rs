@@ -18,7 +18,7 @@ use horizon_core::{
 use std::{cell::RefCell, io};
 
 thread_local! {
-    static SCRATCH_DENSITY: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH_DENSITY: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Behavior and resolved tags for every state in the chunk's immutable registry.
@@ -78,6 +78,17 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> TerrainAquifer
     fn note_skipped(&mut self) {
         NoiseBasedAquifer::note_skipped(self);
     }
+}
+
+/// Per-block vein replacement run during the noise fill (`OreVeinifier` in
+/// 1.21.5). Returning `None` keeps the default block; the fill disables its
+/// solid-run fast path whenever a veinifier is supplied.
+pub trait TerrainVeinifier: Send + Sync {
+    fn vein(
+        &self,
+        context: &mut SamplerContext,
+        position: [i32; 3],
+    ) -> Result<Option<BlockStateId>, SampleError>;
 }
 
 #[derive(Debug)]
@@ -368,6 +379,16 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         } else {
             (self.min_y(), self.height())
         }
+    }
+    /// `ProtoChunk.setStartForStructure`: an upgrading chunk rejects a valid
+    /// start whose bounding box leaves its generation height.
+    pub fn accepts_structure_start(&self, start: &super::structure::start::StructureStart) -> bool {
+        if self.below_zero_retrogen.is_none() || !start.is_valid() {
+            return true;
+        }
+        let (min_y, height) = self.height_for_generation();
+        let max_y = min_y.wrapping_add(height).wrapping_sub(1);
+        start.bounding_box.min[1] >= min_y && start.bounding_box.max[1] <= max_y
     }
     /// ProtoChunk writes before lighting. The current stage selects heightmaps;
     /// missing maps are primed after existing maps are updated.
@@ -729,6 +750,104 @@ pub fn fill_noise<B: TerrainBlockStates>(
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     default_block: BlockStateId,
 ) -> Result<(), TerrainError> {
+    fill_noise_with_veinifier(
+        chunk,
+        volume,
+        final_density,
+        context,
+        aquifer,
+        default_block,
+        None,
+    )
+}
+
+/// [`fill_noise`] with an optional per-block veinifier. Blocks whose 1.21.5 base
+/// result is the default block (positive density, or `aquifer.computeSubstance`
+/// returning null) take `veinifier.vein(...)` (falling back to `default_block`),
+/// which disables the solid-run fast path so every block can be evaluated.
+pub fn fill_noise_with_veinifier<B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    volume: DensityVolume,
+    final_density: &dyn DensitySampler,
+    context: &mut SamplerContext,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    default_block: BlockStateId,
+    veinifier: Option<&dyn TerrainVeinifier>,
+) -> Result<(), TerrainError> {
+    fill_noise_with_cells(
+        chunk,
+        volume,
+        final_density,
+        context,
+        aquifer,
+        default_block,
+        None,
+        veinifier,
+    )
+}
+
+/// 1.21.5 `NoiseBasedChunkGenerator.doFill` writes blocks in its noise-cell
+/// traversal order (cell X, cell Z, descending cell Y, sub-Y, sub-X, sub-Z),
+/// which is the order of the chunk's fluid postprocessing list. `cell_width`
+/// and `cell_height` are the noise settings' block cell sizes
+/// (`4 * size_horizontal` and `4 * size_vertical`).
+pub fn fill_noise_cells<B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    volume: DensityVolume,
+    final_density: &dyn DensitySampler,
+    context: &mut SamplerContext,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    default_block: BlockStateId,
+    cell_width: i32,
+    cell_height: i32,
+) -> Result<(), TerrainError> {
+    fill_noise_cells_with_veinifier(
+        chunk,
+        volume,
+        final_density,
+        context,
+        aquifer,
+        default_block,
+        cell_width,
+        cell_height,
+        None,
+    )
+}
+
+/// [`fill_noise_cells`] with an optional per-block veinifier.
+pub fn fill_noise_cells_with_veinifier<B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    volume: DensityVolume,
+    final_density: &dyn DensitySampler,
+    context: &mut SamplerContext,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    default_block: BlockStateId,
+    cell_width: i32,
+    cell_height: i32,
+    veinifier: Option<&dyn TerrainVeinifier>,
+) -> Result<(), TerrainError> {
+    fill_noise_with_cells(
+        chunk,
+        volume,
+        final_density,
+        context,
+        aquifer,
+        default_block,
+        Some((cell_width, cell_height)),
+        veinifier,
+    )
+}
+
+fn fill_noise_with_cells<B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    volume: DensityVolume,
+    final_density: &dyn DensitySampler,
+    context: &mut SamplerContext,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    default_block: BlockStateId,
+    cells: Option<(i32, i32)>,
+    veinifier: Option<&dyn TerrainVeinifier>,
+) -> Result<(), TerrainError> {
     let size = volume.size();
     SCRATCH_DENSITY.with_borrow_mut(|scratch| {
         if scratch.len() < size {
@@ -743,6 +862,8 @@ pub fn fill_noise<B: TerrainBlockStates>(
             aquifer,
             default_block,
             &mut scratch[..size],
+            cells,
+            veinifier,
         )
     })
 }
@@ -754,7 +875,9 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     context: &mut SamplerContext,
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     default_block: BlockStateId,
-    density: &mut [f32],
+    density: &mut [f64],
+    cells: Option<(i32, i32)>,
+    veinifier: Option<&dyn TerrainVeinifier>,
 ) -> Result<(), TerrainError> {
     let [sx, sy, sz] = volume.sizes();
     let [bx, by, bz] = volume.minimum();
@@ -774,14 +897,104 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     final_density.sample_volume(context, density, volume)?;
     let air_above = aquifer.air_above_y();
     // A non-air, non-fluid default block may be written as a run without asking
-    // the aquifer or touching the heightmap below the run's top.
-    let solid_runs = default_block != chunk.blocks.air
+    // the aquifer or touching the heightmap below the run's top. A veinifier
+    // needs every block, so it disables the run fill.
+    let solid_runs = veinifier.is_none()
+        && default_block != chunk.blocks.air
         && !chunk
             .blocks
             .properties
             .heightmap_state(default_block)
             .has_fluid();
     const MAPS: [HeightmapType; 2] = [HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg];
+    if let Some((cell_width, cell_height)) = cells {
+        let cell_width = cell_width as usize;
+        let cell_height = cell_height as usize;
+        let cell_x_count = 16 / cell_width;
+        let cell_y_count = sy / cell_height;
+        if cell_width == 0
+            || cell_height == 0
+            || cell_width > 16
+            || cell_height > sy
+            || 16 % cell_width != 0
+            || sy % cell_height != 0
+            || by.rem_euclid(cell_height as i32) != 0
+        {
+            return Err(TerrainError::InvalidVolume);
+        }
+        let cell_y_base = by.div_euclid(cell_height as i32);
+        for cell_x in 0..cell_x_count {
+            for cell_z in 0..cell_x_count {
+                for cell_y in (0..cell_y_count).rev() {
+                    let cell_base_y = (cell_y_base + cell_y as i32).wrapping_mul(cell_height as i32);
+                    for sub_y in (0..cell_height).rev() {
+                        let world_y = cell_base_y.wrapping_add(sub_y as i32);
+                        let yi = world_y.wrapping_sub(by) as usize;
+                        for sub_x in 0..cell_width {
+                            let x = cell_x * cell_width + sub_x;
+                            let world_x = bx.wrapping_add(x as i32);
+                            for sub_z in 0..cell_width {
+                                let z = cell_z * cell_width + sub_z;
+                                let world_z = bz.wrapping_add(z as i32);
+                                let value = density[(x + z * sx) * sy + yi];
+                                let solid = value > 0.0;
+                                if solid {
+                                    aquifer.note_skipped();
+                                } else if air_above.is_some_and(|limit| world_y > limit) {
+                                    aquifer.note_skipped();
+                                    continue;
+                                }
+                                // The first 1.21.5 filler is `aquifer.computeSubstance`; a null
+                                // (positive density or pressure-solid base) runs OreVeinifier
+                                // before falling back to the default block.
+                                let base = if solid {
+                                    None
+                                } else {
+                                    aquifer.compute_substance(
+                                        context,
+                                        [world_x, world_y, world_z],
+                                        value,
+                                    )?
+                                };
+                                let state = match base {
+                                    Some(state) => state,
+                                    None => match veinifier {
+                                        Some(veinifier) => veinifier
+                                            .vein(context, [world_x, world_y, world_z])?
+                                            .unwrap_or(default_block),
+                                        None => default_block,
+                                    },
+                                };
+                                if state == chunk.blocks.air {
+                                    continue;
+                                }
+                                chunk.set_block_raw(x as i32, world_y, z as i32, state)?;
+                                for kind in MAPS {
+                                    chunk.update_heightmap(
+                                        kind,
+                                        x as i32,
+                                        world_y,
+                                        z as i32,
+                                        state,
+                                    )?;
+                                }
+                                if aquifer.should_schedule_fluid_update()
+                                    && chunk
+                                        .blocks
+                                        .properties
+                                        .heightmap_state(state)
+                                        .has_fluid()
+                                {
+                                    chunk.mark_postprocessing(world_x, world_y, world_z);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     for z in 0..sz {
         let world_z = bz.wrapping_add(z as i32);
         for x in 0..sx {
@@ -828,23 +1041,32 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                     y -= run - 1;
                     continue;
                 }
-                // The aquifer answers `None` for positive density, which the fill
-                // writes as the default block, and air above its skip/fluid level.
-                // Both are decided here so the per-block call is not made at all,
-                // with the same pending-update side effect the call had.
+                // `aquifer.computeSubstance` answers null for positive density and for a
+                // pressure-solid base (both write the default block, then OreVeinifier in
+                // 1.21.5), and air above its skip/fluid level. The solid and above-limit
+                // cases are decided here so the per-block call is not made at all, with
+                // the same pending-update side effect the call had.
                 let solid = value > 0.0;
                 if solid {
                     aquifer.note_skipped();
                 }
-                let state = if solid {
-                    default_block
-                } else if air_above.is_some_and(|limit| world_y > limit) {
+                if !solid && air_above.is_some_and(|limit| world_y > limit) {
                     aquifer.note_skipped();
                     continue;
+                }
+                let base = if solid {
+                    None
                 } else {
-                    aquifer
-                        .compute_substance(context, [world_x, world_y, world_z], f64::from(value))?
-                        .unwrap_or(default_block)
+                    aquifer.compute_substance(context, [world_x, world_y, world_z], value)?
+                };
+                let state = match base {
+                    Some(state) => state,
+                    None => match veinifier {
+                        Some(veinifier) => veinifier
+                            .vein(context, [world_x, world_y, world_z])?
+                            .unwrap_or(default_block),
+                        None => default_block,
+                    },
                 };
                 if state == chunk.blocks.air {
                     continue;
@@ -878,6 +1100,7 @@ mod tests {
     use crate::nbt::Tag;
     use crate::worldgen::aquifer::FluidPicker;
     use horizon_core::density::ConstantSampler;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Clone, Copy)]
     struct State(u32);
@@ -926,6 +1149,7 @@ mod tests {
                     Tag::compound([("id", Tag::String("minecraft:void_air".into()))]),
                     Tag::compound([("id", Tag::String("minecraft:stone".into()))]),
                     Tag::compound([("id", Tag::String("minecraft:water".into()))]),
+                    Tag::compound([("id", Tag::String("minecraft:copper_ore".into()))]),
                 ]),
             ),
             (
@@ -935,10 +1159,93 @@ mod tests {
                     ("minecraft:void_air", Tag::Int(1)),
                     ("minecraft:stone", Tag::Int(2)),
                     ("minecraft:water", Tag::Int(3)),
+                    ("minecraft:copper_ore", Tag::Int(4)),
                 ]),
             ),
         ]))
         .unwrap()
+    }
+
+    struct TestVeinifier {
+        target: [i32; 3],
+        state: BlockStateId,
+        calls: AtomicUsize,
+    }
+    impl TerrainVeinifier for TestVeinifier {
+        fn vein(
+            &self,
+            _context: &mut SamplerContext,
+            position: [i32; 3],
+        ) -> Result<Option<BlockStateId>, SampleError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok((position == self.target).then_some(self.state))
+        }
+    }
+
+    struct FluidSchedulingAquifer;
+    impl TerrainAquifer for FluidSchedulingAquifer {
+        fn compute_substance(
+            &mut self,
+            _context: &mut SamplerContext,
+            _position: [i32; 3],
+            _density: f64,
+        ) -> Result<Option<BlockStateId>, AquiferError> {
+            Ok(None)
+        }
+        fn should_schedule_fluid_update(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn below_zero_retrogen_guards_structure_starts() {
+        use crate::chunk_status::ChunkStatus;
+        use crate::retrogen::BelowZeroRetrogen;
+        use crate::worldgen::structure::{
+            BoundingBox,
+            legacy::{LegacyPiece, PieceContext, Result as PieceResult},
+            start::{Piece, StructureStart},
+        };
+        #[derive(Debug)]
+        struct TestPiece;
+        impl LegacyPiece for TestPiece {
+            fn bounding_box(&self) -> BoundingBox {
+                BoundingBox::new([0, 0, 0], [0, 0, 0])
+            }
+            fn type_name(&self) -> &'static str {
+                "minecraft:test"
+            }
+            fn post_process(&self, _: &mut PieceContext<'_>) -> PieceResult<()> {
+                Ok(())
+            }
+        }
+        let start = |min_y: i32, max_y: i32, valid: bool| StructureStart {
+            structure: 0,
+            name: "minecraft:test".into(),
+            chunk: ChunkPos::new(0, 0),
+            pieces: valid
+                .then(|| Piece::Legacy(Box::new(TestPiece) as Box<dyn LegacyPiece>))
+                .into_iter()
+                .collect(),
+            bounding_box: BoundingBox::new([0, min_y, 0], [15, max_y, 15]),
+        };
+        let registry = test_registry();
+        let mut chunk =
+            TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
+        assert!(
+            chunk.accepts_structure_start(&start(-500, 1000, true)),
+            "without retrogen every start is accepted"
+        );
+        chunk.set_below_zero_retrogen(Some(
+            BelowZeroRetrogen::new(ChunkStatus::StructureStarts, vec![]).unwrap(),
+        ));
+        assert!(chunk.accepts_structure_start(&start(-64, -1, true)));
+        assert!(!chunk.accepts_structure_start(&start(-65, -1, true)));
+        assert!(!chunk.accepts_structure_start(&start(-64, 0, true)));
+        assert!(
+            chunk.accepts_structure_start(&start(-65, 0, false)),
+            "an invalid start bypasses the guard"
+        );
     }
 
     #[test]
@@ -963,7 +1270,7 @@ mod tests {
 
         // Deliberately poison the thread-local scratch buffer with NaN
         SCRATCH_DENSITY.with_borrow_mut(|scratch| {
-            scratch.fill(f32::NAN);
+            scratch.fill(f64::NAN);
         });
 
         let mut chunk_poisoned =
@@ -1031,6 +1338,314 @@ mod tests {
             for x in 0..16 {
                 assert_eq!(ocean_floor.first_available(x, z).unwrap(), 320);
                 assert_eq!(world_surface.first_available(x, z).unwrap(), 320);
+            }
+        }
+    }
+
+    #[test]
+    fn fill_noise_with_veinifier_replaces_vein_blocks_and_disables_solid_runs() {
+        let registry = test_registry();
+        let volume = DensityVolume::new([16, 384, 16], [0, -64, 0], [1, 1, 1]).unwrap();
+        let sampler = ConstantSampler(1.0);
+        let mut context = SamplerContext::sparse();
+
+        let target = [3, 5, 7];
+        let veinifier = TestVeinifier {
+            target,
+            state: BlockStateId(4),
+            calls: AtomicUsize::new(0),
+        };
+        let mut chunk =
+            TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
+        let mut aquifer = DisabledAquifer::new(TestPicker, BlockStateId(0));
+        fill_noise_with_veinifier(
+            &mut chunk,
+            volume,
+            &sampler,
+            &mut context,
+            &mut aquifer,
+            BlockStateId(2),
+            Some(&veinifier),
+        )
+        .unwrap();
+
+        // Every positive-density block reaches the veinifier: the run fill cannot
+        // bypass it.
+        assert_eq!(veinifier.calls.load(Ordering::Relaxed), 16 * 16 * 384);
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in -64..320 {
+                    let expected = if [x, y, z] == target {
+                        BlockStateId(4)
+                    } else {
+                        BlockStateId(2)
+                    };
+                    assert_eq!(chunk.block(x, y, z), expected, "at {x},{y},{z}");
+                }
+            }
+        }
+        let ocean_floor = chunk.heightmaps[HeightmapType::OceanFloorWg as usize]
+            .as_ref()
+            .unwrap();
+        let world_surface = chunk.heightmaps[HeightmapType::WorldSurfaceWg as usize]
+            .as_ref()
+            .unwrap();
+        for z in 0..16 {
+            for x in 0..16 {
+                assert_eq!(ocean_floor.first_available(x, z).unwrap(), 320);
+                assert_eq!(world_surface.first_available(x, z).unwrap(), 320);
+            }
+        }
+        assert!(chunk.postprocessing().iter().all(|entries| entries.is_empty()));
+
+        // Without a veinifier the same fill is all stone, including the target.
+        let mut plain =
+            TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
+        let mut aquifer = DisabledAquifer::new(TestPicker, BlockStateId(0));
+        fill_noise(
+            &mut plain,
+            volume,
+            &sampler,
+            &mut context,
+            &mut aquifer,
+            BlockStateId(2),
+        )
+        .unwrap();
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in -64..320 {
+                    assert_eq!(plain.block(x, y, z), BlockStateId(2), "at {x},{y},{z}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_noise_with_veinifier_heightmaps_use_actual_fluid_state() {
+        let registry = test_registry();
+        let volume = DensityVolume::new([16, 384, 16], [0, -64, 0], [1, 1, 1]).unwrap();
+        let sampler = ConstantSampler(1.0);
+        let mut context = SamplerContext::sparse();
+
+        let target = [5, 319, 9];
+        let veinifier = TestVeinifier {
+            target,
+            state: BlockStateId(3),
+            calls: AtomicUsize::new(0),
+        };
+        let mut chunk =
+            TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
+        let mut aquifer = FluidSchedulingAquifer;
+        fill_noise_with_veinifier(
+            &mut chunk,
+            volume,
+            &sampler,
+            &mut context,
+            &mut aquifer,
+            BlockStateId(2),
+            Some(&veinifier),
+        )
+        .unwrap();
+
+        assert_eq!(chunk.block(5, 319, 9), BlockStateId(3));
+        assert_eq!(chunk.block(5, 318, 9), BlockStateId(2));
+        assert_eq!(chunk.block(4, 319, 9), BlockStateId(2));
+
+        let ocean_floor = chunk.heightmaps[HeightmapType::OceanFloorWg as usize]
+            .as_ref()
+            .unwrap();
+        let world_surface = chunk.heightmaps[HeightmapType::WorldSurfaceWg as usize]
+            .as_ref()
+            .unwrap();
+        for z in 0..16 {
+            for x in 0..16 {
+                assert_eq!(
+                    world_surface.first_available(x, z).unwrap(),
+                    320,
+                    "world surface {x},{z}"
+                );
+                // Water does not block ocean-floor motion, so that map sees the
+                // stone at y=318 as the column's top; the default stone would
+                // have put it at 320.
+                let expected_ocean = if [x, z] == [5, 9] { 319 } else { 320 };
+                assert_eq!(
+                    ocean_floor.first_available(x, z).unwrap(),
+                    expected_ocean,
+                    "ocean floor {x},{z}"
+                );
+            }
+        }
+        // Only the fluid vein block is queued for fluid postprocessing.
+        let expected_mark = ((5 & 15) | ((319 & 15) << 4) | ((9 & 15) << 8)) as u16;
+        assert_eq!(chunk.postprocessing()[23], vec![expected_mark]);
+        for (section, entries) in chunk.postprocessing().iter().enumerate() {
+            if section != 23 {
+                assert!(entries.is_empty(), "section {section} marked");
+            }
+        }
+    }
+
+    #[test]
+    fn fill_noise_cells_with_veinifier_uses_veinifier_state() {
+        let registry = test_registry();
+        let volume = DensityVolume::new([16, 384, 16], [0, -64, 0], [1, 1, 1]).unwrap();
+        let sampler = ConstantSampler(1.0);
+        let mut context = SamplerContext::sparse();
+
+        let target = [3, 10, 7];
+        let veinifier = TestVeinifier {
+            target,
+            state: BlockStateId(4),
+            calls: AtomicUsize::new(0),
+        };
+        let mut chunk =
+            TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
+        let mut aquifer = DisabledAquifer::new(TestPicker, BlockStateId(0));
+        fill_noise_cells_with_veinifier(
+            &mut chunk,
+            volume,
+            &sampler,
+            &mut context,
+            &mut aquifer,
+            BlockStateId(2),
+            4,
+            4,
+            Some(&veinifier),
+        )
+        .unwrap();
+
+        assert_eq!(veinifier.calls.load(Ordering::Relaxed), 16 * 16 * 384);
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in -64..320 {
+                    let expected = if [x, y, z] == target {
+                        BlockStateId(4)
+                    } else {
+                        BlockStateId(2)
+                    };
+                    assert_eq!(chunk.block(x, y, z), expected, "at {x},{y},{z}");
+                }
+            }
+        }
+        let ocean_floor = chunk.heightmaps[HeightmapType::OceanFloorWg as usize]
+            .as_ref()
+            .unwrap();
+        let world_surface = chunk.heightmaps[HeightmapType::WorldSurfaceWg as usize]
+            .as_ref()
+            .unwrap();
+        for z in 0..16 {
+            for x in 0..16 {
+                assert_eq!(ocean_floor.first_available(x, z).unwrap(), 320);
+                assert_eq!(world_surface.first_available(x, z).unwrap(), 320);
+            }
+        }
+        assert!(chunk.postprocessing().iter().all(|entries| entries.is_empty()));
+    }
+
+    struct BaseAquifer(Option<BlockStateId>);
+    impl TerrainAquifer for BaseAquifer {
+        fn compute_substance(
+            &mut self,
+            _context: &mut SamplerContext,
+            _position: [i32; 3],
+            _density: f64,
+        ) -> Result<Option<BlockStateId>, AquiferError> {
+            Ok(self.0)
+        }
+        fn should_schedule_fluid_update(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn fill_noise_veinifier_runs_for_null_pressure_solid_but_not_fluids() {
+        let registry = test_registry();
+        let volume = DensityVolume::new([16, 16, 16], [0, 0, 0], [1, 1, 1]).unwrap();
+        // Negative density reaches the aquifer; a null answer is a pressure-solid base
+        // block, and 1.21.5 runs OreVeinifier on it before the default block (while a
+        // fluid answer returns early from MaterialRuleList).
+        let sampler = ConstantSampler(-1.0);
+        let mut context = SamplerContext::sparse();
+        let target = [2, 7, 9];
+        for cells in [None, Some((4, 4))] {
+            let veinifier = TestVeinifier {
+                target,
+                state: BlockStateId(4),
+                calls: AtomicUsize::new(0),
+            };
+            let mut chunk =
+                TerrainChunk::new(ChunkPos::new(0, 0), 0, 16, &registry, Properties).unwrap();
+            let mut aquifer = BaseAquifer(None);
+            if let Some((width, height)) = cells {
+                fill_noise_cells_with_veinifier(
+                    &mut chunk,
+                    volume,
+                    &sampler,
+                    &mut context,
+                    &mut aquifer,
+                    BlockStateId(2),
+                    width,
+                    height,
+                    Some(&veinifier),
+                )
+                .unwrap();
+            } else {
+                fill_noise_with_veinifier(
+                    &mut chunk,
+                    volume,
+                    &sampler,
+                    &mut context,
+                    &mut aquifer,
+                    BlockStateId(2),
+                    Some(&veinifier),
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                veinifier.calls.load(Ordering::Relaxed),
+                16 * 16 * 16,
+                "cells {cells:?}"
+            );
+            for z in 0..16 {
+                for x in 0..16 {
+                    for y in 0..16 {
+                        let expected = if [x, y, z] == target {
+                            BlockStateId(4)
+                        } else {
+                            BlockStateId(2)
+                        };
+                        assert_eq!(chunk.block(x, y, z), expected, "cells {cells:?} {x},{y},{z}");
+                    }
+                }
+            }
+
+            // A non-null aquifer fluid state is returned by the first filler, so the
+            // veinifier never runs there.
+            let veinifier = TestVeinifier {
+                target,
+                state: BlockStateId(4),
+                calls: AtomicUsize::new(0),
+            };
+            let mut chunk =
+                TerrainChunk::new(ChunkPos::new(0, 0), 0, 16, &registry, Properties).unwrap();
+            let mut aquifer = BaseAquifer(Some(BlockStateId(3)));
+            fill_noise_with_veinifier(
+                &mut chunk,
+                volume,
+                &sampler,
+                &mut context,
+                &mut aquifer,
+                BlockStateId(2),
+                Some(&veinifier),
+            )
+            .unwrap();
+            assert_eq!(veinifier.calls.load(Ordering::Relaxed), 0, "cells {cells:?}");
+            for z in 0..16 {
+                for x in 0..16 {
+                    for y in 0..16 {
+                        assert_eq!(chunk.block(x, y, z), BlockStateId(3), "cells {cells:?} {x},{y},{z}");
+                    }
+                }
             }
         }
     }

@@ -7158,6 +7158,68 @@ def check_raid_captain_fields(host, guest, out):
             game('command', command='gamemode survival')
 
 
+def check_mode_switcher(host, guest, out):
+    """The F3+F4 game mode switcher sends an unsigned `/gamemode` command on 1.21.5 (there is no
+    ServerboundChangeGameModePacket in its protocol). Switching Creative -> Survival leaves the
+    server in Survival, so breaking a block drops its item instead of breaking as Creative."""
+    seen = {}
+    for game in (host, guest):
+        game('command', command='gamemode survival')
+        for _ in range(100):
+            if game('state').get('gamemode') == 'survival':
+                break
+            game.wait(1)
+        game('command', command='gamemode creative')
+        for _ in range(100):
+            if game('state').get('gamemode') == 'creative':
+                break
+            game.wait(1)
+        game.wait(10)
+        game.raw('key', 'f3', 'down')
+        game.raw('key', 'f4', 'tap')
+        game.wait(3)
+        screen = game('state').get('screen')
+        assert screen == 'gamemode-switcher', f'{game.name}: F3+F4 opened {screen}'
+        game.raw('key', 'f3', 'up')
+        for _ in range(100):
+            if game('state').get('gamemode') == 'survival':
+                break
+            game.wait(1)
+        mode = game('state').get('gamemode')
+        assert mode == 'survival', f'{game.name}: F3+F4 left the game in {mode}'
+        x, y, z = (int(v // 1) for v in pos_of(game))
+        cell = (x, y + 1, z + 2)
+        host('command', command=f'fill {x - 1} {y} {z + 1} {x + 1} {y + 3} {z + 4} minecraft:air')
+        game('command', command='clear @s')
+        host('command', command='kill @e[type=minecraft:item]')
+        game('command', command=f'setblock {cell[0]} {cell[1]} {cell[2]} minecraft:dirt')
+        game.wait(5)
+        game.raw('look-at', f'{cell[0] + 0.5:.2f}', f'{cell[1] + 0.5:.2f}', f'{cell[2] + 0.5:.2f}')
+        game.wait(3)
+        game.raw('mouse', 'left', 'down')
+        try:
+            game.wait(30)
+        finally:
+            game.raw('mouse', 'left', 'up')
+        game.wait(20)
+        broken = host('command', command=f'execute if block {cell[0]} {cell[1]} {cell[2]} minecraft:air').get('chat')
+        pk = game('inventory')['counts'].get('minecraft:dirt', 0)
+        item = host('command', command='execute if entity @e[type=minecraft:item]').get('chat')
+        seen[game.name] = {'mode': mode, 'air': broken, 'dirt': pk, 'item': item}
+        assert broken == ['Test passed'], f'{game.name}: the dirt did not break: {seen[game.name]}'
+        # `execute if entity` reports "Test passed, count: N" when entities match.
+        dropped = any(line.startswith('Test passed') for line in item)
+        assert pk > 0 or dropped, f'{game.name}: the broken dirt dropped no item: {seen[game.name]}'
+        host('command', command='kill @e[type=minecraft:item]')
+        host('command', command=f'setblock {cell[0]} {cell[1]} {cell[2]} minecraft:air')
+        game('command', command='gamemode survival')
+    return seen
+
+
+CHECKS.append('mode_switcher')
+CHECK_FNS['mode_switcher'] = check_mode_switcher
+
+
 def run(ctl, out, resources, checks):
     host, guest = Game('host', ctl, resources), Game('guest', ctl, resources)
     # A headless run (HORIZON_E2E_HEADLESS, or a Linux without vscreen) has no focused window to draw

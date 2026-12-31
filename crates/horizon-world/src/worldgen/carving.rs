@@ -23,6 +23,9 @@ pub struct CarvingBlocks {
     flags: Vec<u8>,
     /// The aquifer's air and what carving writes instead (1.21.5's nether carver: cave air).
     carved_air: Option<(BlockStateId, BlockStateId)>,
+    /// Default lava state, when the registry has one: 1.21.5 carvers use fixed
+    /// lava levels (cave/canyon above_bottom 8; nether carver minY + 31).
+    lava: Option<BlockStateId>,
 }
 impl CarvingBlocks {
     pub fn from_registry(
@@ -52,6 +55,7 @@ impl CarvingBlocks {
         Ok(Self {
             flags,
             carved_air: None,
+            lava: registry.default_state("minecraft:lava"),
         })
     }
     /// Carving writes `with` where the aquifer gives `air`.
@@ -133,28 +137,54 @@ where
     let rule = worker.add_shared_rule(rule, shared)?;
     let cx = chunk.position().x.wrapping_shl(4);
     let cz = chunk.position().z.wrapping_shl(4);
-    for column in mask.columns() {
+    let mut apply_column = |lx: i32,
+                            lz: i32,
+                            ys: &mut dyn Iterator<Item = i32>|
+     -> Result<(), SurfaceError> {
+        // 1.21.5 WorldCarver.carveBlock allocates one foundSurface flag per
+        // (ellipsoid call, column) and observes grass/mycelium before its
+        // replaceable check, so an uncarvable surface block can still let
+        // lower cells in the same column restore dirt.
         let mut found_surface = false;
-        let x = cx.wrapping_add(column.x);
-        let z = cz.wrapping_add(column.z);
-        for y in (column.min_y..=column.max_y).rev() {
-            if !filter([column.x, y, column.z]) {
+        let x = cx.wrapping_add(lx);
+        let z = cz.wrapping_add(lz);
+        for y in ys {
+            if !filter([lx, y, lz]) {
                 continue;
             }
             let flags = blocks.flags(chunk.block(x, y, z))?;
+            if flags & 2 != 0 {
+                found_surface = true;
+            }
             if flags & 1 != 0 {
                 continue;
             }
-            found_surface |= flags & 2 != 0;
-            let Some(state) = aquifer
-                .compute_substance(density_context, [x, y, z], 0.)
-                .map_err(TerrainError::from)?
-            else {
+            if let (Some((_, cave_air)), Some(lava)) = (blocks.carved_air, blocks.lava) {
+                // 1.21.5 NetherWorldCarver.carveBlock replaces replaceable
+                // blocks directly: lava at/below minGenY+31, otherwise cave
+                // air. It consults neither the aquifer nor surface restoration.
+                let state = if y <= generation.min_y.wrapping_add(31) {
+                    lava
+                } else {
+                    cave_air
+                };
+                chunk.set_block_worldgen(x, y, z, state)?;
                 continue;
-            };
-            let state = match blocks.carved_air {
-                Some((air, with)) if state == air => with,
-                _ => state,
+            }
+            // 1.21.5 WorldCarver.getCarveState returns lava at/below the
+            // configured lava_level (above_bottom 8 for cave and canyon)
+            // before consulting the aquifer.
+            let lava_level = blocks.lava.map(|_| generation.min_y.wrapping_add(8));
+            let state = if lava_level.is_some_and(|level| y <= level) {
+                blocks.lava.unwrap()
+            } else {
+                let Some(state) = aquifer
+                    .compute_substance(density_context, [x, y, z], 0.)
+                    .map_err(TerrainError::from)?
+                else {
+                    continue;
+                };
+                state
             };
             chunk.set_block_worldgen(x, y, z, state)?;
             if aquifer.should_schedule_fluid_update() && chunk.block_properties(state).has_fluid() {
@@ -178,6 +208,22 @@ where
                     }
                 }
             }
+        }
+        Ok(())
+    };
+    if let Some(ordered) = mask.ordered_columns() {
+        // Carvers fed this mask, so replay their first-set cells in the exact
+        // chronological carveBlock order with vanilla's per-column flag scope.
+        for column in ordered {
+            let mut ys = column.ys();
+            apply_column(column.x, column.z, &mut ys)?;
+        }
+    } else {
+        // A bare CarvingMask has no chronology: keep the packed column-run
+        // traversal that the material-stage harness pins.
+        for column in mask.columns() {
+            let mut ys = (column.min_y..=column.max_y).rev();
+            apply_column(column.x, column.z, &mut ys)?;
         }
     }
     Ok(())

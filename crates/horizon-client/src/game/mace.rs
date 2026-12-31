@@ -93,9 +93,19 @@ fn smash_push(center: Vec3, heavy: f64, at: Vec3, velocity: &mut Vec3, resistanc
 }
 
 impl Game<'_> {
+    /// `Player.getWeaponItem`: the item a Riptide spin started with while the
+    /// spin is active, else the main-hand stack (`LivingEntity.getWeaponItem`).
+    pub(super) fn weapon_item(&self) -> Option<ItemStack> {
+        if let Some(p) = self.player.as_ref()
+            && p.auto_spin_attack_ticks > 0
+            && let Some(stack) = p.auto_spin_attack_item.as_ref()
+        {
+            return Some(stack.clone());
+        }
+        self.held().cloned()
+    }
     fn holds_mace(&self) -> bool {
-        self.inventory[self.selected]
-            .as_ref()
+        self.weapon_item()
             .is_some_and(|s| &*s.item == "minecraft:mace")
     }
     /// `MaceItem.canSmashAttack` for the player: falling and not gliding.
@@ -132,7 +142,7 @@ impl Game<'_> {
         } else {
             22.0 + fall - 8.0
         };
-        let held = self.inventory[self.selected].clone();
+        let held = self.weapon_item();
         let ctx = EffectContext {
             this: Some(victim),
             attacker: Some("minecraft:player"),
@@ -203,7 +213,7 @@ impl Game<'_> {
             .then(|| self.owner_damage_uuid())
             .flatten();
         let _attacker = self.knockback_scope(self.player.as_ref().map_or(0, |p| p.entity_id));
-        let held = self.held().cloned();
+        let held = self.weapon_item();
         let aim = self.attacker_aim(source.attacker);
         let kind = self.mobs[index].kind.id.clone();
         let mut amount = amount;
@@ -265,6 +275,11 @@ impl Game<'_> {
             None => self.mobs[index].damage_with(amount, source, Some(&mut breach)),
         };
         self.mobs[index].attacker_aim = None;
+        if hurt && source.attacker == Some(horizon_client::mobs::Who::Player) {
+            let id = self.mobs[index].id;
+            let uuid = self.acting_uuid();
+            self.stamp_villager_hurt_by_player(id, uuid);
+        }
         if hurt && self.mobs[index].health != old_health {
             self.mob_damage_event(self.mobs[index].id);
         }
@@ -275,7 +290,7 @@ impl Game<'_> {
     /// the post-attack enchantments, then `postHurtEnemy` with the weapon's
     /// wear.
     pub(super) fn weapon_hit(&mut self, index: usize) {
-        let Some(stack) = self.held().cloned() else {
+        let Some(stack) = self.weapon_item() else {
             return;
         };
         let weapon = self
@@ -360,7 +375,7 @@ impl Game<'_> {
     /// smash stops the fall and its Wind Burst (a `post_attack` explosion on
     /// the attacker) launches the attacker.
     pub(super) fn weapon_hit_player(&mut self, victim_on_ground: bool) {
-        let Some(stack) = self.held().cloned() else {
+        let Some(stack) = self.weapon_item() else {
             return;
         };
         let smash = self.smash_attack();
@@ -388,7 +403,7 @@ impl Game<'_> {
     /// away, and the Wind Burst (a `post_attack` explosion on the attacker)
     /// launches the attacker.
     pub(super) fn weapon_hit_stand(&mut self, id: u32, center: Vec3, on_ground: bool) {
-        let Some(stack) = self.held().cloned() else {
+        let Some(stack) = self.weapon_item() else {
             return;
         };
         if self.smash_attack()

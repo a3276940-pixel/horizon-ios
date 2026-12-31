@@ -10,15 +10,15 @@ pub fn peaks_and_valleys(weirdness: f32) -> f32 {
 /// The router functions `addDebugScreenInfo` reads, at one point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RouterSample {
-    pub temperature: f32,
-    pub vegetation: f32,
-    pub continents: f32,
-    pub erosion: f32,
-    pub depth: f32,
-    pub ridges: f32,
+    pub temperature: f64,
+    pub vegetation: f64,
+    pub continents: f64,
+    pub erosion: f64,
+    pub depth: f64,
+    pub ridges: f64,
     /// `initialDensityWithoutJaggedness`; `None` when the noise settings do not name it.
-    pub initial_density_without_jaggedness: Option<f32>,
-    pub final_density: f32,
+    pub initial_density_without_jaggedness: Option<f64>,
+    pub final_density: f64,
 }
 
 /// `NoiseBasedChunkGenerator.addDebugScreenInfo`: `DecimalFormat("0.000")` of each function.
@@ -26,18 +26,19 @@ pub fn noise_router_line(s: &RouterSample) -> String {
     let three = |v: f64| format!("{v:.3}");
     format!(
         "NoiseRouter T: {} V: {} C: {} E: {} D: {} W: {} PV: {} AS: {} N: {}",
-        three(f64::from(s.temperature)),
-        three(f64::from(s.vegetation)),
-        three(f64::from(s.continents)),
-        three(f64::from(s.erosion)),
-        three(f64::from(s.depth)),
-        three(f64::from(s.ridges)),
-        three(f64::from(peaks_and_valleys(s.ridges))),
+        three(s.temperature),
+        three(s.vegetation),
+        three(s.continents),
+        three(s.erosion),
+        three(s.depth),
+        three(s.ridges),
+        // 1.21.5: NoiseRouterData.peaksAndValleys((float) weirdness).
+        three(f64::from(peaks_and_valleys(s.ridges as f32))),
         // Horizon's noise settings (26.x data) have no such function: `??`, as the
         // overlay's server heightmaps show what it cannot read.
         s.initial_density_without_jaggedness
-            .map_or_else(|| "??".to_owned(), |v| three(f64::from(v))),
-        three(f64::from(s.final_density)),
+            .map_or_else(|| "??".to_owned(), three),
+        three(s.final_density),
     )
 }
 

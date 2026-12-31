@@ -380,6 +380,46 @@ pub struct Shared {
     pub management: crate::management::Clients,
 }
 
+/// The mutual-exclusion lock file a running game's live `/backup restore` and the supervisor's
+/// backups share, under the server folder's `.horizon`.
+const BACKUP_LOCK: &str = "backup.lock";
+const RESTORE_LOCK_CONFLICT: &str = "the game is restoring a backup: try again in a moment";
+
+pub(crate) fn backup_lock_path(dir: &Path) -> PathBuf {
+    dir.join(".horizon").join(BACKUP_LOCK)
+}
+
+/// Removes the backup lock when the supervisor's backup ends, whether it worked or not.
+struct BackupLock(PathBuf);
+
+impl Drop for BackupLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Takes `<dir>/.horizon/backup.lock` atomically: the game holds the same lock while a live
+/// `/backup restore` swaps and reloads the world.
+fn acquire_backup_lock(dir: &Path) -> Result<BackupLock, String> {
+    let state = dir.join(".horizon");
+    std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+    let path = backup_lock_path(dir);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            let _ = writeln!(file, "pid={} supervisor", std::process::id());
+            Ok(BackupLock(path))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(RESTORE_LOCK_CONFLICT.into())
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 impl Shared {
     pub fn new(dir: &Path) -> Arc<Self> {
         Self::with_install(dir, Install::find())
@@ -514,6 +554,9 @@ impl Shared {
     pub fn back_up(&self, file_name: &str) -> Result<PathBuf, String> {
         let _one = self.backing_up.lock().unwrap();
         let config = Config::load(&self.dir)?;
+        // The game holds this lock while a live restore swaps and reloads the world: fail
+        // quickly rather than connecting to a game that is going down or coming back.
+        let _lock = acquire_backup_lock(&self.dir)?;
         let mut game = match self.phase() {
             Phase::Running => Some(
                 engine::Control::connect(&self.dir)
@@ -525,14 +568,18 @@ impl Shared {
                 return Err("the game is starting or stopping: try again in a moment".into());
             }
         };
+        let mut paused = false;
         if let Some(game) = game.as_mut() {
-            for command in ["console save-off", "console save-all flush"] {
-                game.ask(command)
-                    .map_err(|e| format!("the game didn't save: {e}"))?;
+            game.ask("console save-off")
+                .map_err(|e| format!("the game didn't save: {e}"))?;
+            paused = true;
+            if let Err(e) = game.ask("console save-all flush") {
+                let _ = game.ask("console save-on");
+                return Err(format!("the game didn't save: {e}"));
             }
         }
         let result = backup::create(&self.dir, &config, file_name);
-        if let Some(game) = game.as_mut() {
+        if paused && let Some(game) = game.as_mut() {
             let _ = game.ask("console save-on");
         }
         result
@@ -1716,6 +1763,32 @@ mod tests {
         assert!(dir.join("backups").join(created_name).is_file());
         created["body"]["name"] = json!("$BACKUP");
         assert_eq!(created, golden["create"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backups_respect_the_game_restore_lock_and_remove_their_own() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-backup-lock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        let name = backup::file_name(std::time::SystemTime::now(), Some("lock-test")).unwrap();
+        let lock = backup_lock_path(&dir);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "pid=1 time=1").unwrap();
+        let err = shared.back_up(&name).unwrap_err();
+        assert_eq!(err, RESTORE_LOCK_CONFLICT);
+        // The game's lock stays while its restore runs.
+        assert!(lock.is_file());
+        std::fs::remove_file(&lock).unwrap();
+        let made = shared.back_up(&name).unwrap();
+        assert!(made.is_file());
+        assert!(!lock.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

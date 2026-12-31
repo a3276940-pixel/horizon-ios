@@ -11,8 +11,14 @@ use std::{collections::HashMap, fs, path::Path};
 enum Predicate {
     Blocks(Vec<String>),
     /// The block at an offset is one of these (`HoeItem.onlyIfAirAbove`: air above).
-    BlocksAt { names: Vec<String>, offset: [i32; 3] },
-    Tag { tag: String, offset: [i32; 3] },
+    BlocksAt {
+        names: Vec<String>,
+        offset: [i32; 3],
+    },
+    Tag {
+        tag: String,
+        offset: [i32; 3],
+    },
     AllOf(Vec<Predicate>),
     AnyOf(Vec<Predicate>),
 }
@@ -315,8 +321,15 @@ fn vanilla_1215(registry: &BlockRegistry) -> HashMap<String, Vec<Transform>> {
             .and_then(|id| registry.state(id))
             .cloned()
     };
-    let blocks = |names: &[&str]| Predicate::Blocks(names.iter().map(|n| format!("minecraft:{n}")).collect());
-    let transform = |provider: Provider, faces: &[&str], sound: &str, particle: &str, loot: Option<&str>, damage: u32| Transform {
+    let blocks = |names: &[&str]| {
+        Predicate::Blocks(names.iter().map(|n| format!("minecraft:{n}")).collect())
+    };
+    let transform = |provider: Provider,
+                     faces: &[&str],
+                     sound: &str,
+                     particle: &str,
+                     loot: Option<&str>,
+                     damage: u32| Transform {
         provider,
         disallowed_faces: faces.iter().map(|f| (*f).to_owned()).collect(),
         sound: sound.to_owned(),
@@ -328,13 +341,17 @@ fn vanilla_1215(registry: &BlockRegistry) -> HashMap<String, Vec<Transform>> {
         consume_on_use: true,
         damage,
     };
-    let air_above = |names: &[&str]| Predicate::AllOf(vec![
-        blocks(names),
-        Predicate::BlocksAt {
-            names: ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"].map(str::to_owned).into(),
-            offset: [0, 1, 0],
-        },
-    ]);
+    let air_above = |names: &[&str]| {
+        Predicate::AllOf(vec![
+            blocks(names),
+            Predicate::BlocksAt {
+                names: ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"]
+                    .map(str::to_owned)
+                    .into(),
+                offset: [0, 1, 0],
+            },
+        ])
+    };
     let mut out = HashMap::new();
     // AxeItem.
     let mut strip = Vec::new();
@@ -343,7 +360,10 @@ fn vanilla_1215(registry: &BlockRegistry) -> HashMap<String, Vec<Transform>> {
     ] {
         for kind in ["wood", "log"] {
             if let Some(stripped) = default(&format!("stripped_{wood}_{kind}")) {
-                strip.push((blocks(&[&format!("{wood}_{kind}")]), Provider::Copy(Box::new(Provider::State(stripped)))));
+                strip.push((
+                    blocks(&[&format!("{wood}_{kind}")]),
+                    Provider::Copy(Box::new(Provider::State(stripped))),
+                ));
             }
         }
     }
@@ -355,7 +375,10 @@ fn vanilla_1215(registry: &BlockRegistry) -> HashMap<String, Vec<Transform>> {
         ("bamboo_block", "stripped_bamboo_block"),
     ] {
         if let Some(stripped) = default(to) {
-            strip.push((blocks(&[from]), Provider::Copy(Box::new(Provider::State(stripped)))));
+            strip.push((
+                blocks(&[from]),
+                Provider::Copy(Box::new(Provider::State(stripped))),
+            ));
         }
     }
     let mut scrape = Vec::new();
@@ -363,22 +386,53 @@ fn vanilla_1215(registry: &BlockRegistry) -> HashMap<String, Vec<Transform>> {
     for chain in copper_stages() {
         for stage in 1..4 {
             if let Some(previous) = default(&chain[stage - 1]) {
-                scrape.push((blocks(&[&chain[stage]]), Provider::Copy(Box::new(Provider::State(previous)))));
+                scrape.push((
+                    blocks(&[&chain[stage]]),
+                    Provider::Copy(Box::new(Provider::State(previous))),
+                ));
             }
         }
         for name in &chain {
-            let waxed = if name == "copper_block" { "waxed_copper_block".to_owned() } else { format!("waxed_{name}") };
+            let waxed = if name == "copper_block" {
+                "waxed_copper_block".to_owned()
+            } else {
+                format!("waxed_{name}")
+            };
             if let Some(unwaxed) = default(name) {
-                wax_off.push((blocks(&[&waxed]), Provider::Copy(Box::new(Provider::State(unwaxed)))));
+                wax_off.push((
+                    blocks(&[&waxed]),
+                    Provider::Copy(Box::new(Provider::State(unwaxed))),
+                ));
             }
         }
     }
     out.insert(
         "minecraft:axe".to_owned(),
         vec![
-            transform(Provider::Rules(strip), &[], "minecraft:item.axe.strip", "none", None, 1),
-            transform(Provider::Rules(scrape), &[], "minecraft:item.axe.scrape", "scrape", None, 1),
-            transform(Provider::Rules(wax_off), &[], "minecraft:item.axe.wax_off", "wax_off", None, 1),
+            transform(
+                Provider::Rules(strip),
+                &[],
+                "minecraft:item.axe.strip",
+                "none",
+                None,
+                1,
+            ),
+            transform(
+                Provider::Rules(scrape),
+                &[],
+                "minecraft:item.axe.scrape",
+                "scrape",
+                None,
+                1,
+            ),
+            transform(
+                Provider::Rules(wax_off),
+                &[],
+                "minecraft:item.axe.wax_off",
+                "wax_off",
+                None,
+                1,
+            ),
         ],
     );
     // HoeItem.TILLABLES.
@@ -386,7 +440,10 @@ fn vanilla_1215(registry: &BlockRegistry) -> HashMap<String, Vec<Transform>> {
     if let (Some(farmland), Some(dirt)) = (default("farmland"), default("dirt")) {
         hoe.push(transform(
             Provider::Rules(vec![
-                (air_above(&["grass_block", "dirt_path", "dirt"].map(|n| n)), Provider::State(farmland)),
+                (
+                    air_above(&["grass_block", "dirt_path", "dirt"].map(|n| n)),
+                    Provider::State(farmland),
+                ),
                 (air_above(&["coarse_dirt"]), Provider::State(dirt.clone())),
             ]),
             &["down"],
@@ -410,7 +467,14 @@ fn vanilla_1215(registry: &BlockRegistry) -> HashMap<String, Vec<Transform>> {
     if let Some(path) = default("dirt_path") {
         shovel.push(transform(
             Provider::Rules(vec![(
-                air_above(&["grass_block", "dirt", "podzol", "coarse_dirt", "mycelium", "rooted_dirt"]),
+                air_above(&[
+                    "grass_block",
+                    "dirt",
+                    "podzol",
+                    "coarse_dirt",
+                    "mycelium",
+                    "rooted_dirt",
+                ]),
                 Provider::State(path),
             )]),
             &["down"],
@@ -477,7 +541,14 @@ mod tests_1215 {
         );
         assert_eq!(apply("minecraft:hoe", "down", at("minecraft:dirt")), None);
         assert_eq!(
-            apply("minecraft:hoe", "up", vec![("minecraft:dirt", [0, 0, 0]), ("minecraft:stone", [0, 1, 0])]),
+            apply(
+                "minecraft:hoe",
+                "up",
+                vec![
+                    ("minecraft:dirt", [0, 0, 0]),
+                    ("minecraft:stone", [0, 1, 0])
+                ]
+            ),
             None
         );
         assert_eq!(
@@ -489,7 +560,12 @@ mod tests_1215 {
             Some("minecraft:stripped_oak_log")
         );
         assert_eq!(
-            apply("minecraft:axe", "north", at("minecraft:oxidized_cut_copper_stairs")).as_deref(),
+            apply(
+                "minecraft:axe",
+                "north",
+                at("minecraft:oxidized_cut_copper_stairs")
+            )
+            .as_deref(),
             Some("minecraft:weathered_cut_copper_stairs")
         );
         assert_eq!(

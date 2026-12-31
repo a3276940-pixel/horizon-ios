@@ -11,5 +11,9 @@ description = "Runs small Fabric client mods as their own Java code inside Horiz
 jni = "0.21.1"
 libloading = "0.8"
 
+[dev-dependencies]
+horizon-server-mods = { path = "../horizon-server-mods" }
+serde_json = "1"
+
 [lints]
 workspace = true

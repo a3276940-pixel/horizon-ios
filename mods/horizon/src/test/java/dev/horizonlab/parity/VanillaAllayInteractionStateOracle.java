@@ -31,7 +31,7 @@ public final class VanillaAllayInteractionStateOracle {
  }
  static class Actor extends LocalPlayer {
   ItemStack offered;boolean creative;List<String> returned;
-  Actor(){super(null,null,null,null,null,null,false,null,null);}
+  Actor(){super(null,null,null,null,null,false,false);}
   @Override public ItemStack getItemInHand(InteractionHand hand){return offered;}
   @Override public boolean hasInfiniteMaterials(){return creative;}
   @Override public UUID getUUID(){return new UUID(0,11);}
@@ -53,19 +53,18 @@ public final class VanillaAllayInteractionStateOracle {
  }
  static String stack(ItemStack s){return s.isEmpty()?"empty":s.getItem()+"x"+s.getCount();}
  static Subject subject(ItemStack held,boolean dancing,boolean can)throws Exception{
-  var mob=make(Subject.class);mob.held=held;mob.dancing=dancing;mob.brain=new Brain<>();mob.inventory=new SimpleContainer(1);set(mob,LivingEntity.class,"activeEffects",new HashMap<>());set(mob,LivingEntity.class,"swingState",new LivingEntity.SwingState());
-  var register=Brain.class.getDeclaredMethod("registerMemory",MemoryModuleType.class);register.setAccessible(true);register.invoke(mob.brain,MemoryModuleType.LIKED_PLAYER);
+  var mob=make(Subject.class);mob.held=held;mob.dancing=dancing;mob.brain=new Brain<Allay>(List.of(MemoryModuleType.LIKED_PLAYER),List.of(),com.google.common.collect.ImmutableList.of(),()->Brain.<Allay>codec(List.of(MemoryModuleType.LIKED_PLAYER),List.of()));mob.inventory=new SimpleContainer(1);set(mob,LivingEntity.class,"activeEffects",new HashMap<>());
   var values=new SynchedEntityData.DataItem<?>[canDuplicate.id()+1];values[canDuplicate.id()]=new SynchedEntityData.DataItem<>(canDuplicate,can);
   set(mob,Entity.class,"entityData",dataCtor.newInstance(mob,values));set(mob,Entity.class,"position",new Vec3(.5,64,.5));return mob;
  }
  @SuppressWarnings("unchecked") public static void main(String[]args)throws Exception{
   net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
   var u=Class.forName("sun.misc.Unsafe");var f=u.getDeclaredField("theUnsafe");f.setAccessible(true);unsafe=f.get(null);allocate=u.getMethod("allocateInstance",Class.class);
-  for(var item:new Item[]{Items.AIR,Items.STONE,Items.AMETHYST_SHARD})item.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
+  for(var item:new Item[]{Items.AIR,Items.STONE,Items.AMETHYST_SHARD})Compat1215.setItemComponents(item,DataComponentMap.EMPTY);
   world=make(World.class);set(world,Level.class,"isClientSide",true);dataCtor=SynchedEntityData.class.getDeclaredConstructors()[0];dataCtor.setAccessible(true);
   var can=Allay.class.getDeclaredField("DATA_CAN_DUPLICATE");can.setAccessible(true);canDuplicate=(EntityDataAccessor<Boolean>)can.get(null);
   EntityType.EntityFactory<Allay> factory=(type,level)->{try{return subject(ItemStack.EMPTY,false,true);}catch(Exception e){throw new RuntimeException(e);}};
-  set(EntityTypes.ALLAY,EntityType.class,"factory",factory);
+  set(EntityType.ALLAY,EntityType.class,"factory",factory);
   var reference=Items.AMETHYST_SHARD.builtInRegistryHolder();
   var bind=Arrays.stream(reference.getClass().getDeclaredMethods()).filter(m->m.getName().equals("bindTags")).findFirst().orElseThrow();bind.setAccessible(true);
   try(var out=new java.io.PrintWriter(java.nio.file.Files.newBufferedWriter(java.nio.file.Path.of(args[0])))){
@@ -74,7 +73,7 @@ public final class VanillaAllayInteractionStateOracle {
     bind.invoke(Items.STONE.builtInRegistryHolder(),tagMode==1?List.of(ItemTags.DUPLICATES_ALLAYS):List.of());
     var mob=subject(holding?new ItemStack(Items.STONE):ItemStack.EMPTY,dancing,duplicate);
     var actor=make(Actor.class);actor.offered=item==Items.AIR?ItemStack.EMPTY:new ItemStack(item);actor.creative=creative;actor.returned=new ArrayList<>();
-    set(world,Level.class,"soundSeedGenerator",RandomSource.create(42));
+    set(world,Level.class,"threadSafeRandom",RandomSource.create(42));
     for(int step=0;step<3;step++){
      heard.clear();actor.returned.clear();mob.interact(actor,hand);
      out.println(tagMode+" "+hand+" "+item+" "+holding+" "+dancing+" "+duplicate+" "+creative+" "+step+" => held="+stack(mob.held)+" offer="+stack(actor.offered)+" can="+mob.getEntityData().get(canDuplicate)+" liked="+mob.brain.hasMemoryValue(MemoryModuleType.LIKED_PLAYER)+" returned="+actor.returned+" sounds="+heard);

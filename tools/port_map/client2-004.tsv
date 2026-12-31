@@ -6,13 +6,13 @@ FlameFeatureRenderer.prepare	port	crates/horizon-client/src/fire_render.rs::flam
 FlameFeatureRenderer.fireVertex	inline	crates/horizon-client/src/fire_render.rs::flames	vertex push folded into flames
 GizmoFeatureRenderer.buildGroup	port	crates/horizon-client/src/gizmos.rs::camera_relative	gap: minor: lines, cuboid fills and billboard texts are drawn; points and triangle fans have no kind
 GizmoFeatureRenderer.buildTexts	inline	crates/horizon-client/src/game/debug_renderers.rs::Game::debug_renderer_geometry	the debug renderers' billboard texts become centred quads at billboard_text_unit scale, without a background; the game-test markers draw theirs the same way, and a text from any other gizmo source has no kind
-GizmoFeatureRenderer.buildTriangleFans	missing		minor: debug triangle fans are not drawn; Gizmos has no fan kind
+GizmoFeatureRenderer.buildTriangleFans	skip:java		26.3-only: absent from the 1.21.5 named client and server-game jars (no Gizmos or GizmoFeatureRenderer class); 1.21.5 debug shapes draw through DebugRenderer without a triangle-fan gizmo primitive
 GizmoFeatureRenderer.buildQuads	inline	crates/horizon-client/src/game/debug_renderers.rs::Game::debug_renderer_geometry	the colour fill of a cuboid gizmo becomes four vertices per quad, for the debug renderers that fill; no free quad is submitted anywhere
-GizmoFeatureRenderer.buildPoints	missing		minor: debug points are not drawn; Gizmos has no point kind
+GizmoFeatureRenderer.buildPoints	skip:java		26.3-only: absent from the 1.21.5 named client and server-game jars (no Gizmos or GizmoFeatureRenderer class); 1.21.5 debug shapes draw through DebugRenderer without a point gizmo primitive
 ItemFeatureRenderer.buildGroup	port	crates/horizon-client/src/item_render.rs::ItemRenderState::submit	loop over item submits
 ItemFeatureRenderer.prepareSubmit	port	crates/horizon-client/src/item_render.rs::ItemRenderState::submit	layer loop, quads or special model
 ItemFeatureRenderer.prepareOutlineSubmit	port	crates/horizon-client/src/game/glowing.rs::Game::mark_outline	gap: minor: outline colour is only applied to dropped items (item_draw.rs dropped_item_geometry); held-item outlines not checked
-ItemFeatureRenderer.computeFoilDecalPose	missing		minor: unsure: the 0.5 GUI and 0.75 first-person foil decal scale is not found; glint scale is per context in item_render.rs Glint
+ItemFeatureRenderer.computeFoilDecalPose	port	crates/horizon-client/src/item_render.rs::foil_decal_uv	1.21.5 has no ItemFeatureRenderer; 1.21.5 ItemRenderer.renderItem's SPECIAL foil branch scales the decal pose copy by 0.5 in the GUI and 0.75 in first person, and getCompassFoilBuffer wraps glint() in a SheetedDecalTextureGenerator at 1/128 scale; foil_decal_uv computes those decal UVs for FoilType.Special (clocks and compasses) and GUI/world sinks apply the glint transform
 ItemFeatureRenderer.getLayerColorSafe	port	crates/horizon-client/src/item_render.rs::submit_quads	tint index past the tints draws white, both overloads
 LeashFeatureRenderer.buildGroup	port	crates/horizon-client/src/game/leads.rs::Game::leash_geometry	loop over leash submits
 LeashFeatureRenderer.prepare	port	crates/horizon-client/src/game/leads.rs::Game::leash_geometry	gap: player: rope never sags when slack (vanilla droops the rope); no slack state in the leash render
@@ -48,9 +48,9 @@ LavaFogEnvironment.setupFog	port	crates/horizon-client-render/src/fog.rs::setup_
 MobEffectFogEnvironment.isApplicable	inline	crates/horizon-client/src/game/render_tick.rs::Game::frame_fog	effect gate is where frame_fog builds the blindness and darkness inputs
 PowderedSnowFogEnvironment.setupFog	port	crates/horizon-client-render/src/fog.rs::setup_fog	gap: player: spectator case (-8 start, half render distance) is not applied
 WaterFogEnvironment.setupFog	port	crates/horizon-client-render/src/fog.rs::setup_fog	gap: minor: water fog start is fixed at -8; vanilla reads the WATER_FOG_START_DISTANCE attribute
-DrawableGizmoPrimitives.addPoint	missing		minor: debug points are not drawn; Gizmos has no point kind
+DrawableGizmoPrimitives.addPoint	skip:java		26.3-only: absent from the 1.21.5 named client and server-game jars (no DrawableGizmoPrimitives or Gizmos API); 1.21.5 debug shapes draw through DebugRenderer without a point primitive
 DrawableGizmoPrimitives.addLine	port	crates/horizon-client/src/gizmos.rs::Gizmos::line	
-DrawableGizmoPrimitives.addTriangleFan	missing		minor: debug triangle fans are not drawn
+DrawableGizmoPrimitives.addTriangleFan	skip:java		26.3-only: absent from the 1.21.5 named client and server-game jars (no DrawableGizmoPrimitives or Gizmos API); 1.21.5 debug shapes draw through DebugRenderer without a triangle-fan primitive
 DrawableGizmoPrimitives.addQuad	inline	crates/horizon-client/src/gizmos.rs::cuboid_fill_quads	a cuboid's six fill quads, which the debug renderers push into their fill list; there is no general quad kind
 DrawableGizmoPrimitives.addText	inline	crates/horizon-client/src/gizmos.rs::billboard_text_unit	one font pixel's world size for a text scale, which the debug renderers' and game-test markers' billboard text quads are built at (name_tag_quads)
 DrawableGizmoPrimitives.submit	port	crates/horizon-client/src/game.rs::Game::render	gap: minor: lines of both lists go to camera_relative in Game::render; the fills and texts of the debug renderers are built as vertices in debug_renderers::Game::debug_renderer_geometry instead

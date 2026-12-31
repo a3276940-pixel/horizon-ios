@@ -4,7 +4,9 @@ import com.mojang.serialization.Lifecycle;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistrationInfo;
+import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeGenerationSettings;
 import net.minecraft.world.level.biome.BiomeSpecialEffects;
@@ -13,7 +15,40 @@ import net.minecraft.world.level.biome.MobSpawnSettings;
 
 /** What 1.21.5's API needs where 26.3's oracles used something newer. */
 final class Compat1215 {
+    private static final Object UNSAFE;
+    private static final java.lang.reflect.Method PUT_OBJECT;
+    private static final long ITEM_COMPONENTS_OFFSET;
+
+    static {
+        try {
+            Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+            var theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
+            theUnsafe.setAccessible(true);
+            UNSAFE = theUnsafe.get(null);
+            PUT_OBJECT = unsafeClass.getMethod("putObject", Object.class, long.class, Object.class);
+            var components = Item.class.getDeclaredField("components");
+            components.setAccessible(true);
+            ITEM_COMPONENTS_OFFSET = (Long) unsafeClass
+                    .getMethod("objectFieldOffset", java.lang.reflect.Field.class)
+                    .invoke(UNSAFE, components);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     private Compat1215() {}
+
+    /**
+     * 26.3's built-in holder component binding as 1.21.5 stores it: the item's
+     * private final {@code components} map.
+     */
+    static void setItemComponents(Item item, DataComponentMap components) {
+        try {
+            PUT_OBJECT.invoke(UNSAFE, item, ITEM_COMPONENTS_OFFSET, components);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
 
     /**
      * A biome registry holding only plains, for chunks whose biomes no oracle reads: 1.21.5's

@@ -18,10 +18,10 @@ MinMaxBounds.Ints.matchesSqr	skip:other		no caller in vanilla 26.3
 MobEffectsPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: ambient and visible flags are not checked; no vanilla advancement uses them
 MobEffectsPredicate.Builder.and	skip:java		builder for effect predicates in code
 MobEffectsPredicate.MobEffectInstancePredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: ambient and visible flags are not checked; amplifier and duration are
-NbtPredicate.matches	missing		minor: custom_data and entity NBT predicates are not read; no vanilla advancement uses them
+NbtPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	the minecraft:nbt arm parses the SNBT pattern and compares the entity's saved compound with NbtUtils.compareNbt; block entities are tested the same way in block(); the custom_data component predicate is not read (no vanilla advancement uses it)
 SingleComponentItemPredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	gap: minor: enchantments, damage and potion contents are read from components and predicates; adventure/play_jukebox_in_meadows asks for minecraft:jukebox_playable, which is ignored, so any tool passes that match_tool test
-SlotsPredicate.matches	missing		minor: slot-range item test is not read; no vanilla advancement uses it
-SlotsPredicate.matchSlots	missing		minor: helper of SlotsPredicate.matches; not read
+SlotsPredicate.matches	port	crates/horizon-client/src/advancements.rs::slots_match	1.21.5 EntityPredicate.slots: every SlotRange's item predicate matched by some slot stack; slot ids follow SlotRanges
+SlotsPredicate.matchSlots	port	crates/horizon-client/src/advancements.rs::match_slots	any slot id in a range holds a stack matching the item predicate; absent slots read as ItemStack.EMPTY
 StatePropertiesPredicate.matches	port	crates/horizon-client/src/advancements.rs::block	the state property test of block()
 StatePropertiesPredicate.checkState	skip:data		load-time check that property names exist
 StatePropertiesPredicate.Builder.hasProperty	skip:java		builder
@@ -41,7 +41,7 @@ EntityEquipmentPredicate.Builder.build	skip:java		builder
 EntityFlagsPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: is_in_water and is_fall_flying are not read; vanilla advancements only use is_baby
 EntityFlagsPredicate.Builder.build	skip:java		builder
 EntityLocationPredicate.matches	port	crates/horizon-client/src/advancements.rs::location	the location key of entity()
-EntityPartialComponentsPredicate.matches	missing		minor: the predicates key is accepted and ignored (entity() returns true); no vanilla advancement uses it
+EntityPartialComponentsPredicate.matches	skip:java		26.3-only class absent from the 1.21.5 jar: 1.21.5 EntityPredicate has flattened DataComponentMatchers components exact/partial fields (components read by entity(), predicates accepted and ignored); no vanilla advancement uses partial entity component predicates
 EntityPredicate.wrap	skip:java		wraps a builder into a loot condition
 EntityPredicate.createContext	inline	crates/horizon-client/src/game/advancements.rs::Game::trigger_entity	the entity context (this entity, origin at the player) built in each trigger
 EntityPredicate.equals	skip:java		Java equality
@@ -49,18 +49,18 @@ EntityPredicate.combine	inline	crates/horizon-client/src/advancements.rs::entity
 EntityPredicate.Builder.of	skip:java		builder
 EntityPredicate.Builder.equipment	skip:java		builder
 EntitySubPredicate.and	inline	crates/horizon-client/src/advancements.rs::entity	the AND of two sub-predicates; entity() tests every key
-EntityTagPredicate.matches	missing		minor: entity_tags key is not read; no vanilla advancement uses it
-EntityTagPredicate.containsAtLeastOne	missing		minor: helper of entity_tags; not read
-EntityTagPredicate.containsAllOf	missing		minor: helper of entity_tags; not read
+EntityTagPredicate.matches	skip:java		26.3-only class absent from the 1.21.5 jar: 1.21.5 EntityPredicate has no entity_tags field or sub-predicate (Entity.getTags exists but no advancement predicate reads it)
+EntityTagPredicate.containsAtLeastOne	skip:java		helper of the 26.3-only EntityTagPredicate; absent from the 1.21.5 jar
+EntityTagPredicate.containsAllOf	skip:java		helper of the 26.3-only EntityTagPredicate; absent from the 1.21.5 jar
 EntityTypePredicate.of	skip:java		builder from an entity type or tag
 EntityTypePredicate.matches	port	crates/horizon-client/src/advancements.rs::id_matches	the type key of entity(): an id or #tag
 FishingHookPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	the type_specific/fishing_hook arm: open-water test
 LightningBoltPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	the minecraft:type_specific/lightning arm: blocks_set_on_fire against the bolt's own count (game/lightning.rs fills it from the fires the bolt set) and entity_struck against the mobs around it
-MovementAffectedByPredicate.matches	missing		minor: movement_affected_by key is not read; no vanilla advancement uses it
-MovementPredicate.matches	missing		minor: movement key (speed, fall distance) is not read; no vanilla advancement uses it
+MovementAffectedByPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	1.21.5's movement_affected_by field: location() at the centre of Entity.getBlockPosBelowThatAffectsMyMovement() (getOnPos(0.500001F), supporting wall/fence-gate column); 26.3 moved it to this class
+MovementPredicate.matches	port	crates/horizon-client/src/advancements.rs::movement_matches	1.21.5's movement field: x/y/z bounds on getKnownMovement scaled by 20, squared speed bounds, horizontal/vertical speed and fall distance; gap: minor: a mob's known movement is its velocity, not its controlling player's last move
 PassengerPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	the `passenger` key: any passenger of the vehicle matches the nested predicate
 PlayerPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: only gamemode and looking_at are read; level, food, stats, recipes, advancements and input are not
-PlayerPredicate.AdvancementCriterionsPredicate.test	missing		minor: the advancements key of a player predicate is not read; no vanilla advancement uses it
+PlayerPredicate.AdvancementCriterionsPredicate.test	inline	crates/horizon-client/src/advancements.rs::player_facts	the Value::Object arm of the advancements map: every named criterion must exist on the loaded advancement and its progress equal the asked bool
 PlayerPredicate.Builder.addStat	skip:java		builder
 PlayerPredicate.Builder.checkAdvancementDone	skip:java		builder
 PlayerPredicate.Builder.checkAdvancementCriterions	skip:java		builder
@@ -69,8 +69,8 @@ PlayerPredicate.StatMatcher.createTypedCodec	skip:java		codec
 RaiderPredicate.matches	inline	crates/horizon-world/src/loot.rs::Context::entity_matches	the loot reader's minecraft:type_specific/raider arm: captain matches, and has_raid matches no raid running here; the advancement reader answers false for the key
 SheepPredicate.matches	inline	crates/horizon-world/src/loot.rs::Context::entity_matches	the loot reader's minecraft:type_specific/sheep arm, the sheared flag; the advancement reader answers false for the key
 SteppingOnPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: no on-ground test; the block is read 0.5 below the feet
-TargetedEntityPredicate.matches	missing		minor: targeted_entity key is not read; no vanilla advancement uses it
-TeamPredicate.matches	missing		minor: team key is not read though scoreboard teams exist; no vanilla advancement uses it
+TargetedEntityPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	1.21.5's targeted_entity field: the nested EntityPredicate tests a mob's Mob.getTarget(), filled from ai.target in game/advancements.rs; 26.3 moved it to this class
+TeamPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	1.21.5's team field: Entity.getTeam() name equal to the asked string, filled from the scoreboard team in game/advancements.rs; 26.3 moved it to this class
 AnyBlockInteractionTrigger.trigger	port	crates/horizon-client/src/game/advancements.rs::Game::trigger_any_block_use	any_block_use with the block's location and the stack in hand as the use left it
 AnyBlockInteractionTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/advancements.rs::Game::trigger_block	the location test; only the firing of the trigger is missing
 AnyBlockInteractionTrigger.TriggerInstance.validate	skip:data		load-time validation of the location

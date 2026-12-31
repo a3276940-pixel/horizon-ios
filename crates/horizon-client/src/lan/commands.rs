@@ -433,15 +433,15 @@ mod tests {
         let builtin = Builtin::default();
         let guest = tree.packet(0, false, &builtin);
         let names: Vec<_> = guest.nodes.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(names, ["", "help", "me", "tell", "action"]);
+        assert_eq!(names, ["", "me", "help", "tell", "action"]);
         // `tell` redirects to `me` (node 1).
-        assert_eq!(guest.nodes[3].redirect, Some(2));
+        assert_eq!(guest.nodes[3].redirect, Some(1));
         let op = tree.packet(2, true, &builtin);
         let names: Vec<_> = op.nodes.iter().map(|n| n.name.as_str()).collect();
         // The root's children in vanilla's registration order.
         assert_eq!(
             names,
-            ["", "help", "me", "tell", "say", "action", "message"]
+            ["", "me", "help", "tell", "say", "action", "message"]
         );
         assert!(op.nodes[4].restricted);
     }

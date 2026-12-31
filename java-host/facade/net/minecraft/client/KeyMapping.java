@@ -7,6 +7,7 @@ import java.util.Map;
 /** FACADE KeyMapping: vanilla's key bindings, their pressed state set by Horizon's input. */
 public class KeyMapping implements Comparable<KeyMapping> {
     private static final Map<String, KeyMapping> ALL = new HashMap<>();
+    private static final Map<InputConstants.Key, KeyMapping> MAP = new HashMap<>();
     private final String name;
     private final InputConstants.Key defaultKey;
     private final String category;
@@ -18,7 +19,18 @@ public class KeyMapping implements Comparable<KeyMapping> {
     public KeyMapping(String name, InputConstants.Type type, int keyCode, String category) {
         this.name = name; this.key = type.getOrCreate(keyCode); this.defaultKey = this.key; this.category = category;
         ALL.put(name, this);
+        MAP.put(this.key, this);
     }
+    /** Vanilla's key-state helpers used by Tweakeroo's hold tweaks (KeyMapping.set / click). */
+    public static void set(InputConstants.Key key, boolean down) {
+        KeyMapping mapping = MAP.get(key);
+        if (mapping != null) mapping.setDown(down);
+    }
+    public static void click(InputConstants.Key key) {
+        KeyMapping mapping = MAP.get(key);
+        if (mapping != null) ++mapping.clickCount;
+    }
+    public static KeyMapping get(String name) { return ALL.get(name); }
     public boolean isDown() { return this.isDown; }
     public void setDown(boolean d) { this.isDown = d; }
     public boolean consumeClick() { if (this.clickCount == 0) return false; this.clickCount--; return true; }

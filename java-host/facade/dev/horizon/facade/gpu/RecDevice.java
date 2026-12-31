@@ -19,8 +19,10 @@ import net.minecraft.resources.ResourceLocation;
 /** The seam: a GpuDevice that records instead of drawing. Buffers are heap copies; render passes decode draws into DrawList. */
 public final class RecDevice implements GpuDevice {
     @Override public CommandEncoder createCommandEncoder() { return new RecEncoder(); }
-    @Override public GpuTexture createTexture(Supplier<String> label, TextureFormat f, int w, int h, int mips) { return null; }
-    @Override public GpuTexture createTexture(String label, TextureFormat f, int w, int h, int mips) { return null; }
+    @Override public GpuTexture createTexture(Supplier<String> label, TextureFormat f, int w, int h, int mips) {
+        return new RecTexture(label == null ? null : label.get(), f, w, h, mips);
+    }
+    @Override public GpuTexture createTexture(String label, TextureFormat f, int w, int h, int mips) { return new RecTexture(label, f, w, h, mips); }
     @Override public GpuBuffer createBuffer(Supplier<String> label, BufferType type, BufferUsage usage, int size) { return new RecBuffer(type, usage, size); }
     @Override public GpuBuffer createBuffer(Supplier<String> label, BufferType type, BufferUsage usage, ByteBuffer data) {
         RecBuffer b = new RecBuffer(type, usage, data.remaining());

@@ -95,7 +95,7 @@ impl Game<'_> {
         self.falling.push(FallingBlock {
             rotation: [0.0, 0.0],
             join: Default::default(),
-            id: self.next_entity,
+            id: self.next_entity.get(),
             state,
             start_pos: cell,
             position: at,
@@ -103,10 +103,12 @@ impl Game<'_> {
             velocity,
             age: 0,
             no_gravity: false,
+            on_ground: false,
             drop_item: falling.drop_item,
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             damage,
+            tile_entity_data: None,
             saved: None,
             portal: Default::default(),
         });

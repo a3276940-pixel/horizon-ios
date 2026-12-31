@@ -464,7 +464,7 @@ impl Game<'_> {
         );
         let yaw =
             (((self.yaw - 180.0 + 180.0).rem_euclid(360.0) - 180.0 + 22.5) / 45.0).floor() * 45.0;
-        let mut stand = ArmorStand::new(self.next_entity + 1, foot, yaw);
+        let mut stand = ArmorStand::new(self.next_entity.get() + 1, foot, yaw);
         // Entity.applyImplicitComponents: a name from an anvil names the stand.
         if let Some(name) = stack.custom_name() {
             stand.custom_name = Some(horizon_client::text::Text::literal(name));
@@ -496,11 +496,11 @@ impl Game<'_> {
         if &*stack.item != "minecraft:armor_stand" {
             return false;
         }
-        let Some((pos, stand)) = self.armor_stand_spawn(hit, stack) else {
+        let Some((pos, mut stand)) = self.armor_stand_spawn(hit, stack) else {
             return false;
         };
         let foot = stand.position;
-        self.next_entity += 1;
+        stand.id = self.next_entity.alloc_one();
         self.audio.play(
             "minecraft:entity.armor_stand.place",
             Some([foot.x, foot.y, foot.z]),
@@ -719,6 +719,14 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        // `ArmorStand.skipAttackInteraction`: `Level.mayInteract` is false for
+        // a stand outside the world border or under dedicated spawn
+        // protection; the border was checked before the attack, and the hub
+        // for spawn protection is at hand here. The hit is skipped before
+        // Player.attack, so the attack charge is not spent.
+        if self.armor_stand_skips_attack(i) {
+            return true;
+        }
         let (_, _, crit, magic) = self.melee_damage("minecraft:armor_stand", true);
         let hurt = self.hit_armor_stand(i, |g, area, id| {
             g.attack_effects(
@@ -734,8 +742,17 @@ impl Game<'_> {
         self.attack_ticks = 0;
         if hurt {
             self.swing_arm();
+        } else {
+            // Player.attack's else branch: a refused hurt (adventure's
+            // `!mayBuild` in hurtServer) plays the nodamage sound.
+            let from = self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]);
+            self.audio
+                .play("minecraft:entity.player.attack.nodamage", from, 1.0, 1.0);
         }
-        hurt
+        true
     }
     /// A player's attack on the stand `i` once it is picked: the stand's own
     /// hurt, `before_weapon` (the attack's sounds and particles, given the
@@ -795,6 +812,11 @@ impl Game<'_> {
     /// creative player breaks it, otherwise the first hit wobbles it and a
     /// second within five ticks breaks it.
     pub(super) fn punch_armor_stand(&mut self, i: usize) -> bool {
+        // `ArmorStand.hurtServer`: a Player without `mayBuild` (adventure)
+        // refuses the hit before the creative or break branches.
+        if !self.may_build() {
+            return false;
+        }
         let time = self.world.game_time;
         let at = self.armor_stands[i].position;
         let at = [at.x, at.y, at.z];
@@ -1660,6 +1682,23 @@ pub(super) fn skull_kind(item: &str) -> Option<&'static str> {
     })
 }
 
+/// `ArmorStand.skipAttackInteraction`: `Level.mayInteract(player,
+/// blockPosition())` is false on the server level for a block outside the
+/// world border. The stand's block position is its floored coordinates.
+/// (Under dedicated spawn protection the guest check in
+/// `lan_actions::guest_attack` skips the attack where the hub is held.)
+fn armor_stand_outside_border(
+    border: &horizon_client::worldborder::WorldBorder,
+    position: Vec3,
+) -> bool {
+    !border.contains(position.x.floor(), position.z.floor())
+}
+impl Game<'_> {
+    /// `ArmorStand.skipAttackInteraction` for the stand at `i`.
+    fn armor_stand_skips_attack(&self, i: usize) -> bool {
+        armor_stand_outside_border(&self.border, self.armor_stands[i].position)
+    }
+}
 /// `ArmorStand.ignoreExplosion` (an invisible stand), and `hurtServer`
 /// refusing an invisible or marker stand: such a stand outlasts any blast.
 pub(super) fn spared_by_blast(a: &ArmorStand) -> bool {
@@ -1681,6 +1720,36 @@ fn broken_armor_stand_equipment(a: ArmorStand) -> ([i32; 3], Vec<ItemStack>) {
         .filter(|stack| stack.enchantment_level("minecraft:vanishing_curse") == 0)
         .collect();
     (pos, drops)
+}
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+    use horizon_client::worldborder::WorldBorder;
+
+    /// `ArmorStand.skipAttackInteraction`: `Level.mayInteract`'s world border
+    /// half uses the stand's block position (its floored coordinates): a
+    /// 10-wide border spans [-5, 5), so block 4 is inside and block 5 is out.
+    #[test]
+    fn a_stand_outside_the_world_border_skips_the_hit() {
+        let mut border = WorldBorder::default();
+        border.set_size(10.0);
+        assert!(!armor_stand_outside_border(
+            &border,
+            Vec3::new(4.5, 64.0, 4.5)
+        ));
+        assert!(!armor_stand_outside_border(
+            &border,
+            Vec3::new(-5.0, 64.0, -5.0)
+        ));
+        assert!(armor_stand_outside_border(
+            &border,
+            Vec3::new(5.0, 64.0, 0.0)
+        ));
+        assert!(armor_stand_outside_border(
+            &border,
+            Vec3::new(-5.1, 64.0, 0.0)
+        ));
+    }
 }
 #[cfg(test)]
 mod swap_tests {

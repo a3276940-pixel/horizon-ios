@@ -63,7 +63,13 @@ pub fn startup_root(
     server: &[Pack],
 ) -> std::io::Result<PathBuf> {
     let all = packs::discover(vanilla, &packs_dir());
-    let mut enabled = packs::enabled(&all, selected);
+    let mut enabled = Vec::new();
+    // Java mods' assets sit under the user's and a server's packs, so those
+    // override them.
+    if let Some(pack) = super::java_assets::assets_pack(&std::env::current_dir()?) {
+        enabled.push(pack);
+    }
+    enabled.extend(packs::enabled(&all, selected));
     enabled.extend_from_slice(server);
     packs::resource_root(vanilla, &enabled, &cache_dir())
 }
@@ -333,7 +339,7 @@ impl Game<'_> {
             pack,
             textures,
             cem,
-            block_entity_shapes,
+            block_entity_render,
             sounds,
             ui_metadata,
             language,
@@ -358,8 +364,8 @@ impl Game<'_> {
                     self.settings.horizon.wide_frame(),
                     super::shader_packs::picked_pack_draws_flat(&self.settings),
                     (
-                        self.settings.file.int("textureFiltering"),
-                        self.settings.file.int("maxAnisotropyBit"),
+                        i32::from(self.settings.texture_filtering),
+                        self.settings.anisotropy_bit,
                     ),
                 )
             })
@@ -414,9 +420,7 @@ impl Game<'_> {
             .cem
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cem;
-        self.res
-            .block_entity_render()
-            .set_shapes(block_entity_shapes);
+        self.res.replace_block_entity_render(block_entity_render);
         // The random entity textures and emissive overlays the new atlas packs. A new scan is
         // a new generation:
         // every mob (every splitscreen player's too) chooses again on its next tick.
@@ -550,7 +554,14 @@ pub(super) fn stage_pack(
         &root,
         res.mob_types(),
     ));
-    let block_entity_shapes = res.block_entity_render().shapes_for(&root);
+    // The block entities' renderer is rebuilt from the root's models over
+    // vanilla's (`BlockEntityRenderDispatcher.onResourceManagerReload`).
+    let block_entity_render = horizon_client::block_entity_render::BlockEntityRenderer::reload(
+        &root,
+        assets.registry,
+        pack.context.tables.visibility.clone(),
+        res.facts(),
+    )?;
     progress.set(3);
     Ok(StagedPack {
         root,
@@ -558,7 +569,7 @@ pub(super) fn stage_pack(
         pack,
         textures,
         cem,
-        block_entity_shapes,
+        block_entity_render,
         sounds,
         ui_metadata,
         language,
@@ -574,8 +585,9 @@ pub(super) struct StagedPack {
     pub textures: PreparedTextures,
     /// The packs' custom entity models (OptiFine CEM).
     pub cem: Arc<horizon_client::mobs::cem::CemModels>,
-    /// The block entities' models, the packs' custom entity models over vanilla's.
-    pub block_entity_shapes: Arc<horizon_client::block_entity_render::BlockEntityShapes>,
+    /// The block entities' models, reloaded from the root's `entity-models.json`
+    /// and the packs' `.jem` files over vanilla's.
+    pub block_entity_render: horizon_client::block_entity_render::BlockEntityRenderer,
     /// The root's sound events, GUI sprite metadata and current language.
     pub sounds: horizon_client::sound_events::SoundRegistry,
     pub ui_metadata: horizon_client::ui::UiMetadata,

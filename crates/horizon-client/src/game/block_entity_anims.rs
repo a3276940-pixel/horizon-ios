@@ -450,6 +450,9 @@ impl Game<'_> {
                             .entry(pos)
                             .or_default()
                             .tick(pos, facing);
+                        if tick.neighbor_updates > 0 {
+                            self.shulker_neighbor_updates(pos);
+                        }
                         if let Some(push) = tick.push {
                             shulker_pushes.push((pos, facing, push));
                         }

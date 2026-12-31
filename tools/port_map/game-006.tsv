@@ -1,11 +1,11 @@
 Interaction.defineSynchedData	port	crates/horizon-client/src/game/interactions.rs::RemoteInteraction::new	width 1.0, height 1.0, response false
-Interaction.readAdditionalSaveData	missing		server side: Horizon's own server has no interaction entity, and a client never saves a remote one
-Interaction.addAdditionalSaveData	missing		server side: Horizon's own server has no interaction entity, and a client never saves a remote one
+Interaction.readAdditionalSaveData	skip:other		1.21.5 reads width/height, the attack/interaction PlayerAction records and response then rebuilds the box; Horizon has no server-side Interaction entity (remote boxes exist only on a client, built from spawn + metadata) and never saves one
+Interaction.addAdditionalSaveData	skip:other		1.21.5 writes width/height, attack, interaction and response; Horizon has no local Interaction entity to save (remote boxes are not persisted)
 Interaction.onSyncedDataUpdated	port	crates/horizon-client/src/game/interactions.rs::RemoteInteraction::metadata	DATA_WIDTH 8, DATA_HEIGHT 9, DATA_RESPONSE 10
 Interaction.skipAttackInteraction	inline	crates/horizon-client/src/game/remote_vehicles.rs::Game::remote_object_hit	false: an attack click picks the box like any entity, and the box ignores the hurt on the server
 Interaction.interact	port	crates/horizon-client/src/game/remote.rs::Game::remote_use_entity	SUCCESS when the response is set (the arm swings), CONSUME otherwise; both end the click and nothing behind the box is used
-Interaction.getLastAttacker	missing		client copy only: the server keeps the attack targets; a client's copy answers only the click
-Interaction.getTarget	missing		client copy only: the server keeps the attack targets; a client's copy answers only the click
+Interaction.getLastAttacker	skip:other		the attack PlayerAction is server-side state read only by /execute on attacker; Horizon's own server has no Interaction entity and the remote client copy answers only the click
+Interaction.getTarget	skip:other		interact() records the PlayerAction only on the server and only /execute on target reads it; Horizon's own server has no Interaction entity and the remote client copy answers only the click
 Leashable.isLeashed	inline	crates/horizon-client/src/mobs/leash.rs::tick	the mob's extra.leash being set
 Leashable.setDelayedLeashHolderId	inline	crates/horizon-client/src/game/remote.rs::Game::handle_packet	SetEntityLink arm: a holder id not known yet waits as Holder::Mob until the knot arrives (remote_objects.rs)
 Leashable.readLeashData	port	crates/horizon-client/src/mobs/leash.rs::pending_from_nbt	holder UUID or fence knot block; kept pending until the holder exists
@@ -32,7 +32,7 @@ LinearInterpolationHandler.doInterpolate	inline	crates/horizon-client/src/game/r
 LivingEntity.<init>	port	crates/horizon-client/src/mobs.rs::Mob::new	box, health, random yaw
 LivingEntity.canBeAffected	port	crates/horizon-client/src/mobs.rs::Mob::can_be_affected	the three tags (immune_to_infested, immune_to_oozing, ignores_poison_and_regen which is #minecraft:undead) then the class overrides below; asked by addEffect before anything is stored
 LivingEntity.defineSynchedData	port	crates/horizon-client/src/game/lan.rs::mob_meta	gap: player: arrow count (12) and stinger count (13) are never kept or sent, so arrows and bee stingers do not stay stuck in a body
-LivingEntity.hasLandedInLiquid	port	crates/horizon-world/src/living_fall.rs::ImpulseContext::landed_in_liquid	water or lava with getDeltaMovement().y below 9.9999997E-6, from the guest move loop; the grace time still defers it
+LivingEntity.hasLandedInLiquid	port	crates/horizon-world/src/living_fall.rs::has_landed_in_liquid	water or lava with getDeltaMovement().y below 9.9999997E-6, from the guest move loop; the grace time still defers it
 LivingEntity.getDimensions	port	crates/horizon-client/src/mobs/living.rs::dims	getDefaultDimensions(pose).scale(getScale()) for every living entity: the type's box (a class's baby, size or dig dims) with width, height and eye height all times minecraft:scale; a sleeper's 0.2 SLEEPING_DIMENSIONS comes before the scale
 LivingEntity.getScale	port	crates/horizon-client/src/mobs/living.rs::model_scale	the minecraft:scale a client has for any living entity, through sanitizeScale; the server's player reads its own in PlayerMotion::refresh_dimensions (PlayerMotion.scale keeps it for Guest::dimensions)
 LivingEntity.sanitizeScale	inline	crates/horizon-client/src/mobs/living.rs::model_scale	identity for every species Horizon runs as a Mob; Shulker caps the scale at 3 and HappyGhast at 1 (the EnderDragon, always 1, has no Mob)
@@ -60,7 +60,7 @@ LivingEntity.dropFromLootTable	port	crates/horizon-client/src/mobs/drops.rs::rol
 LivingEntity.dropFromEntityInteractLootTable	port	crates/horizon-client/src/game/creatures.rs::Game::interact_armadillo	brush/armadillo is the only table that uses it
 LivingEntity.dropFromShearingLootTable	port	crates/horizon-client/src/game/creatures.rs::Game::interact_mob	sheep by colour; snow golem and bogged in interact_shear_mob; gap: minor: a mooshroom's five mushrooms are hardcoded, not read from the table
 LivingEntity.getFallDamageSound	inline	crates/horizon-client/src/mobs/landing.rs::MobLanding::living_fall_sound	a monster gets entity.hostile.big_fall and entity.hostile.small_fall, anything else the generic pair; a player's comes from landing.rs
-LivingEntity.getHitbox	missing		minor: a rider's hitbox is not cut at its seat height; spear and melee tests use the full box
+LivingEntity.getHitbox	inline	crates/horizon-client/src/mobs/goals.rs::Mob::within_melee_range	the target's box is intersected whole with the attack box; gap: minor: a rider's box is not cut at its seat height (Math.max(seat.y, box.minY)), and spear.rs::hittable_mob_boxes also uses the full box
 LivingEntity.postPiercingAttack	port	crates/horizon-client/src/game/enchant_effects.rs::Game::post_piercing_attack	Lunge's dash after a jab
 LivingEntity.trapdoorUsableAsLadder	port	crates/horizon-world/src/climbing.rs::on_climbable	gap: minor: the player only; a mob's ai.rs::on_climbable checks the climbable tag at its feet, no open trapdoor over a ladder
 LivingEntity.isAlive	port	crates/horizon-client/src/mobs.rs::Mob::alive	not removed and health above zero
@@ -138,7 +138,7 @@ Mob.isNoAi	skip:java		plain field Mob::no_ai
 Mob.isLeftHanded	skip:java		plain field Extra::left_handed
 Mob.getAttackBoundingBox	inline	crates/horizon-client/src/mobs/goals.rs::Mob::within_melee_range	gap: minor: a mounted mob's box is not merged with its mount's
 Mob.removeAfterChangingDimensions	inline	crates/horizon-client/src/game/nether_portal.rs::Game::send_through_portal	the mob moves through as NBT with its leash dropped, so nothing is left to clear
-Mob.onAttributeUpdated	missing		minor: follow_range set at runtime does not resize the pathfinder's visited-node cap (set once in Mob::new)
+Mob.onAttributeUpdated	inline	crates/horizon-client/src/mobs/finalize.rs::refresh	Attr::FollowRange updates the cached follow range then calls update_max_visited_nodes (PathFinder maxVisitedNodes = floor(max(follow_range, required_path_length) * 16)) after set_base, add_modifier and remove_modifier; TEMPT_RANGE is not stored, tempt distances are per-species constants
 Mob.registerDebugValues	skip:debug		debug overlay values
 Mob.swingForAttack	port	crates/horizon-client/src/mobs/ai.rs::Mob::swing_hand_modified	swing duration with haste, conduit power and mining fatigue
 NeutralMob.addPersistentAngerSaveData	port	crates/horizon-client/src/mobs/bee.rs::to_nbt	gap: minor: anger_end_time only; angry_at (the target's UUID) is not saved, and wolves and polar bears keep a tick counter instead

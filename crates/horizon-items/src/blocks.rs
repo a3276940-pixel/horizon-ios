@@ -127,6 +127,13 @@ impl StateFacts {
     pub fn has_class(&self, name: &str) -> bool {
         self.classes.iter().any(|c| &**c == name)
     }
+    /// `BlockState.blocksMotion()`: legacy solidity, except cobweb and
+    /// bamboo sapling, which never block motion.
+    pub fn blocks_motion(&self) -> bool {
+        self.legacy_solid
+            && &*self.name != "minecraft:cobweb"
+            && &*self.name != "minecraft:bamboo_sapling"
+    }
     /// A `SignBlock`'s form, by class: a mod's sign has its template's,
     /// whatever its name.
     pub fn sign_form(&self) -> Option<SignForm> {

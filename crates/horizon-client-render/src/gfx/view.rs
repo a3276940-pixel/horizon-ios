@@ -30,7 +30,11 @@ impl View {
             view: crate::camera::view_matrix(yaw, pitch),
             projection: super::world_projection(fov_degrees, aspect, far),
             aspect,
-            tan_half_fov: (fov_degrees.to_radians() / 2.0).tan(),
+            // The perspective's `h`: `tan(fov * DEG_TO_RAD * 0.5)` on the f32 product,
+            // widened to `Math.tan` (JOML `setPerspective`).
+            tan_half_fov: horizon_core::jmath::tan(f64::from(
+                fov_degrees * horizon_core::geometry::trig::DEG_TO_RAD * 0.5,
+            )) as f32,
         }
     }
 
@@ -116,7 +120,19 @@ mod tests {
             assert_eq!(view.view, crate::camera::view_matrix(yaw, pitch));
             assert_eq!(
                 view.tan_half_fov.to_bits(),
-                (fov.to_radians() / 2.0).tan().to_bits()
+                (horizon_core::jmath::tan(f64::from(
+                    fov * horizon_core::geometry::trig::DEG_TO_RAD * 0.5
+                )) as f32)
+                    .to_bits()
+            );
+            // The projection's scale is built from the same `h`.
+            assert_eq!(
+                view.projection.y_axis.y.to_bits(),
+                (1.0 / view.tan_half_fov).to_bits()
+            );
+            assert_eq!(
+                view.projection.x_axis.x.to_bits(),
+                (1.0 / (view.tan_half_fov * aspect)).to_bits()
             );
             assert_eq!(view.aspect.to_bits(), aspect.to_bits());
         }

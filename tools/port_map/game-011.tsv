@@ -33,7 +33,7 @@ AbstractHorse.positionRider	port	crates/horizon-client/src/game/mounts.rs::Game:
 AbstractHorse.generateMaxHealth	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_health	
 AbstractHorse.generateJumpStrength	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_jump	
 AbstractHorse.generateSpeed	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_speed	
-AbstractHorse.getSlot	missing		minor: /item cannot reach the mount slots horse.0 to horse.14
+AbstractHorse.getSlot	port	crates/horizon-client/src/game/commands/items.rs::Game::slots_named	horse.N (ids 500..514) resolves to Slot::Horse over extra.items for a chested donkey, mule or llama, sized by getInventoryColumns (5 columns for donkey and mule, strength for llama); slot_get/slot_set respect the size and species without a chest have no horse slots
 AbstractHorse.getControllingPassenger	port	crates/horizon-client/src/mobs/equine.rs::controlled	gap: player: a tamed skeleton horse obeys its rider without a saddle
 AbstractHorse.getDismountLocationInDirection	inline	crates/horizon-client/src/game/mounts.rs::Game::dismount_mount	gap: minor: no climb up to 0.75 above the mount and no pose boxes, only block checks beside the mount
 AbstractHorse.getDismountLocationForPassenger	port	crates/horizon-client/src/game/mounts.rs::Game::dismount_mount	gap: minor: tries both sides by the mount's yaw then on top, not by the rider's main arm

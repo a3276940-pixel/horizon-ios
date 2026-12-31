@@ -15,8 +15,9 @@ except ImportError:
     import lab, oracle_harness as harness, test_rust_parity as base, test_model_baking_parity as baking
 
 EVENTS = {
+    # 1.21.5 has no nautilus entity (only its shell item and 26.3 particle).
     'villager': [12, 13, 14, 42],
-    'cow': [18], 'wolf': [6, 7, 18], 'cat': [6, 7, 18], 'parrot': [6, 7], 'nautilus': [6, 7, 18],
+    'cow': [18], 'wolf': [6, 7, 18], 'cat': [6, 7, 18], 'parrot': [6, 7],
     'horse': [6, 7, 18], 'llama': [6, 7, 18], 'camel': [6, 7, 18],
     'ocelot': [40, 41, 18], 'dolphin': [38], 'allay': [18],
 }
@@ -99,10 +100,11 @@ def main():
         sources_sha256=tested, input_sha256=lab.digest(cases_path, 'sha256'),
         client_jar_sha256=lab.digest(jars['client'], 'sha256'), matched_output_lines=len(vanilla),
         libm_tolerated_lines=tolerated, output_sha256=lab.digest(build / 'rust.txt', 'sha256'),
-        scope=('The real client handleEntityEvent of Villager (12, 13, 14, 42), Animal (18, love hearts), TamableAnimal '
+        scope=('The real 1.21.5 client handleEntityEvent of Villager (12, 13, 14, 42), Animal (18, love hearts), TamableAnimal '
                'and AbstractHorse (6, 7, taming), Ocelot (40, 41, trusting), Dolphin (38) and Allay (18), on entities '
                'allocated with a stand-in level, a position, dimensions and a seeded random: the particle type, '
-               'count, positions, motion and draws on the entity random. Which server code fires each event, and '
+               'count, positions, motion and draws on the entity random. 1.21.5 has no nautilus entity, so nautilus '
+               '(a 26.3-only mob) is excluded from both sides. Which server code fires each event, and '
                'the particles themselves once spawned, are covered elsewhere.')))
     print(f'{units:,} entity events, {particles:,} particles match the pinned client ({tolerated} lines within the '
           f'Math.log tolerance): {report}', flush=True)

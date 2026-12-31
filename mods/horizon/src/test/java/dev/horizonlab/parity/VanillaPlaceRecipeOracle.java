@@ -73,7 +73,6 @@ public final class VanillaPlaceRecipeOracle {
                     player.world = world;
                     player.creative = f.get("creative").getAsBoolean();
                     player.advancements = VanillaMenuOracle.make(net.minecraft.server.PlayerAdvancements.class);
-                    VanillaMenuOracle.set(player.advancements, net.minecraft.server.PlayerAdvancements.class, "activeTriggers", new IdentityHashMap<>());
                     VanillaMenuOracle.set(player, ServerPlayer.class, "connection", VanillaMenuOracle.make(VanillaMenuOracle.Connection.class));
                     var inv = new Inventory(player, new EntityEquipment());
                     player.inv = inv;

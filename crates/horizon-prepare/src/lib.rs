@@ -56,7 +56,7 @@ pub const SCHEMA: i64 = 7;
 /// the preparer and fails when the output is not the one output-versions.txt gives this number
 /// (`python3 tools/prepare_output.py check`). The launcher reads this line from the version
 /// folder's sources: keep it on one line, as it is.
-pub const OUTPUT_VERSION: u32 = 3;
+pub const OUTPUT_VERSION: u32 = 5;
 
 /// Digest of this crate's sources (build.rs): the launcher prepares a version in-process when
 /// that version ships these same sources, and runs the version's own binary otherwise.
@@ -1504,13 +1504,7 @@ fn worldgen_bundles(run: &Run) -> Result<(), String> {
         let data = zip_bytes(&mut server.clone(), name)?;
         write_if_changed(&out.join("structure/minecraft").join(relative), &data)
     })?;
-    let reference = run
-        .local
-        .join("minecraft")
-        .join(worldgen1215::REFERENCE_VERSION)
-        .join("jars/server-game.jar");
-    let facts = read_json(&run.resources.join("facts.json"))?;
-    write_worldgen_bundles(&run.server, &run.client, &reference, &facts, &out)?;
+    write_worldgen_bundles(&run.server, &run.client, &out)?;
     (run.log)(&format!(
         "Wrote the world generator's bundle{}",
         took(started)
@@ -1518,29 +1512,22 @@ fn worldgen_bundles(run: &Run) -> Result<(), String> {
     Ok(())
 }
 
-/// The bundles of [`WORLDGEN_BUNDLES`] in `out`: 1.21.5's world generation data, in the forms
-/// the generator reads ([`worldgen1215`]). Its terrain registries come from `reference`, 26.3's
-/// server jar, whose terrain is 1.21.5's (docs/port-1.21.5-worldgen.md).
+/// The bundles of [`WORLDGEN_BUNDLES`] in `out`: 1.21.5's native world generation data from the
+/// pinned server (and client) jars, in the forms the generator reads ([`worldgen1215`]).
+/// 1.21.5 has no material rule/condition registries, so those bundles are empty; the runtime
+/// adapts each noise settings file's inline `surface_rule`.
 pub fn write_worldgen_bundles(
     server: &Path,
     client: &Path,
-    reference: &Path,
-    facts: &Value,
     out: &Path,
 ) -> Result<(), String> {
     mkdir(out)?;
     let mut server = open_zip(server)?;
     let mut client = open_zip(client)?;
-    let mut reference = worldgen1215::open_reference(reference)?;
     let names = zip_names(&server)?;
     let has_folder = |folder: &str| names.iter().any(|n| n.starts_with(folder));
     let mut bundles = Vec::new();
     for (name, path) in WORLDGEN_BUNDLES {
-        if worldgen1215::TERRAIN.contains(&name) {
-            let prefix = format!("data/minecraft/{path}/");
-            bundles.push((name, json_resources(&mut reference, &prefix)?));
-            continue;
-        }
         // 1.21.5 keeps configured carvers and features under their old folder names, and has
         // no block state provider registry nor feature tags (providers are inline in features).
         let path = match path {
@@ -1572,8 +1559,7 @@ pub fn write_worldgen_bundles(
         }
         bundles.push((name, resources));
     }
-    let carvers = json_resources(&mut server, "data/minecraft/worldgen/configured_carver/")?;
-    worldgen1215::translate(&mut bundles, facts, &carvers)?;
+    worldgen1215::translate(&mut bundles)?;
     for (name, resources) in bundles {
         write_text(
             &out.join(format!("{name}.json")),

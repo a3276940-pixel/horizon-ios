@@ -11,10 +11,38 @@ use super::{
 };
 use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_world::nbt::Tag;
 use std::f32::consts::PI;
 
 // Vex state: `flag` charging, `counter2` the owner's mob id (0 none),
 // `home` the bound origin, `egg_time` the life left (-1 unlimited).
+/// The transient tag key carrying `Vex.owner` through `restoreFrom`: the
+/// owner is not saved to disk, only copied when a vex crosses dimensions.
+const RESTORE_OWNER: &str = "horizon:vex_owner";
+
+/// `Vex.restoreFrom`: puts back the old vex's owner, which `Vex` does not save
+/// to NBT. `add_restore_owner` writes this transient key into a moving tag and
+/// `restore_from` consumes it after loading the new entity.
+pub fn restore_from(m: &mut Mob, tag: &mut Tag) {
+    if m.species() != Species::Vex {
+        return;
+    }
+    if let Tag::Compound(c) = tag
+        && let Some(Tag::Int(owner)) = c.remove(&RESTORE_OWNER.into())
+    {
+        m.extra.counter2 = owner;
+    }
+}
+/// The old side of `Vex.restoreFrom`: write the vex's owner id into the tag
+/// carried across the dimension by `Entity.teleportCrossDimension`.
+pub fn add_restore_owner(m: &Mob, tag: &mut Tag) {
+    if m.species() == Species::Vex
+        && m.extra.counter2 != 0
+        && let Tag::Compound(c) = tag
+    {
+        c.insert(RESTORE_OWNER.into(), Tag::Int(m.extra.counter2));
+    }
+}
 
 pub fn register(m: &mut Mob) {
     m.no_gravity = true;
@@ -289,5 +317,58 @@ mod angle_tests {
     fn the_yaw_is_the_float_product_of_mths_arctangent() {
         assert_eq!(facing_yaw(0.31, -0.77).to_bits(), 0xc31e1215);
         assert_eq!(facing_yaw(-1.4, 0.2).to_bits(), 0x42a3bd65);
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use crate::mobs::sensor_scan_tests::kind;
+    use std::sync::Arc;
+
+    fn mob(species: Species, owner: i32) -> Mob {
+        let mut kind = kind();
+        let k = Arc::make_mut(&mut kind);
+        k.species = species;
+        k.id = match species {
+            Species::Vex => "minecraft:vex".into(),
+            _ => "minecraft:cow".into(),
+        };
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        m.extra.counter2 = owner;
+        m
+    }
+
+    #[test]
+    fn a_vex_keeps_its_owner_across_a_dimension_move() {
+        let old = mob(Species::Vex, 42);
+        let mut tag = Tag::Compound(Default::default());
+        add_restore_owner(&old, &mut tag);
+        assert_eq!(tag.get(RESTORE_OWNER), Some(&Tag::Int(42)));
+
+        let mut new = mob(Species::Vex, 0);
+        restore_from(&mut new, &mut tag);
+        assert_eq!(new.extra.counter2, 42, "`Vex.restoreFrom` copies the owner");
+        assert!(
+            tag.get(RESTORE_OWNER).is_none(),
+            "the transient key is consumed"
+        );
+
+        // No owner writes nothing; a plain load keeps its own default.
+        let fresh = mob(Species::Vex, 0);
+        let mut plain = Tag::Compound(Default::default());
+        add_restore_owner(&fresh, &mut plain);
+        assert!(plain.get(RESTORE_OWNER).is_none());
+        let mut keep = mob(Species::Vex, 7);
+        restore_from(&mut keep, &mut plain);
+        assert_eq!(keep.extra.counter2, 7);
+
+        // A non-vex neither writes nor consumes the key.
+        let mut cow = mob(Species::Cow, 0);
+        let mut cow_tag = Tag::Compound(Default::default());
+        add_restore_owner(&old, &mut cow_tag);
+        restore_from(&mut cow, &mut cow_tag);
+        assert_eq!(cow.extra.counter2, 0);
+        assert!(cow_tag.get(RESTORE_OWNER).is_some());
     }
 }

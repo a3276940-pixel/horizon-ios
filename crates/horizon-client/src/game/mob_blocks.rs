@@ -7,6 +7,7 @@ use horizon_client::{
     mesher::Vertex,
     mobs::{Mob, Species, render},
 };
+use horizon_core::geometry::trig::{self, Mth};
 
 /// `CarriedBlockLayer.submit`: block models use coordinates in [0, 1].
 fn carried_block_matrix(base: glam::Mat4) -> glam::Mat4 {
@@ -93,26 +94,18 @@ impl Game<'_> {
         };
         let age = (APPARITION_TICKS - left) as f32 + alpha as f32;
         let t = (age / APPARITION_TICKS as f32).clamp(0.0, 1.0);
-        let fade = 0.05 + 0.5 * (t * std::f32::consts::PI).sin();
+        let fade = 0.05 + 0.5 * (t * std::f32::consts::PI).msin();
         let color = (((fade * 255.0) as u32) << 24) | 0x00FF_FFFF;
-        let (yaw, pitch) = (self.yaw.to_radians(), self.pitch.to_radians());
-        let forward = glam::Vec3::new(
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        );
-        let right = forward.cross(glam::Vec3::Y).normalize_or_zero();
-        let up = right.cross(forward).normalize_or_zero();
-        // The camera's rotation: local +x right, +y up, +z behind.
-        let camera = glam::Mat4::from_cols(
-            right.extend(0.0),
-            up.extend(0.0),
-            (-forward).extend(0.0),
-            glam::Vec4::W,
-        );
+        // MobAppearanceParticle.renderCustom: the camera's rotation and the
+        // dragon's own X turn: local +x right, +y up, +z behind.
+        let mut camera = horizon_client::camera::joml::Mat4::IDENTITY;
+        camera.rotation(self.camera_orientation_joml());
+        let camera = camera.to_glam();
+        let mut rx = horizon_client::camera::joml::Mat4::IDENTITY;
+        rx.rotate_x((60.0 - 150.0 * t) * trig::DEG_TO_RAD);
         let k = 0.425_531_92;
         let m = camera
-            * glam::Mat4::from_rotation_x((60.0 - 150.0 * t).to_radians())
+            * rx.to_glam()
             * glam::Mat4::from_scale(glam::Vec3::new(k, -k, -k))
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.56, 3.5));
         let poses = horizon_client::mobs::anim::Poses::new(&kind.model);

@@ -111,3 +111,39 @@ fn an_error_exits_1_and_names_the_crash_report_under_home() {
     assert!(!start.join("saves").exists() && !start.join("options.txt").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_explicit_player_dir_takes_the_crash_report_over_home() {
+    let dir = scratch("player-dir");
+    let start = dir.join("start");
+    std::fs::create_dir_all(&start).unwrap();
+    let output = run(
+        &start,
+        &[
+            "--home",
+            "../my home",
+            "--player-dir",
+            "../my player",
+            "--game-dir",
+            "../my game",
+            "--resources",
+            "../no resources",
+            "--offscreen",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let line = last_stderr_line(&output);
+    let report = line
+        .strip_prefix("Horizon: crash report saved to ")
+        .unwrap_or_else(|| panic!("last stderr line: {line}"));
+    let report = Path::new(report);
+    assert!(report.is_file(), "{}", report.display());
+    assert_eq!(
+        std::fs::canonicalize(report.parent().unwrap()).unwrap(),
+        std::fs::canonicalize(dir.join("my player/crash-reports")).unwrap()
+    );
+    assert!(!dir.join("my home/crash-reports").exists());
+    assert!(dir.join("my player/logs/latest.log").is_file());
+    assert!(!dir.join("my home/logs").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

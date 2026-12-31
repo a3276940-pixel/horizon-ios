@@ -72,7 +72,7 @@ def run_case(command, out, label, structures):
     try:
         server.wait_for(r'Done \(')
         reply('tick freeze')
-        reply('gamerule minecraft:spawn_mobs false')
+        reply('gamerule doMobSpawning false')
         reply('forceload add -32 -32 63 63')
         deadline = time.monotonic() + 300
         while True:

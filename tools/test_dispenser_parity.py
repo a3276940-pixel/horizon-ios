@@ -14,7 +14,9 @@ unseeded random (vanilla marks it "~") is compared within its spread.
 import json
 import os
 import random
+import re
 import subprocess
+import time
 try:
     from . import block_update_harness as h, lab, test_rust_parity as base
     from .integration_env import run_game
@@ -151,12 +153,12 @@ for _block in ('stone', 'slime_block', 'oak_planks', 'packed_ice', 'soul_sand', 
 SWALLOWED = ['tnt', 'stone', 'slime_block', 'magma_block', 'white_wool', 'iron_block']
 
 
-def item_choice(rng, kind):
-    item = rng.choice(ITEMS[kind])
+def item_choice(rng, kind, items=ITEMS, woods=WOODS):
+    item = rng.choice(items[kind])
     if item == 'BOAT':
-        return plain(rng.choice(WOODS) + '_boat')
+        return plain(rng.choice(woods) + '_boat')
     if item == 'CHEST_BOAT':
-        return plain(rng.choice(WOODS) + '_chest_boat')
+        return plain(rng.choice(woods) + '_chest_boat')
     return item
 
 
@@ -170,7 +172,7 @@ class States:
         if not props:
             return best
         for index in self.facts.by_block[name]:
-            have = self.facts.states[index][4].get('properties', {})
+            have = self.facts.properties(index)
             if all(have.get(k) == v for k, v in props.items()):
                 return index
         raise KeyError((name, props))
@@ -226,7 +228,7 @@ def build_scene(cells, states, rng, scene, front, facing):
 def halves(states, name):
     """Whether a block comes in an upper and a lower half (tall plants, dripleaves, pitchers)."""
     name = name if ':' in name else 'minecraft:' + name
-    return any(states.facts.states[i][4].get('properties', {}).get('half') == 'upper' for i in states.facts.by_block[name])
+    return any(states.facts.properties(i).get('half') == 'upper' for i in states.facts.by_block[name])
 
 
 def front_state(states, rng, name):
@@ -240,13 +242,40 @@ def front_state(states, rng, name):
     return states.get(name)
 
 
-def cases(facts, count, seed, only):
+def cases(facts, count, seed, only, resources=None):
     rng = random.Random(seed)
     states = States(facts)
-    kinds = list(ITEMS)
+    item_pool, woods, front_pool, front_for_pool, below_pool, targets, scenes = ITEMS, WOODS, FRONT, FRONT_FOR, BELOW, TARGETS, SCENES
+    if resources is not None:
+        item_ids = set(json.loads((resources / 'items.json').read_text()))
+        entity_ids = set(json.loads((resources / 'entity-types.json').read_text()))
+        block_ids = set(facts.defaults)
+
+        def item_ok(spec):
+            if spec in ('BOAT', 'CHEST_BOAT'):
+                return True
+            match = re.search(r'id:"([^"]+)"', spec)
+            return match is None or match.group(1) in item_ids
+
+        def block_ok(name):
+            return name == 'air' or 'minecraft:' + name in block_ids
+
+        item_pool = {kind: [spec for spec in specs if item_ok(spec)] for kind, specs in ITEMS.items()}
+        item_pool = {kind: specs for kind, specs in item_pool.items() if specs}
+        woods = [wood for wood in WOODS if 'minecraft:' + wood + '_boat' in item_ids
+                 and 'minecraft:' + wood + '_chest_boat' in item_ids]
+        front_pool = {kind: [name for name in names if block_ok(name)] for kind, names in FRONT.items()}
+        front_for_pool = {key: [name for name in names if block_ok(name)] for key, names in FRONT_FOR.items()}
+        below_pool = [name for name in BELOW if block_ok(name)]
+        targets = {key: [name for name in names if 'minecraft:' + name in entity_ids] for key, names in TARGETS.items()}
+        targets = {key: names for key, names in targets.items() if names}
+        scenes = {key: [name for name in names if name != 'copper_golem' or 'minecraft:copper_golem' in entity_ids]
+                  for key, names in SCENES.items()}
+        scenes = {key: names for key, names in scenes.items() if names}
+    kinds = list(item_pool)
     for n in range(count):
         kind = kinds[n % len(kinds)]
-        item = item_choice(rng, kind)
+        item = item_choice(rng, kind, item_pool, woods)
         if only and only not in item:
             continue
         bare = item.split('"')[1].split(':')[1]
@@ -256,7 +285,7 @@ def cases(facts, count, seed, only):
         dx, dy, dz = STEP[facing]
         front = (dx, dy, dz)
         below = (dx, dy - 1, dz)
-        palette = FRONT_FOR[bare] if bare in FRONT_FOR and rng.random() < 0.8 else FRONT[kind]
+        palette = front_for_pool[bare] if bare in front_for_pool and rng.random() < 0.8 else front_pool[kind]
         front_name = rng.choice(palette)
         if facing == 'up' and front_name in ROOTED:
             # Nothing grows out of a dispenser: vanilla never lets these stand on one.
@@ -267,15 +296,15 @@ def cases(facts, count, seed, only):
                 front_name = 'air'
             else:
                 # The upper half matches the lower one in everything but its half.
-                lower = states.facts.states[states.get(front_name)][4].get('properties', {})
+                lower = states.facts.properties(states.get(front_name))
                 h.put(cells, above, states.get(front_name, **{**lower, 'half': 'upper'}))
         if front_name != 'air':
             h.put(cells, front, front_state(states, rng, front_name))
         if below != (0, 0, 0) and rng.random() < 0.8:
-            name = rng.choice(BELOW)
+            name = rng.choice(below_pool)
             if name != 'air':
                 h.put(cells, below, front_state(states, rng, name))
-        scene = rng.choice(SCENES[bare]) if bare in SCENES and rng.random() < 0.45 else None
+        scene = rng.choice(scenes[bare]) if bare in scenes and rng.random() < 0.45 else None
         # A few random blocks around (portal frames, fire supports, neighbours).
         for _ in range(rng.randrange(0, 6)):
             at = (rng.randrange(-2, 3), rng.randrange(-2, 3), rng.randrange(-2, 3))
@@ -293,10 +322,10 @@ def cases(facts, count, seed, only):
         case.pop('thundering', None)
         if rng.random() < 0.08:
             case['rules'] = {'tnt_explodes': False}
-        if kind in ('equipment', 'swallow') or (bare in TARGETS and rng.random() < 0.5):
+        if kind in ('equipment', 'swallow') or (bare in targets and rng.random() < 0.5):
             entities = []
             for _ in range(rng.choice([1, 1, 1, 2])):
-                target = {'type': 'minecraft:' + rng.choice(TARGETS.get(bare, ['zombie'])),
+                target = {'type': 'minecraft:' + rng.choice(targets.get(bare, ['zombie'])),
                           'pos': [dx + 0.5, dy + rng.choice([0.0, 0.0, 0.25]), dz + 0.5], 'yaw': rng.choice([0.0, 90.0, 180.0])}
                 for flag, odds in (('baby', 0.2), ('tame', 0.6), ('sheared', 0.25), ('chest', 0.15), ('loot', 0.5), ('brown', 0.3)):
                     if rng.random() < odds:
@@ -407,7 +436,7 @@ def main():
     resources = lab.LOCAL / 'horizon-client' / lock['minecraft']['version']
     work = lab.LOCAL / 'dispenser-parity'
     work.mkdir(parents=True, exist_ok=True)
-    all_cases = list(cases(facts, args.count, args.seed, args.only))
+    all_cases = list(cases(facts, args.count, args.seed, args.only, resources))
     (work / 'cases.jsonl').write_text(''.join(json.dumps(case) + '\n' for case in all_cases))
     classes = work / 'classes'
     classes.mkdir(exist_ok=True)
@@ -415,12 +444,25 @@ def main():
     java_root = lab.ROOT / 'mods/horizon/src/test/java'
     run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none', '-sourcepath', str(java_root), '-nowarn',
          '-cp', dependencies, '-d', str(classes), str(java_root / 'dev/horizonlab/parity/VanillaDispenserOracle.java')])
-    run(['java', '-Xmx3G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaDispenserOracle',
-         str(resources), str(work / 'cases.jsonl'), str(work / 'native.txt')])
     run(['cargo', 'build', '-q', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], cwd=lab.ROOT,
         env={**os.environ, 'CARGO_BUILD_JOBS': os.environ.get('CARGO_BUILD_JOBS', '3')})
-    run([str(lab.cargo_target() / 'fast/horizon-client'), '--resources', str(resources)], cwd=work,
-        env=lab.game_env(HORIZON_DISPENSE_FIXTURE=f'{work / "cases.jsonl"},{work / "rust.txt"}'))
+    from concurrent.futures import ThreadPoolExecutor
+    def side(name, command, **kwargs):
+        base._parallel_marker({'name': name, 'event': 'start', 'pid': os.getpid(), 'at': time.time()})
+        try:
+            return run(command, **kwargs)
+        finally:
+            base._parallel_marker({'name': name, 'event': 'end', 'pid': os.getpid(), 'at': time.time()})
+    with ThreadPoolExecutor(2) as pool:
+        futures = [
+            pool.submit(side, 'native', ['java', '-Xmx3G', '-cp', str(classes) + os.pathsep + dependencies,
+                                         'dev.horizonlab.parity.VanillaDispenserOracle', str(resources),
+                                         str(work / 'cases.jsonl'), str(work / 'native.txt')]),
+            pool.submit(side, 'rust', [str(lab.cargo_target() / 'fast/horizon-client'), '--resources', str(resources)],
+                        cwd=work, env=lab.game_env(HORIZON_DISPENSE_FIXTURE=f'{work / "cases.jsonl"},{work / "rust.txt"}')),
+        ]
+        for future in futures:
+            future.result()
     # Loot table names (D) are vanilla's bookkeeping; the drops themselves are compared.
     ignore = tuple(prefix + ' ' for prefix in args.ignore.split(',') if prefix) + ('D ',)
     native = h.split_cases((work / 'native.txt').read_text(), ignore)

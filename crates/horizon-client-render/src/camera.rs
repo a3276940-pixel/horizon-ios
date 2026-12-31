@@ -93,9 +93,10 @@ pub mod joml {
     const TAU: f32 = std::f32::consts::TAU;
     const HALF_PI: f32 = std::f32::consts::FRAC_PI_2;
 
-    /// `Math.sin(float)`: `java.lang.Math.sin` narrowed.
+    /// `Math.sin(float)`: `java.lang.Math.sin` narrowed. On x86-64 HotSpot that is the Intel
+    /// stub table [`horizon_core::jmath::sin`] models, not the platform libm.
     pub fn sin(rad: f32) -> f32 {
-        f64::from(rad).sin() as f32
+        horizon_core::jmath::sin(f64::from(rad)) as f32
     }
     /// `Math.cosFromSin(float, float)`.
     pub fn cos_from_sin(sin: f32, angle: f32) -> f32 {
@@ -385,9 +386,8 @@ pub mod joml {
 use joml::{Mat4, Quat};
 
 /// `Camera.getViewRotationMatrix` to the last bit: `Matrix4f.rotation` of the conjugate of
-/// `setRotation`'s quaternion, and its JOML `invert()`. `view_matrix` turns the same quaternion
-/// into a matrix by glam's formula, which differs in the last bits (1.0 for 0.99999994, 6e-8 for
-/// 0).
+/// `setRotation`'s quaternion, and its JOML `invert()`. `view_matrix` returns the same
+/// `Matrix4f.rotation` (the view rotation) as glam's matrix.
 pub fn view_rotation_matrix(yaw: f32, pitch: f32) -> (glam::Mat4, glam::Mat4) {
     let q = Quat::rotation_yxz(PI - yaw * DEG_TO_RAD, -pitch * DEG_TO_RAD, 0.0);
     let mut m = Mat4::IDENTITY;
@@ -403,9 +403,9 @@ pub fn view_rotation_matrix(yaw: f32, pitch: f32) -> (glam::Mat4, glam::Mat4) {
 
 /// Camera-relative world view used by terrain, sky and the first-person hand.
 pub fn view_matrix(yaw: f32, pitch: f32) -> glam::Mat4 {
-    // Vanilla uses the conjugate of Camera.rotation, not a world-up look-at.
-    let q = Quat::rotation_yxz(PI - yaw * DEG_TO_RAD, -pitch * DEG_TO_RAD, 0.0);
-    glam::Mat4::from_quat(glam::Quat::from_xyzw(-q.x, -q.y, -q.z, q.w))
+    // Vanilla uses the conjugate of Camera.rotation, not a world-up look-at, and builds the
+    // matrix with JOML's `Matrix4f.rotation(quaternion)` formula.
+    view_rotation_matrix(yaw, pitch).0
 }
 
 /// `CameraType`.
@@ -1046,7 +1046,8 @@ mod tests {
         let (min, max) = super::near_plane_bounds(70.0, 1600.0, 900.0, 0.0, 0.0, far);
         let depth = f64::from(far * 0.05 / (2.0 * far - 0.05));
         assert!((min[2] - depth).abs() < 1e-4 && (max[2] - depth).abs() < 1e-4);
-        let half_height = depth * 35.0f64.to_radians().tan();
+        let half_height =
+            depth * horizon_core::jmath::tan(f64::from(35.0f32 * trig::DEG_TO_RAD));
         assert!((max[1] - half_height).abs() < 1e-4 && (min[1] + half_height).abs() < 1e-4);
         let half_width = half_height * 1600.0 / 900.0;
         assert!((max[0] - half_width).abs() < 1e-3 && (min[0] + half_width).abs() < 1e-3);

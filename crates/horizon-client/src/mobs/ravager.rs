@@ -49,6 +49,10 @@ pub fn register(m: &mut Mob) {
 pub fn immobile(m: &Mob) -> bool {
     m.extra.counter > 0 || m.extra.counter2 > 0 || m.extra.anim_ticks > 0
 }
+/// `Ravager.hasLineOfSight`: a stunned or roaring ravager sees no target.
+pub fn has_line_of_sight(m: &Mob) -> bool {
+    m.extra.counter2 <= 0 && m.extra.anim_ticks <= 0
+}
 /// `Ravager.doHurtTarget`: the bite animation (entity event 4 for clients).
 pub fn on_attack(m: &mut Mob, events: &mut Vec<MobEvent>) {
     m.extra.counter = 10;

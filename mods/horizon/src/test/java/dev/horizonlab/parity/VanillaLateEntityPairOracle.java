@@ -5,7 +5,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.server.level.*;
 import net.minecraft.world.entity.*;
-import net.minecraft.world.entity.projectile.arrow.ThrownTrident;
+import net.minecraft.world.entity.projectile.ThrownTrident;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.Vec3;
 
@@ -13,14 +13,9 @@ import net.minecraft.world.phys.Vec3;
 public final class VanillaLateEntityPairOracle {
     static class World extends ServerLevel {
         World() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
-        @Override public int getNextEntityId() { return 37; }
+        public int getNextEntityId() { return 37; }
     }
-    static List<Packet<? super ClientGamePacketListener>> packets = new ArrayList<>();
-    static class Sync implements ServerEntity.Synchronizer {
-        public void sendToTrackingPlayers(Packet<? super ClientGamePacketListener> p) { packets.add(p); }
-        public void sendToTrackingPlayersAndSelf(Packet<? super ClientGamePacketListener> p) { packets.add(p); }
-        public void sendToTrackingPlayersFiltered(Packet<? super ClientGamePacketListener> p, java.util.function.Predicate<ServerPlayer> filter) { packets.add(p); }
-    }
+    static List<Packet<?>> packets = new ArrayList<>();
     static int ticks(ServerEntity s) throws Exception {
         var f = ServerEntity.class.getDeclaredField("tickCount"); f.setAccessible(true); return f.getInt(s);
     }
@@ -51,18 +46,18 @@ public final class VanillaLateEntityPairOracle {
         net.minecraft.SharedConstants.tryDetectVersion(); net.minecraft.server.Bootstrap.bootStrap();
         var u=Class.forName("sun.misc.Unsafe");var f=u.getDeclaredField("theUnsafe");f.setAccessible(true);
         var unsafe=f.get(null); var level=(World)u.getMethod("allocateInstance",Class.class).invoke(unsafe,World.class);
-        Items.TRIDENT.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
-        var ground = net.minecraft.world.entity.projectile.arrow.AbstractArrow.class.getDeclaredMethod("setInGround",boolean.class);
+        Compat1215.setItemComponents(Items.TRIDENT, DataComponentMap.EMPTY);
+        var ground = net.minecraft.world.entity.projectile.AbstractArrow.class.getDeclaredMethod("setInGround",boolean.class);
         ground.setAccessible(true);
         try (var out = new java.io.PrintWriter(java.nio.file.Files.newBufferedWriter(java.nio.file.Path.of(args[0])))) {
-            out.println("type "+net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getId(EntityTypes.TRIDENT));
+            out.println("type "+net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getId(EntityType.TRIDENT));
             int index=0;
             for (var pos : new Vec3[]{new Vec3(.5,65.5,.5),new Vec3(-.123456789,64.125,-.5)})
             for (var velocity : new Vec3[]{new Vec3(.25,0,0),Vec3.ZERO,new Vec3(.25,-.5,.125)})
             for (boolean landed : new boolean[]{false,true}) {
-                var t = new ThrownTrident(EntityTypes.TRIDENT, level);
+                var t = new ThrownTrident(EntityType.TRIDENT, level);
                 t.setId(37); t.setUUID(new UUID(0,37)); t.setPos(pos); t.setDeltaMovement(velocity);
-                var tracker = new ServerEntity(level,t,UpdateInterval.periodic(20),true,new Sync());
+                var tracker = new ServerEntity(level,t,20,true,p -> packets.add(p),(p,ignored) -> packets.add(p));
                 tracker.sendPairingData(null,packets::add); dump(out,index,"pair",tracker,0);
                 t.setPos(pos.add(.25,0,0)); t.setDeltaMovement(Vec3.ZERO); ground.invoke(t,landed);
                 tracker.sendChanges(); dump(out,index,"change",tracker,1);

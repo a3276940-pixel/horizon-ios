@@ -13,7 +13,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.util.RandomSource;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.chunk.Strategy;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.PositionalRandomFactory;
@@ -23,7 +23,7 @@ import net.minecraft.util.Mth;
 /** Original test adapter. Calls downloaded vanilla classes, never reimplements them. */
 public final class VanillaCoreOracle {
     private static final int[] BOUNDS = {1, 2, 3, 16, 31, 256, 65537, 1073741825, Integer.MAX_VALUE, 0, -1};
-    private static final Strategy<Object> BLOCKS = Strategy.createForBlockStates(new IdMapper<>());
+    private static final PalettedContainer.Strategy BLOCKS = PalettedContainer.Strategy.SECTION_STATES;
 
     private static int integer(StringTokenizer args) { return Integer.parseInt(args.nextToken()); }
     private static long longValue(StringTokenizer args) { return Long.parseLong(args.nextToken()); }
@@ -95,14 +95,14 @@ public final class VanillaCoreOracle {
                 SectionPos section = SectionPos.of(p);
                 long sp = section.asLong();
                 SectionPos sd = SectionPos.of(sp);
-                ChunkPos chunk = ChunkPos.containing(p);
-                long cp = chunk.pack();
-                ChunkPos cd = ChunkPos.unpack(cp);
+                ChunkPos chunk = new ChunkPos(p);
+                long cp = chunk.toLong();
+                ChunkPos cd = new ChunkPos(cp);
                 short relative = SectionPos.sectionRelativePos(p);
                 BlockPos rebuilt = section.relativeToBlockPos(relative);
                 out.printf("position %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d%n",
                     packed, decoded.getX(), decoded.getY(), decoded.getZ(), sp, sd.x(), sd.y(), sd.z(),
-                    cp, cd.x(), cd.z(), chunk.getRegionX(), chunk.getRegionZ(), chunk.getRegionLocalX(), chunk.getRegionLocalZ(),
+                    cp, cd.x, cd.z, chunk.getRegionX(), chunk.getRegionZ(), chunk.getRegionLocalX(), chunk.getRegionLocalZ(),
                     Short.toUnsignedInt(relative), BLOCKS.getIndex(p.getX() & 15, p.getY() & 15, p.getZ() & 15),
                     rebuilt.getX(), rebuilt.getY(), rebuilt.getZ(), offset.getX(), offset.getY(), offset.getZ());
             }
@@ -133,7 +133,11 @@ public final class VanillaCoreOracle {
                 if (len > 0) imported.set(len - 1, 0);
                 for (int i = 0; i < words.length; i++) out.println("import_word " + i + " " + words[i]);
                 for (int value : new int[]{0, 1, (int) mask}) {
-                    imported.fill(value);
+                    // 1.21.5's SimpleBitStorage has no fill(int); reproduce 26.3's word fill over its raw words.
+                    if (value < 0 || (long) value > mask) throw new IllegalArgumentException();
+                    long pattern = value & mask;
+                    for (int shift = bits; shift < 64; shift <<= 1) pattern |= pattern << shift;
+                    Arrays.fill(imported.getRaw(), pattern);
                     for (int i = 0; i < words.length; i++) out.println("fill " + value + " " + i + " " + words[i]);
                 }
                 long[] before = storage.getRaw().clone();

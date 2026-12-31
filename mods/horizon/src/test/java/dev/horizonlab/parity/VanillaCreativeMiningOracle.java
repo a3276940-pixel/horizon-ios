@@ -33,7 +33,7 @@ public final class VanillaCreativeMiningOracle {
                 tool.add("rules", new com.google.gson.JsonArray());
                 components.set(DataComponents.TOOL, Tool.CODEC.parse(JsonOps.INSTANCE, tool).getOrThrow());
             }
-            item.builtInRegistryHolder().bindComponents(components.build());
+            Compat1215.setItemComponents(item, components.build());
         }
         var unsafeClass = Class.forName("sun.misc.Unsafe");
         var unsafeField = unsafeClass.getDeclaredField("theUnsafe");

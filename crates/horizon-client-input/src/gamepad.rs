@@ -312,7 +312,6 @@ pub const ACTIONS: &[(&str, Option<Button>)] = &[
     ("key.playerlist", Some(Button::Select)),
     ("key.command", None),
     ("key.screenshot", None),
-    ("key.toggleGui", None),
     ("key.smoothCamera", None),
 ];
 

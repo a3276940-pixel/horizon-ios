@@ -19,6 +19,7 @@ use horizon_core::{
 
 pub(crate) mod alternate_current;
 mod experimental;
+pub(crate) mod wire_turbo;
 
 const SIGNAL_ORDER: [Direction; 6] = [
     Direction::Down,
@@ -446,6 +447,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         orientation: Option<super::orientation::Orientation>,
         update_shape: bool,
     ) {
+        // Carpet's `fastRedstoneDust` inject-cancels `updatePowerStrength` at HEAD,
+        // ahead of Alternate Current's cancel and the experimental evaluator.
+        if self.level.fast_redstone_dust() {
+            self.update_surrounding_redstone(pos, state);
+            return;
+        }
         // Alternate Current cancels `updatePowerStrength` at HEAD when it is on.
         if self.level.alternate_current().is_some() {
             return;

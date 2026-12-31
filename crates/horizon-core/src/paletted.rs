@@ -291,6 +291,61 @@ impl PalettedContainer {
             }
         }
     }
+    /// `PalettedContainer.getAll`: visits each distinct value held by at
+    /// least one entry once; unused palette entries are skipped.
+    pub fn get_all(&self, mut consumer: impl FnMut(u32)) {
+        let entries = self.strategy.entries();
+        match &self.palette {
+            Palette::Single(value) => consumer(*value),
+            Palette::List(list) => {
+                let mut seen = vec![false; list.len()];
+                for i in 0..entries {
+                    let id = self.raw(i);
+                    if !seen[id] {
+                        seen[id] = true;
+                        consumer(list[id]);
+                    }
+                }
+            }
+            Palette::Global => {
+                let mut seen = std::collections::HashSet::new();
+                for i in 0..entries {
+                    let value = self.raw(i) as u32;
+                    if seen.insert(value) {
+                        consumer(value);
+                    }
+                }
+            }
+        }
+    }
+    /// `PalettedContainer.count`: how many entries hold each value, calling
+    /// `consumer(value, count)` once per stored palette id that is used.
+    pub fn count(&self, mut consumer: impl FnMut(u32, u32)) {
+        let entries = self.strategy.entries();
+        match &self.palette {
+            Palette::Single(value) => consumer(*value, entries as u32),
+            Palette::List(list) => {
+                let mut counts = vec![0u32; list.len()];
+                for i in 0..entries {
+                    counts[self.raw(i)] += 1;
+                }
+                for (id, &count) in counts.iter().enumerate() {
+                    if count != 0 {
+                        consumer(list[id], count);
+                    }
+                }
+            }
+            Palette::Global => {
+                let mut counts: std::collections::HashMap<u32, u32> = Default::default();
+                for i in 0..entries {
+                    *counts.entry(self.raw(i) as u32).or_default() += 1;
+                }
+                for (value, count) in counts {
+                    consumer(value, count);
+                }
+            }
+        }
+    }
     /// The value when every entry is equal, without the palette having to be
     /// minimal.
     pub fn uniform(&self) -> Option<u32> {
@@ -1260,6 +1315,65 @@ mod tests {
             );
         }
         DENSE_IDS.with(|t| assert!(t.borrow().iter().all(|&slot| slot == 0)));
+    }
+    #[test]
+    fn get_all_and_count_match_a_plain_scan() {
+        let mut state = 0x5EED_1234_ABCD_9876u64;
+        for (strategy, distinct) in [
+            (BLOCKS, 1u64),
+            (BLOCKS, 5),
+            (BLOCKS, 40),
+            (BLOCKS, 3000),
+            (BIOMES, 1),
+            (BIOMES, 4),
+            (BIOMES, 40),
+        ] {
+            let entries = strategy.entries();
+            let step = if distinct <= 1 { 1 } else { 3 };
+            let values: Vec<u32> = (0..entries)
+                .map(|_| (rng(&mut state) % distinct) as u32 * step)
+                .collect();
+            let container = PalettedContainer::from_values(strategy, &values);
+            let mut all = Vec::new();
+            container.get_all(|value| all.push(value));
+            let expected: std::collections::BTreeSet<u32> = values.iter().copied().collect();
+            assert_eq!(
+                all.len(),
+                expected.len(),
+                "each value once for {strategy:?}/{distinct}"
+            );
+            assert_eq!(
+                all.into_iter().collect::<std::collections::BTreeSet<_>>(),
+                expected
+            );
+
+            let mut counts = std::collections::BTreeMap::new();
+            container.count(|value, count| {
+                assert!(
+                    counts.insert(value, count).is_none(),
+                    "counted {value} twice"
+                );
+            });
+            let mut expected_counts = std::collections::BTreeMap::new();
+            for &value in &values {
+                *expected_counts.entry(value).or_default() += 1u32;
+            }
+            assert_eq!(counts, expected_counts);
+        }
+        // Palette entries no position uses any more are neither visited nor counted.
+        let mut c = PalettedContainer::new(BLOCKS, 0);
+        for i in 0..4096 {
+            c.set(i, (i % 5) as u32);
+        }
+        for i in 0..4096 {
+            c.set(i, 99);
+        }
+        let mut all = Vec::new();
+        c.get_all(|value| all.push(value));
+        assert_eq!(all, [99]);
+        let mut counts = Vec::new();
+        c.count(|value, count| counts.push((value, count)));
+        assert_eq!(counts, [(99, 4096)]);
     }
     /// `palette_ids` against the pre-optimization implementation over the
     /// cases above. 25 measured rounds alternate order and report the median

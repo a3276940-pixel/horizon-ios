@@ -1383,6 +1383,8 @@ impl Game<'_> {
         edit.height = 12.0;
         edit.bordered = false;
         edit.focused = true;
+        // `AnvilScreen.slotChanged`: the name is editable only with an item to name.
+        edit.set_editable(s.inputs[0].is_some());
         edit.text_color = u32::MAX;
         edit.max_length = ANVIL_NAME_CHARS;
         edit.draw(batch, &self.gui.atlas, None);

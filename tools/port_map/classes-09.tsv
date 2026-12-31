@@ -1,6 +1,6 @@
 SetStewEffectFunction.Builder	skip:java		builder for the stew effect list; Horizon keeps the effects in loot.rs Context::run (set_stew_effect)
-SetWritableBookPagesFunction	missing		`horizon-world/src/loot.rs::modify` has no `set_writable_book_pages` arm, and no vanilla loot table asks for one
-SetWrittenBookPagesFunction	missing		no `set_written_book_pages` arm in `loot.rs::modify` (the arms run from `sequence` and `set_count` through `set_potion` to `set_stew_effect`); no vanilla loot table asks for one
+SetWritableBookPagesFunction	home	crates/horizon-world/src/loot.rs	`set_writable_book_pages` arm of `Context::run` applies the list operation with the 100-page limit to `writable_book_content`; the items engine (block loot) does not read it and no vanilla table uses one
+SetWrittenBookPagesFunction	home	crates/horizon-world/src/loot.rs	`set_written_book_pages` arm of `Context::run` (and items.rs `LootContext::modifiers`): list operation over `written_book_content.pages`, resolved reset false
 SmeltItemFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	furnace_smelt arm: smelting recipe, use_input_count and stack cap
 SmeltItemFunction.smelted	skip:java		static builder factory
 ToggleTooltips	home	crates/horizon-client/src/game/commands/items.rs	the `/item modify` arm of cmd_item_modify writes the tooltip_display component's hide_tooltip and hidden_components as run does; the loot run has no arm, and no vanilla loot table uses it
@@ -17,11 +17,11 @@ CompositeLootItemCondition.Builder	skip:java		builder (addTerm)
 ConditionUserBuilder	skip:java		builder interface for loot conditions
 DamageSourceCondition.test	port	crates/horizon-world/src/loot.rs::Context::condition	damage_source_properties arm (mob death loot)
 EnchantmentActiveCheck.test	inline	crates/horizon-client/src/game/enchant_effects.rs::Game::tick_soul_speed	the soul speed modifiers switch on and off here; the ENCHANTMENT_ACTIVE flag itself is not read as a condition
-EntityHasScoreCondition.hasScore	missing		`loot.rs::condition` has no `entity_scores` arm, and no vanilla loot table asks for one
-EntityHasScoreCondition.test	missing		same as `hasScore`: the condition dispatch (`inverted`, `all_of`, `any_of`, `entity_properties`, `killed_by_player`, the chance and location checks) has no scoreboard arm
+EntityHasScoreCondition.hasScore	port	crates/horizon-world/src/loot.rs::Context::entity_has_score	the target entity's score holder needs an entry in an existing objective and its value is tested against the IntRange (number-provider bounds in min then max order); level scoreboard snapshot in NativeLootLevel
+EntityHasScoreCondition.test	inline	crates/horizon-world/src/loot.rs::Context::condition	`entity_scores` arm: the target entity (`this`, attacker, direct_attacker or attacking_player) must have a score holder and every score objective range must hold; false without a level snapshot
 EntityHasScoreCondition.validate	skip:data		datapack validation
 EnvironmentAttributeCheck.createCodec	skip:java		codec
-EnvironmentAttributeCheck.test	missing		no `environment_attribute_check` arm in `loot.rs::condition`; no vanilla data uses it
+EnvironmentAttributeCheck.test	skip:java		26.3-only: EnvironmentAttributeCheck is absent from the 1.21.5 server-game.jar and client.jar (1.21.5 has no environment-attribute loot condition)
 ExplosionCondition.test	port	crates/horizon-items/src/items.rs::LootContext::condition	survives_explosion arm: 1 / radius under an explosion (block loot; only block tables use it)
 FloatValueCheck.validate	skip:data		datapack validation
 IntValueCheck.validate	skip:data		datapack validation
@@ -40,7 +40,7 @@ MatchBlock.blockMatches	skip:java		static builder
 MatchBlock.getReferencedContextParams	skip:data		validation metadata for context params
 MatchBlock.test	port	crates/horizon-items/src/items.rs::LootContext::condition	match_block arm: block id, state and property ranges; gap: minor: the block-entity part of the predicate is not read
 MatchTool.test	port	crates/horizon-items/src/items.rs::LootContext::condition	match_tool arm; gap: minor: item ids, tags and enchantment levels only, other ItemPredicate parts are not read
-TimeCheck	missing		no `time_check` arm in `loot.rs::condition`; no vanilla data file uses it, so only a datapack reaches it
+TimeCheck	home	crates/horizon-world/src/loot.rs	`time_check` arm of `Context::condition`: Level.getDayTime (modulo `period` when present) cast to int and tested against the IntRange; reads NativeLootLevel.day_time from the roll place
 WeatherCheck.test	port	crates/horizon-client/src/advancements.rs::conditions	named command predicates compare both optional fields against Game View's effective weather; channeling remains a separate thunder-only caller
 NbtProviders	skip:data		registry bootstrap
 AggregateProvider	skip:java		codec only
@@ -59,13 +59,13 @@ PowerProvider.mapCodec	skip:java		codec
 PowerProvider.validate	skip:data		datapack validation
 RangeProvider.mapCodec	skip:java		codec
 RangeProvider.validate	skip:data		datapack validation
-StoredNumberAccess	missing		no storage-backed number provider: `loot.rs::level_value` and the int and float readers know constant, uniform, binomial, linear, clamped, fraction, levels_squared and lookup only
+StoredNumberAccess	skip:java		26.3-only storage-access record: absent from the 1.21.5 jars; in 1.21.5 StorageValue.getNumericTag reads the command storage path directly (the storage arm of Context::float/int via data_cmd::loot_storage_number)
 UnaryProvider	skip:java		codec only
 floats/Average.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	avg arm
 floats/ContextFloatProviders	skip:data		registry bootstrap
 floats/Difference.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	sub arm
 floats/EnchantmentLevelProvider.getFloatUnsafe	port	crates/horizon-items/src/enchant.rs::Enchantments::condition	random_chance arm: chance at the enchantment level; gap: minor: only the random_chance use is read
-floats/EnvironmentAttributeValue	missing		no `environment_attribute` provider in `loot.rs::level_value`
+floats/EnvironmentAttributeValue	skip:java		26.3-only number provider: the class is absent from the 1.21.5 jars; 1.21.5 NumberProviders has only constant, uniform, binomial, score, storage and enchantment_level
 floats/Length.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	length arm
 floats/Maximum.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	max arm
 floats/Minimum.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	min arm
@@ -74,7 +74,7 @@ floats/Product.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compu
 floats/Quotient.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	div arm
 ResolvableFloat.getFromItem	port	crates/horizon-client-render/src/providers.rs::Providers::speed	furnace fuel speed multiplier (COOKING_FUEL); gap: minor: only the furnace fuel component is read
 ResolvableFloat.wrap	skip:java		codec helper
-floats/StorageValue	missing		no `storage` provider in `loot.rs::level_value`
+floats/StorageValue	home	crates/horizon-world/src/loot.rs	26.3 nested class; 1.21.5 top-level StorageValue.getFloat is the `storage` arm of Context::float, read from the command-storage snapshot through data_cmd::loot_storage_number (NbtPath and Java floatValue)
 floats/Sum.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	add arm
 floats/Truncate.getFloatUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_float	truncate arm
 floats/UniformGenerator.getFloatUnsafe	port	crates/horizon-world/src/loot.rs::Context::float	uniform arm: min + random * (max - min)
@@ -86,7 +86,7 @@ ints/ContextIntProviders.bootstrap	skip:data		registry bootstrap
 ints/ContextIntProviders.compostable	port	crates/horizon-client/src/game/composter.rs::Game::compostable	the item's compostable layer provider; evaluated when the composter takes it (Game::composter_add)
 ints/ContextIntProviders.cooking	port	crates/horizon-client-render/src/providers.rs::Providers::burn_time	fuel burn times (the cooking/time_* providers)
 ints/Difference.getIntUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_int	sub arm
-ints/EnvironmentAttributeValue	missing		no `environment_attribute` provider in the int reader (`loot.rs::int`)
+ints/EnvironmentAttributeValue	skip:java		26.3-only number provider: the class is absent from the 1.21.5 jars; 1.21.5 NumberProviders has only constant, uniform, binomial, score, storage and enchantment_level
 ints/FloorModulus.getIntUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_int	floor_mod arm
 ints/FloorQuotient.getIntUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_int	floor_div arm
 ints/Maximum.getIntUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_int	max arm
@@ -96,10 +96,10 @@ ints/Product.getIntUnsafe	port	crates/horizon-client/src/game/commands/compute.r
 ints/Quotient.getIntUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_int	div arm
 ResolvableInt.getFromItem	port	crates/horizon-client-render/src/providers.rs::Providers::burn_time	furnace fuel burn time (COOKING_FUEL); gap: minor: only the furnace fuel component is read
 ResolvableInt.wrap	skip:java		codec helper
-ints/ScoreboardValue.getIntUnsafe	missing		no `score` provider in `loot.rs::int`
-ints/ScoreboardValue.getScoreInfo	missing		no `score` provider in `loot.rs::int`
+ints/ScoreboardValue.getIntUnsafe	port	crates/horizon-world/src/loot.rs::Context::int	26.3 method name; in 1.21.5 ScoreboardValue only overrides getFloat and NumberProvider.getInt defaults to Math.round(getFloat), implemented in the `score` arm as Math.round(score * scale)
+ints/ScoreboardValue.getScoreInfo	port	crates/horizon-world/src/loot.rs::Context::score_number	26.3 private helper; 1.21.5 ScoreboardValue.getFloat performs the holder/objective/score lookup inline: inline EntityTarget or fixed/context target, objective must exist, missing score is 0, scale applied
 ints/ScoreboardValue.validate	skip:data		datapack validation
-ints/StorageValue	missing		no `storage` provider in `loot.rs::int`
+ints/StorageValue	home	crates/horizon-world/src/loot.rs	26.3 nested class; 1.21.5 top-level StorageValue.getInt is the `storage` arm of Context::int through data_cmd::loot_storage_number (exact Java Number.intValue conversion, fallback 0)
 ints/Sum.getIntUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_int	add arm
 ints/UniformGenerator.getIntUnsafe	port	crates/horizon-world/src/loot.rs::Context::int	uniform arm: inclusive random int between min and max
 ints/WeightedListValue.getIntUnsafe	port	crates/horizon-client/src/game/commands/compute.rs::Game::provider_select	weighted list pick (the default branch)
@@ -119,7 +119,7 @@ DirectoryValidator.validateSymlink	skip:server		server check of symlinks in worl
 PathAllowList.getForFileSystem	skip:server		server file allow-list
 PathAllowList.readPlain	skip:server		server file allow-list
 PathAllowList.ConfigEntry.parse	skip:server		server file allow-list
-BlockHitResult.hitBorder	missing		`BlockHit` (`horizon-core/src/geometry/mod.rs`) carries the location, the direction, the block and `inside`, no world-border flag, so a projectile's border hit is not told apart from any other
+BlockHitResult.hitBorder	inline	crates/horizon-client/src/projectiles.rs::clip_including_border	world-border hits are a separate BorderStop (the isWorldBorderHit flag) returned by border_stop/clip_including_border and handled by Projectile.hitTargetOrDeflectSelf via border_bounce; hitBorder itself has no callers in the 1.21.5 jars
 BlockHitResult.withDirection	skip:java		copy helper (Rust struct update)
 BlockHitResult.withPosition	skip:java		copy helper (Rust struct update)
 HitResult.distanceTo	port	crates/horizon-client/src/game/fishing.rs::rebound	the bobber's block-hit bounce: the squared distance to the hook scales the normalised velocity (`FishingHook.onHitBlock`)
@@ -150,7 +150,7 @@ IdenticalMerger.forMergedIndexes	port	crates/horizon-core/src/geometry/shape/joi
 IndirectMerger.<init>	skip:java		list wrapper constructor
 IndirectMerger.forMergedIndexes	port	crates/horizon-core/src/geometry/shape/join.rs::merge	
 IndirectMerger.getList	skip:java		list accessor
-MinecartCollisionContext	missing		`game/minecarts.rs::move_cart` has no exclusion for the block a rail rests on or the slope block of an ascending rail, so a cart's move collides with them as with any other block
+MinecartCollisionContext	home	crates/horizon-client/src/game/minecarts.rs	MinecartCollisionContext wrapper and minecart_ignores setupContext: move_cart ignores the block below the rail and the neighbour block of an ascending rail in its collision shapes
 NonOverlappingMerger.forMergedIndexes	port	crates/horizon-core/src/geometry/shape/join.rs::disjoint	
 NonOverlappingMerger.forNonSwappedIndexes	port	crates/horizon-core/src/geometry/shape/join.rs::disjoint	
 NonOverlappingMerger.getDouble	skip:java		list accessor

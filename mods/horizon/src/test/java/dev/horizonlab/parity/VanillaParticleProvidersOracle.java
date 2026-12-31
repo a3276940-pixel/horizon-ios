@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no 26.3 BlockStateModelSet, resources.model.sprite/Material packages, ItemOwner, ItemStackTemplate, jspecify annotations or SpellParticleOption/GeyserParticleOptions; 1.21.5 has older ParticleEngine/ParticleProvider/SpriteSet.
+ * 1.21.5 replacement plan: Retire; if particle-provider parity is required, write a 1.21.5 oracle over the particle types that exist in 1.21.5 using ParticleEngine/ParticleProvider/SpriteSet and update particle_providers_probe.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

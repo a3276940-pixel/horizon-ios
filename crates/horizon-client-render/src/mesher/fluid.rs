@@ -173,8 +173,8 @@ impl FluidFlowWorld for FlowView<'_> {
     fn block(&mut self, p: BlockPos) -> Result<u32, Infallible> {
         Ok(self.id(p))
     }
-    fn blocks_fluid_flow(&self, state: u32) -> bool {
-        self.info[state as usize].blocks_flow
+    fn blocks_motion(&self, state: u32) -> bool {
+        self.info[state as usize].blocks_motion
     }
     fn is_ice_class(&self, state: u32) -> bool {
         self.info[state as usize].ice

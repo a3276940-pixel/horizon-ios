@@ -221,7 +221,78 @@ fn gui_glint_matches_pinned_vanilla_atlas_input() {
             quads[0].foil_uv,
             [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
         );
+        if foil == FoilType::Special {
+            let want = [
+                [-0.007_812_5, -0.007_812_5],
+                [-0.007_812_5, 0.007_812_5],
+                [0.007_812_5, 0.007_812_5],
+                [0.007_812_5, -0.007_812_5],
+            ];
+            let got = quads[0].foil_decal_uv.expect("special foil decal UVs");
+            for (g, w) in got.into_iter().zip(want) {
+                assert!(
+                    (g[0] - w[0]).abs() < 1e-6 && (g[1] - w[1]).abs() < 1e-6,
+                    "{g:?} != {w:?}"
+                );
+            }
+        } else {
+            assert!(quads[0].foil_decal_uv.is_none());
+        }
     }
+    // The GUI glint pass of special foil samples its sheeted decal UVs
+    // through the same GLINT_TEXTURING transform.
+    let mut special_batch = crate::hud::HudBatch::new([64, 64]);
+    gui::draw(
+        &state(
+            "minecraft:item/enchanted_book",
+            FoilType::Special,
+            DisplayContext::Gui,
+        ),
+        &renderer,
+        &sprites,
+        &NoHost,
+        &mut special_batch,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.75,
+    );
+    let decal = [
+        [-0.007_812_5, -0.007_812_5],
+        [-0.007_812_5, 0.007_812_5],
+        [0.007_812_5, 0.007_812_5],
+        [0.007_812_5, -0.007_812_5],
+    ];
+    let angle = std::f32::consts::PI / 18.0;
+    let (sin, cos) = (f64::from(angle).sin() as f32, f64::from(angle).cos() as f32);
+    let expected_special: Vec<_> = decal
+        .iter()
+        .map(|uv| {
+            [
+                uv[0] * 8.0 * cos - uv[1] * 8.0 * sin,
+                uv[0] * 8.0 * sin + uv[1] * 8.0 * cos,
+            ]
+        })
+        .collect();
+    let mut seen_special = [false; 4];
+    for vertex in special_batch.vertices.iter().filter(|v| v.uv[0] >= 2.0) {
+        let index = match vertex.pos {
+            [0.0, 0.0] => 0,
+            [0.0, 16.0] => 1,
+            [16.0, 16.0] => 2,
+            [16.0, 0.0] => 3,
+            p => panic!("unexpected corner {p:?}"),
+        };
+        for (got, want) in vertex.glint_uv.into_iter().zip(expected_special[index]) {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "special glint {got} != vanilla {want}"
+            );
+        }
+        seen_special[index] = true;
+    }
+    assert!(seen_special.into_iter().all(|x| x));
     fs::remove_dir_all(root).unwrap();
 }
 

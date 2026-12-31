@@ -45,6 +45,15 @@ pub struct BakedModel {
     pub cube: Option<[super::cube::CubeStyle; 6]>,
 }
 type VariantKey = (String, [u8; 3], bool);
+/// Every model choice of one bound state ([`StateModels::choice`]).
+pub enum StateChoice<'a> {
+    /// A variant selection: each baked model and its weight (0 = deterministic `Single`, >0 =
+    /// weighted).
+    Variant(Vec<(&'a BakedModel, i32)>),
+    /// Selected multipart parts in order, each part's model entries with their weights;
+    /// empty when no part applies.
+    Multipart(Vec<Vec<(&'a BakedModel, i32)>>),
+}
 /// Empty by default: no state has a model (a dedicated server, which draws
 /// nothing).
 #[derive(Default)]
@@ -432,6 +441,34 @@ impl StateModels {
         let model = self.choices[*choice].particle_variant(selected)?;
         self.baked[*model as usize].1.particle
     }
+    /// Every model choice of a state (weight 0 = deterministic Single, >0 = weighted;
+    /// multipart parts are in selected order; empty Multipart = no parts).
+    pub fn choice<'a>(&'a self, state: BlockStateId) -> Option<StateChoice<'a>> {
+        let (choice, selected) = self.state(state)?;
+        let compiled = &self.choices[*choice];
+        Some(match selected {
+            SelectedModels::Variant(index) => StateChoice::Variant(
+                compiled
+                    .variant_entries(*index)?
+                    .into_iter()
+                    .map(|(model, weight)| (&self.baked[*model as usize].1, weight))
+                    .collect(),
+            ),
+            SelectedModels::Multipart(indices) => {
+                let mut parts = Vec::with_capacity(indices.len());
+                for index in indices {
+                    parts.push(
+                        compiled
+                            .multipart_entries(*index)?
+                            .into_iter()
+                            .map(|(model, weight)| (&self.baked[*model as usize].1, weight))
+                            .collect(),
+                    );
+                }
+                StateChoice::Multipart(parts)
+            }
+        })
+    }
     pub fn collect_seeded(
         &self,
         state: BlockStateId,
@@ -588,6 +625,132 @@ mod tests {
             Some(2)
         );
         Ok(())
+    }
+
+    #[test]
+    fn state_choice_reports_single_zero_weight_weighted_and_multipart_parts() {
+        use horizon_assets::blockstate::Selector;
+        let variant = |model: &str| Variant {
+            model: model.into(),
+            rotations: [0; 3],
+            uv_lock: false,
+        };
+        let variant_choice: CompiledChoices<u32> = {
+            let definition = BlockStateDefinition {
+                variants: Some(vec![
+                    ("".into(), VariantSet::Single(variant("a"))),
+                    (
+                        "x=1".into(),
+                        VariantSet::Weighted(vec![(variant("b"), 3), (variant("c"), 1)]),
+                    ),
+                ]),
+                multipart: None,
+            };
+            CompiledChoices::new(&definition)
+                .unwrap()
+                .map(|v| match v.model.as_str() {
+                    "a" => 0,
+                    "b" => 1,
+                    _ => 2,
+                })
+        };
+        let multipart_choice: CompiledChoices<u32> = {
+            let definition = BlockStateDefinition {
+                variants: None,
+                multipart: Some(vec![
+                    Selector {
+                        condition: None,
+                        variant: VariantSet::Single(variant("a")),
+                    },
+                    Selector {
+                        condition: None,
+                        variant: VariantSet::Weighted(vec![(variant("b"), 2), (variant("c"), 1)]),
+                    },
+                ]),
+            };
+            CompiledChoices::new(&definition)
+                .unwrap()
+                .map(|v| match v.model.as_str() {
+                    "a" => 0,
+                    "b" => 1,
+                    _ => 2,
+                })
+        };
+        let baked = |ambient_occlusion: bool| BakedModel {
+            ambient_occlusion,
+            particle: None,
+            faces: Vec::new(),
+            cube: None,
+        };
+        let models = StateModels {
+            choices: vec![variant_choice, multipart_choice],
+            states: vec![
+                Some((0, SelectedModels::Variant(0))),
+                Some((0, SelectedModels::Variant(1))),
+                Some((1, SelectedModels::Multipart(vec![0, 1]))),
+                Some((1, SelectedModels::Multipart(Vec::new()))),
+                None,
+            ],
+            baked: vec![
+                (variant("a"), baked(true)),
+                (variant("b"), baked(false)),
+                (variant("c"), baked(true)),
+            ],
+            standalone: BTreeMap::new(),
+        };
+        fn describe(models: &StateModels, choice: StateChoice<'_>) -> Vec<Vec<(usize, i32)>> {
+            let index_of = |model: &BakedModel| {
+                models
+                    .baked
+                    .iter()
+                    .position(|(_, baked)| std::ptr::eq(baked, model))
+                    .unwrap()
+            };
+            match choice {
+                StateChoice::Variant(entries) => vec![
+                    entries
+                        .into_iter()
+                        .map(|(model, weight)| (index_of(model), weight))
+                        .collect(),
+                ],
+                StateChoice::Multipart(parts) => parts
+                    .into_iter()
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .map(|(model, weight)| (index_of(model), weight))
+                            .collect()
+                    })
+                    .collect(),
+            }
+        }
+        assert_eq!(
+            describe(
+                &models,
+                models.choice(BlockStateId(0)).expect("single variant")
+            ),
+            vec![vec![(0, 0)]]
+        );
+        assert_eq!(
+            describe(
+                &models,
+                models.choice(BlockStateId(1)).expect("weighted variant")
+            ),
+            vec![vec![(1, 3), (2, 1)]]
+        );
+        assert_eq!(
+            describe(&models, models.choice(BlockStateId(2)).expect("multipart")),
+            vec![vec![(0, 0)], vec![(1, 2), (2, 1)]]
+        );
+        assert_eq!(
+            describe(
+                &models,
+                models.choice(BlockStateId(3)).expect("empty multipart")
+            ),
+            Vec::<Vec<(usize, i32)>>::new()
+        );
+        assert!(models.choice(BlockStateId(4)).is_none());
+        assert!(models.choice(BlockStateId(5)).is_none());
     }
 
     #[test]

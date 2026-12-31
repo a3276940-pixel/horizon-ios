@@ -47,6 +47,28 @@ pub fn contents(body: &[u8], threshold: Option<usize>) -> Result<Vec<u8>> {
     Ok(inner)
 }
 
+/// Frame contents for a body that must not be compressed even when the connection uses
+/// compression: below-threshold form (a zero data-length field, then the body). The
+/// vanilla decoder accepts plain bodies regardless of size when the declared length is 0.
+pub fn uncompressed_contents(body: &[u8], threshold: Option<usize>) -> Result<Vec<u8>> {
+    let inner = match threshold {
+        None => body.to_vec(),
+        Some(_) => {
+            let mut v = Vec::with_capacity(body.len() + 1);
+            v.push(0);
+            v.extend_from_slice(body);
+            v
+        }
+    };
+    if inner.len() > MAX_FRAME {
+        return Err(Error::new(format!(
+            "packet too large: {} bytes",
+            inner.len()
+        )));
+    }
+    Ok(inner)
+}
+
 /// A frame: the length prefix, then the [`contents`].
 pub fn prefixed(contents: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(contents.len() + 3);
@@ -190,6 +212,33 @@ mod tests {
         let frame = split(&mut buffer).unwrap().unwrap();
         assert_eq!(Reader::new(&frame).varint().unwrap(), 5000);
         assert_eq!(decompress(frame, Some(256)).unwrap(), big);
+    }
+
+    #[test]
+    fn uncompressed_contents_stays_plain_above_the_threshold() {
+        let big: Vec<u8> = (0..5000u32).map(|i| (i % 7) as u8).collect();
+        let plain = uncompressed_contents(&big, Some(256)).unwrap();
+        assert_eq!(plain[0], 0);
+        assert_eq!(&plain[1..], big.as_slice());
+        // The ordinary framing compresses a body this size.
+        assert_ne!(plain, contents(&big, Some(256)).unwrap());
+        let mut buffer = prefixed(&plain);
+        let frame = split(&mut buffer).unwrap().unwrap();
+        match body(&frame, Some(256), &mut Inflater::default()).unwrap() {
+            Body::Plain(at) => {
+                assert_eq!(at, 1);
+                assert_eq!(&frame[at..], big.as_slice());
+            }
+            Body::Inflated(_) => panic!("an uncompressed body was inflated"),
+        }
+        // Without compression enabled there is no data-length field.
+        assert_eq!(
+            uncompressed_contents(b"hi", None).unwrap(),
+            vec![b'h', b'i']
+        );
+        // Even a max-size body plus the zero field is past the frame limit.
+        let max = vec![0u8; MAX_FRAME];
+        assert!(uncompressed_contents(&max, Some(256)).is_err());
     }
 
     #[test]

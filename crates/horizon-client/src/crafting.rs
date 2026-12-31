@@ -313,7 +313,7 @@ impl Template {
     }
     /// `TransmuteRecipe.createWithOriginalComponents`: the input's component
     /// patch on the result item, then the template's own components over it.
-    fn over(&self, input: &ItemStack, extra_count: u32) -> ItemStack {
+    pub(crate) fn over(&self, input: &ItemStack, extra_count: u32) -> ItemStack {
         let mut out = ItemStack {
             item: self.item.clone().unwrap_or_else(|| input.item.clone()),
             count: self.count + extra_count,
@@ -386,6 +386,9 @@ pub enum Recipe {
         height: usize,
         cells: Vec<Option<Ingredient>>,
         result: Template,
+        /// `Recipe.showNotification`: a recipe unlocking it shows a toast
+        /// (`show_notification: false` turns that off; absent defaults true).
+        show_notification: bool,
     },
     Shapeless {
         ingredients: Vec<Ingredient>,
@@ -441,6 +444,15 @@ pub enum Special {
         max: i32,
         result: Template,
     },
+    /// `ArmorDyeRecipe`: dyed armour (`minecraft:crafting_special_armordye`, a custom recipe
+    /// whose JSON carries only its type and category).
+    ArmorDye,
+    /// `MapCloningRecipe`: a filled map copied onto empty maps
+    /// (`minecraft:crafting_special_mapcloning`).
+    MapCloning,
+    /// `TippedArrowRecipe`: arrows tipped with a lingering potion
+    /// (`minecraft:crafting_special_tippedarrow`).
+    TippedArrow,
     /// `FireworkRocketRecipe`.
     FireworkRocket {
         shell: Ingredient,
@@ -964,6 +976,8 @@ impl Special {
                     && input.get(1, 2).is_some_and(|s| front.test(s))
             }
             Self::RepairItem => Self::repair_pair(ctx, &stacks).is_some(),
+            // 1.21.5 custom recipes whose crafting behaviour is not modelled here.
+            Self::ArmorDye | Self::MapCloning | Self::TippedArrow => false,
         }
     }
     /// `RepairItemRecipe.getItemsToCombine`.
@@ -1238,6 +1252,7 @@ impl Special {
                 out.set_crafting_enchantments(curses);
                 out
             }
+            Self::ArmorDye | Self::MapCloning | Self::TippedArrow => return None,
         };
         let mut made = made;
         made.tidy();
@@ -1297,6 +1312,14 @@ pub struct CustomRecipe {
 pub fn recipe_result(v: &Value) -> Option<ItemStack> {
     let template = Template::parse(v)?;
     template.item.is_some().then(|| template.create())
+}
+/// A recipe's `result` as its `ItemStackTemplate` (`id`, `count` in 1..=99
+/// and optional `components`), for the station recipe loaders and the HUD
+/// recipe-manager encoding. Unlike [`recipe_result`], a template without an
+/// item id is kept (`Template::create` then yields air), as the stations'
+/// old result conversion did.
+pub fn recipe_template(v: &Value) -> Option<Template> {
+    Template::parse(v)
 }
 /// The type of a recipe the game doesn't craft itself: one outside `minecraft`.
 /// A recipe's whole id from its name in the tables: vanilla's are kept bare
@@ -1586,6 +1609,7 @@ impl Recipes {
                             height,
                             cells,
                             result,
+                            show_notification: v["show_notification"].as_bool().unwrap_or(true),
                         }),
                         _ => None,
                     }
@@ -1690,13 +1714,20 @@ impl Recipes {
                         result: result()?,
                     })
                 })()),
-                "minecraft:crafting_special_mapextending" => special((|| {
-                    Some(Special::MapExtending {
-                        map: ing("map")?,
-                        material: ing("material")?,
-                        result: result()?,
-                    })
-                })()),
+                "minecraft:crafting_special_mapextending" => special(Some(Special::MapExtending {
+                    // 1.21.5's serializer has no fields: the recipe is a fixed
+                    // ring of paper around a filled map, making a filled map.
+                    map: ing("map")
+                        .unwrap_or_else(|| Ingredient::of(vec!["minecraft:filled_map".into()])),
+                    material: ing("material")
+                        .unwrap_or_else(|| Ingredient::of(vec!["minecraft:paper".into()])),
+                    result: result().unwrap_or(Template {
+                        item: None,
+                        count: 1,
+                        damage: 0,
+                        extra: None,
+                    }),
+                })),
                 "minecraft:crafting_decorated_pot" => special((|| {
                     Some(Special::DecoratedPot {
                         back: ing("back")?,
@@ -1707,6 +1738,13 @@ impl Recipes {
                     })
                 })()),
                 "minecraft:crafting_special_repairitem" => special(Some(Special::RepairItem)),
+                // 1.21.5's CustomRecipe.Serializer specials whose JSON is only `type` (and
+                // `category`, kept in `meta`): loaded so the Servux recipe manager can list
+                // them with their serializer id; crafting with them is not modelled here and
+                // keeps matching nothing.
+                "minecraft:crafting_special_armordye" => special(Some(Special::ArmorDye)),
+                "minecraft:crafting_special_mapcloning" => special(Some(Special::MapCloning)),
+                "minecraft:crafting_special_tippedarrow" => special(Some(Special::TippedArrow)),
                 kind @ ("minecraft:smelting"
                 | "minecraft:blasting"
                 | "minecraft:smoking"
@@ -1807,6 +1845,7 @@ impl Recipes {
                 height,
                 cells,
                 result,
+                ..
             } => {
                 if *width != input.width
                     || *height != input.height
@@ -2308,6 +2347,98 @@ mod tests {
         assert!(result(r#"{"item":"ruby:ruby"}"#).is_none());
         assert!(result("42").is_none());
     }
+    /// 1.21.5's CustomRecipe.Serializer specials (`armordye`, `mapcloning` and
+    /// `tippedarrow`) load as `Recipe::Special` with their category kept in `meta`.
+    #[test]
+    fn special_custom_recipes_load_with_their_category() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-special-recipes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        for (name, kind, category) in [
+            (
+                "armor_dye",
+                "minecraft:crafting_special_armordye",
+                "equipment",
+            ),
+            (
+                "map_cloning",
+                "minecraft:crafting_special_mapcloning",
+                "misc",
+            ),
+            (
+                "tipped_arrow",
+                "minecraft:crafting_special_tippedarrow",
+                "equipment",
+            ),
+        ] {
+            fs::write(
+                root.join(format!("data/minecraft/recipe/{name}.json")),
+                format!(r#"{{"type":"{kind}","category":"{category}"}}"#),
+            )
+            .unwrap();
+        }
+        let items = Items::for_tests(HashMap::new());
+        let recipes = Recipes::load(&root, &items, &PackOverlay::NONE).unwrap();
+        assert!(matches!(
+            recipes.recipe("armor_dye"),
+            Some(Recipe::Special(Special::ArmorDye))
+        ));
+        assert!(matches!(
+            recipes.recipe("map_cloning"),
+            Some(Recipe::Special(Special::MapCloning))
+        ));
+        assert!(matches!(
+            recipes.recipe("tipped_arrow"),
+            Some(Recipe::Special(Special::TippedArrow))
+        ));
+        assert_eq!(
+            recipes.meta.get("armor_dye").map(|(c, _)| c.as_str()),
+            Some("equipment")
+        );
+        assert_eq!(
+            recipes.meta.get("map_cloning").map(|(c, _)| c.as_str()),
+            Some("misc")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shaped_recipe_show_notification_is_parsed_and_defaults_true() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-show-notification-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let shaped = |notification: &str| {
+            format!(
+                r#"{{"type":"minecraft:crafting_shaped",{notification}"pattern":["X"],"key":{{"X":"minecraft:oak_planks"}},"result":{{"id":"minecraft:stick"}}}}"#
+            )
+        };
+        fs::write(
+            root.join("data/minecraft/recipe/quiet.json"),
+            shaped(r#""show_notification":false,"#),
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/minecraft/recipe/loud.json"),
+            shaped(r#""show_notification":true,"#),
+        )
+        .unwrap();
+        fs::write(root.join("data/minecraft/recipe/default.json"), shaped("")).unwrap();
+        let items = Items::for_tests(HashMap::new());
+        let recipes = Recipes::load(&root, &items, &PackOverlay::NONE).unwrap();
+        let notification = |name: &str| match recipes.recipe(name).unwrap() {
+            Recipe::Shaped {
+                show_notification, ..
+            } => *show_notification,
+            other => panic!("{name} is not shaped: {other:?}"),
+        };
+        assert!(!notification("quiet"));
+        assert!(notification("loud"));
+        assert!(notification("default"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_shapeless_recipe_makes_the_item_its_bare_result_names() {
         let root = std::env::temp_dir().join(format!("horizon-bare-result-{}", std::process::id()));

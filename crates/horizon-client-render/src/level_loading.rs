@@ -1,5 +1,7 @@
-//! LevelLoadingScreen: "Loading terrain..." over the chunk status map and
-//! the server's load progress while a world opens or a portal is crossed.
+//! LevelLoadingScreen: the chunk status map and `loading.progress` while
+//! single-player's server starts. ReceivingLevelScreen and
+//! LevelLoadStatusManager: "Loading terrain..." after a login or respawn,
+//! while the player's level section comes in.
 use crate::{
     hud::{HudAtlas, HudBatch},
     text::Text,
@@ -41,7 +43,7 @@ impl Status {
     }
 }
 
-/// `LevelLoadingScreen.Reason`.
+/// `ReceivingLevelScreen.Reason`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     NetherPortal,
@@ -49,11 +51,9 @@ pub enum Reason {
     Other,
 }
 
-/// `LevelLoadTracker.CLIENT_WAIT_TIMEOUT_MS`.
-pub const CLIENT_WAIT_TIMEOUT_MS: u64 = 30_000;
-/// `LevelLoadTracker.LEVEL_LOAD_CLOSE_DELAY_MS`: how long a new world's loading
-/// screen stays once the level is ready.
-pub const LEVEL_LOAD_CLOSE_DELAY_MS: u64 = 500;
+/// `ReceivingLevelScreen.CHUNK_LOADING_START_WAIT_LIMIT_MS`: how long the
+/// screen waits for the level before closing anyway.
+pub const CHUNK_LOADING_START_WAIT_LIMIT_MS: u64 = 30_000;
 
 /// `ClientPacketListener.determineLevelLoadingReason`.
 pub fn reason_for_respawn(player_died: bool, dimension: &str, old_dimension: &str) -> Reason {
@@ -70,111 +70,114 @@ pub fn reason_for_respawn(player_died: bool, dimension: &str, old_dimension: &st
     }
 }
 
-/// `LevelLoadTracker.ClientState`, with the times in milliseconds.
+/// `ReceivingLevelScreen`: the screen set after a login or respawn while the
+/// client level's terrain comes in. It has no widgets, spinner or progress
+/// bar, only `multiplayer.downloadingTerrain` at `height / 2 - 50` over its
+/// reason's background. It closes when `levelReceived` (the status manager's
+/// `levelReady`) is true or once `Util.getMillis() > createdAt + 30000`, and
+/// `onClose` narrates `narrator.ready_to_play`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClientState {
-    /// `WaitingForServer`: until the loading start game event.
-    WaitingForServer { timeout_after: u64 },
-    /// `WaitingForPlayerChunk`: until the section around the player is shown.
-    WaitingForPlayerChunk {
-        player_section_ready: bool,
-        timeout_after: u64,
-    },
-    /// `ClientLevelReady`.
-    Ready { ready_at: u64 },
+pub struct ReceivingLevelScreen {
+    created_at: u64,
+    pub reason: Reason,
+    active: bool,
+}
+impl ReceivingLevelScreen {
+    /// The constructor: `createdAt = Util.getMillis()`.
+    pub fn new(now: u64, reason: Reason) -> Self {
+        Self {
+            created_at: now,
+            reason,
+            active: true,
+        }
+    }
+    /// `ReceivingLevelScreen.active`: `Minecraft.screen` is this screen.
+    pub fn active(&self) -> bool {
+        self.active
+    }
+    /// `ReceivingLevelScreen.shouldCloseOnEsc`: Escape does not close it.
+    pub fn should_close_on_esc(&self) -> bool {
+        false
+    }
+    /// `ReceivingLevelScreen.isPauseScreen`: a single-player world keeps
+    /// running behind it.
+    pub fn is_pause_screen(&self) -> bool {
+        false
+    }
+    /// `ReceivingLevelScreen.tick`: close when `levelReceived` or past the
+    /// wait limit. Returns true when this tick closes the screen (`onClose`).
+    pub fn tick(&mut self, now: u64, level_received: bool) -> bool {
+        if !self.active {
+            return false;
+        }
+        if level_received || now > self.created_at + CHUNK_LOADING_START_WAIT_LIMIT_MS {
+            self.active = false;
+            return true;
+        }
+        false
+    }
 }
 
-/// What `WaitingForPlayerChunk.isReady` asks of the player.
+/// `LevelLoadStatusManager.Status`: waiting for the server to begin sending
+/// the level, then for the player's section to compile, then ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadStatus {
+    WaitingForServer,
+    WaitingForPlayerChunk,
+    LevelReady,
+}
+
+/// What `LevelLoadStatusManager.tick` asks of the player (`player.blockPosition()`
+/// and `levelLayout`): build-height check on the feet block, the compiled
+/// section there, spectator mode and being alive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlayerCheck {
-    /// `ClientLevel.isOutsideBuildHeight(camera y)`.
+    /// `ClientLevel.isOutsideBuildHeight(player.blockPosition().getY())`.
     pub outside_build_height: bool,
+    /// `LevelRenderer.isSectionCompiled(player.blockPosition())`.
+    pub section_compiled: bool,
     pub spectator: bool,
     pub alive: bool,
 }
 
-/// The client half of `LevelLoadTracker`: what the loading screen waits for
-/// after a login or a respawn, and the screen it is shown on.
-#[derive(Clone, Copy, Debug)]
-pub struct LevelLoadTracker {
-    state: Option<ClientState>,
-    close_delay_ms: u64,
-    /// `LevelLoadingScreen.reason`.
-    pub reason: Reason,
+/// `ClientPacketListener.levelLoadStatusManager`: what the
+/// `ReceivingLevelScreen` waits for after a login or a respawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelLoadStatusManager {
+    status: Option<LoadStatus>,
 }
-impl LevelLoadTracker {
-    pub fn new(close_delay_ms: u64) -> Self {
+impl Default for LevelLoadStatusManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl LevelLoadStatusManager {
+    pub fn new() -> Self {
         Self {
-            state: None,
-            close_delay_ms,
-            reason: Reason::Other,
+            status: Some(LoadStatus::WaitingForServer),
         }
     }
-    /// `startClientLoad`, for the screen `reason` (`startWaitingForNewLevel`).
-    pub fn start_client_load(&mut self, now: u64, reason: Reason) {
-        self.state = Some(ClientState::WaitingForServer {
-            timeout_after: now + CLIENT_WAIT_TIMEOUT_MS,
-        });
-        self.reason = reason;
-    }
-    /// The tracker's work is over and the screen has closed
-    /// (`ClientPacketListener.tick` drops it once the level is ready).
-    pub fn finish(&mut self) {
-        self.state = None;
-    }
-    /// A load is under way, so its screen is up.
-    pub fn is_active(&self) -> bool {
-        self.state.is_some()
-    }
-    /// `loadingPacketsReceived`: `LEVEL_CHUNKS_LOAD_START` came.
+    /// `ClientboundGameEventPacket.LEVEL_CHUNKS_LOAD_START`:
+    /// `loadingPacketsReceived`.
     pub fn loading_packets_received(&mut self) {
-        if let Some(ClientState::WaitingForServer { timeout_after }) = self.state {
-            self.state = Some(ClientState::WaitingForPlayerChunk {
-                player_section_ready: false,
-                timeout_after,
-            });
+        if self.status == Some(LoadStatus::WaitingForServer) {
+            self.status = Some(LoadStatus::WaitingForPlayerChunk);
         }
     }
-    /// `getPlayerCompiledSectionCallback` is not null: the renderer is to say
-    /// when the player's section is shown.
-    pub fn wants_player_section(&self) -> bool {
-        matches!(self.state, Some(ClientState::WaitingForPlayerChunk { .. }))
-    }
-    /// The callback: the player's section is compiled and visible.
-    pub fn player_section_ready(&mut self) {
-        if let Some(ClientState::WaitingForPlayerChunk {
-            player_section_ready,
-            ..
-        }) = &mut self.state
+    /// `LevelLoadStatusManager.tick`.
+    pub fn tick(&mut self, player: PlayerCheck) {
+        if self.status == Some(LoadStatus::WaitingForPlayerChunk)
+            && (player.outside_build_height
+                || player.section_compiled
+                || player.spectator
+                || !player.alive)
         {
-            *player_section_ready = true;
+            self.status = Some(LoadStatus::LevelReady);
         }
     }
-    /// `tickClientLoad`.
-    pub fn tick_client_load(&mut self, now: u64, player: PlayerCheck) {
-        if let Some(ClientState::WaitingForPlayerChunk {
-            player_section_ready,
-            timeout_after,
-        }) = self.state
-        {
-            let ready = if now > timeout_after {
-                log::warn!(
-                    "Timed out while waiting for the client to load chunks, letting the player into the world anyway"
-                );
-                true
-            } else if !player.outside_build_height && !player.spectator && player.alive {
-                player_section_ready
-            } else {
-                true
-            };
-            if ready {
-                self.state = Some(ClientState::Ready { ready_at: now });
-            }
-        }
-    }
-    /// `isLevelReady`.
-    pub fn is_level_ready(&self, now: u64) -> bool {
-        matches!(self.state, Some(ClientState::Ready { ready_at }) if now >= ready_at + self.close_delay_ms)
+    /// `LevelLoadStatusManager.levelReady`.
+    pub fn level_ready(&self) -> bool {
+        self.status == Some(LoadStatus::LevelReady)
     }
 }
 
@@ -263,7 +266,7 @@ impl ServerLoadView {
         self.has_progress
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    /// `LevelLoadTracker.hasProgress`.
+    /// The loading screen's map has progress once the server has begun.
     pub fn has_progress(&self) -> bool {
         self.has_progress.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -683,8 +686,9 @@ mod tests {
 mod tracker_tests {
     use super::*;
 
-    const ALIVE: PlayerCheck = PlayerCheck {
+    const WAITING: PlayerCheck = PlayerCheck {
         outside_build_height: false,
+        section_compiled: false,
         spectator: false,
         alive: true,
     };
@@ -767,27 +771,58 @@ mod tracker_tests {
         assert_eq!(Status::Carvers.color(), 3_159_410);
     }
 
+    /// `ReceivingLevelScreen`: active from creation, no widgets to close it
+    /// and not a pause screen; it closes on `levelReceived` or after the 30 s
+    /// wait limit (strictly past `createdAt + 30000`, as 1.21.5's
+    /// `Util.getMillis() > createdAt + 30000L`).
     #[test]
-    fn the_load_waits_for_the_server_then_the_players_section() {
-        let mut tracker = LevelLoadTracker::new(0);
-        assert!(!tracker.is_active());
-        tracker.start_client_load(1_000, Reason::NetherPortal);
-        assert!(tracker.is_active() && tracker.reason == Reason::NetherPortal);
-        // Nothing is asked of the renderer before the start event, and a
-        // section shown early counts for nothing.
-        assert!(!tracker.wants_player_section());
-        tracker.player_section_ready();
-        tracker.tick_client_load(1_050, ALIVE);
-        assert!(!tracker.is_level_ready(1_050));
-        tracker.loading_packets_received();
-        assert!(tracker.wants_player_section());
-        tracker.tick_client_load(1_100, ALIVE);
-        assert!(!tracker.is_level_ready(1_100));
-        tracker.player_section_ready();
-        tracker.tick_client_load(1_150, ALIVE);
-        assert!(tracker.is_level_ready(1_150));
-        tracker.finish();
-        assert!(!tracker.is_active() && !tracker.is_level_ready(2_000));
+    fn the_receiving_level_screen_closes_when_the_level_is_ready_or_times_out() {
+        let mut screen = ReceivingLevelScreen::new(1_000, Reason::NetherPortal);
+        assert!(screen.active() && screen.reason == Reason::NetherPortal);
+        assert!(!screen.should_close_on_esc() && !screen.is_pause_screen());
+        assert!(!screen.tick(1_050, false));
+        assert!(screen.active());
+        // Exactly at the limit it is still up; one millisecond later it is not.
+        assert!(!screen.tick(1_000 + CHUNK_LOADING_START_WAIT_LIMIT_MS, false));
+        assert!(screen.active());
+        assert!(screen.tick(1_001 + CHUNK_LOADING_START_WAIT_LIMIT_MS, false));
+        assert!(!screen.active());
+        assert!(!screen.tick(2_000, true), "a closed screen closes once");
+
+        // `levelReceived` closes it right away, without waiting for the limit.
+        let mut ready = ReceivingLevelScreen::new(0, Reason::Other);
+        assert!(ready.tick(10, true));
+        assert!(!ready.active());
+        // It does not depend on the server ever sending LEVEL_CHUNKS_LOAD_START.
+        let mut waiting_for_server = ReceivingLevelScreen::new(0, Reason::EndPortal);
+        assert!(waiting_for_server.tick(CHUNK_LOADING_START_WAIT_LIMIT_MS + 1, false));
+    }
+
+    /// `LevelLoadStatusManager`: WAITING_FOR_SERVER until the game event, then
+    /// WAITING_FOR_PLAYER_CHUNK until the player's section is compiled (or the
+    /// player cannot see it), never moving back from LEVEL_READY.
+    #[test]
+    fn the_load_status_manager_waits_for_the_server_then_the_players_section() {
+        let mut manager = LevelLoadStatusManager::new();
+        assert!(!manager.level_ready());
+        // Before LEVEL_CHUNKS_LOAD_START even a compiled section changes nothing.
+        manager.tick(PlayerCheck {
+            section_compiled: true,
+            ..WAITING
+        });
+        assert!(!manager.level_ready());
+        manager.loading_packets_received();
+        manager.tick(WAITING);
+        assert!(!manager.level_ready());
+        manager.tick(PlayerCheck {
+            section_compiled: true,
+            ..WAITING
+        });
+        assert!(manager.level_ready());
+        // Once ready, later events and ticks leave it ready.
+        manager.loading_packets_received();
+        manager.tick(WAITING);
+        assert!(manager.level_ready());
     }
 
     #[test]
@@ -795,47 +830,46 @@ mod tracker_tests {
         for player in [
             PlayerCheck {
                 outside_build_height: true,
-                ..ALIVE
+                ..WAITING
+            },
+            PlayerCheck {
+                section_compiled: true,
+                ..WAITING
             },
             PlayerCheck {
                 spectator: true,
-                ..ALIVE
+                ..WAITING
             },
             PlayerCheck {
                 alive: false,
-                ..ALIVE
+                ..WAITING
             },
         ] {
-            let mut tracker = LevelLoadTracker::new(0);
-            tracker.start_client_load(0, Reason::Other);
-            tracker.loading_packets_received();
-            tracker.tick_client_load(10, player);
-            assert!(tracker.is_level_ready(10));
+            let mut manager = LevelLoadStatusManager::new();
+            manager.loading_packets_received();
+            manager.tick(player);
+            assert!(manager.level_ready(), "{player:?}");
         }
     }
 
+    /// The screen's timeout and the status manager are independent: the
+    /// screen closes after 30 s even while the manager still waits, and the
+    /// manager can still turn ready and send PlayerLoaded afterwards.
     #[test]
-    fn the_wait_times_out_after_thirty_seconds_but_only_once_the_server_has_started() {
-        let mut tracker = LevelLoadTracker::new(0);
-        tracker.start_client_load(0, Reason::Other);
-        tracker.tick_client_load(CLIENT_WAIT_TIMEOUT_MS + 1, ALIVE);
-        assert!(!tracker.is_level_ready(CLIENT_WAIT_TIMEOUT_MS + 1));
-        tracker.loading_packets_received();
-        tracker.tick_client_load(CLIENT_WAIT_TIMEOUT_MS, ALIVE);
-        assert!(!tracker.is_level_ready(CLIENT_WAIT_TIMEOUT_MS));
-        tracker.tick_client_load(CLIENT_WAIT_TIMEOUT_MS + 1, ALIVE);
-        assert!(tracker.is_level_ready(CLIENT_WAIT_TIMEOUT_MS + 1));
-    }
-
-    #[test]
-    fn a_new_worlds_screen_stays_for_the_close_delay() {
-        let mut tracker = LevelLoadTracker::new(LEVEL_LOAD_CLOSE_DELAY_MS);
-        tracker.start_client_load(0, Reason::Other);
-        tracker.loading_packets_received();
-        tracker.player_section_ready();
-        tracker.tick_client_load(100, ALIVE);
-        assert!(!tracker.is_level_ready(599));
-        assert!(tracker.is_level_ready(600));
+    fn the_screen_times_out_without_marking_the_level_ready() {
+        let mut manager = LevelLoadStatusManager::new();
+        let mut screen = ReceivingLevelScreen::new(0, Reason::Other);
+        manager.tick(WAITING);
+        assert!(!manager.level_ready());
+        assert!(screen.tick(CHUNK_LOADING_START_WAIT_LIMIT_MS + 1, manager.level_ready()));
+        assert!(!screen.active());
+        assert!(!manager.level_ready());
+        manager.loading_packets_received();
+        manager.tick(PlayerCheck {
+            section_compiled: true,
+            ..WAITING
+        });
+        assert!(manager.level_ready());
     }
 
     #[test]

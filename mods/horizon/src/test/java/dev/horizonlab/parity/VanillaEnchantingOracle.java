@@ -54,12 +54,12 @@ public final class VanillaEnchantingOracle {
         var resources = new MultiPackResourceManager(PackType.SERVER_DATA, repo.openAllSelected());
         var layers = RegistryLayer.createRegistryAccess();
         var staticTags = TagLoader.loadTagsForExistingRegistries(resources, layers.getLayer(RegistryLayer.STATIC));
-        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLD), staticTags);
-        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
+        var context = TagLoader.buildUpdatedLookups(layers.getAccessForLoading(RegistryLayer.WORLDGEN), staticTags);
+        RegistryAccess.Frozen world = RegistryDataLoader.load(resources, context, RegistryDataLoader.WORLDGEN_REGISTRIES);
+        var dimensionContext = java.util.stream.Stream.concat(context.stream(), world.listRegistries()).toList();
+        RegistryAccess.Frozen dimensions = RegistryDataLoader.load(resources, dimensionContext, RegistryDataLoader.DIMENSION_REGISTRIES);
         staticTags.forEach(Registry.PendingTags::apply);
-        RegistryAccess access = layers.replaceFrom(RegistryLayer.WORLD, world).compositeAccess();
-        // Bind default item components (enchantable values) as server reloads do.
-        BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(access).forEach(p -> p.apply());
+        RegistryAccess access = layers.replaceFrom(RegistryLayer.WORLDGEN, world, dimensions).compositeAccess();
         var table = world.lookupOrThrow(Registries.ENCHANTMENT).get(EnchantmentTags.IN_ENCHANTING_TABLE).orElseThrow();
         RandomSource random = RandomSource.create(0L);
         try (var w = new PrintWriter(Files.newBufferedWriter(out, StandardCharsets.UTF_8))) {

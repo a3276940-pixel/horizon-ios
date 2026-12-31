@@ -35,6 +35,59 @@ pub(super) struct PrimedTnt {
     pub power: f32,
     /// PrimedTnt.DATA_BLOCK_STATE_ID; None is the default TNT state.
     pub block_state: Option<horizon_world::registry::BlockStateId>,
+    /// `PrimedTnt.usedPortal`: the TNT went through a portal, so its blast
+    /// uses the portal-sparing damage calculator.
+    pub used_portal: bool,
+}
+const TNT_OWNER_KEY: &str = "horizon:tnt_owner";
+const TNT_GUEST_KEY: &str = "horizon:tnt_guest";
+const TNT_USED_PORTAL_KEY: &str = "horizon:tnt_used_portal";
+
+/// `PrimedTnt.restoreFrom`: the arriving TNT takes the igniter that NBT does
+/// not save from the one that left. The arrival tag carries the igniter and
+/// `PrimedTnt.teleport`'s portal flag; all three transient markers come off.
+pub(super) fn tnt_restore_from(
+    tag: &mut horizon_world::nbt::Tag,
+) -> (Option<Who>, Option<u32>, bool) {
+    use horizon_world::nbt::Tag;
+    let Tag::Compound(c) = tag else {
+        return (None, None, false);
+    };
+    let owner = match c.remove(&TNT_OWNER_KEY.into()) {
+        Some(Tag::String(s)) if s.to_string_lossy() == "player" => Some(Who::Player),
+        Some(Tag::Int(id)) => Some(Who::Mob(id as u32)),
+        _ => None,
+    };
+    let guest = match c.remove(&TNT_GUEST_KEY.into()) {
+        Some(Tag::Int(id)) => Some(id as u32),
+        _ => None,
+    };
+    let used_portal = c.remove(&TNT_USED_PORTAL_KEY.into()).is_some();
+    (owner, guest, used_portal)
+}
+/// `PrimedTnt.teleport`: an arriving TNT keeps its igniter (`restoreFrom`) and
+/// carries `usedPortal`, so its blast lets nether portals survive.
+pub(super) fn tnt_after_teleport(
+    tag: &mut horizon_world::nbt::Tag,
+    owner: Option<Who>,
+    guest: Option<u32>,
+) {
+    use horizon_world::nbt::Tag;
+    if let Tag::Compound(c) = tag {
+        c.insert(TNT_USED_PORTAL_KEY.into(), Tag::Byte(1));
+        match owner {
+            Some(Who::Player) => {
+                c.insert(TNT_OWNER_KEY.into(), Tag::String("player".into()));
+            }
+            Some(Who::Mob(id)) => {
+                c.insert(TNT_OWNER_KEY.into(), Tag::Int(id as i32));
+            }
+            None => {}
+        }
+        if let Some(guest) = guest {
+            c.insert(TNT_GUEST_KEY.into(), Tag::Int(guest as i32));
+        }
+    }
 }
 /// `new PrimedTnt`'s push along `rot`: `-Math.sin(d) * 0.02`, `0.2F`, `-Math.cos(d) * 0.02`
 /// (the JVM's double sine and cosine, not `Mth`'s table).
@@ -52,8 +105,16 @@ impl PrimedTnt {
         &self,
         registry: &horizon_world::registry::BlockRegistry,
     ) -> horizon_world::nbt::Tag {
-        self.block_state.map_or_else(
-            || horizon_world::nbt::Tag::String("minecraft:tnt".into()),
+        let state = self
+            .block_state
+            .or_else(|| registry.default_state("minecraft:tnt"));
+        state.map_or_else(
+            || {
+                horizon_world::nbt::Tag::compound([(
+                    "Name",
+                    horizon_world::nbt::Tag::String("minecraft:tnt".into()),
+                )])
+            },
             |state| horizon_client::entity_nbt::state_to_nbt(registry, state),
         )
     }
@@ -145,11 +206,17 @@ impl PrimedTnt {
             &mut 0.0,
             &mut tops,
             |p| {
-                horizon_client::motion::bubble_column_at(world, assets.registry, facts, collision, p)
-                    .map_or(
-                        horizon_client::falling_block::Inside::Nothing,
-                        horizon_client::falling_block::Inside::BubbleColumn,
-                    )
+                horizon_client::motion::bubble_column_at(
+                    world,
+                    assets.registry,
+                    facts,
+                    collision,
+                    p,
+                )
+                .map_or(
+                    horizon_client::falling_block::Inside::Nothing,
+                    horizon_client::falling_block::Inside::BubbleColumn,
+                )
             },
         );
         if self.on_ground {
@@ -265,7 +332,7 @@ impl Game<'_> {
             rotation: [0.0, 0.0],
             join: Default::default(),
             no_gravity: false,
-            id: self.next_entity,
+            id: self.next_entity.get(),
             position,
             previous: position,
             velocity: primed_tnt_push(rot),
@@ -276,6 +343,7 @@ impl Game<'_> {
             // PrimedTnt's constructor: 4 when nothing sets it.
             power: 4.0,
             block_state: None,
+            used_portal: false,
         });
     }
     /// `PrimedTnt.tick` for every primed TNT, in order; an expired fuse
@@ -285,6 +353,11 @@ impl Game<'_> {
     /// `i` is its place in the list; the caller has checked it is ticking.
     pub(super) fn tick_one_tnt(&mut self, i: usize) -> Result<()> {
         let t = &mut self.tnts[i];
+        super::server_mods::loggers::tnt_primed(
+            t.id,
+            [t.position.x, t.position.y, t.position.z],
+            [t.velocity.x, t.velocity.y, t.velocity.z],
+        );
         let tops = t.tick(
             &self.world,
             self.collision,
@@ -307,12 +380,18 @@ impl Game<'_> {
                 t.position.z,
             ];
             let bounds = t.bounds();
-            let (owner, guest, power) = (t.owner, t.guest, t.power);
+            let (id, owner, guest, power, used_portal) =
+                (t.id, t.owner, t.guest, t.power, t.used_portal);
             let in_water = self.bounds_in_water(bounds);
             self.tnts.remove(i);
+            // TNTLogHelper logs at PrimedTnt.explode HEAD, before the blast.
+            super::server_mods::loggers::tnt_exploded(id, center, self.world.game_time);
             // ExplosionInteraction.TNT: the tnt_explosion_drop_decay rule.
             let interaction = self.destroy_type("tnt_explosion_drop_decay");
             self.combat.explosion_in_water = in_water;
+            // `PrimedTnt.explode`: `usedPortal` selects the damage calculator
+            // that leaves nether portals unbroken.
+            self.combat.portal_proof_blast = used_portal;
             // `Explosion.getIndirectSourceEntity`: a player-lit TNT names
             // its igniter, which `blast_attacker` and the damage type read.
             self.combat.blast_guest = guest;
@@ -330,6 +409,7 @@ impl Game<'_> {
             self.combat.blast_owner = None;
             self.combat.blast_guest = None;
             self.combat.explosion_in_water = false;
+            self.combat.portal_proof_blast = false;
             result?;
         }
         Ok(())
@@ -543,6 +623,31 @@ fn tnt_seat(tnt: Vec3, rider_offset: f64) -> Vec3 {
 mod tests {
     use super::*;
 
+    /// `PrimedTnt.teleport` / `PrimedTnt.restoreFrom`: the arrival tag marks
+    /// `usedPortal` and carries the igniter that NBT does not save; taking it
+    /// back removes the transient keys and restores both.
+    #[test]
+    fn a_portal_tnt_keeps_its_igniter_and_used_portal_flag() {
+        use horizon_world::nbt::Tag;
+        let mut tag = Tag::compound([("fuse", Tag::Short(40))]);
+        tnt_after_teleport(&mut tag, Some(Who::Player), Some(3));
+        assert_eq!(
+            tnt_restore_from(&mut tag),
+            (Some(Who::Player), Some(3), true)
+        );
+        assert!(tag.get(TNT_OWNER_KEY).is_none());
+        assert!(tag.get(TNT_GUEST_KEY).is_none());
+        assert!(tag.get(TNT_USED_PORTAL_KEY).is_none());
+        assert_eq!(tag.get("fuse"), Some(&Tag::Short(40)));
+
+        let mut tag = Tag::compound([("fuse", Tag::Short(40))]);
+        tnt_after_teleport(&mut tag, Some(Who::Mob(7)), None);
+        assert_eq!(tnt_restore_from(&mut tag), (Some(Who::Mob(7)), None, true));
+
+        let mut plain = Tag::compound([("fuse", Tag::Short(40))]);
+        assert_eq!(tnt_restore_from(&mut plain), (None, None, false));
+    }
+
     #[test]
     fn a_primed_tnt_is_pushed_along_the_jvms_sine_and_cosine() {
         let v = primed_tnt_push(0.37 * 6.2831854820251465);
@@ -602,12 +707,26 @@ mod tests {
             no_gravity: true,
             power: 4.0,
             block_state: Some(BlockStateId(1)),
+            used_portal: false,
         };
         let raw = Tag::compound([("block_state", Tag::String("audit_missing:block".into()))]);
+        let saved_state = |name: &str, properties: Option<(&str, &str)>| {
+            let mut entries = vec![("Name", Tag::String(name.into()))];
+            if let Some((key, value)) = properties {
+                entries.push((
+                    "Properties",
+                    Tag::compound([(key, Tag::String(value.into()))]),
+                ));
+            }
+            Tag::compound(entries)
+        };
         for (state, expected) in [
-            (Some(BlockStateId(1)), Tag::String("minecraft:stone".into())),
-            (Some(BlockStateId(2)), unstable),
-            (None, Tag::String("minecraft:tnt".into())),
+            (Some(BlockStateId(1)), saved_state("minecraft:stone", None)),
+            (
+                Some(BlockStateId(2)),
+                saved_state("minecraft:tnt", Some(("unstable", "true"))),
+            ),
+            (None, saved_state("minecraft:tnt", None)),
         ] {
             tnt.block_state = state;
             let saved = horizon_client::entity_nbt::tnt_to_nbt(
@@ -664,6 +783,7 @@ mod tests {
             guest: None,
             power: 4.0,
             block_state: None,
+            used_portal: false,
         };
         tnt.velocity = bounce_velocity(Direction::Up, tnt.velocity);
         tnt.on_ground = false;
@@ -707,6 +827,7 @@ mod tests {
                 guest: None,
                 power: 4.0,
                 block_state: None,
+                used_portal: false,
             };
             let border = bordered.then_some(&border);
             tnt.tick(&world, &collision, &assets, &facts, &fluids, border, None)
@@ -769,6 +890,7 @@ mod tests {
                 guest: None,
                 power: 4.0,
                 block_state: None,
+                used_portal: false,
             };
             tnt.tick(
                 &world,
@@ -835,6 +957,7 @@ mod tests {
             guest: None,
             power: 4.0,
             block_state: None,
+            used_portal: false,
         };
         tnt.tick(&world, &collision, &assets, &facts, &fluids, None, None)
             .unwrap();
@@ -940,6 +1063,7 @@ mod tests {
             guest: None,
             power: 4.0,
             block_state: None,
+            used_portal: false,
         };
         for _ in 0..10 {
             tnt.tick(&world, &collision, &assets, &facts, &fluids, None, None)
@@ -1015,6 +1139,7 @@ mod tests {
             guest: None,
             power: 4.0,
             block_state: None,
+            used_portal: false,
         };
         // Four blocks west in one move, through the column.
         let mut tnt = tnt_moving(Vec3::new(22.5, 6.0, 20.5), Vec3::new(-4.0, 0.0, 0.0));
@@ -1081,6 +1206,7 @@ mod tests {
             guest: None,
             power: 4.0,
             block_state: None,
+            used_portal: false,
         };
         let mut tops = Vec::new();
         let mut tnt = primed();

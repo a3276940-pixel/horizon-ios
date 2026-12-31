@@ -95,6 +95,24 @@ impl<'a> BlockStateJsonCodec<'a> {
             .id(&state)
             .ok_or_else(|| invalid("block state is absent from registry"))
     }
+    /// 1.21.5 `BlockState.CODEC`: `{"Name": ..., "Properties": {...}}` with
+    /// `Name` mandatory; compact strings and 26.x `id`/`properties` are rejected.
+    pub fn decode_1215(&self, json: &str) -> io::Result<BlockStateId> {
+        let value: Value = serde_json::from_str(json).map_err(|e| invalid(e.to_string()))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| invalid("missing block identifier"))?;
+        let name = object
+            .get("Name")
+            .filter(|v| v.is_string())
+            .ok_or_else(|| invalid("missing block identifier"))?;
+        let mut strict = serde_json::Map::new();
+        strict.insert("Name".into(), name.clone());
+        if let Some(properties) = object.get("Properties") {
+            strict.insert("Properties".into(), properties.clone());
+        }
+        self.decode(&Value::Object(strict).to_string(), true)
+    }
     pub fn encode(&self, id: BlockStateId, full: bool) -> io::Result<String> {
         let state = self
             .registry

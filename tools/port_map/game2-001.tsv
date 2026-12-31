@@ -1,6 +1,6 @@
 WorldGenRegion.getChunk	port	crates/horizon-world/src/worldgen/feature_region.rs::TerrainRegion::chunk	gap: minor: returns the resident chunk without the generating-step status check
 GossipContainer.getReputation	port	crates/horizon-client/src/gossip.rs::Gossips::reputation	Villager calls it with all types only; the type predicate is fixed to all
-Frog.travelInWater	missing		minor: frog water travel (getSpeed() move, 0.9 drag on all axes) absent; generic fluid travel used instead
+Frog.travelInWater	skip:java		26.3-only: absent from the 1.21.5 named client and server-game jars; 1.21.5 has the water branch inside `Frog.travel` (`moveRelative(getSpeed(), input)`, move, 0.9 scale), ported at crates/horizon-client/src/mobs/frog.rs::travel
 HappyGhast.HappyGhastBodyRotationControl.clientTick	port	crates/horizon-client/src/mobs/happy_ghast.rs::ridden	gap: minor: vehicle yaw sync only; the super.clientTick step is Mob::body_rotation_tick in control.rs
 SnifferAi.initCoreActivity	inline	crates/horizon-client/src/mobs/animal_brain.rs::sniffer_package	core behaviour list (Swim, panic, sink, cooldown) built here
 SnifferAi.initSniffingActivity	inline	crates/horizon-client/src/mobs/animal_brain.rs::sniffer_package	Searching entry here; memory gates in update_activity
@@ -22,7 +22,7 @@ Turtle.checkTurtleSpawnRules	port	crates/horizon-client/src/mobs/spawn_rules.rs:
 Turtle.createAttributes	skip:data		attribute values come from data tables (attr lookups in mobs.rs)
 Turtle.getAmbientSound	port	crates/horizon-client/src/mobs/ai.rs::turtle_ambient_silent	silent in water, in the air and as a baby
 Turtle.playStepSound	port	crates/horizon-client/src/mobs/ai.rs::step_sound	shamble and shamble_baby at 0.15 volume
-Turtle.travelInWater	port	crates/horizon-client/src/mobs/turtle.rs::travel	ticked in #3512; `Turtle.travelInWater` is cited at crates/horizon-client/src/mobs/turtle.rs:152
+Turtle.travelInWater	port	crates/horizon-client/src/mobs/turtle.rs::travel	1.21.5 has no `Turtle.travelInWater`: the water branch is in `Turtle.travel` (`moveRelative(0.1, input)`, move, 0.9 scale, sink -0.005), ported and cited at crates/horizon-client/src/mobs/turtle.rs::travel
 Turtle.TurtleLayEggGoal.isValidTarget	port	crates/horizon-client/src/mobs/turtle.rs::LayEgg::valid	air above and sand below
 Wolf.registerGoals	port	crates/horizon-client/src/mobs/tame.rs::register	
 Wolf.getSoundSet	port	crates/horizon-client/src/mobs/finalize.rs::variant_sound	
@@ -46,7 +46,7 @@ DragonFlightHistory.copyFrom	skip:java		ring-buffer copy; Horizon keeps the flig
 EndCrystal.defineSynchedData	port	crates/horizon-client/src/game/lan_entities.rs::Game::lan_projectile_states	DATA_BEAM_TARGET (8) and DATA_SHOW_BOTTOM (9) are sent to a server's clients, with the beam's default listed so clearing it is sent; the client reads them (game/remote_projectiles.rs, the crystal's entity data)
 EndCrystal.addAdditionalSaveData	port	crates/horizon-client/src/game/dragon.rs::Crystal::to_nbt	
 EndCrystal.readAdditionalSaveData	port	crates/horizon-client/src/game/dragon.rs::Crystal::from_nbt	
-EndCrystal.hurtClient	missing		unsure: client hit check that refuses dragon-sourced hits; not found in destroy_crystal
+EndCrystal.hurtClient	skip:other		client-side hurt prediction only (`isInvulnerableToBase` and refusing dragon-sourced hits); Horizon's remote attack sends the Interact packet and lets the server's `EndCrystal.hurtServer` path (game/dragon.rs::hit_special, destroy_crystal) decide, so there is no client-side hurt path to port
 EndCrystal.shouldRenderAtSqrDistance	skip:ui		render culling so beams draw from farther away; drawing only
 EnderDragon.<init>	port	crates/horizon-client/src/game/dragon.rs::Dragon::new	gap: minor: parts are placed later by Game::place_dragon_parts
 EnderDragon.isFlapping	port	crates/horizon-client/src/game/dragon.rs::Game::tick_dragon	
@@ -88,7 +88,7 @@ WitherBoss.isPowered	port	crates/horizon-client/src/mobs/wither.rs::powered
 ArmorStand.refreshDimensions	skip:other		no cached dimensions: bounds are computed from position, small and marker
 ArmorStand.defineSynchedData	port	crates/horizon-client/src/game/lan_entities.rs::Game::lan_object_states	flag and pose values sent to clients; defaults are the DEFAULT_POSE table
 ArmorStand.canUseSlot	inline	crates/horizon-client/src/game/armor_stands.rs::Game::interact_armor_stand	hand slots gated by show_arms; gap: minor: body and saddle are never offered and disabled bits are not read
-ArmorStand.pushEntities	missing		minor: armour stands do not push nearby minecarts
+ArmorStand.pushEntities	port	crates/horizon-client/src/game/armor_stands.rs::push_rideable_minecarts	called from tick_armor_stands after travel; shoves plain rideable minecarts within distanceToSqr 0.2 through AbstractMinecart.push (cart pushed, stand a quarter), gated on the stand's physics and not its own passenger; covered by armor_stands.rs push_tests
 ArmorStand.interact	port	crates/horizon-client/src/game/armor_stands.rs::Game::interact_armor_stand	
 ArmorStand.getClickedSlot	inline	crates/horizon-client/src/game/armor_stands.rs::Game::interact_armor_stand	click height picks feet, chest, legs, head or offhand
 ArmorStand.isDisabled	inline	crates/horizon-client/src/game/armor_stands.rs::Game::interact_armor_stand	gap: minor: disabled-slot bits are not read; hands gated by show_arms only
@@ -110,7 +110,7 @@ ArmorStand.showBasePlate	skip:other		accessor; reads the no_base_plate field
 ArmorStand.setMarker	port	crates/horizon-client/src/entity_nbt.rs::armor_stand_from_nbt	Marker tag
 ArmorStand.isMarker	skip:other		accessor; reads the marker field
 ArmorStand.setBit	skip:other		packed-flag helper; Horizon keeps separate bools and packs them when sent
-ArmorStand.skipAttackInteraction	missing		minor: adventure-mode protection on stand hits is not checked
+ArmorStand.skipAttackInteraction	port	crates/horizon-client/src/game/armor_stands.rs::Game::armor_stand_skips_attack	`Level.mayInteract` for a server player: a stand outside the world border (by its block position) is skipped in attack_armor_stand, and a guest under dedicated spawn protection is skipped in lan_actions::guest_attack before the hit; covered by skip_tests. Adventure protection is the `mayBuild` refusal in ArmorStand.hurtServer (punch_armor_stand), which plays the nodamage sound
 ArmorStand.onSyncedDataUpdated	skip:other		client refresh when flags sync; bounds are computed on demand
 ArmorStand.getDimensionsMarker	inline	crates/horizon-client/src/game/armor_stands.rs::Game::armor_stand_hit	marker stands are skipped, so they have no box
 ArmorStand.getLightProbePosition	skip:ui		render light probe for markers; drawing only
@@ -119,8 +119,8 @@ ArmorStand.getArmorStandPose	port	crates/horizon-client/src/entity_nbt.rs::armor
 BlockAttachedEntity.skipAttackInteraction	inline	crates/horizon-client/src/game/cushions.rs::Game::attack_cushion	the mayInteract gate and the break; frames and paintings keep their own copies
 BlockAttachedEntity.kill	inline	crates/horizon-client/src/game/cushions.rs::Game::break_cushion	removal and the break; no game event
 BlockAttachedEntity.ignoreExplosion	port	crates/horizon-client/src/game/explosion.rs::blast_spares_decorations	a source in water spares paintings, item frames, cushions and armour stands, and so does a blast that keeps blocks without mob griefing; read when the blast picks its entities
-BlockAttachedEntity.move	missing		minor: a piston push does not break a cushion, painting or frame here
-BlockAttachedEntity.push	missing		minor: a push from a blast or piston does not break a cushion, painting or frame
+BlockAttachedEntity.move	port	crates/horizon-client/src/game/piston_push.rs::Game::break_attached_by_piston	`BlockAttachedEntity.move` breaks and drops `kill` + `dropItem` a painting, cushion or item frame the moved piston block reaches; fixed item frames ignore it (`ItemFrame.move`), and the shulker lid's `MoverType.SHULKER_BOX` move breaks decorations in its box through break_attached_where too
+BlockAttachedEntity.push	inline	crates/horizon-client/src/game/explosion.rs::Game::explosion_breaks_decorations	the blast push breaks the paintings/cushions (explosion_breaks_hanging) and non-fixed frames (frames.rs::explosion_breaks_frames) in reach; attached entities are not pushable, so blasts are the vanilla path that reaches push (piston uses move)
 BlockAttachedEntity.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::cushion_from_nbt	gap: minor: no 16-block check on block_pos; the stored block is used as is
 Cushion.isBreakingDeniedFor	inline	crates/horizon-client/src/game/cushions.rs::Game::attack_cushion	the may_build gate
 Cushion.isBreakingDeniedAtPosFor	inline	crates/horizon-client/src/game/cushions.rs::Game::attack_cushion	the mayInteract gate, folded into the one may_build check

@@ -231,6 +231,11 @@ impl Game<'_> {
         Some([x, top.y, z])
     }
     pub(super) fn spawn_bolt(&mut self, at: [f64; 3], visual_only: bool) {
+        let _ = self.spawn_bolt_id(at, visual_only);
+    }
+    /// [`Self::spawn_bolt`], returning the new bolt's entity id (the `/summon
+    /// lightning_bolt` lifetime hook records it).
+    pub(super) fn spawn_bolt_id(&mut self, at: [f64; 3], visual_only: bool) -> u32 {
         if !visual_only {
             let ctx = horizon_client::sculk::Context::default();
             self.post_game_event("minecraft:lightning_strike", at, ctx);
@@ -255,6 +260,7 @@ impl Game<'_> {
             fires: 0,
             cause: None,
         });
+        id
     }
     pub(super) fn lightning_strike_allowed(
         &mut self,
@@ -364,6 +370,16 @@ impl Game<'_> {
             if b.life < 0 {
                 if b.flashes == 0 {
                     self.lightning_strike_triggers(b);
+                    // `Entity.remove`'s fallback removal reason; harmless for a
+                    // bolt that was never tracked (weather, trident, trap).
+                    if self.remote.is_none() {
+                        super::server_mods::lifetime::on_remove(
+                            b.id,
+                            self.dim.id(),
+                            horizon_server_mods::tis_lifetime::RemovalReason::Other,
+                            Some(b.at),
+                        );
+                    }
                     return false;
                 }
                 if b.life < -self.world.random.next_int_bound(10).unwrap_or(0) {
@@ -542,6 +558,8 @@ impl Game<'_> {
         let mut events = Vec::new();
         let mut powered = Vec::new();
         let peaceful = self.ui.difficulty == 0;
+        let dim = self.dim.id();
+        let mut conversions: Vec<(String, String, [f64; 3])> = Vec::new();
         let mut left = self.thunder_count(strike, ThunderHit::Mob);
         for h in self.entity_handles() {
             if left == 0 {
@@ -574,7 +592,21 @@ impl Game<'_> {
             let at = [m.position.x, m.position.y, m.position.z];
             match m.species() {
                 Species::Pig if !peaceful && !keep => {
+                    let old_kind = m.kind.id.clone();
                     m.removed = true;
+                    super::server_mods::lifetime::on_remove(
+                        m.id,
+                        dim,
+                        horizon_server_mods::tis_lifetime::RemovalReason::MobConversion(
+                            "minecraft:zombified_piglin".to_owned(),
+                        ),
+                        Some(at),
+                    );
+                    conversions.push((
+                        old_kind,
+                        "minecraft:zombified_piglin".to_owned(),
+                        at,
+                    ));
                     events.push(MobEvent::SpawnKind {
                         kind: "minecraft:zombified_piglin".into(),
                         at,
@@ -583,7 +615,19 @@ impl Game<'_> {
                     continue;
                 }
                 Species::Villager if !peaceful && !keep => {
+                    // Villager.thunderHit's convertTo callback: releaseAllPois.
+                    horizon_client::mobs::villager_brain::release_all_pois(m);
+                    let old_kind = m.kind.id.clone();
                     m.removed = true;
+                    super::server_mods::lifetime::on_remove(
+                        m.id,
+                        dim,
+                        horizon_server_mods::tis_lifetime::RemovalReason::MobConversion(
+                            "minecraft:witch".to_owned(),
+                        ),
+                        Some(at),
+                    );
+                    conversions.push((old_kind, "minecraft:witch".to_owned(), at));
                     events.push(MobEvent::SpawnKind {
                         kind: "minecraft:witch".into(),
                         at,
@@ -629,7 +673,27 @@ impl Game<'_> {
 
             m.damage(5.0, damage);
         }
-        if !events.is_empty() {
+        if !conversions.is_empty() {
+            let before_next = self.next_entity.get();
+            if !events.is_empty() {
+                let _ = self.handle_mob_events(events);
+            }
+            let mut used: Vec<u32> = Vec::new();
+            for (old_kind, new_kind, at) in conversions {
+                if let Some(m) = self.mobs.iter().find(|m| {
+                    m.id > before_next && m.kind.id == new_kind && !used.contains(&m.id)
+                }) {
+                    used.push(m.id);
+                    super::server_mods::lifetime::on_spawn(
+                        m.id,
+                        &m.kind.id,
+                        dim,
+                        horizon_server_mods::tis_lifetime::SpawnReason::MobConversion(old_kind),
+                        Some(at),
+                    );
+                }
+            }
+        } else if !events.is_empty() {
             let _ = self.handle_mob_events(events);
         }
         for entity in powered {
@@ -707,8 +771,16 @@ impl Game<'_> {
             }
             left -= 1;
             let e = &self.dropped[i];
-            b.hit_items.push(e.id);
-            if !(e.stack.item.contains("netherite") || (e.age < 20 && b.spared.contains(&e.id))) {
+            let id = e.id;
+            let pos = [e.position.x, e.position.y, e.position.z];
+            b.hit_items.push(id);
+            if !(e.stack.item.contains("netherite") || (e.age < 20 && b.spared.contains(&id))) {
+                super::server_mods::lifetime::on_remove(
+                    id,
+                    self.dim.id(),
+                    horizon_server_mods::tis_lifetime::RemovalReason::Other,
+                    Some(pos),
+                );
                 self.dropped.remove(i);
             }
         }

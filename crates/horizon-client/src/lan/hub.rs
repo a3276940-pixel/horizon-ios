@@ -11,6 +11,7 @@ use super::{
     entity::{Entities, EntityState, Viewer},
     guest::{Guest, SentEffect, stack_to_network},
 };
+use crate::entity_counter::EntityCounter;
 use crate::{
     chunk::Chunk,
     collisions::SceneCollisions,
@@ -103,7 +104,7 @@ pub struct BodyFlags {
 pub struct TickCtx<'a> {
     pub world: &'a mut World,
     pub entities: &'a [EntityState],
-    pub next_entity: &'a mut u32,
+    pub next_entity: &'a mut EntityCounter,
     /// Where new players appear.
     pub spawn: [f64; 3],
     pub difficulty: i32,
@@ -124,6 +125,18 @@ pub struct TickCtx<'a> {
     /// each neighbour is loaded or a decorated proto chunk (#4294). None:
     /// every column there is is loaded.
     pub streaming: Option<&'a crate::streaming::Streaming>,
+}
+
+/// `Level.isRaining` for a level named `dimension` whose world is `world`:
+/// `canHaveWeather() && (double) getRainLevel(1.0) > 0.2`, where
+/// can-have-weather is sky light, no ceiling and not the End. The widening
+/// matters at the threshold: `(double) 0.2f` is above the double `0.2`, so a
+/// rain level of exactly `0.2f` already rains.
+pub fn level_is_raining(dimension: &str, world: &World) -> bool {
+    world.shape.sky_light
+        && !world.shape.has_ceiling
+        && dimension != "minecraft:the_end"
+        && f64::from(world.weather.rain_level.1) > 0.2
 }
 
 /// What the gameplay code has to do for a guest.
@@ -264,6 +277,9 @@ fn take_tracking(
     }
 }
 
+/// Global broadcasts a level worker's hub replica made, `(except conn, body)`.
+pub type WorkerGlobalOutbox = Arc<Mutex<Vec<(Option<u32>, Vec<u8>)>>>;
+
 pub struct Hub {
     /// Clicks on and closings of native mods' menus, for the game.
     pub native_menu_events: Vec<super::menu::NativeMenuEvent>,
@@ -301,6 +317,10 @@ pub struct Hub {
     /// `Level.soundSeedGenerator`: a fresh `nextLong` per `playSound`.
     pub(super) sound_seeds: Mutex<LegacyRandom>,
     pub(super) sound_order: Mutex<super::sound_order::SoundOrder>,
+    /// A level worker's replica (`game/level_threads.rs`): global broadcasts
+    /// (`broadcast`, `broadcast_except`) wait here for the server thread to
+    /// send them to every player once the tick's workers are back.
+    worker_global: Option<WorkerGlobalOutbox>,
     /// The `player_movement_check` and `elytra_movement_check` game rules,
     /// set by the game before each tick.
     pub movement_checks: (bool, bool),
@@ -641,6 +661,7 @@ impl Hub {
             seat_order: 0,
             sound_seeds: Mutex::new(LegacyRandom::new(crate::sound_engine::unique_seed())),
             sound_order: Mutex::default(),
+            worker_global: None,
             immediate_respawn: false,
             reduced_debug_info: false,
             limited_crafting: false,
@@ -687,6 +708,77 @@ impl Hub {
             hidden: Default::default(),
             teams: Vec::new(),
             nicknames: std::collections::HashMap::new(),
+        }
+    }
+
+    /// A simulation replica for one level's worker thread
+    /// (`game/level_threads.rs`): its own detached network (`Lan::detached`),
+    /// encoder and sound seeds, the server's shared configuration and rule
+    /// flags, and `worker_global` collecting the broadcasts every player must
+    /// get. The caller moves the level's guests in (`guests`) and back after
+    /// the tick, then merges the rest with [`Self::merge_worker`].
+    pub fn worker_replica(&self, dimension: &str, worker_global: WorkerGlobalOutbox) -> Self {
+        let mut config = self.config.clone();
+        config.dimension = dimension.to_owned();
+        let mut hub = Self::new(
+            super::Lan::detached(self.sync.clone()),
+            self.sync.clone(),
+            self.encoder.replica(),
+            config,
+        );
+        hub.worker_global = Some(worker_global);
+        hub.ticks = self.ticks;
+        hub.seat_order = self.seat_order;
+        hub.immediate_respawn = self.immediate_respawn;
+        hub.reduced_debug_info = self.reduced_debug_info;
+        hub.limited_crafting = self.limited_crafting;
+        hub.movement_checks = self.movement_checks;
+        hub.singleplayer_owner = self.singleplayer_owner;
+        hub.flat_world = self.flat_world;
+        hub.debug_world = self.debug_world;
+        hub.riding = self.riding.clone();
+        hub.last_clock = self.last_clock;
+        hub.last_rate = self.last_rate;
+        hub.ticking = self.ticking;
+        hub.stepping = self.stepping;
+        hub.ops = self.ops.clone();
+        hub.entity_range_percent = self.entity_range_percent;
+        hub.spawn_protection = self.spawn_protection;
+        hub.chat_spam_threshold = self.chat_spam_threshold;
+        hub.command_spam_threshold = self.command_spam_threshold;
+        hub.admin_feedback_to_ops = self.admin_feedback_to_ops;
+        hub.weather = self.weather;
+        hub.teams = self.teams.clone();
+        hub.nicknames = self.nicknames.clone();
+        hub.hidden = self.hidden.clone();
+        hub.mods_loaded = self.mods_loaded;
+        hub.sync_attachments = self.sync_attachments;
+        hub
+    }
+
+    /// Take what a worker replica queued for the whole server after its tick.
+    pub fn merge_worker(&mut self, worker: &mut Self) {
+        self.native_tracking.append(&mut worker.native_tracking);
+        self.attachment_snapshots
+            .append(&mut worker.attachment_snapshots);
+        self.native_advancement_grants
+            .append(&mut worker.native_advancement_grants);
+        self.native_menu_events
+            .append(&mut worker.native_menu_events);
+        self.pending_kicks.append(&mut worker.pending_kicks);
+    }
+
+    /// Send the global broadcasts worker replicas queued (`worker_global`) to
+    /// every placed player, leaving out the one `broadcast_except` named.
+    pub fn flush_worker_globals(&mut self, outbox: &mut Vec<(Option<u32>, Vec<u8>)>) {
+        for (except, body) in outbox.drain(..) {
+            for g in self
+                .guests
+                .iter()
+                .filter(|g| g.placed && Some(g.conn) != except)
+            {
+                g.sender.send(body.clone());
+            }
         }
     }
 
@@ -740,6 +832,10 @@ impl Hub {
 
     /// `PlayerList.broadcastAll`: send a packet to every placed player.
     pub fn broadcast(&self, packet: &C) {
+        if let Some(out) = &self.worker_global {
+            out.lock().unwrap().push((None, packet.encode()));
+            return;
+        }
         if let C::RemoveEntities(p) = packet {
             for guest in self.guests.iter().filter(|g| g.placed) {
                 self.send_ordered_removal(guest, &p.ids);
@@ -850,6 +946,10 @@ impl Hub {
         }
     }
     pub fn broadcast_except(&self, conn: u32, packet: &C) {
+        if let Some(out) = &self.worker_global {
+            out.lock().unwrap().push((Some(conn), packet.encode()));
+            return;
+        }
         let body = packet.encode();
         for g in self.guests.iter().filter(|g| g.placed && g.conn != conn) {
             g.sender.send(body.clone());
@@ -1119,7 +1219,7 @@ impl Hub {
                 .unwrap_or_default(),
             chat_session: guest.and_then(|g| g.chain.session()).map(|s| s.data()),
             game_mode: Some(mode),
-            listed: Some(true),
+            listed: Some(guest.is_none_or(|g| g.listed)),
             latency: Some(latency),
             display_name: Some(self.nicknames.get(&uuid).map(|n| literal(n))),
             list_order: Some(0),
@@ -1128,6 +1228,35 @@ impl Hub {
     }
     /// ClientboundPlayerInfoUpdatePacket.createPlayerInitializing: every action.
     const INFO_ACTIONS: u8 = 0xFF;
+
+    /// Carpet `EntityPlayerMPFake.allowsListing`: lists or delists a guest in
+    /// the player list. Only the UPDATE_LISTED action goes out, so a hidden
+    /// fake player's entity and its player data stay on every client.
+    pub fn set_listed(&mut self, conn: u32, listed: bool) {
+        let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
+            return;
+        };
+        if self.guests[i].listed == listed {
+            return;
+        }
+        self.guests[i].listed = listed;
+        let uuid = self.guests[i].uuid;
+        let packet = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+            actions: 8, // UPDATE_LISTED
+            entries: vec![play::PlayerInfo {
+                uuid,
+                listed: Some(listed),
+                ..Default::default()
+            }],
+        });
+        for g in self
+            .guests
+            .iter()
+            .filter(|g| g.placed && !g.tab_hidden.contains(&uuid))
+        {
+            g.send(&packet);
+        }
+    }
 
     // ---- joining -------------------------------------------------------
 
@@ -1158,8 +1287,7 @@ impl Hub {
     fn admit(&mut self, j: super::Joined, ctx: &mut TickCtx) -> u32 {
         // The game's ids are taken by incrementing first: the current value
         // is the last id in use (the host's own, right after opening to LAN).
-        *ctx.next_entity += 1;
-        let entity_id = *ctx.next_entity as i32;
+        let entity_id = ctx.next_entity.alloc_one() as i32;
         let conn = j.conn;
         let mut guest = Guest::new(j, entity_id, ctx.spawn, self.config.view_distance);
         guest.last_action_tick = self.ticks;
@@ -1219,6 +1347,17 @@ impl Hub {
             online_mode: self.lan.shared.config.online.is_some(),
             enforces_secure_chat: self.enforces_secure_chat(),
         }));
+        // Fabric's play-channel advertisement: the channels a Fabric client may
+        // register and send to this server.
+        let server_channels = super::plugin_channels::server_channels();
+        if !server_channels.is_empty() {
+            g.send(&C::CustomPayload(
+                horizon_protocol::packets::configuration::CustomPayload {
+                    channel: "minecraft:register".into(),
+                    data: super::plugin_channels::play_register_payload(&server_channels),
+                },
+            ));
+        }
         g.send(&C::ChangeDifficulty(play::ChangeDifficulty {
             difficulty: ctx.difficulty,
             locked: ctx.difficulty_locked,
@@ -1639,7 +1778,10 @@ impl Hub {
         g.send(&self.time_packet(ctx.world, ctx.clock_rate));
         g.send(&self.default_spawn(spawn));
         let w = &ctx.world.weather;
-        if w.raining {
+        // `PlayerList.sendLevelInfo` tells the joiner the rain by
+        // `Level.isRaining` (can have weather and rain level above 0.2),
+        // not by the raining flag, which differs during weather fades.
+        if level_is_raining(&self.config.dimension, ctx.world) {
             g.send(&C::GameEvent(play::GameEvent {
                 event: game_event::START_RAINING,
                 param: 0.0,
@@ -1992,6 +2134,18 @@ impl Hub {
                 self.sync_attachments,
             );
         }
+    }
+
+    /// Removes a guest the server disconnects itself (`/player remove`, a
+    /// fake player's kill): the hub drops it at once and queues its full leave
+    /// (`HostEvent::Left`) for the game's next poll.
+    pub fn remove(&mut self, conn: u32, reason: &str) -> bool {
+        let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
+            return false;
+        };
+        let guest = self.remove_guest(i, reason);
+        self.pending_kicks.push(HostEvent::Left(Box::new(guest)));
+        true
     }
 
     fn remove_guest(&mut self, i: usize, reason: &str) -> Guest {
@@ -2719,6 +2873,7 @@ impl Hub {
             head_yaw: rot.2,
             on_ground,
             velocity: [0.0; 3],
+            living: true,
             data: 0,
             meta,
             // The effect swirls go back to none.
@@ -3355,6 +3510,7 @@ impl Hub {
             self.guests[i].inbox_bytes -= bytes;
             budget -= 1;
             let conn = self.guests[i].conn;
+            let packet_name = packet.name();
             // ServerPlayer.resetLastActionTime: every handler of a player's
             // own action resets it, movement only when it moved
             // (handlePlayerKnownMovement), PlayerInput once loaded.
@@ -3659,6 +3815,7 @@ impl Hub {
                 // ServerboundSelectBundleItemPacket's constructor: no index below -1.
                 S::SelectBundleItem(p) if p.index < -1 => {
                     let reason = format!("Invalid selectedItemIndex: {}", p.index);
+                    crate::crash::report_packet_error(packet_name, &reason);
                     self.kick(conn, literal(&reason));
                 }
                 other => events.push(HostEvent::Packet(conn, Box::new(other))),
@@ -3683,6 +3840,13 @@ impl Hub {
             || !yaw.is_finite()
             || !pitch.is_finite()
         {
+            let packet_name = match (pos.is_some(), rot.is_some()) {
+                (true, true) => "MovePlayerPosRot",
+                (true, false) => "MovePlayerPos",
+                (false, true) => "MovePlayerRot",
+                (false, false) => "MovePlayerStatus",
+            };
+            crate::crash::report_packet_error(packet_name, "contains invalid movement values");
             self.kick(conn, invalid_movement());
             return;
         }
@@ -4692,7 +4856,7 @@ mod tests {
     /// One tick of the hub that handles a single packet from the guest.
     fn tick_packet(hub: &mut Hub, world: &mut World, packet: S) {
         hub.guests[0].inbox.push_back((packet, 0));
-        let mut next_entity = 2;
+        let mut next_entity = EntityCounter::from_last(2);
         let border = crate::worldborder::WorldBorder::default();
         let mut ctx = TickCtx {
             world,
@@ -4826,7 +4990,7 @@ mod tests {
         std::fs::write(
             folder.join("root.json"),
             format!(
-                r#"{{"display":{},"criteria":{{}}}}"#,
+                r#"{{"display":{},"criteria":{{"never":{{"trigger":"minecraft:impossible"}}}}}}"#,
                 display("minecraft:stone", "Root")
             ),
         )
@@ -4834,7 +4998,7 @@ mod tests {
         std::fs::write(
             folder.join("task.json"),
             format!(
-                r#"{{"parent":"minecraft:root","display":{},"criteria":{{}}}}"#,
+                r#"{{"parent":"minecraft:root","display":{},"criteria":{{"never":{{"trigger":"minecraft:impossible"}}}}}}"#,
                 display("minecraft:dirt", "Task")
             ),
         )
@@ -4924,7 +5088,7 @@ mod tests {
         // hasClientLoaded: the handlers ignore a player's actions until then.
         hub.guests[0].load_timeout = 0;
         let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
-        let mut next_entity = 100;
+        let mut next_entity = EntityCounter::from_last(100);
         let border = crate::worldborder::WorldBorder::default();
         let mut ctx = TickCtx {
             world: &mut world,
@@ -5110,7 +5274,7 @@ mod tests {
             0,
         ));
         let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
-        let mut next_entity = 2;
+        let mut next_entity = EntityCounter::from_last(2);
         let border = crate::worldborder::WorldBorder::default();
         let mut ctx = TickCtx {
             world: &mut world,
@@ -5376,6 +5540,134 @@ mod tests {
             }
             other => panic!("expected GameEvent, got {other:?}"),
         }
+    }
+
+    /// `Level.isRaining` over the real dimension shapes and the f32 rain
+    /// levels around the strict 0.2 threshold: exactly 0.2f already rains
+    /// because widening to double passes 0.2d.
+    #[test]
+    fn level_is_raining_checks_weather_shape_and_threshold() {
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let rain = |world: &mut World, level: f32| world.weather.rain_level = (level, level);
+        rain(&mut world, 0.19);
+        assert!(!level_is_raining("minecraft:overworld", &world));
+        rain(&mut world, 0.2);
+        assert!(
+            level_is_raining("minecraft:overworld", &world),
+            "0.2f widened to double is above 0.2"
+        );
+        world.shape = crate::chunk::LevelShape::NETHER;
+        assert!(!level_is_raining("minecraft:the_nether", &world));
+        world.shape = crate::chunk::LevelShape::END;
+        assert!(!level_is_raining("minecraft:the_end", &world));
+        world.shape = crate::chunk::LevelShape::OVERWORLD;
+        assert!(level_is_raining("minecraft:overworld", &world));
+        world.weather.rain_level = (0.51, 0.5);
+        assert!(level_is_raining("minecraft:overworld", &world));
+    }
+
+    /// `PlayerList.sendLevelInfo` tells a joiner the rain by `Level.isRaining`
+    /// (can have weather and rain level above 0.2), not by the raining flag:
+    /// a flag already set while the level fades in sends no rain events, a
+    /// weatherless level at full level sends none, and the fade-out direction
+    /// (flag off, level still above 0.2) still sends rain.
+    #[test]
+    fn a_joiner_is_told_the_rain_by_the_level_not_the_flag() {
+        let (mut hub, rx) = hub_with_a_guest();
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut next_entity = EntityCounter::from_last(2);
+        let border = crate::worldborder::WorldBorder::default();
+        let ctx = TickCtx {
+            world: &mut world,
+            entities: &[],
+            next_entity: &mut next_entity,
+            spawn: [0.5, 64.0, 0.5],
+            difficulty: 2,
+            difficulty_locked: false,
+            clock_rate: 1.0,
+            tick_rate: 20.0,
+            tick_frozen: false,
+            tick_steps: Default::default(),
+            collision: None,
+            border: &border,
+            streaming: None,
+        };
+        let rain_events = |rx: &std::sync::mpsc::Receiver<crate::lan::Out>| {
+            let mut events = Vec::new();
+            while let Ok(crate::lan::Out::Packet(body)) = rx.try_recv() {
+                let mut r = horizon_protocol::buf::Reader::new(&body);
+                let id = r.varint().unwrap();
+                if let Ok(C::GameEvent(p)) = C::decode(id, r.rest()) {
+                    events.push((p.event, p.param));
+                }
+            }
+            events
+        };
+        // Mid-transition: the flag is set, the level is only 0.1 up.
+        ctx.world.weather.raining = true;
+        ctx.world.weather.rain_level = (0.09, 0.1);
+        ctx.world.weather.thunder_level = (0.0, 0.0);
+        hub.send_level_info(0, &ctx, false);
+        let events = rain_events(&rx);
+        assert!(
+            !events.iter().any(|&(e, _)| e == game_event::START_RAINING
+                || e == game_event::RAIN_LEVEL
+                || e == game_event::THUNDER_LEVEL),
+            "transition: {events:?}"
+        );
+        // A weatherless level at a full rain level.
+        ctx.world.weather.rain_level = (1.0, 1.0);
+        ctx.world.weather.thunder_level = (1.0, 1.0);
+        ctx.world.shape = crate::chunk::LevelShape::NETHER;
+        hub.send_level_info(0, &ctx, false);
+        let events = rain_events(&rx);
+        assert!(
+            !events
+                .iter()
+                .any(|&(e, _)| e == game_event::START_RAINING || e == game_event::RAIN_LEVEL),
+            "weatherless: {events:?}"
+        );
+        // The same flag and level where the level can have weather.
+        ctx.world.shape = crate::chunk::LevelShape::OVERWORLD;
+        hub.send_level_info(0, &ctx, false);
+        let events = rain_events(&rx);
+        assert!(
+            events.contains(&(game_event::START_RAINING, 0.0)),
+            "{events:?}"
+        );
+        assert!(events.contains(&(game_event::RAIN_LEVEL, 1.0)));
+        assert!(events.contains(&(game_event::THUNDER_LEVEL, 1.0)));
+        // The other fade direction: the flag is already off, the level is
+        // still above 0.2 on its way down, so the joiner is still told rain.
+        ctx.world.weather.raining = false;
+        ctx.world.weather.rain_level = (0.51, 0.5);
+        ctx.world.weather.thunder_level = (0.0, 0.0);
+        hub.send_level_info(0, &ctx, false);
+        let events = rain_events(&rx);
+        assert!(
+            events.contains(&(game_event::START_RAINING, 0.0)),
+            "{events:?}"
+        );
+        assert!(events.contains(&(game_event::RAIN_LEVEL, 0.5)));
+        // Just below the threshold nothing is sent; at exactly 0.2f vanilla's
+        // `(double) > 0.2` comparison already rains.
+        ctx.world.weather.rain_level = (0.2, 0.19);
+        hub.send_level_info(0, &ctx, false);
+        let events = rain_events(&rx);
+        assert!(
+            !events
+                .iter()
+                .any(|&(e, _)| e == game_event::START_RAINING || e == game_event::RAIN_LEVEL),
+            "below threshold: {events:?}"
+        );
+        ctx.world.weather.rain_level = (0.21, 0.2);
+        hub.send_level_info(0, &ctx, false);
+        let events = rain_events(&rx);
+        assert!(
+            events.contains(&(game_event::START_RAINING, 0.0)),
+            "{events:?}"
+        );
+        assert!(events.contains(&(game_event::RAIN_LEVEL, 0.2)));
     }
 
     /// cargo test --release -p horizon-client --lib lan::hub::tests::requeue_cost -- --ignored --nocapture

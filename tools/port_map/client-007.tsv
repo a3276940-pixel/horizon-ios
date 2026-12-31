@@ -141,9 +141,9 @@ ModelBlockRenderer.getTintColor	port	crates/horizon-client-render/src/mesher.rs:
 ModelBlockRenderer.computeTintColor	port	crates/horizon-client-render/src/mesher.rs::Tints::get	biome colour average over the blend radius
 MovingBlockRenderState.getBlockTint	port	crates/horizon-client/src/game/moving_pistons.rs::Game::moving_block_vertices	gap: minor: tint is the particle colour at the source position, not the biome tint at the moved spot
 MovingBlockRenderState.getBlockState	port	crates/horizon-client/src/game/moving_pistons.rs::Game::moving_piston_blocks	moved block and piston base
-SelectBlockModel.update	missing		minor: display-context switch (copper golem hand, flower bed) is not applied; block items use the normal transform
-SelectBlockModel.Unbaked.bake	missing		minor: same display-context switch, not baked
-SelectBlockModel.UnbakedSwitch.bake	missing		minor: same display-context switch, not baked
+SelectBlockModel.update	skip:java		26.3-only: absent from the 1.21.5 named client jar; display-context switch (copper golem hand, flower bed) is not applied
+SelectBlockModel.Unbaked.bake	skip:java		26.3-only: absent from the 1.21.5 named client jar; same display-context switch, not baked
+SelectBlockModel.UnbakedSwitch.bake	skip:java		26.3-only: absent from the 1.21.5 named client jar; same display-context switch, not baked
 BlockStateModelDispatcher.instantiate	port	crates/horizon-assets/src/blockstate/bind.rs::BlockStateDefinition::bind	variant selection per block state
 BlockStateModelDispatcher.MultiPartDefinition.instantiate	port	crates/horizon-assets/src/blockstate/bind.rs::BlockStateDefinition::bind	multipart selectors bound per state
 BlockStateModelDispatcher.SimpleModelSelectors.instantiate	port	crates/horizon-assets/src/blockstate/bind.rs::BlockStateDefinition::bind	variant predicates bound per state

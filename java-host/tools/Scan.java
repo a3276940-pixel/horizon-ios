@@ -342,6 +342,7 @@ public class Scan {
         "net/minecraft/client/gui/navigation/ScreenDirection", "net/minecraft/world/InteractionHand", "net/minecraft/world/inventory/ClickType",
         "net/minecraft/world/InteractionResult", "net/minecraft/world/entity/EquipmentSlot", "net/minecraft/world/level/block/Rotation", "net/minecraft/world/level/block/Mirror",
         "net/minecraft/world/Difficulty", "net/minecraft/world/level/GameType", "net/minecraft/core/registries/Registries", "net/minecraft/client/gui/LayeredDraw", "net/minecraft/util/StringRepresentable",
+        "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket", "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket",
     };
     static final String[] PURE_PREFIX = {
         "net/minecraft/util/Mth", "net/minecraft/util/ARGB", "net/minecraft/util/CommonColors", "net/minecraft/util/StringUtil", "net/minecraft/util/FormattedCharSequence",
@@ -350,13 +351,14 @@ public class Scan {
         "net/minecraft/util/LowerCaseEnumTypeAdapterFactory", "net/minecraft/util/InclusiveRange", "net/minecraft/util/KeyDispatchDataCodec", "net/minecraft/util/ByIdMap",
         "net/minecraft/util/StringRepresentable", "net/minecraft/util/Tuple", "net/minecraft/util/CubicSpline", "net/minecraft/util/ColorRGBA",
         "net/minecraft/nbt/", "net/minecraft/util/profiling/Profiler", "net/minecraft/util/profiling/ProfilerFiller", "net/minecraft/util/profiling/InactiveProfiler", "net/minecraft/util/profiling/Zone", "net/minecraft/util/profiling/metrics/", "net/minecraft/util/thread/BlockableEventLoop", "net/minecraft/util/thread/ReentrantBlockableEventLoop", "net/minecraft/world/level/levelgen/RandomSupport", "net/minecraft/network/chat/", "net/minecraft/network/codec/", "net/minecraft/network/protocol/common/custom/", "net/minecraft/network/FriendlyByteBuf", "net/minecraft/network/VarInt", "net/minecraft/network/VarLong", "net/minecraft/network/Utf8String", "net/minecraft/network/RegistryFriendlyByteBuf", "net/minecraft/world/phys/", "com/mojang/math/", "net/minecraft/locale/",
+        "net/minecraft/util/parsing/packrat/",
     };
     static final String[] HANDLE_EXACT = {};
     /** render-side descriptor/value classes: counted as RENDER-family but copied unchanged (no GPU work inside). */
     static final String[] RENDER_VALUE = {
         "com/mojang/blaze3d/pipeline/RenderPipeline", "com/mojang/blaze3d/pipeline/BlendFunction", "com/mojang/blaze3d/platform/DepthTestFunction",
         "com/mojang/blaze3d/platform/DestFactor", "com/mojang/blaze3d/platform/SourceFactor", "com/mojang/blaze3d/platform/PolygonMode", "com/mojang/blaze3d/platform/LogicOp",
-        "com/mojang/blaze3d/shaders/ShaderType", "com/mojang/blaze3d/shaders/UniformType", "com/mojang/blaze3d/vertex/VertexFormat", "com/mojang/blaze3d/vertex/VertexFormatElement",
+        "com/mojang/blaze3d/shaders/ShaderType", "com/mojang/blaze3d/shaders/UniformType", "com/mojang/blaze3d/shaders/FogShape", "com/mojang/blaze3d/vertex/VertexFormat", "com/mojang/blaze3d/vertex/VertexFormatElement",
         "com/mojang/blaze3d/vertex/DefaultVertexFormat", "com/mojang/blaze3d/buffers/BufferType", "com/mojang/blaze3d/buffers/BufferUsage", "com/mojang/blaze3d/textures/TextureFormat",
         "com/mojang/blaze3d/textures/FilterMode", "com/mojang/blaze3d/textures/AddressMode", "com/mojang/blaze3d/vertex/VertexSorting", "com/mojang/blaze3d/shaders/ShaderSource",
         "com/mojang/blaze3d/vertex/BufferBuilder", "com/mojang/blaze3d/vertex/ByteBufferBuilder", "com/mojang/blaze3d/vertex/MeshData", "com/mojang/blaze3d/vertex/VertexConsumer", "com/mojang/blaze3d/vertex/Tesselator",

@@ -296,6 +296,7 @@ impl Game<'_> {
                     continue;
                 }
                 let light = Self::display_light(&self.world, &d, position);
+                let start = out.len();
                 if let Some(state) = display.block {
                     // BlockModelResolver.update: model seed 42.
                     self.block_model_vertices(state, 42, matrix, light, true, out);
@@ -331,6 +332,9 @@ impl Game<'_> {
                     let pose = matrix * glam::Mat4::from_rotation_y(std::f32::consts::PI);
                     self.submit_item_world(&state, pose, light, out);
                 }
+                if let Some(rgb) = self.display_outline(*id as u32, kind, d.glow_color) {
+                    self.mark_outline(&out[start..], rgb);
+                }
             }
         }
         self.mark_entity(out.len(), "");
@@ -349,7 +353,7 @@ impl Game<'_> {
         let scale = self.view_scale();
         let background = self.settings.text_background(0.25);
         let mut displays = std::mem::take(&mut self.text_displays);
-        for display in displays.values_mut().filter(|d| d.shows == Shows::Text) {
+        for (id, display) in displays.iter_mut().filter(|(_, d)| d.shows == Shows::Text) {
             display.last_progress = display.progress(partial as f32);
             let d = display.shown.blend(&display.from, display.last_progress);
             let position = display.previous.lerp(display.position, partial);
@@ -374,27 +378,44 @@ impl Game<'_> {
             let light = Self::display_light(&self.world, &d, position);
             // Font.DisplayMode: SEE_THROUGH over everything, else POLYGON_OFFSET.
             let through = d.flags & 2 != 0;
-            let (out, layer) = if through {
-                (&mut *see_through, 2)
+            let start = if through {
+                see_through.len()
             } else {
-                (&mut *normal, TEXT_POLYGON_OFFSET_OVERLAY)
+                normal.len()
             };
-            for quad in batch.vertices.as_chunks::<6>().0 {
-                for i in text_display::CORNERS {
-                    let v = quad[i];
-                    let point =
-                        matrix.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], v.depth));
-                    out.push(Vertex {
-                        pos: point.to_array(),
-                        uv: v.uv,
-                        color: v.color,
-                        light,
-                        layer,
-                        normal: [0; 4],
+            {
+                let (out, layer) = if through {
+                    (&mut *see_through, 2)
+                } else {
+                    (&mut *normal, TEXT_POLYGON_OFFSET_OVERLAY)
+                };
+                for quad in batch.vertices.as_chunks::<6>().0 {
+                    for i in text_display::CORNERS {
+                        let v = quad[i];
+                        let point =
+                            matrix.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], v.depth));
+                        out.push(Vertex {
+                            pos: point.to_array(),
+                            uv: v.uv,
+                            color: v.color,
+                            light,
+                            layer,
+                            normal: [0; 4],
 
-                        glint_uv: [0.0, 0.0],
-                    });
+                            glint_uv: [0.0, 0.0],
+                        });
+                    }
                 }
+            }
+            if let Some(rgb) =
+                self.display_outline(*id as u32, "minecraft:text_display", d.glow_color)
+            {
+                let span = if through {
+                    &see_through[start..]
+                } else {
+                    &normal[start..]
+                };
+                self.mark_outline(span, rgb);
             }
             self.text_display_vertices += batch.vertices.len() / 6 * 4;
             self.map_patches.extend(batch.patches);

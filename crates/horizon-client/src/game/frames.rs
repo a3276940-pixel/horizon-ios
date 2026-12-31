@@ -5,6 +5,7 @@
 use super::{Game, Hit, InteractTarget};
 use horizon_assets::{bake::bake_model, model::CuboidModel, resolve::ModelLibrary};
 use horizon_client::{entities::ItemFrame, items::ItemStack, mesher::Vertex};
+use horizon_core::geometry::trig;
 use horizon_core::{
     geometry::{Aabb, Vec3},
     position::BlockPos,
@@ -187,8 +188,8 @@ impl Game<'_> {
         {
             return false;
         }
-        let frame = ItemFrame {
-            id: self.next_entity + 1,
+        let mut frame = ItemFrame {
+            id: self.next_entity.get() + 1,
             pos,
             facing: facing_of(hit.face),
             glow,
@@ -211,7 +212,7 @@ impl Game<'_> {
         if self.hanging_place_cancelled(kind, pos) {
             return true;
         }
-        self.next_entity += 1;
+        frame.id = self.next_entity.alloc_one();
         self.audio
             .play(&sound(&frame, "place"), Some(center(&frame)), 1.0, 1.0);
         self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
@@ -431,27 +432,46 @@ impl Game<'_> {
         let mut i = 0;
         while i < self.item_frames.len() {
             let c = center(&self.item_frames[i]);
+            let kind = if self.item_frames[i].glow {
+                "minecraft:glow_item_frame"
+            } else {
+                "minecraft:item_frame"
+            };
             let dist =
                 ((c[0] - blast[0]).powi(2) + (c[1] - blast[1]).powi(2) + (c[2] - blast[2]).powi(2))
                     .sqrt()
                     / diameter;
-            let (kind, pos) = (self.item_frames[i].kind(), self.item_frames[i].pos);
-            if dist > 1.0
-                || self.item_frames[i].fixed
-                || self.hanging_break_cancelled(kind, pos, false)
-            {
+            if dist > 1.0 || !self.break_frame_by_shove(i) {
                 i += 1;
-                continue;
-            }
-            let f = self.item_frames.remove(i);
-            self.audio
-                .play(&sound(&f, "break"), Some(center(&f)), 1.0, 1.0);
-            self.drop_frame_items(&f, true, false);
-            self.world.modified.insert((f.pos[0] >> 4, f.pos[2] >> 4));
-            if f.item.is_some() {
-                self.frame_output_changed(f.pos);
+            } else {
+                // Carpet's `ExplosionLogHelper` logs the frame (zero push: it
+                // is killed, not pushed) before the blast finishes.
+                super::server_mods::loggers::explosion_impact(kind, c, [0.0; 3], false);
             }
         }
+    }
+    /// A non-player shove of the frame at `index`: `BlockAttachedEntity.move`
+    /// and `push` kill it (`removeFramedMap` via `dropItem`) and drop it;
+    /// `ItemFrame.move` and `push` leave a fixed frame alone. False when the
+    /// frame stayed.
+    pub(super) fn break_frame_by_shove(&mut self, index: usize) -> bool {
+        let f = &self.item_frames[index];
+        if f.fixed {
+            return false;
+        }
+        let (kind, pos) = (f.kind(), f.pos);
+        if self.hanging_break_cancelled(kind, pos, false) {
+            return false;
+        }
+        let f = self.item_frames.remove(index);
+        self.audio
+            .play(&sound(&f, "break"), Some(center(&f)), 1.0, 1.0);
+        self.drop_frame_items(&f, true, false);
+        self.world.modified.insert((f.pos[0] >> 4, f.pos[2] >> 4));
+        if f.item.is_some() {
+            self.frame_output_changed(f.pos);
+        }
+        true
     }
     /// BlockAttachedEntity.tick for frames.
     pub(super) fn tick_item_frames(&mut self) {
@@ -537,8 +557,8 @@ impl Game<'_> {
                     f64::from(f.pos[1]) + 0.5,
                     f64::from(f.pos[2]) + 0.5,
                 ) - camera,
-            ) * glam::DMat4::from_rotation_x(x_rot.to_radians())
-                * glam::DMat4::from_rotation_y(y_rot.to_radians());
+            ) * glam::DMat4::from_rotation_x(f64::from((x_rot as f32) * trig::DEG_TO_RAD))
+                * glam::DMat4::from_rotation_y(f64::from((y_rot as f32) * trig::DEG_TO_RAD));
             let light = self.world.light(f.pos[0], f.pos[1], f.pos[2]);
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
             // ItemFrameRenderer.getBlockLightLevel: a glow frame's model is at least 5 bright.
@@ -621,9 +641,9 @@ impl Game<'_> {
                 let item_light = if f.glow { 240 | 210 << 8 } else { packed };
                 let m = pose
                     * glam::DMat4::from_translation(glam::DVec3::new(0.0, 0.0, depth))
-                    * glam::DMat4::from_rotation_z(
-                        (f64::from(f.rotation % 4 * 2) * 45.0).to_radians(),
-                    )
+                    * glam::DMat4::from_rotation_z(f64::from(
+                        ((f.rotation % 4 * 2) as f32) * 45.0 * trig::DEG_TO_RAD,
+                    ))
                     * glam::DMat4::from_rotation_z(std::f64::consts::PI)
                     * glam::DMat4::from_scale(glam::DVec3::splat(0.0078125))
                     * glam::DMat4::from_translation(glam::DVec3::new(-64.0, -64.0, -1.0));
@@ -638,7 +658,9 @@ impl Game<'_> {
             let depth = if f.invisible { 0.5 } else { 0.4375 };
             let m = pose
                 * glam::DMat4::from_translation(glam::DVec3::new(0.0, 0.0, depth))
-                * glam::DMat4::from_rotation_z((f64::from(f.rotation) * 45.0).to_radians())
+                * glam::DMat4::from_rotation_z(f64::from(
+                    f.rotation as f32 * 45.0 * trig::DEG_TO_RAD,
+                ))
                 * glam::DMat4::from_scale(glam::DVec3::splat(0.5));
             items.push((
                 stack,

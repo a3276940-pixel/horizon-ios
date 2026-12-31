@@ -21,6 +21,13 @@ pub const TICK_SERVER_METHOD: usize = 1;
 pub const SCHEDULED_TASKS: usize = 2;
 pub const IDLE: usize = 3;
 
+/// `RemoteDebugSampleType`: 1.21.5 has only the TICK_TIME type, which feeds
+/// the tick-time logger (`DebugScreenOverlay.remoteSupportingLoggers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteDebugSampleType {
+    TickTime,
+}
+
 /// `LocalSampleLogger`: the last [`CAPACITY`] samples, oldest first; a
 /// sample has up to four values (`TpsDebugDimensions`), the first the main.
 #[derive(Clone, Debug, Default)]
@@ -38,6 +45,15 @@ impl SampleLogger {
             self.samples.pop_front();
         }
         self.samples.push_back(sample);
+    }
+    /// `AbstractSampleLogger.logFullSample(long[])`: the packet's values,
+    /// with the dimensions it does not carry left at their zero default.
+    pub fn log_full_sample(&mut self, sample: &[i64]) {
+        let mut values = [0i64; 4];
+        for (dst, src) in values.iter_mut().zip(sample) {
+            *dst = *src;
+        }
+        self.log_full(values);
     }
     pub fn len(&self) -> usize {
         self.samples.len()
@@ -128,6 +144,13 @@ impl DebugCharts {
         self.previous_tick = Some(started);
         self.tick_times.log_full([full, method, 0, full - method]);
         self.smoothed_tick_ms = self.smoothed_tick_ms * 0.8 + method as f32 / 1e6 * 0.199_999_99;
+    }
+    /// `DebugScreenOverlay.logRemoteSample`: a server's sample goes to the
+    /// logger for its type; 1.21.5 maps only TICK_TIME, to the tick logger.
+    pub fn log_remote_sample(&mut self, sample: &[i64], kind: RemoteDebugSampleType) {
+        match kind {
+            RemoteDebugSampleType::TickTime => self.tick_times.log_full_sample(sample),
+        }
     }
     /// `BandwidthDebugMonitor.tick`: the bytes received since the last
     /// tick, from the connection's running total.
@@ -491,6 +514,30 @@ mod tests {
         assert_eq!(l.len(), CAPACITY);
         assert_eq!(l.get(0, 0), 60);
         assert_eq!(l.get(CAPACITY - 1, 0), 299);
+    }
+
+    #[test]
+    fn remote_tick_samples_feed_the_tick_logger_only() {
+        let mut c = DebugCharts::default();
+        c.log_remote_sample(&[1000, 200, 300, 500], RemoteDebugSampleType::TickTime);
+        c.log_remote_sample(&[2000, 400, 600, 1000], RemoteDebugSampleType::TickTime);
+        assert_eq!(c.tick_times.len(), 2);
+        assert_eq!(c.tick_times.get(0, 0), 1000);
+        assert_eq!(c.tick_times.get(0, 1), 200);
+        assert_eq!(c.tick_times.get(0, 2), 300);
+        assert_eq!(c.tick_times.get(0, 3), 500);
+        assert_eq!(c.tick_times.get(1, 0), 2000);
+        assert_eq!(c.tick_times.get(1, 1), 400);
+        // A short sample keeps the reset defaults for the dimensions after it.
+        c.log_remote_sample(&[3000], RemoteDebugSampleType::TickTime);
+        assert_eq!(c.tick_times.len(), 3);
+        assert_eq!(c.tick_times.get(2, 0), 3000);
+        assert_eq!(c.tick_times.get(2, 1), 0);
+        assert_eq!(c.tick_times.get(2, 2), 0);
+        assert_eq!(c.tick_times.get(2, 3), 0);
+        assert!(c.frame_times.is_empty());
+        assert!(c.ping.is_empty());
+        assert!(c.bandwidth.is_empty());
     }
 
     #[test]

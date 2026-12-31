@@ -57,10 +57,12 @@ TagValueOutput.ListWrapper	skip:java		NBT write wrapper
 TagValueOutput.TypedListWrapper	skip:java		NBT write wrapper
 WorldData	skip:debug		crash report category
 BuiltInLootTables.register	skip:data		registers built-in loot table keys; Horizon reads tables from data files
-ContainerComponentManipulator	missing		remaining loot setContents/modifyItems; live command component-slot methods mapped individually in contents-slots.tsv
+ContainerComponentManipulator	skip:java		1.21.5 component-manipulator interface/record plumbing; its contents operations are mapped by the method rows below and the live command slot paths in contents-slots.tsv
+ContainerComponentManipulator.setContents	port	crates/horizon-world/src/loot.rs::Context::set_container_contents	1.21.5 interface setContents forms for container, bundle_contents and charged_projectiles, driven by the minecraft:set_contents arm in Context::run
+ContainerComponentManipulator.modifyItems	port	crates/horizon-world/src/loot.rs::Context::modify_container_contents	skips empty stacks, applies the modifier and clamps each result to its max stack size; driven by the minecraft:modify_contents arm in Context::run
 ContainerComponentManipulator.ComponentSlotCollection	skip:java		record wrapper represented by native parent/component slots; its command operations are mapped individually in contents-slots.tsv
-FloatRangePredicate.Line.createPredicate	missing		minor: float range with number-provider bounds; Horizon does not evaluate these bounds
-FloatRangePredicate.Line.test	missing		minor: float range check with number-provider bounds
+FloatRangePredicate.Line.createPredicate	skip:java		26.3-only: FloatRangePredicate is absent from the 1.21.5 named client and server-game jars; 1.21.5 has no such float-range loot predicate
+FloatRangePredicate.Line.test	skip:java		26.3-only: FloatRangePredicate is absent from the 1.21.5 named client and server-game jars; 1.21.5 has no such float-range loot predicate
 FloatRangePredicate.Line.validate	skip:data		validation at datapack load
 IntLimit.createLimiter	port	crates/horizon-world/src/loot.rs::Context::run	gap: minor: limit_count arm reads literal min and max only
 IntLimit.validate	skip:data		validation at datapack load
@@ -88,7 +90,7 @@ ExpandableContainerBase.expandableFields	skip:java		codec fields
 NestedLootTable.addExpandedEntries	inline	crates/horizon-world/src/loot.rs::Context::expand	loot_table arm
 NestedLootTable.lootTableReference	skip:java		codec factory
 SequentialEntry.compose	port	crates/horizon-world/src/loot.rs::Context::expand	sequence arm
-SlotLoot.createItemStack	missing		minor: slot entries (copies of container slot items); no vanilla loot table uses one
+SlotLoot.createItemStack	skip:java		26.3-only: net.minecraft.world.level.storage.loot.entries.SlotLoot is absent from the 1.21.5 named client and server-game jars; 1.21.5 has no slot loot entry
 UniformContainerBase.uniformFields	skip:java		codec fields
 UniformContainerBase.DummyBuilder.build	skip:java		builder
 UniformContainerBase.EntryBase.getWeight	inline	crates/horizon-world/src/loot.rs::Context::add_random_item	weight with luck, in add_random_item
@@ -103,14 +105,14 @@ CopyBlockState.run	port	crates/horizon-items/src/items.rs::LootContext::modifier
 CopyBlockState.Builder	skip:java		builder (build, copy)
 CopyComponentsFunction.run	port	crates/horizon-client/src/game/spill.rs::Pending::record	gap: minor: copies only what spill.rs keeps for block entities (shulker, banner, names, heads, bees)
 CopyComponentsFunction.Builder	skip:java		builder (build, exclude, include)
-CopyCustomDataFunction.run	missing		minor: no vanilla loot table or item modifier uses copy_custom_data
+CopyCustomDataFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	copy_custom_data arm; NbtProvider reads an entity target's LootEntity.nbt and ops use the JSON NBT-path subset (dotted keys, [n], []) with replace/append/merge; gap: minor: block_entity and command-storage providers are not in this loot context, and mob drops do not fill LootEntity.nbt
 CopyCustomDataFunction.copyData	skip:java		builder factory
 CopyCustomDataFunction.Builder.copy	skip:java		builder
-CopyCustomDataFunction.CopyOperation.apply	missing		minor: part of copy_custom_data, which is not ported
-CopyNameFunction.run	missing		minor: no vanilla loot table uses copy_name
+CopyCustomDataFunction.CopyOperation.apply	inline	crates/horizon-world/src/loot.rs::Context::copy_custom_data	CopyOperation.apply's source-path get and MergeStrategy replace/append/merge are folded into copy_custom_data for each op
+CopyNameFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	copy_name arm; this/attacking_entity/last_damage_player read LootEntity.custom_name (filled by mobs::drops::loot_entity); gap: minor: block_entity has no block-entity name in this loot context
 EnchantedCountIncreaseFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	enchanted_count_increase arm
 EnchantedCountIncreaseFunction.Builder.build	skip:java		builder
-FillPlayerHead.run	missing		minor: no vanilla loot table uses fill_player_head
+FillPlayerHead.run	port	crates/horizon-world/src/loot.rs::Context::run	fill_player_head arm; copies LootEntity.profile to minecraft:profile on a player_head; player killers get a {name} profile from killer_loot_entity; gap: minor: profile UUID/properties are not carried by LootEntity
 FilteredFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	filtered arm
 FilteredFunction.Builder.build	skip:java		builder
 FunctionUserBuilder	skip:java		builder interface (apply, buildFunction)
@@ -118,27 +120,30 @@ LimitCount.run	port	crates/horizon-world/src/loot.rs::Context::run	gap: minor: l
 LootItemConditionalFunction.apply	port	crates/horizon-world/src/loot.rs::Context::modify	condition check, then run
 LootItemConditionalFunction.commonFields	skip:java		codec fields
 LootItemFunction.decorate	port	crates/horizon-world/src/loot.rs::Context::modify	function applied to a drop
-ModifyContainerContents.run	missing		minor: no vanilla loot table uses modify_contents
+ModifyContainerContents.run	port	crates/horizon-world/src/loot.rs::Context::run	modify_contents arm; applies the modifier to each non-empty item of container, bundle_contents or charged_projectiles and clamps to max stack size; reads component patch entries built in the roll
 SequenceFunction.compose	port	crates/horizon-world/src/loot.rs::Context::run	sequence arm
-SetAttributesFunction	missing		minor: set_attributes is not ported; no vanilla loot table uses it
+SetAttributesFunction	skip:java		1.21.5 codec, ModifierBuilder/setAttributes factories and validation are Java/data-load plumbing; run and updateModifiers are mapped by their method rows below
+SetAttributesFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	set_attributes arm replaces or updates minecraft:attribute_modifiers
+SetAttributesFunction.updateModifiers	inline	crates/horizon-world/src/loot.rs::Context::add_attribute_modifiers	picks a random slot group per modifier (Util.getRandom order), evaluates the float amount and replaces matching attribute+id entries via withModifierAdded; replace=false starts from the stack component or the item prototype list
 SetAttributesFunction.ModifierBuilder.build	skip:java		builder
-SetBannerPatternFunction.run	missing		minor: banner pattern layers from loot are not set; no vanilla loot table uses set_banner_pattern
+SetBannerPatternFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	set_banner_pattern arm; append merges layers with the existing minecraft:banner_patterns component, else replaces it
 SetBannerPatternFunction.Builder	skip:java		builder
-SetBookCoverFunction.apply	missing		minor: no vanilla loot table uses set_book_cover
+SetBookCoverFunction.apply	port	crates/horizon-items/src/item_data.rs::WrittenBook::with_cover_json	title, author and generation replace written_book_content's, called by the set_book_cover arms in loot.rs and items.rs; title is flattened from its Filterable raw value (gap: minor: filtered alternative not stored)
 SetComponentsFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	loot tables apply set_components when the stack becomes an item (trial chamber trims included), not only /item modify
 SetComponentsFunction.setComponent	skip:java		builder factory
-SetContainerContents.run	missing		minor: no vanilla loot table uses set_contents
+SetContainerContents.run	port	crates/horizon-world/src/loot.rs::Context::run	set_contents arm; expands entries through the pool entry expansion with modifiers and the stack splitter, then writes container, bundle_contents or charged_projectiles
 SetContainerContents.Builder	skip:java		builder
-SetContainerLootTable	missing		minor: no vanilla loot table uses set_loot_table
+SetContainerLootTable	skip:java		1.21.5 codec, constructor and withLootTable factories are Java plumbing; run is mapped by its method row below; validation happens at datapack load
+SetContainerLootTable.run	port	crates/horizon-world/src/loot.rs::Context::run	set_loot_table arm sets minecraft:container_loot to {loot_table, seed} on a non-empty stack
 SetCustomDataFunction.run	port	crates/horizon-client/src/game/commands/items.rs::Game::apply_item_modifier	gap: minor: only /item modify runs it; no loot table uses set_custom_data
-SetCustomModelDataFunction.apply	missing		minor: custom_model_data changes from loot; no vanilla loot table uses it
-SetCustomModelDataFunction.run	missing		minor: custom_model_data changes from loot; no vanilla loot table uses it
+SetCustomModelDataFunction.apply	inline	crates/horizon-world/src/loot.rs::Context::run	standalone list operations for floats/flags/strings/colors and NumberProvider evaluation are folded into the set_custom_model_data arm
+SetCustomModelDataFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	set_custom_model_data arm applies each StandAlone list operation to the existing lists and stores the minecraft:custom_model_data component; colors use NumberProvider.getInt
 SetCustomModelDataFunction.validate	skip:data		validation at datapack load
 SetEnchantmentsFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	set_enchantments arm
 SetEnchantmentsFunction.validate	skip:data		validation at datapack load
 SetEnchantmentsFunction.Builder	skip:java		builder
-SetFireworkExplosionFunction.apply	missing		minor: no vanilla loot table uses set_firework_explosion
-SetFireworksFunction.apply	missing		minor: no vanilla loot table uses set_fireworks
+SetFireworkExplosionFunction.apply	inline	crates/horizon-world/src/loot.rs::Context::run	firework_explosion update folded into the set_firework_explosion arm: keeps unnamed shape/colors/fade_colors/has_trail/has_twinkle fields, starting from small_ball when absent
+SetFireworksFunction.apply	inline	crates/horizon-world/src/loot.rs::Context::run	fireworks update folded into the set_fireworks arm: flight_duration and the explosions StandAlone list operation, starting from (0, []) when absent
 SetInstrumentFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	the random option becomes the item's minecraft:instrument component
 SetItemCountFunction.run	port	crates/horizon-world/src/loot.rs::Context::run	set_count arm
 SetItemCountFunction.setCount	skip:java		builder factory

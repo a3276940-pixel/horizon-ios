@@ -237,6 +237,13 @@ impl Heightmap {
 
     /// Preserves caller map order and scans X, then Z, then descending Y.
     /// An unfound column retains its previous value, including during re-priming.
+    ///
+    /// 1.21.5 `Heightmap.primeHeightmaps` keeps one accumulated list and one
+    /// iterator across all 256 columns and never clears entries a column left
+    /// unmatched. A column with no opaque block leaves its heightmaps in the
+    /// list, so later columns test the accumulated entries and can overwrite
+    /// their height at lower blocks as entries are removed. This reproduces
+    /// that exact iteration order and list state.
     pub fn prime(
         chunk: &impl HeightmapChunk,
         maps: &mut [&mut Self],
@@ -248,27 +255,36 @@ impl Heightmap {
             map.check_chunk(chunk)?;
         }
         let upper = chunk.highest_section_y().wrapping_add(16);
-        let mut remaining = Vec::with_capacity(maps.len());
+        let count = maps.len();
+        let mut list: Vec<usize> = Vec::new();
+        let mut pos: usize = 0;
         for x in 0..16 {
             for z in 0..16 {
-                remaining.clear();
-                remaining.extend(0..maps.len());
+                list.extend(0..count);
                 let mut y = upper.wrapping_sub(1);
                 while y >= chunk.min_y() {
                     let state = chunk.block_state(x, y, z);
                     if !state.is_air_block() {
-                        let mut i = 0;
-                        while i < remaining.len() {
-                            let map = &mut maps[remaining[i]];
-                            if map.kind.is_opaque(state) {
-                                map.set_height(x, z, y.wrapping_add(1))?;
-                                remaining.remove(i);
-                            } else {
-                                i += 1;
+                        while pos < list.len() {
+                            let index = list[pos];
+                            pos += 1;
+                            let last = pos - 1;
+                            if maps[index].kind.is_opaque(state) {
+                                maps[index].set_height(x, z, y.wrapping_add(1))?;
+                                list.remove(last);
+                                if last < pos {
+                                    pos -= 1;
+                                }
                             }
                         }
-                        if remaining.is_empty() {
+                        if list.is_empty() {
                             break;
+                        }
+                        // fastutil ObjectListIterator.back(count)
+                        if count < pos {
+                            pos -= count;
+                        } else {
+                            pos = 0;
                         }
                     }
                     y -= 1;

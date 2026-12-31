@@ -85,31 +85,25 @@ SCENES = [
     ("mountain", (560.0, 260.0, 860.0), (752.0, 260.0, 860.0), 30.0),
 ]
 # One options.txt for every game: vanilla's own keys, which Horizon reads too.
-# The graphics settings are those of vanilla's default preset (Fancy) with the
-# preset set to Custom, so the render distance is the one asked for (a preset
-# would replace it on load). maxFps 260 is "Unlimited"; inactivityFpsLimit
-# minimized turns off the 30 FPS limit both games apply after a minute without
-# input. Everything not listed stays at vanilla's default.
+# The graphics settings are those of vanilla's default mode (graphicsMode 1,
+# Fancy); render distance is a separate option, so it is the one asked for.
+# maxFps 260 is "Unlimited"; inactivityFpsLimit minimized turns off the 30 FPS
+# limit both games apply after a minute without input. Everything not listed
+# stays at vanilla's default.
 OPTIONS = {
     "version": "{data_version}",
-    "graphicsPreset": '"custom"',
+    "graphicsMode": "1",
     "renderDistance": "{distance}",
     "simulationDistance": "12",
     "biomeBlendRadius": "2",
     "prioritizeChunkUpdates": "1",
     "ao": "true",
     "renderClouds": '"true"',
-    "cloudRange": "64",
     "particles": "0",
     "mipmapLevels": "4",
     "entityShadows": "true",
     "entityDistanceScaling": "1.0",
     "menuBackgroundBlurriness": "5",
-    "cutoutLeaves": "true",
-    "improvedTransparency": "false",
-    "weatherRadius": "10",
-    "maxAnisotropyBit": "1",
-    "textureFiltering": "1",
     "maxFps": "260",
     "enableVsync": "false",
     "inactivityFpsLimit": '"minimized"',

@@ -6,8 +6,8 @@ except ImportError:
 
 
 def item_contents(provider_empty_control=False):
-    out = setup('/tick freeze', '/gamerule minecraft:spawn_mobs false',
-                '/gamerule minecraft:advance_time false', '/gamemode spectator',
+    out = setup('/tick freeze', '/gamerule doMobSpawning false',
+                '/gamerule doDaylightCycle false', '/gamemode spectator',
                 '/tp @s 24.5 110 24.5 0 0')
     out += [cmd('/forceload add 0 0 31 31',expect_result=4),{'op':'settle'}]
     for x in [0,16]:
@@ -46,15 +46,15 @@ def item_contents(provider_empty_control=False):
     charged=source('charged_projectiles',2)
     state()
     operations=[
-        ('/item modify block 0 100 0 '+container+' {type:"minecraft:set_count",count:7}',2),
+        ('/item modify block 0 100 0 '+container+' {function:"minecraft:set_count",count:7}',2),
         ('/item replace block 0 100 0 '+container+' with minecraft:diamond',1),
         ('/item fill block 0 100 0 '+bundle+' with minecraft:gold_ingot',64),
         ('/item override block 0 100 0 '+charged+' with minecraft:spectral_arrow 2',1),
         ('/item replace block 0 100 0 '+source('container',3)+' with minecraft:emerald',1),
         ('/item replace block 2 100 0 container.0 from block 0 100 0 '+container,1),
-        ('/item modify block 0 100 0 '+source('damage',0)+' {type:"minecraft:set_count",count:7}',None),
+        ('/item modify block 0 100 0 '+source('damage',0)+' {function:"minecraft:set_count",count:7}',None),
         # Independently measured composition and repeated access controls.
-        ('/item modify block 0 100 0 ['+container+','+container+'] {type:"minecraft:set_count",count:9}',4),
+        ('/item modify block 0 100 0 ['+container+','+container+'] {function:"minecraft:set_count",count:9}',4),
         ('/item fill block 0 100 0 {type:"limit_slots",limit:1,slot_source:'+container+'} with minecraft:gold_ingot',1),
         ('/item replace block 2 100 0 container.* from block 0 100 0 '+container,6),
     ]
@@ -64,6 +64,9 @@ def item_contents(provider_empty_control=False):
             ('/item replace block 0 100 0 container.4 with minecraft:dirt',1),
             ('/item replace block 0 100 0 ['+charged+', {type:"slot_range",slots:"container.4"}] from block 2 100 0 container.1',1),
         ]
+    # 1.21.5 has no component-content SlotSource or structured item slots
+    # (only literal item slots exist), so these 26.3 operations are gated out.
+    operations = []
     for command,expected in operations:
         out += setup('/data modify storage h308:callbacks state set value {}')
         out.append(cmd('/data get storage h308:callbacks state'))

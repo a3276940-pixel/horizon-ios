@@ -92,6 +92,7 @@ impl Game<'_> {
             in_water: std::mem::take(&mut c.explosion_in_water),
             hive_emptying: std::mem::take(&mut c.hive_emptying_blast),
             rail_proof: std::mem::take(&mut c.rail_proof_blast),
+            portal_proof: std::mem::take(&mut c.portal_proof_blast),
             owner: c.explosion_owner.take(),
         }
     }
@@ -105,6 +106,7 @@ impl Game<'_> {
         c.explosion_in_water = s.in_water;
         c.hive_emptying_blast = s.hive_emptying;
         c.rail_proof_blast = s.rail_proof;
+        c.portal_proof_blast = s.portal_proof;
         c.explosion_owner = s.owner;
     }
 }
@@ -117,6 +119,7 @@ struct BlastState {
     in_water: bool,
     hive_emptying: bool,
     rail_proof: bool,
+    portal_proof: bool,
     owner: Option<u32>,
 }
 

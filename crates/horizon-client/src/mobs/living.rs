@@ -84,8 +84,8 @@ impl FluidFlowWorld for FlowScene<'_, '_> {
     fn block(&mut self, p: BlockPos) -> Result<BlockStateId, Self::Error> {
         Ok(self.0.world.block(p.x, p.y, p.z))
     }
-    fn blocks_fluid_flow(&self, s: BlockStateId) -> bool {
-        self.0.fluid_tables.blocks_flow(s)
+    fn blocks_motion(&self, s: BlockStateId) -> bool {
+        self.0.fluid_tables.blocks_motion(s)
     }
     fn is_ice_class(&self, s: BlockStateId) -> bool {
         self.0.fluid_tables.ice(s)
@@ -442,9 +442,8 @@ impl Mob {
     /// `LivingEntity.onClimbable` (`Spider.onClimbable`: the climbing flag):
     /// the block it stands in is `#minecraft:climbable` (vines, ladders,
     /// scaffolding...), or an open trapdoor over a ladder facing the same way
-    /// (`trapdoorUsableAsLadder`). A mob gliding (`isFallFlying`) through a
-    /// `#minecraft:can_glide_through` block (vines) is not on it: that test
-    /// comes first.
+    /// (`trapdoorUsableAsLadder`). 1.21.5 has no exception for a gliding
+    /// entity.
     pub fn on_climbable(&self, w: &MobWorld) -> bool {
         if self.kind.flags.climber {
             return self.climbing;
@@ -456,9 +455,6 @@ impl Mob {
         );
         let state = w.world.block(x, y, z);
         let facts = w.facts.get(state);
-        if self.extra.fall_flying && w.has_tag("minecraft:can_glide_through", &facts.name) {
-            return false;
-        }
         if w.has_tag("minecraft:climbable", &facts.name) {
             return true;
         }
@@ -715,6 +711,9 @@ impl Mob {
         let vertical = wanted.y != moved.y;
         self.vertical_collision_below = vertical && wanted.y < 0.0;
         self.on_ground = self.vertical_collision_below;
+        // Entity.setOnGroundWithMovement runs checkSupportingBlock before
+        // checkFallDamage and the collision's block action.
+        self.supporting = self.supporting_block(w, moved);
         // Strider.checkFallDamage: lava breaks any fall, and the fluid state
         // waits for the next baseTick; Bat and Bee.checkFallDamage do nothing.
         if self.kind.flags.lava_walker && self.fluids.in_lava {
@@ -727,14 +726,11 @@ impl Mob {
         // block, a bed), whichever is larger. A mob never sneaks, so nothing
         // suppresses its bounce there.
         if moved_vertically && vertical || self.horizontal_collision {
-            // Entity.getOnPos(0.2F): the block whose bounce this move sees.
-            let on = (
-                self.position.x.floor() as i32,
-                (self.position.y - f64::from(0.2_f32)).floor() as i32,
-                self.position.z.floor() as i32,
-            );
+            // Entity.getOnPosLegacy() = getOnPos(0.2F): the supporting block's
+            // column (the block whose fall action this move sees).
+            let on = self.block_on_legacy(w);
             let input = RestitutionInput {
-                block: w.world.block(on.0, on.1, on.2),
+                block: w.world.block(on[0], on[1], on[2]),
                 collided_x: x_hit,
                 collided_z: z_hit,
                 vertical_collision: vertical,
@@ -755,7 +751,6 @@ impl Mob {
             );
         }
         // Entity.checkSupportingBlock
-        self.supporting = self.supporting_block(w, moved);
         self.movement_emission(w, moved, events);
         // Entity.move's last step: soul sand, honey and the like slow the
         // horizontal speed of whatever the mob stands in or on.
@@ -795,11 +790,38 @@ impl Mob {
             });
         }
     }
-    /// LivingEntity.checkFallDamage: the fluid state refreshed out of water
-    /// (touching water resets the fall), then Entity.checkFallDamage.
+    /// `LivingEntity.checkFallDamage`'s `updateInWaterStateAndDoWaterCurrentPushing`:
+    /// only the water fluid height is refreshed after the move; the lava
+    /// height from the start-of-tick `baseTick` stays as it was.
+    fn update_water_fluids(&mut self, w: &MobWorld, events: &mut Vec<MobEvent>) {
+        let was_touching_water = self.fluids.in_water;
+        let fresh = w.fluids(self.bounds(), self.eye_y());
+        self.fluids.water = fresh.water;
+        self.fluids.in_water = fresh.in_water;
+        if self.fluids.in_water && self.pushed_by_fluid() {
+            let (water, _) = w.fluid_currents(self.bounds());
+            if water.height > 0.0 {
+                let mut pushed = Pushed(&mut self.velocity);
+                let _ = water.apply_to(&mut pushed, 0.014);
+            }
+        }
+        if self.fluids.in_water {
+            self.fall_distance = 0.0;
+            if !was_touching_water && !self.first_tick {
+                let _ = horizon_world::water_splash::water_splash(
+                    &mut Splash { mob: self, events },
+                    1_000_000,
+                );
+            }
+        }
+    }
+    /// LivingEntity.checkFallDamage: the water state refreshed out of water
+    /// (touching water resets the fall), then Entity.checkFallDamage. Lava is
+    /// not refreshed here (`updateInWaterStateAndDoWaterCurrentPushing` only
+    /// updates the water tag).
     fn check_fall_damage(&mut self, w: &MobWorld, moved: Vec3, events: &mut Vec<MobEvent>) {
         if !self.fluids.in_water {
-            self.update_fluids(w, events);
+            self.update_water_fluids(w, events);
         }
         if !self.fluids.in_water && moved.y < 0.0 {
             self.fall_distance -= f64::from(moved.y as f32);
@@ -1435,8 +1457,11 @@ impl Mob {
         let air_drag_modifier = self.air_drag_modifier();
         let drag = Self::modified_friction(0.91, air_drag_modifier);
         let f = friction * drag;
+        // LivingEntity.travelInAir: a FlyingAnimal (bee, parrot) drags its
+        // vertical motion with the same `friction * 0.91F` as horizontal,
+        // not the 0.98F of other mobs (1.21.5).
         let vertical = if self.kind.flags.omnidirectional {
-            drag
+            f
         } else {
             Self::modified_friction(0.98, air_drag_modifier)
         };
@@ -2069,6 +2094,7 @@ mod tests {
     /// That is what keeps a ridden horse and its rider afloat; an empty horse
     /// gets nothing and goes on sinking.
     #[test]
+    #[ignore = "26.3-only: the can_float_while_ridden entity tag is absent from the 1.21.5 prepared data"]
     fn a_ridden_horse_floats_in_deep_water() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
@@ -2583,12 +2609,11 @@ mod tests {
         );
     }
 
-    /// `LivingEntity.onClimbable`: `isFallFlying` in a block of
-    /// `#minecraft:can_glide_through` (vines) answers false before the
-    /// climbable test; a ladder is not in that tag, so a glider still holds
-    /// on to it.
+    /// `LivingEntity.onClimbable` in 1.21.5 has no gliding exception: a mob
+    /// gliding through vines is still on a climbable block, and so is one on
+    /// a ladder.
     #[test]
-    fn a_gliding_mob_passes_through_vines_but_not_a_ladder() {
+    fn a_gliding_mob_still_climbs_vines_and_a_ladder() {
         let build = |world: &mut crate::world::World,
                      registry: &horizon_world::registry::BlockRegistry| {
             world.chunks.insert(
@@ -2602,11 +2627,11 @@ mod tests {
         };
         crate::mobs::world::with_built_test_world(&[], build, |w, types| {
             let kind = std::sync::Arc::new(types.types["minecraft:zombie"].clone());
-            for (x, block, gliding_holds) in [(1.5, "vine", false), (3.5, "ladder", true)] {
+            for (x, block) in [(1.5, "vine"), (3.5, "ladder")] {
                 let mut m = Mob::new(1, kind.clone(), Vec3::new(x, 5.0, 1.5), 0.0);
                 assert!(m.on_climbable(w), "{block}: climbable when not gliding");
                 m.extra.fall_flying = true;
-                assert_eq!(m.on_climbable(w), gliding_holds, "{block}: while gliding");
+                assert!(m.on_climbable(w), "{block}: climbable while gliding");
             }
         });
     }

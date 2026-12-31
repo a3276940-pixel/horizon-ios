@@ -504,7 +504,7 @@ public final class LocatorBarClient {
                         seen.clear();
                     } else if (p instanceof ClientboundSystemChatPacket c
                         && c.content().getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents t
-                        && t.getKey().equals("commands.time.query.gametime")) {
+                        && t.getKey().equals("commands.time.query")) {
                         Object time = t.getArgs()[0];
                         synchronized (replyLock) {
                             gameTime = Long.parseLong(time instanceof net.minecraft.network.chat.Component text

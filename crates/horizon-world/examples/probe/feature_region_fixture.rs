@@ -209,10 +209,17 @@ fn run(
     out: &mut impl Write,
     mut random: impl RandomSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stage = PreLightChunkStage::ALL
-        .into_iter()
-        .find(|s| s.name() == f["stage"].as_str().unwrap())
-        .unwrap();
+    let stage_name = f["stage"].as_str().unwrap();
+    let stage = match stage_name {
+        "empty" | "minecraft:empty" => PreLightChunkStage::Empty,
+        "terrain" | "carvers" | "minecraft:terrain" | "minecraft:carvers" => {
+            PreLightChunkStage::Terrain
+        }
+        other => PreLightChunkStage::ALL
+            .into_iter()
+            .find(|s| s.name() == other || s.status().name() == other)
+            .unwrap(),
+    };
     let mut chunks = Vec::new();
     for cx in -1..=1 {
         for cz in -1..=1 {
@@ -264,11 +271,13 @@ fn run(
         .iter()
         .map(|v| PlacementModifier::from_json(&v.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut placer = FeaturePlacer::new();
     let fail = n(&f["fail"]);
     let reject = n(&f["reject"]);
     for repeat in 0..2 {
         for feature in &features {
+            // 1.21.5's native PlacedFeature.place starts each placement with
+            // fresh iteration state; errors do not leak pending positions.
+            let mut placer = FeaturePlacer::new();
             let mut calls = 0;
             let result = {
                 let write = |region: &mut TerrainRegion<'_, Properties<'_>>,
@@ -512,26 +521,24 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let built = definitions.build(|id, _| facts["defaults"].get(id).map(|_| id.to_owned()))?;
     assert!(built.missing.is_empty());
-    let motion: BTreeSet<_> = built.tags["minecraft:blocks_motion_in_heightmap"]
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let no_leaves: BTreeSet<_> = built.tags["minecraft:blocks_motion_in_heightmap_no_leaves"]
-        .iter()
-        .map(String::as_str)
-        .collect();
+    // 1.21.5's Heightmap.Types call BlockState.blocksMotion() and exclude
+    // LeavesBlock instances; the oracle exports both flags per state.
     let states: Vec<_> = facts["states"]
         .as_array()
         .unwrap()
         .iter()
         .map(|a| {
             let name = a[0].as_str().unwrap();
+            let leaves = name.ends_with("_leaves");
             State {
                 air: a[1].as_bool().unwrap(),
                 air_block: name == "minecraft:air",
-                fluid: a[2].as_bool().unwrap(),
-                motion: motion.contains(name),
-                no_leaves: no_leaves.contains(name),
+                // HeightmapType::MotionBlockingNoLeaves ORs has_fluid with its
+                // leaves-free motion flag; keep fluid out for leaves so a
+                // waterlogged leaf is excluded as Java's predicate does.
+                fluid: a[2].as_bool().unwrap() && !leaves,
+                motion: a[5].as_bool().unwrap(),
+                no_leaves: a[6].as_bool().unwrap(),
             }
         })
         .collect();

@@ -272,12 +272,11 @@ fn breach_pitch(v: horizon_core::geometry::Vec3) -> f32 {
     (horizon_core::jmath::atan2(-v.y, horizontal) * 57.295_776_367_187_5) as f32
 }
 
-/// `FollowPlayerRiddenEntityGoal(mob, AbstractBoat / AbstractNautilus)`: a
-/// dolphin swims to the back of a boat or nautilus a player steers within 5
-/// blocks of it, then ahead of it in the direction it moves, and goes back
-/// when it is more than 12 blocks off.
-///
-/// Only the player the mob sees (the nearest) is considered.
+/// `FollowBoatGoal.canUse`: the boat's rider has movement input. Horizon's
+/// player view has no separate input fields, so the player's own movement
+/// (`Entity.getKnownSpeed`: what it moved in its last tick) stands in for it.
+/// The scripted boat scenarios move the boat without any player input, as
+/// vanilla requires, so they do not start this goal.
 #[derive(Clone, Debug)]
 pub struct FollowPlayerRidden {
     nautilus: bool,
@@ -304,9 +303,7 @@ impl FollowPlayerRidden {
         })
     }
     fn moved(p: &super::PlayerView) -> bool {
-        p.vehicle.as_ref().is_some_and(|v| {
-            (v.velocity.x * v.velocity.x + v.velocity.z * v.velocity.z).sqrt() > 1.0e-5
-        })
+        (p.velocity.x * p.velocity.x + p.velocity.z * p.velocity.z).sqrt() > 1.0e-5
     }
 }
 impl Goal for FollowPlayerRidden {
@@ -464,7 +461,7 @@ impl Goal for MoveToItem {
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(at) = m.extra.point {
-            m.nav_move_to_entity(cx.w, at, 0, f64::from(1.2_f32));
+            m.nav_move_to_entity(cx.w, at, 1, f64::from(1.2_f32));
             cx.events.push(MobEvent::Sound(
                 "entity.dolphin.play",
                 [m.position.x, m.position.y, m.position.z],
@@ -476,7 +473,7 @@ impl Goal for MoveToItem {
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(at) = m.extra.point {
-            m.nav_move_to_entity(cx.w, at, 0, f64::from(1.2_f32));
+            m.nav_move_to_entity(cx.w, at, 1, f64::from(1.2_f32));
         }
     }
 }

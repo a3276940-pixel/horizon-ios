@@ -24,8 +24,8 @@ pub struct FluidResources {
     states: FluidStateTable,
     /// `isFaceSturdy(FULL)` per `Direction` (bit = ordinal).
     sturdy: Vec<u8>,
-    /// `#minecraft:blocks_fluid_flow` membership.
-    blocks_flow: Vec<bool>,
+    /// `BlockState.blocksMotion()` per state.
+    blocks_motion: Vec<bool>,
     /// `IceBlock` and its subclasses.
     ice: Vec<bool>,
     /// `FlowingFluid.shapes`: the shape of the first query of each fluid
@@ -34,22 +34,17 @@ pub struct FluidResources {
 }
 impl FluidResources {
     pub fn new(assets: &Assets, facts: &crate::blocks::BlockFacts) -> Result<Self> {
-        Self::from_registry(assets.registry, facts, &assets.blocks_fluid_flow)
+        Self::from_registry(assets.registry, facts)
     }
-    /// Build fluid queries from the same registry, block facts and flow tag as the scene.
+    /// Build fluid queries from the same registry and block facts as the scene.
     pub fn from_registry(
         registry: &horizon_world::registry::BlockRegistry,
         facts: &crate::blocks::BlockFacts,
-        blocks_fluid_flow: &BTreeSet<String>,
     ) -> Result<Self> {
         Ok(Self {
             states: FluidStateTable::new(registry)?,
             sturdy: facts.states.iter().map(|s| s.sturdy_full).collect(),
-            blocks_flow: facts
-                .states
-                .iter()
-                .map(|s| blocks_fluid_flow.contains(&*s.name))
-                .collect(),
+            blocks_motion: facts.states.iter().map(|s| s.blocks_motion()).collect(),
             ice: facts
                 .states
                 .iter()
@@ -67,9 +62,9 @@ impl FluidResources {
             .get(state.0 as usize)
             .is_some_and(|s| s & 1 << d as u8 != 0)
     }
-    /// `#minecraft:blocks_fluid_flow` membership.
-    pub fn blocks_flow(&self, state: BlockStateId) -> bool {
-        self.blocks_flow
+    /// `BlockState.blocksMotion()`.
+    pub fn blocks_motion(&self, state: BlockStateId) -> bool {
+        self.blocks_motion
             .get(state.0 as usize)
             .copied()
             .unwrap_or(false)
@@ -468,8 +463,8 @@ impl FluidFlowWorld for MotionWorld<'_, '_, '_> {
     fn block(&mut self, p: BlockPos) -> Result<BlockStateId> {
         Ok(MotionWorld::block(self, p))
     }
-    fn blocks_fluid_flow(&self, s: BlockStateId) -> bool {
-        self.resources.fluids.blocks_flow(s)
+    fn blocks_motion(&self, s: BlockStateId) -> bool {
+        self.resources.fluids.blocks_motion(s)
     }
     fn is_ice_class(&self, s: BlockStateId) -> bool {
         self.resources.fluids.ice(s)

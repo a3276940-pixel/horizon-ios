@@ -11,6 +11,7 @@ import net.minecraft.core.registries.*;
 import net.minecraft.resources.*;
 import net.minecraft.util.RandomSource;
 import net.minecraft.tags.*;
+import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FlowingFluid;
 import net.minecraft.world.level.LevelAccessor;
@@ -18,10 +19,12 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
+import net.minecraft.world.level.levelgen.feature.stateproviders.RuleBasedBlockStateProvider;
 
 /** Native direct/typed state-provider decoding and both sampling methods. */
 public final class VanillaStateProviderOracle {
     private static final class Stop extends RuntimeException {}
+    static net.minecraft.world.level.dimension.DimensionType OVERWORLD_DIMENSION;
     @SuppressWarnings({"rawtypes","unchecked"})
     private static void verifyPropertyFamilies() {
         var families=new HashMap<String,net.minecraft.world.level.block.state.properties.Property<?>>();
@@ -53,6 +56,10 @@ public final class VanillaStateProviderOracle {
     public static void main(String[] args) throws Exception {
         if(args[0].equals("export")){VanillaBlockStateCodecOracle.main(args);return;}
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
+        OVERWORLD_DIMENSION=new net.minecraft.world.level.dimension.DimensionType(
+            java.util.OptionalLong.empty(),true,false,false,true,1.0,false,false,-64,384,384,
+            net.minecraft.tags.BlockTags.INFINIBURN_OVERWORLD,net.minecraft.resources.ResourceLocation.parse("minecraft:overworld"),0.0f,
+            new net.minecraft.world.level.dimension.DimensionType.MonsterSettings(false,false,net.minecraft.util.valueproviders.UniformInt.of(0,7),0));
         verifyPropertyFamilies();
         Path dir=Path.of(args[1]);
         VanillaHeightmapOracle.bindTags(JsonParser.parseString(Files.readString(dir.resolve("tags.json"))).getAsJsonObject());
@@ -61,18 +68,11 @@ public final class VanillaStateProviderOracle {
         var biomeField=VanillaMaterialConditionOracle.class.getDeclaredField("biomes");biomeField.setAccessible(true);
         var biomeRegistry=(MappedRegistry<Biome>)biomeField.get(null);
         var biomeNames=new ArrayList<>(new TreeSet<>(biomeRegistry.keySet()));
-        var providers=new MappedRegistry<BlockStateProvider>(Registries.BLOCK_STATE_PROVIDER,com.mojang.serialization.Lifecycle.stable());
-        var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
-            if(key.equals(Registries.BIOME))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(biomeRegistry);
-            if(key.equals(Registries.FLUID))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(BuiltInRegistries.FLUID);
-            if(key.equals(Registries.BLOCK_STATE_PROVIDER))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(providers);
-            return key.equals(Registries.BLOCK)?(Optional<HolderGetter<T>>)(Optional<?>)Optional.of(BuiltInRegistries.BLOCK):Optional.empty();
+        var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){@SuppressWarnings("unchecked") public <T> Optional<RegistryOps.RegistryInfo<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
+            Registry<?> registry=key.equals(Registries.BIOME)?biomeRegistry:key.equals(Registries.FLUID)?BuiltInRegistries.FLUID:key.equals(Registries.BLOCK)?BuiltInRegistries.BLOCK:null;
+            return registry==null?Optional.empty():Optional.of(RegistryOps.RegistryInfo.fromRegistryLookup((HolderLookup.RegistryLookup<T>)(Object)registry));
         }});
-        for(var entry:JsonParser.parseString(Files.readString(dir.resolve("catalog.json"))).getAsJsonObject().entrySet()) {
-            var provider=BlockStateProvider.DIRECT_CODEC.parse(ops,JsonParser.parseString(entry.getValue().getAsString())).getOrThrow();
-            providers.register(ResourceKey.create(Registries.BLOCK_STATE_PROVIDER,ResourceLocation.parse(entry.getKey())),provider,RegistrationInfo.BUILT_IN);
-        }
-        providers.freeze();
+        // 1.21.5 has no block state provider registry: providers are inline (catalog.json is not read).
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt"),StandardCharsets.UTF_8));var inputs=Files.lines(dir.resolve("inputs.txt"))) {
             for(var state:Block.BLOCK_STATE_REGISTRY) {
                 var fluid=state.getFluidState();boolean falling=fluid.hasProperty(FlowingFluid.FALLING)&&fluid.getValue(FlowingFluid.FALLING);
@@ -82,19 +82,26 @@ public final class VanillaStateProviderOracle {
                 var f=JsonParser.parseString(line).getAsJsonObject();long seed=f.get("seed").getAsLong();
                 RandomSource random=f.get("legacy").getAsBoolean()?new LegacyRandomSource(seed):new XoroshiroRandomSource(seed);
                 if(f.get("worldgen").getAsBoolean())random=new WorldgenRandom(random);
-                Optional<BlockStateProvider> decoded;
+                var definition=JsonParser.parseString(f.get("definition").getAsString());
+                Optional<BlockStateProvider> decoded=Optional.empty();
+                Optional<RuleBasedBlockStateProvider> ruleDecoded=Optional.empty();
                 try {
-                    var definition=JsonParser.parseString(f.get("definition").getAsString());
-                    decoded=f.has("holder")&&f.get("holder").getAsBoolean()?BlockStateProvider.CODEC.parse(ops,definition).result().map(Holder::value):(f.get("typed").getAsBoolean()?BlockStateProvider.TYPED_CODEC:BlockStateProvider.DIRECT_CODEC).parse(ops,definition).result();
+                    decoded=BlockStateProvider.CODEC.parse(ops,definition).result();
+                    if(decoded.isEmpty()&&definition.isJsonObject()) {
+                        var object=definition.getAsJsonObject();
+                        var type=object.get("type");
+                        boolean hasType=type!=null&&type.isJsonPrimitive()&&type.getAsJsonPrimitive().isString();
+                        if(!hasType)ruleDecoded=RuleBasedBlockStateProvider.CODEC.parse(ops,definition).result();
+                    }
                 }
-                catch(IllegalArgumentException|IllegalStateException error){decoded=Optional.empty();}
-                if(decoded.isEmpty())out.println("decode error");else {
+                catch(IllegalArgumentException|IllegalStateException error){decoded=Optional.empty();ruleDecoded=Optional.empty();}
+                if(decoded.isEmpty()&&ruleDecoded.isEmpty())out.println("decode error");else {
                     out.println("decode ok");int[] calls={0};int[] fallback={0};int[] queries={0};int[] biomeIndex={0};
                     int queryFail=f.has("query_fail")?f.get("query_fail").getAsInt():-1;
                     int min=f.has("bounds")?f.getAsJsonArray("bounds").get(0).getAsInt():-64;
                     int height=f.has("bounds")?f.getAsJsonArray("bounds").get(1).getAsInt():384;
                     int sea=f.has("bounds")?f.getAsJsonArray("bounds").get(2).getAsInt():63;
-                    var world=(LevelAccessor)Proxy.newProxyInstance(LevelAccessor.class.getClassLoader(),new Class<?>[]{LevelAccessor.class},(proxy,method,values)->{
+                    var world=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class<?>[]{WorldGenLevel.class},(proxy,method,values)->{
                         if(method.getName().equals("getFluidState")) {
                             var at=(BlockPos)values[0];out.println("fluid "+at.getX()+" "+at.getY()+" "+at.getZ());
                             if(queries[0]++==queryFail)throw new Stop();return Block.stateById(fallback[0]).getFluidState();
@@ -124,6 +131,7 @@ public final class VanillaStateProviderOracle {
                             if(queries[0]++==queryFail)throw new Stop();return minimum?min:height;
                         }
                         if(method.getName().equals("getSeaLevel")){out.println("sea");if(queries[0]++==queryFail)throw new Stop();return sea;}
+                        if(method.getName().equals("dimensionType"))return OVERWORLD_DIMENSION;
                         if(method.isDefault())return InvocationHandler.invokeDefault(proxy,method,values);
                         throw new AssertionError(method);
                     });
@@ -134,7 +142,10 @@ public final class VanillaStateProviderOracle {
                         var p=new BlockPos(17,repeat-64,-33);
                         if(f.has("positions")){var xyz=f.getAsJsonArray("positions").get(positionIndex++%f.getAsJsonArray("positions").size()).getAsJsonArray();p=new BlockPos(xyz.get(0).getAsInt(),xyz.get(1).getAsInt(),xyz.get(2).getAsInt());}
                         for(boolean optional:new boolean[]{false,true}) {
-                            try {var result=optional?decoded.get().getOptionalState(world,random,p):decoded.get().getState(world,random,p);out.println("state "+(result==null?"none":Block.getId(result)));}
+                            try {
+                                var result=decoded.isPresent()?decoded.get().getState(random,p):ruleDecoded.get().getState(world,random,p);
+                                out.println("state "+(result==null?"none":Block.getId(result)));
+                            }
                             catch(Stop|IllegalArgumentException|IllegalStateException|IndexOutOfBoundsException error){out.println("state error");}
                             out.println("next "+random.nextLong());
                         }

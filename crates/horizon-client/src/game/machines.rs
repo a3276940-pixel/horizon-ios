@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 type Pos = (i32, i32, i32);
 
-/// `HopperBlockEntity` transient state (`TransferCooldown`, `tickedGameTime`).
+/// `HopperBlockEntity` state (`TransferCooldown`, `tickedGameTime`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HopperState {
     cooldown: i32,
@@ -32,9 +32,25 @@ pub(super) struct HopperState {
 impl Default for HopperState {
     fn default() -> Self {
         Self {
-            cooldown: -1,
+            cooldown: 0,
             ticked: 0,
         }
+    }
+}
+impl HopperState {
+    pub(super) fn loaded(cooldown: i32) -> Self {
+        Self {
+            cooldown,
+            ticked: 0,
+        }
+    }
+    /// `HopperBlockEntity.setCooldown`.
+    pub(super) fn set_cooldown(&mut self, cooldown: i32) {
+        self.cooldown = cooldown;
+        self.ticked = 0;
+    }
+    pub(super) fn cooldown(&self) -> i32 {
+        self.cooldown
     }
 }
 
@@ -52,6 +68,9 @@ enum Kind {
     Bookshelf,
     /// `JukeboxBlockEntity`'s single slot: a playable disc only.
     Jukebox,
+    /// `DecoratedPotBlockEntity` (`ContainerSingleItem`): one slot, its item
+    /// kept in the chunk's saved tag rather than a `BlockEntity` variant.
+    DecoratedPot,
     /// A mod block's block entity (`ModContainer`).
     Mod,
     /// `ShulkerBoxBlockEntity`: a shulker box doesn't go through a face into one.
@@ -122,6 +141,11 @@ pub(super) fn dir_from_name(name: &str) -> Option<Direction> {
         _ => return None,
     })
 }
+/// The dye colour of a wool block's name (`minecraft:white_wool` -> white's channel).
+fn wool_counter_color(name: &str) -> Option<usize> {
+    let color = name.strip_prefix("minecraft:")?.strip_suffix("_wool")?;
+    horizon_server_mods::counters::color_index(color)
+}
 fn step(d: Direction) -> [i32; 3] {
     match d {
         Direction::Down => [0, -1, 0],
@@ -175,6 +199,15 @@ impl Containers<'_> {
             return Some(View {
                 parts: vec![(pos, usize::from(level != 7))],
                 kind: Kind::Composter(level),
+                container: None,
+            });
+        }
+        if name == "minecraft:decorated_pot" {
+            // DecoratedPotBlockEntity is a ContainerSingleItem: one slot,
+            // whose item lives in the chunk's saved block entity tag.
+            return Some(View {
+                parts: vec![(pos, 1)],
+                kind: Kind::DecoratedPot,
                 container: None,
             });
         }
@@ -263,10 +296,18 @@ impl Containers<'_> {
             container: None,
         })
     }
-    fn get(&self, view: &View, slot: usize) -> Option<&ItemStack> {
+    fn get(&self, view: &View, slot: usize) -> Option<ItemStack> {
         if let Kind::Composter(level) = view.kind {
             // OutputContainer holds one bone meal; InputContainer composts at once.
-            return (level == 8 && slot == 0).then_some(&self.bone_meal);
+            return if level == 8 && slot == 0 {
+                Some(self.bone_meal.clone())
+            } else {
+                None
+            };
+        }
+        if view.kind == Kind::DecoratedPot {
+            let (pos, _) = view.locate(slot)?;
+            return super::decorated_pot::saved_item(self.world, [pos.0, pos.1, pos.2]);
         }
         let (pos, i) = view.locate(slot)?;
         self.world
@@ -277,6 +318,7 @@ impl Containers<'_> {
             .as_ref()
             // A mod can leave an empty stack in its own slots.
             .filter(|s| s.count > 0)
+            .cloned()
     }
     fn is_empty(&self, view: &View) -> bool {
         (0..view.len()).all(|i| self.get(view, i).is_none())
@@ -376,11 +418,11 @@ impl Containers<'_> {
     /// `HopperBlockEntity.isFullContainer`.
     fn is_full(&self, view: &View, face: Direction) -> bool {
         view.slots_for_face(Some(face)).into_iter().all(|i| {
-            self.get(view, i)
-                .is_some_and(|s| {
-                    // ShulkerFix `isFull`: a shulker box that cannot stack counts as full.
-                    horizon_client::shulker_stack::stacking_blocked(s) || s.count >= self.max_stack(s)
-                })
+            self.get(view, i).is_some_and(|s| {
+                // ShulkerFix `isFull` and Servux `stackable_shulkers_fix`: a shulker box
+                // slot that cannot stack counts as full.
+                horizon_client::shulker_stack::hopper_slot_full(&s) || s.count >= self.max_stack(&s)
+            })
         })
     }
     /// `AbstractContainerMenu.getRedstoneSignalFromContainer`.
@@ -392,9 +434,10 @@ impl Containers<'_> {
                 _ => 0,
             };
         }
+        let stacks: Vec<Option<ItemStack>> = (0..view.len()).map(|i| self.get(view, i)).collect();
         // ShulkerFix's comparator rules, while stackableShulkerBoxes is on.
         if let Some(signal) = horizon_client::shulker_stack::comparator_signal(
-            (0..view.len()).map(|i| self.get(view, i)),
+            stacks.iter().map(Option::as_ref),
             |s| self.max_stack(s),
             99,
             false,
@@ -402,10 +445,8 @@ impl Containers<'_> {
             return signal;
         }
         let mut total = 0.0f32;
-        for i in 0..view.len() {
-            if let Some(s) = self.get(view, i) {
-                total += s.count as f32 / self.max_stack(s) as f32;
-            }
+        for s in stacks.iter().flatten() {
+            total += s.count as f32 / self.max_stack(s) as f32;
         }
         total /= view.len().max(1) as f32;
         // Mth.lerpDiscrete(total, 0, 15). A mod can write a stack over its own
@@ -641,6 +682,9 @@ impl Game<'_> {
         slot: usize,
         face: Option<Direction>,
     ) -> (Option<ItemStack>, bool) {
+        if view.kind == Kind::DecoratedPot {
+            return self.move_in_pot(view, stack, slot, face);
+        }
         let c = self.containers();
         if !c.can_place(view, slot, &stack) || !self.mod_container_accepts(view, slot, &stack, face)
         {
@@ -693,6 +737,64 @@ impl Game<'_> {
         }
         ((stack.count > 0).then_some(stack), success)
     }
+    /// `tryMoveInItem` into a decorated pot's one slot (`ContainerSingleItem`):
+    /// an empty pot takes the stack up to its max size, a matching item
+    /// merges into it, and a different item is refused.
+    fn move_in_pot(
+        &mut self,
+        view: &View,
+        mut stack: ItemStack,
+        slot: usize,
+        face: Option<Direction>,
+    ) -> (Option<ItemStack>, bool) {
+        let Some((at, _)) = view.locate(slot) else {
+            return (Some(stack), false);
+        };
+        if slot != 0 || !self.mod_container_accepts(view, slot, &stack, face) {
+            return (Some(stack), false);
+        }
+        let pos = [at.0, at.1, at.2];
+        // tryMoveInItem reads container.getItem(0), which unpacks the pot's loot.
+        let _ = self.the_item(pos);
+        let (replacement, success) = {
+            let c = self.containers();
+            if !c.can_place(view, slot, &stack) {
+                return (Some(stack), false);
+            }
+            let max = c.max_stack(&stack);
+            match c.get(view, slot) {
+                None => {
+                    // HopperBlockEntity.setItem limits the accepted stack, then
+                    // tryMoveInItem consumes the input even when it exceeded that limit.
+                    let placed = ItemStack {
+                        count: stack.count.min(max),
+                        ..stack.clone()
+                    };
+                    stack.count = 0;
+                    (Some(placed), true)
+                }
+                Some(current)
+                    // HopperBlockEntity.canMergeItems
+                    if current.count <= max
+                        && current.same_item_same_components(&stack)
+                        // ShulkerFix `canMergeItems`: no stacking onto or of shulker boxes.
+                        && !horizon_client::shulker_stack::hopper_merge_blocked(&current, &stack) =>
+                {
+                    let space = max.saturating_sub(current.count);
+                    let count = stack.count.min(space);
+                    stack.count -= count;
+                    let mut merged = current;
+                    merged.count += count;
+                    ((count > 0).then_some(merged), count > 0)
+                }
+                Some(_) => (None, false),
+            }
+        };
+        if let Some(item) = replacement {
+            self.set_the_item(pos, Some(item));
+        }
+        ((stack.count > 0).then_some(stack), success)
+    }
     /// `HopperBlockEntity.addItem(from, container, stack, direction)`; the remainder.
     fn add_item(
         &mut self,
@@ -736,7 +838,13 @@ impl Game<'_> {
             };
             return if self.add_item(None, view, one, None).is_none() {
                 let left = stack.count - 1;
-                ((left > 0).then_some(ItemStack { count: left, ..stack }), true)
+                (
+                    (left > 0).then_some(ItemStack {
+                        count: left,
+                        ..stack
+                    }),
+                    true,
+                )
             } else {
                 (Some(stack), false)
             };
@@ -745,22 +853,47 @@ impl Game<'_> {
         let returned = rest.is_none();
         (rest, returned)
     }
-    /// Remove one item from a slot (`removeItem(slot, 1)`).
-    fn take_one(&mut self, view: &View, slot: usize) -> Option<ItemStack> {
+    /// Remove `count` items from a slot (`removeItem(slot, count)`); a pot
+    /// splits its saved item through `DecoratedPotBlockEntity.splitTheItem`.
+    fn take_from_slot(&mut self, view: &View, slot: usize, count: u32) -> Option<ItemStack> {
+        if view.kind == Kind::DecoratedPot {
+            let (pos, _) = view.locate(slot)?;
+            return self.split_the_item([pos.0, pos.1, pos.2], count);
+        }
         let target = self.slot_mut_at(view, slot)?;
         let current = target.as_mut().filter(|s| s.count > 0)?;
-        let one = ItemStack {
-            count: 1,
+        let taken = count.min(current.count);
+        let out = ItemStack {
+            count: taken,
             ..current.clone()
         };
-        current.count -= 1;
+        current.count -= taken;
         if current.count == 0 {
             *target = None;
         }
-        Some(one)
+        Some(out)
+    }
+    /// Remove one item from a slot (`removeItem(slot, 1)`).
+    fn take_one(&mut self, view: &View, slot: usize) -> Option<ItemStack> {
+        self.take_from_slot(view, slot, 1)
     }
     /// Undo `take_one` after a failed move.
     fn put_back(&mut self, view: &View, slot: usize, one: ItemStack) {
+        if view.kind == Kind::DecoratedPot {
+            let Some((at, _)) = view.locate(slot) else {
+                return;
+            };
+            let pos = [at.0, at.1, at.2];
+            let stack = match self.the_item(pos) {
+                Some(mut current) => {
+                    current.count += one.count;
+                    current
+                }
+                None => one,
+            };
+            self.set_the_item(pos, Some(stack));
+            return;
+        }
         if let Some(target) = self.slot_mut_at(view, slot) {
             match target {
                 Some(current) => current.count += one.count,
@@ -799,6 +932,16 @@ impl Game<'_> {
         }
         self.hopper_try_move_items(pos);
     }
+    pub(super) fn hopper_cooldown(&self, pos: Pos) -> i32 {
+        self.hoppers.get(&pos).map_or(0, HopperState::cooldown)
+    }
+    /// `HopperBlockEntity.loadAdditional`'s `TransferCooldown`.
+    pub(super) fn set_hopper_cooldown(&mut self, pos: Pos, cooldown: i32) {
+        self.hoppers.entry(pos).or_default().set_cooldown(cooldown);
+    }
+    pub(super) fn load_hopper_cooldown(&mut self, pos: Pos, cooldown: i32) {
+        self.hoppers.insert(pos, HopperState::loaded(cooldown));
+    }
     /// Drops the cooldowns of hoppers whose block entity is gone.
     pub(super) fn forget_gone_hoppers(&mut self) {
         let entities = &self.world.block_entities;
@@ -823,10 +966,11 @@ impl Game<'_> {
             changed = self.hopper_eject(pos, &view);
         }
         let c = self.containers();
-        let full =
-            (0..view.len()).all(|i| c.get(&view, i).is_some_and(|s| {
-                horizon_client::shulker_stack::stacking_blocked(s) || s.count == c.max_stack(s)
-            }));
+        let full = (0..view.len()).all(|i| {
+            c.get(&view, i).is_some_and(|s| {
+                horizon_client::shulker_stack::hopper_slot_full(&s) || s.count >= c.max_stack(&s)
+            })
+        });
         if !full {
             changed |= self.hopper_suck(pos, &view);
         }
@@ -904,10 +1048,11 @@ impl Game<'_> {
             changed = self.hopper_eject(pos, &view);
         }
         let c = self.containers();
-        let full =
-            (0..view.len()).all(|n| c.get(&view, n).is_some_and(|s| {
-                horizon_client::shulker_stack::stacking_blocked(s) || s.count == c.max_stack(s)
-            }));
+        let full = (0..view.len()).all(|n| {
+            c.get(&view, n).is_some_and(|s| {
+                horizon_client::shulker_stack::hopper_slot_full(&s) || s.count >= c.max_stack(&s)
+            })
+        });
         let mut taken = false;
         if !full {
             let stack = self.dropped[i].stack.clone();
@@ -921,7 +1066,10 @@ impl Game<'_> {
             match allowed.then(|| self.extract_item_entity(&view, stack, false)) {
                 None => {}
                 Some((None, _)) => {
-                    self.remove_dropped(i);
+                    self.remove_dropped_reason(
+                        i,
+                        horizon_server_mods::tis_lifetime::RemovalReason::Hopper,
+                    );
                     taken = true;
                     changed = true;
                 }
@@ -941,13 +1089,48 @@ impl Game<'_> {
     /// a container entity there (`getContainerAt`).
     fn hopper_eject(&mut self, pos: Pos, hopper: &View) -> bool {
         let state = self.world.block(pos.0, pos.1, pos.2);
-        let c = self.containers();
-        let Some(facing) = c.prop(state, "facing").and_then(dir_from_name) else {
+        let Some(facing) = self
+            .containers()
+            .prop(state, "facing")
+            .and_then(dir_from_name)
+        else {
             return false;
         };
         let front = offset(pos, facing);
         let face = facing.opposite();
-        if let Some(target) = c.view(front, false) {
+        // Carpet `hopperCounters`: a hopper pointing into wool counts and destroys its items.
+        if horizon_server_mods::active::get().hopper_counters {
+            let front_state = self.world.block(front.0, front.1, front.2);
+            let front_name = self.res.facts().get(front_state).name.clone();
+            if let Some(color) = wool_counter_color(&front_name) {
+                let stacks: Vec<(usize, ItemStack)> = {
+                    let c = self.containers();
+                    (0..hopper.len())
+                        .filter_map(|slot| c.get(hopper, slot).map(|stack| (slot, stack)))
+                        .collect()
+                };
+                if !stacks.is_empty() {
+                    let items: Vec<(String, i64)> = stacks
+                        .iter()
+                        .map(|(_, stack)| (stack.item.to_string(), i64::from(stack.count)))
+                        .collect();
+                    for (slot, stack) in &stacks {
+                        let _ = self.take_from_slot(hopper, *slot, stack.count);
+                    }
+                    self.view_changed(hopper);
+                    self.container_changed(pos);
+                    super::server_mods::counters_add_items(
+                        color,
+                        &items,
+                        self.world.game_time,
+                        super::server_mods::counters_now_millis(),
+                    );
+                    return true;
+                }
+            }
+        }
+        let target = self.containers().view(front, false);
+        if let Some(target) = target {
             self.native_hopper_inventory_search(
                 [pos.0, pos.1, pos.2],
                 Some([front.0, front.1, front.2]),
@@ -996,8 +1179,7 @@ impl Game<'_> {
         if horizon_client::mod_api::mods().is_empty() {
             return false;
         }
-        let containers = self.containers();
-        let Some(stack) = containers.get(holder, slot) else {
+        let Some(stack) = self.containers().get(holder, slot) else {
             return false;
         };
         let mut cancel = false;
@@ -1131,6 +1313,11 @@ impl Game<'_> {
             return Some(moved);
         }
         let source_hopper = (source.kind == Kind::Hopper).then_some(above);
+        if source.kind == Kind::DecoratedPot {
+            // tryTakeInItemFromSlot reads getItem(0), whose getTheItem unpacks
+            // the pot's loot table before the split below.
+            let _ = self.the_item([above.0, above.1, above.2]);
+        }
         Some(self.suck_from_slots(source_hopper, &source, hopper))
     }
     /// `HopperBlockEntity.tryTakeInItemFromSlot` over the `DOWN` face of `source`.
@@ -1145,7 +1332,7 @@ impl Game<'_> {
             let Some(stack) = c.get(source, slot) else {
                 continue;
             };
-            if !c.can_take(source, slot, stack, Direction::Down) {
+            if !c.can_take(source, slot, &stack, Direction::Down) {
                 continue;
             }
             if self.hopper_move_canceled(source, slot, source, hopper) {
@@ -1220,9 +1407,12 @@ impl Game<'_> {
         f: impl FnOnce(&mut Self, &View) -> R,
     ) -> Option<R> {
         let mut items = if let Some(c) = self.carts.iter_mut().find(|c| c.id == id) {
+            c.loot = None;
             std::mem::take(&mut c.items)
         } else {
-            std::mem::take(&mut self.boats.iter_mut().find(|b| b.id == id)?.items)
+            let b = self.boats.iter_mut().find(|b| b.id == id)?;
+            b.loot = None;
+            std::mem::take(&mut b.items)
         };
         let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, id as i32);
         let (view, open) = self.lend_items(key, &mut items);
@@ -1305,7 +1495,10 @@ impl Game<'_> {
                 }
                 match self.extract_item_entity(hopper, stack, hopper_pos.is_none()) {
                     (None, _) => {
-                        self.remove_dropped(i);
+                        self.remove_dropped_reason(
+                            i,
+                            horizon_server_mods::tis_lifetime::RemovalReason::Hopper,
+                        );
                         return true;
                     }
                     (Some(rest), returned) => {
@@ -1327,6 +1520,9 @@ impl Game<'_> {
         // The cart's slots are edited as a container under the placeholder key
         // its menu uses; when that menu is open the placeholder is the live copy.
         let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, cart.id as i32);
+        // The hopper accesses its own slots as a container: a loaded loot
+        // table is unpacked (as `with_entity_container` does for a source).
+        cart.loot = None;
         let (view, open) = self.lend_items(key, &mut cart.items);
         let p = cart.position;
         // getLevelY is the cart's y + 0.5, so the container is the block at
@@ -1407,7 +1603,7 @@ impl Game<'_> {
         else {
             return Ok(());
         };
-        let Some(stack) = self.containers().get(&view, slot).cloned() else {
+        let Some(stack) = self.containers().get(&view, slot) else {
             return Ok(());
         };
         let target = offset(key, facing);
@@ -1794,7 +1990,10 @@ mod stack_size_tests {
             game.world
                 .block_entities
                 .insert(chest, BlockEntity::Chest(slots));
-            let view = game.containers().view(chest, false).expect("the chest's view");
+            let view = game
+                .containers()
+                .view(chest, false)
+                .expect("the chest's view");
             let rest = game.add_item(None, &view, stack, Some(Direction::Down));
             let count = game.containers().get(&view, 0).map(|s| s.count);
             (rest.map(|s| s.count), count)
@@ -1809,6 +2008,87 @@ mod stack_size_tests {
         assert_eq!(
             transfer(vec![Some(stone(None, 1))], stone(None, 2)),
             (Some(2), Some(1))
+        );
+    }
+}
+
+#[cfg(test)]
+mod decorated_pot_tests {
+    use super::*;
+    use crate::game::native_machines::tests::server_game;
+    use horizon_world::nbt::Tag;
+
+    fn hopper_item(game: &Game<'_>, pos: Pos) -> Option<ItemStack> {
+        match game.world.block_entities.get(&pos) {
+            Some(BlockEntity::Chest(items)) => items.first().and_then(Option::as_ref).cloned(),
+            _ => None,
+        }
+    }
+    fn pot_item(game: &Game<'_>, pos: [i32; 3]) -> Option<ItemStack> {
+        crate::game::spill::saved_entity(&game.world, pos).and_then(|tag| {
+            tag.get("item")
+                .and_then(horizon_client::save::item_from_nbt)
+        })
+    }
+
+    /// `DecoratedPotBlockEntity.splitTheItem` through a hopper: each pull
+    /// takes one item off the pot's stack and leaves the rest in `item`; the
+    /// last pull clears `item` from the saved tag.
+    #[test]
+    fn a_hopper_pulls_one_item_at_a_time_from_a_decorated_pot() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut game = server_game();
+        let pot = [2, 4, 3];
+        let hopper = (2, 3, 3);
+        let pot_state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:decorated_pot")
+            .expect("decorated pot");
+        game.world.set(pot[0], pot[1], pot[2], pot_state).unwrap();
+        let hopper_state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:hopper")
+            .expect("hopper");
+        game.world
+            .set(hopper.0, hopper.1, hopper.2, hopper_state)
+            .unwrap();
+        game.world
+            .block_entities
+            .insert(hopper, BlockEntity::Chest(vec![None; HOPPER_SLOTS]));
+        let stone = horizon_client::save::item_to_nbt(&ItemStack::new("minecraft:stone", 2));
+        crate::game::spill::put_saved_entity(
+            &mut game.world,
+            pot,
+            Tag::compound([
+                ("id", Tag::String("minecraft:decorated_pot".into())),
+                ("x", Tag::Int(pot[0])),
+                ("y", Tag::Int(pot[1])),
+                ("z", Tag::Int(pot[2])),
+                ("item", stone),
+            ]),
+        );
+
+        game.hopper_try_move_items(hopper);
+        let pulled = hopper_item(&game, hopper).expect("the hopper took one item");
+        assert_eq!((&*pulled.item, pulled.count), ("minecraft:stone", 1));
+        let left = pot_item(&game, pot).expect("the pot keeps the rest");
+        assert_eq!((&*left.item, left.count), ("minecraft:stone", 1));
+
+        game.set_hopper_cooldown(hopper, 0);
+        game.hopper_try_move_items(hopper);
+        let pulled = hopper_item(&game, hopper).expect("the hopper took the last item");
+        assert_eq!((&*pulled.item, pulled.count), ("minecraft:stone", 2));
+        assert!(pot_item(&game, pot).is_none());
+        let tag = crate::game::spill::saved_entity(&game.world, pot).expect("the pot's tag");
+        assert!(
+            tag.get("item").is_none(),
+            "the emptied pot clears `item` from its saved tag"
         );
     }
 }

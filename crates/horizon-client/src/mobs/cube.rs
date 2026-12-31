@@ -45,7 +45,10 @@ pub fn register(m: &mut Mob) {
     m.ai.mov.kind = MoveKind::Custom;
     m.ai.nav.can_float = true;
     m.extra.vector[0] = f64::from(180.0 * m.yaw / std::f32::consts::PI);
-    set_size(m, 1);
+    // `AbstractCubeMob`'s `ID_SIZE` starts at 1; the constructor calls
+    // `fixupDimensions` but not `setSize`, so the attributes and health stay
+    // the entity type's defaults (20 health) until `finalizeSpawn`.
+    m.extra.size = 1;
 }
 /// AbstractCubeMob.setSize(size, true): the max health (size^2), movement
 /// speed (0.2 + 0.1 * size, in floats) and attack damage (size) bases, a

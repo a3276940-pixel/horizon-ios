@@ -31,6 +31,9 @@ pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack
         let decoded = out.clone();
         out.data_mut().wire = crate::item_data::Wire::new(decoded, patch.clone());
     }
+    // ShulkerFix `clientShulkerSync`: with the server's rule on, strip the fake max stack
+    // size and marker the wire carried so the stack is the server's own again.
+    crate::shulker_stack::decode_client_shulker_sync(&mut out);
     out
 }
 
@@ -375,9 +378,14 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
     let mut out = Tag::compound(entries);
     if let Tag::Compound(map) = &mut out {
         for id in &s.removed {
-            if *id == component::MAX_STACK_SIZE {
+            if matches!(*id, component::MAX_STACK_SIZE | component::JUKEBOX_PLAYABLE) {
+                let name = if *id == component::MAX_STACK_SIZE {
+                    "minecraft:max_stack_size"
+                } else {
+                    "minecraft:jukebox_playable"
+                };
                 map.insert(
-                    "!minecraft:max_stack_size".into(),
+                    format!("!{name}").as_str().into(),
                     Tag::Compound(Default::default()),
                 );
             }
@@ -436,19 +444,28 @@ fn sign_text_tag(bytes: &[u8]) -> Option<Tag> {
     Some(Tag::compound(text))
 }
 
-/// `ItemContainerContents.STREAM_CODEC`, one optional template per slot, as
-/// the saved `container` lists the slots that hold one.
+/// `ItemContainerContents.STREAM_CODEC` (1.21.5): the slot count, then each
+/// slot as an optional stack (`ItemStack.OPTIONAL_STREAM_CODEC`, count 0 for
+/// an empty slot, otherwise the count, item and patch as `Template` reads).
 fn container_tag(bytes: &[u8], builtin: &Builtin, synced: &Dynamic) -> Option<Tag> {
     let mut r = Reader::new(bytes);
+    let count = r.count(256).ok()?;
+    let mut cursor = r.position();
     let mut slots = Vec::new();
-    for slot in 0..r.count(256).ok()? {
-        if r.bool().ok()? {
-            let stack = Template::read(&mut r).ok()?;
-            slots.push(Tag::compound([
-                ("slot", Tag::Int(slot as i32)),
-                ("item", template_tag(&stack, builtin, synced)),
-            ]));
+    for slot in 0..count {
+        let mut probe = Reader::new(bytes.get(cursor..)?);
+        let stack_count = probe.varint().ok()?;
+        if stack_count <= 0 {
+            cursor += probe.position();
+            continue;
         }
+        let mut probe = Reader::new(bytes.get(cursor..)?);
+        let stack = Template::read(&mut probe).ok()?;
+        cursor += probe.position();
+        slots.push(Tag::compound([
+            ("slot", Tag::Int(slot as i32)),
+            ("item", template_tag(&stack, builtin, synced)),
+        ]));
     }
     Some(Tag::List(slots))
 }
@@ -1014,15 +1031,16 @@ mod tests {
         );
     }
 
-    /// A painting's `painting/variant` (a `painting_variant` holder, id 109)
+    /// A painting's `painting/variant` (a `painting_variant` holder, 1.21.5 id 89)
     /// crosses the wire both ways: a server's creative slot gets the variant
     /// its client picked, and a client's tooltip names the server's.
     #[test]
     fn a_painting_keeps_its_variant_across_the_wire() {
         use horizon_protocol::buf::{Codec, Reader, Writer};
-        use horizon_protocol::item::Slot;
-        let mut components = vec![String::new(); 110];
-        components[109] = "minecraft:painting/variant".into();
+        use horizon_protocol::item::{Slot, component};
+        let painting = component::PAINTING_VARIANT;
+        let mut components = vec![String::new(); painting as usize + 1];
+        components[painting as usize] = "minecraft:painting/variant".into();
         let items = ["minecraft:air", "minecraft:painting"];
         let builtin = Builtin {
             registries: [
@@ -1047,8 +1065,8 @@ mod tests {
             ..Default::default()
         };
         // ItemStack.OPTIONAL_STREAM_CODEC: count 1, the painting, one added
-        // component (109: the reference to kebab, its id plus one), none removed.
-        let vanilla = [1u8, 1, 1, 0, 109, 2];
+        // component (89: the reference to kebab, its id plus one), none removed.
+        let vanilla = [1u8, 1, 1, 0, painting as u8, 2];
         let stack = Slot::read(&mut Reader::new(&vanilla)).unwrap().unwrap();
         let back = from_network(&stack, &builtin, &dynamic);
         let variant = |s: &ItemStack| {
@@ -1069,7 +1087,7 @@ mod tests {
         );
         let mut w = Writer::new();
         Slot::write(&wire, &mut w);
-        assert_eq!(w.data, [1, 1, 1, 0, 109, 1]);
+        assert_eq!(w.data, [1, 1, 1, 0, painting as u8, 1]);
         let wire = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
         assert_eq!(
             variant(&from_network(&wire, &builtin, &dynamic)),
@@ -1082,6 +1100,7 @@ mod tests {
     /// `sign_text_back` (ids 118 and 119, `SignText.STREAM_CODEC`) reach the
     /// client's stack, whose own placement puts the text on the sign (#8102).
     #[test]
+    #[ignore = "26.3-only: sign_text_front/sign_text_back components (ids 118/119) do not exist in 1.21.5"]
     fn a_signs_text_crosses_the_wire() {
         use horizon_protocol::buf::{Reader, Writer};
         use horizon_protocol::item::Slot;
@@ -1313,6 +1332,170 @@ mod tests {
         assert!(
             back.data()
                 .is_some_and(|d| d.other("!minecraft:max_stack_size").is_some())
+        );
+    }
+
+    /// A server-sent disc with `jukebox_playable` removed keeps the removal
+    /// marker, so the client does not fall back to the item's default song.
+    #[test]
+    fn a_network_disc_without_jukebox_playable_keeps_its_removal() {
+        use crate::item_tooltip::{TooltipDisplay, jukebox_line, name_line};
+        use horizon_protocol::buf::{Reader, Writer};
+        use horizon_protocol::item::Slot;
+
+        let mut components = vec![String::new(); component::JUKEBOX_PLAYABLE as usize + 1];
+        components[component::ITEM_NAME as usize] = "minecraft:item_name".into();
+        components[component::JUKEBOX_PLAYABLE as usize] = "minecraft:jukebox_playable".into();
+        let builtin = Builtin {
+            registries: [
+                (
+                    "minecraft:item".into(),
+                    Ids::from_names(vec![
+                        "minecraft:air".into(),
+                        "minecraft:music_disc_13".into(),
+                    ]),
+                ),
+                (
+                    "minecraft:data_component_type".into(),
+                    Ids::from_names(components),
+                ),
+            ]
+            .into(),
+        };
+        let song = |wire: Stack| {
+            let mut w = Writer::new();
+            Slot::write(&Some(wire), &mut w);
+            let received = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
+            let stack = from_network(&received, &builtin, &Dynamic::default());
+            assert_eq!(name_line(&stack, &|_| None), "Test");
+            let line = jukebox_line(&stack, None, &TooltipDisplay::for_stack(&stack), &|_| None);
+            (stack, line)
+        };
+        let mut wire = Stack::new(1, 1);
+        wire.added.push((
+            component::ITEM_NAME,
+            Component::Text(Tag::String("Test".into())),
+        ));
+        let (before, _) = song(wire.clone());
+        assert!(
+            before
+                .data()
+                .is_none_or(|d| d.other("!minecraft:jukebox_playable").is_none())
+        );
+        wire.removed.push(component::JUKEBOX_PLAYABLE);
+        let (stack, line) = song(wire);
+        assert!(
+            stack
+                .data()
+                .is_some_and(|d| d.other("!minecraft:jukebox_playable").is_some()),
+            "the wire removal becomes a !minecraft:jukebox_playable patch"
+        );
+        assert_eq!(line, None);
+    }
+
+    #[test]
+    #[ignore = "requires prepared items in HORIZON_TEST_RESOURCES"]
+    fn a_disc_with_jukebox_playable_removed_omits_its_default_song() {
+        use crate::item_tooltip::{TooltipDisplay, jukebox_line};
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
+        );
+        let items =
+            crate::items::Items::catalog(&root, &horizon_world::loot::PackOverlay::NONE).unwrap();
+        let info = items.get("minecraft:music_disc_13").unwrap();
+        let stack = ItemStack::new("minecraft:music_disc_13", 1);
+        let line = |stack: &ItemStack| {
+            jukebox_line(
+                stack,
+                Some(info),
+                &TooltipDisplay::for_stack(stack),
+                &|_| None,
+            )
+        };
+        assert_eq!(line(&stack).as_deref(), Some("jukebox_song.minecraft.13"));
+        let mut removed = stack;
+        removed.data_mut().set_other(
+            "!minecraft:jukebox_playable",
+            Some(Tag::Compound(Default::default())),
+        );
+        assert_eq!(line(&removed), None);
+    }
+
+    /// ShulkerFix `clientShulkerSync`: a stacked empty shulker box crosses the wire with a fake
+    /// max stack size of 64 and the custom-data marker; with the rule on, `from_network` strips
+    /// both again, while a peer with the rule off keeps them (what a vanilla client sees).
+    #[test]
+    fn stacked_shulker_boxes_sync_with_the_rule_on() {
+        use crate::shulker_stack::TEST_LOCK;
+        use horizon_protocol::buf::{Reader, Writer};
+        use horizon_protocol::item::Slot;
+        use horizon_protocol::registry::Ids;
+        use horizon_server_mods::active::{self, ActiveRules};
+        use horizon_world::nbt::JavaString;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = active::get();
+        let mut rules = ActiveRules::default();
+        rules.shulker.shulker_box_stack_size = 64;
+        rules.shulker.client_shulker_sync = true;
+        active::set(rules);
+
+        let mut components = vec![String::new(); 2];
+        components[component::CUSTOM_DATA as usize] = "minecraft:custom_data".into();
+        components[component::MAX_STACK_SIZE as usize] = "minecraft:max_stack_size".into();
+        let builtin = Builtin {
+            registries: [
+                (
+                    "minecraft:item".into(),
+                    Ids::from_names(vec!["minecraft:air".into(), "minecraft:shulker_box".into()]),
+                ),
+                (
+                    "minecraft:data_component_type".into(),
+                    Ids::from_names(components),
+                ),
+            ]
+            .into(),
+        };
+        let dynamic = Dynamic::default();
+        let stack = ItemStack::new("minecraft:shulker_box", 10);
+        let wire = crate::lan::guest::stack_to_network(
+            |name| builtin.get("minecraft:item").unwrap().id(name).unwrap(),
+            |_, _| None,
+            &Some(stack.clone()),
+        )
+        .unwrap();
+        assert_eq!(wire.count, 10);
+        assert_eq!(
+            wire.component(component::MAX_STACK_SIZE),
+            Some(&Component::Int(64))
+        );
+        let marker = JavaString::from(horizon_server_mods::shulker_fix::FAKE_MAX_MARKER);
+        let Some(Component::Nbt(Tag::Compound(map))) = wire.component(component::CUSTOM_DATA)
+        else {
+            panic!("the fake marker is missing");
+        };
+        assert_eq!(map.get(&marker), Some(&Tag::Byte(1)));
+
+        let mut w = Writer::new();
+        Slot::write(&Some(wire), &mut w);
+        let received = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
+        let back = from_network(&received, &builtin, &dynamic);
+        assert_eq!(back, stack);
+        assert!(back.data().is_none());
+
+        active::set(before);
+        let client = from_network(&received, &builtin, &dynamic);
+        assert_eq!(client.count, 10);
+        assert_eq!(
+            client
+                .data()
+                .and_then(|d| d.other("minecraft:max_stack_size")),
+            Some(&Tag::Int(64))
+        );
+        assert!(
+            client
+                .data()
+                .and_then(|d| d.other("minecraft:custom_data"))
+                .is_some()
         );
     }
 }

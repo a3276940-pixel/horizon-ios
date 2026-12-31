@@ -458,6 +458,20 @@ impl GameMode {
             GameMode::Spectator => "spectator",
         }
     }
+    /// `GameType.getId`: the id packets and the game-mode id codec use.
+    pub fn id(self) -> i32 {
+        match self {
+            GameMode::Survival => 0,
+            GameMode::Creative => 1,
+            GameMode::Adventure => 2,
+            GameMode::Spectator => 3,
+        }
+    }
+    /// `GameType.isValidId`: any game mode's id matches; `GameType.byId`
+    /// (game_mode::mode_from_id) falls back to survival for every other id.
+    pub fn is_valid_id(id: i32) -> bool {
+        Self::ALL.into_iter().any(|mode| mode.id() == id)
+    }
     pub fn from_name(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.name() == s)
     }
@@ -1001,11 +1015,9 @@ fn particle_fields(id: &str) -> &'static [&'static str] {
         "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {
             &["block_state"]
         }
-        "geyser" | "geyser_plume" => &["water_blocks"],
-        "geyser_base" | "geyser_poof" => &["water_blocks", "burst_impulse_base"],
         "dust" => &["color", "scale"],
         "dust_color_transition" => &["from_color", "to_color", "scale"],
-        "entity_effect" | "tinted_leaves" | "flash" => &["color"],
+        "entity_effect" | "tinted_leaves" => &["color"],
         "sculk_charge" => &["roll"],
         "item" => &["item"],
         "vibration" => &["destination", "arrival_in_ticks"],
@@ -1014,10 +1026,34 @@ fn particle_fields(id: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
+fn block_known(reg: &Registries, id: &str) -> bool {
+    let known = reg.ids("minecraft:block");
+    if !known.is_empty() {
+        return known.iter().any(|k| k.as_str() == id);
+    }
+    if !reg.blocks.is_empty() {
+        return reg.blocks.contains_key(id);
+    }
+    true
+}
+fn block_id_error(reg: &Registries, raw: &str) -> Result<(), String> {
+    let id = super::codec::parse_location(raw)?;
+    if !block_known(reg, &id) {
+        return Err(format!(
+            "Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: {id}"
+        ));
+    }
+    Ok(())
+}
 /// The particle type's codec over the options (MapCodec field errors, newest first).
-fn particle_options(id: &str, t: &horizon_world::nbt::Tag) -> Result<(), String> {
-    use super::codec::{get, no_key, not_map, snbt};
-    let horizon_world::nbt::Tag::Compound(map) = t else {
+fn particle_options(
+    id: &str,
+    t: &horizon_world::nbt::Tag,
+    reg: &Registries,
+) -> Result<(), String> {
+    use super::codec::{get, missing_key, no_key, not_map};
+    use horizon_world::nbt::Tag;
+    let Tag::Compound(map) = t else {
         return Err(not_map(t));
     };
     let missing: Vec<String> = particle_fields(id)
@@ -1031,17 +1067,33 @@ fn particle_options(id: &str, t: &horizon_world::nbt::Tag) -> Result<(), String>
     }
     if particle_fields(id) == ["block_state"]
         && let Some(state) = get(map, "block_state")
-        && !matches!(state, horizon_world::nbt::Tag::String(_))
     {
-        // withAlternative(BlockState.CODEC, the block id codec).
-        let first = match state {
-            horizon_world::nbt::Tag::Compound(_) => {
-                super::codec::either("Not a string".into(), no_key("id", state))
+        // BlockParticleOption: BlockState.CODEC.withAlternative(Block::byNameCodec).
+        match state {
+            Tag::String(s) => {
+                let raw = s.to_string_lossy();
+                if let Err(e) = block_id_error(reg, &raw) {
+                    return Err(super::codec::either(not_map(state), e));
+                }
+                return Ok(());
             }
-            _ => not_map(state),
-        };
-        let _ = snbt;
-        return Err(super::codec::either(first, "Not a string".into()));
+            Tag::Compound(state_map) => {
+                let first = match get(state_map, "Name") {
+                    None => missing_key("Name", state),
+                    Some(Tag::String(name)) => {
+                        let raw = name.to_string_lossy();
+                        if let Err(e) = block_id_error(reg, &raw) {
+                            return Err(super::codec::either(e, "Not a string".into()));
+                        }
+                        // Properties uses lenientOptionalFieldOf: failures are ignored.
+                        return Ok(());
+                    }
+                    Some(_) => "Not a string".into(),
+                };
+                return Err(super::codec::either(first, "Not a string".into()));
+            }
+            _ => return Err(super::codec::either(not_map(state), "Not a string".into())),
+        }
     }
     Ok(())
 }
@@ -1629,7 +1681,7 @@ impl ArgType {
                 } else {
                     horizon_world::nbt::Tag::Compound(Default::default())
                 };
-                if let Err(m) = particle_options(&id, &options) {
+                if let Err(m) = particle_options(&id, &options, reg) {
                     return Err(CommandError::tr("particle.invalidOptions", &[&m]));
                 }
                 Arg::Str(reader.string[start..reader.cursor].to_owned())
@@ -1742,12 +1794,11 @@ impl ArgType {
             ArgType::BlockPredicate => super::block::suggest(builder, reg, true),
             ArgType::Resource(kind) => suggest_resources(builder, reg.ids(kind.registry()), ""),
             ArgType::Res(registry) | ArgType::ResKey(registry) => {
-                // RecipeCommand filters its keys to learnable recipes.
-                if *registry == "minecraft:recipe" && !reg.learnable_recipes.is_empty() {
-                    suggest_resources(builder, &reg.learnable_recipes, "")
-                } else {
-                    suggest_resources(builder, reg.ids(registry), "")
-                }
+                // RecipeCommand uses ResourceKeyArgument.key(Registries.RECIPE).
+                // The parity oracle's Src lacks the RECIPE registry, so its
+                // suggestions are just the literal `*`; a real 1.21.5 server
+                // suggests every recipe id as well.
+                suggest_resources(builder, reg.ids(registry), "")
             }
             ArgType::ResOrTag(registry) | ArgType::ResOrTagKey(registry) => {
                 suggest_resources(builder, reg.tags(registry), "#");

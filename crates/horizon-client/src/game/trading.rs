@@ -218,6 +218,37 @@ impl Game<'_> {
         self.register_exploration_maps(made);
         offers
     }
+    /// `Villager.increaseMerchantCareer`'s `updateTrades` for the level `level`:
+    /// the new level's offers (1.21.5's listings on the villager's own random,
+    /// or the level's trade set).
+    pub(super) fn villager_career_offers(
+        &mut self,
+        index: usize,
+        level: i32,
+    ) -> Vec<MerchantOffer> {
+        let m = &self.mobs[index];
+        let variant = format!(
+            "minecraft:{}",
+            VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()]
+        );
+        let origin = [m.position.x, m.position.y, m.position.z];
+        let profession = PROFESSIONS[m.extra.variant2 as usize % PROFESSIONS.len()];
+        if self.stations().trades.is_legacy() {
+            let mut random = self.mobs[index].random.clone();
+            let offers = self.legacy_offers(&mut random, &variant, origin, |t, ctx, r| {
+                t.legacy_level_offers(ctx, profession, level, r)
+            });
+            self.mobs[index].random = random;
+            offers
+        } else {
+            let set = merchant::Trades::set_for(profession, level);
+            if self.stations().trades.sets.contains_key(&set) {
+                self.offers_from_set(&set, &variant, origin)
+            } else {
+                Vec::new()
+            }
+        }
+    }
     /// `AbstractVillager.getOffers`: generated on first use.
     pub(super) fn ensure_offers(&mut self, index: usize) {
         let species = self.mobs[index].species();
@@ -330,6 +361,8 @@ impl Game<'_> {
         let mut session = merchant::Session::new(trade.offers, villager);
         session.xp = trade.xp;
         session.level = level;
+        session.update_merchant_timer = trade.update_merchant_timer;
+        session.increase_profession_level_on_update = trade.increase_profession_level_on_update;
         session.profession = format!("minecraft:{profession}");
         session.variant = format!(
             "minecraft:{}",
@@ -367,12 +400,19 @@ impl Game<'_> {
         });
         Ok(true)
     }
-    /// `Villager.setTradingPlayer(null)`: the session goes back to the mob
-    /// (special prices stay as they were), the borrowed sequences to the world.
+    /// `Villager.setTradingPlayer(null)`: a villager's special prices reset to
+    /// zero (`stopTrading` / `resetSpecialPrices`), the session and its
+    /// deferred level-up timer go back to the mob, and the borrowed sequences
+    /// to the world.
     pub(super) fn merchant_closed(&mut self, state: &mut MerchantState) {
         let session = &mut state.session;
         for (id, r) in std::mem::take(&mut session.sequences) {
             self.rand_sequences.give_back(id, r);
+        }
+        if session.villager {
+            for o in &mut session.offers {
+                o.special_price_diff = 0;
+            }
         }
         let traded = std::mem::take(&mut session.last_traded);
         let Some(id) = state.mob else { return };
@@ -388,6 +428,10 @@ impl Game<'_> {
         let trade = m.extra.trade.get_or_insert_default();
         trade.xp = session.xp;
         trade.offers = session.offers.clone();
+        if session.villager {
+            trade.update_merchant_timer = session.update_merchant_timer;
+            trade.increase_profession_level_on_update = session.increase_profession_level_on_update;
+        }
         if traded && session.villager {
             self.villager_traded(id);
         }
@@ -406,9 +450,11 @@ impl Game<'_> {
             let mut random = horizon_core::random::LegacyRandom::new(self.level.seed);
             for l in 1..=level {
                 let profession = profession.clone();
-                offers.extend(self.legacy_offers(&mut random, &variant, origin, |t, ctx, r| {
-                    t.legacy_level_offers(ctx, &profession, l, r)
-                }));
+                offers.extend(
+                    self.legacy_offers(&mut random, &variant, origin, |t, ctx, r| {
+                        t.legacy_level_offers(ctx, &profession, l, r)
+                    }),
+                );
             }
         }
         for l in 1..=level {
@@ -462,6 +508,10 @@ impl Game<'_> {
             session.random = m.random.clone();
             session.ambient_sound_time = m.ambient_timer;
             session.origin = [m.position.x, m.position.y, m.position.z];
+            if let Some(t) = m.extra.trade.as_deref() {
+                session.update_merchant_timer = t.update_merchant_timer;
+                session.increase_profession_level_on_update = t.increase_profession_level_on_update;
+            }
         }
     }
     /// After a menu click: the session back to the station, its random to
@@ -495,6 +545,10 @@ impl Game<'_> {
             m.ambient_timer = session.ambient_sound_time;
             if villager {
                 m.extra.variant3 = session.level.clamp(1, 5) as u8;
+                let trade = m.extra.trade.get_or_insert_default();
+                trade.update_merchant_timer = session.update_merchant_timer;
+                trade.increase_profession_level_on_update =
+                    session.increase_profession_level_on_update;
             }
         }
         for e in events {

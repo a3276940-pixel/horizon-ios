@@ -277,7 +277,7 @@ impl Game<'_> {
             );
             self.next_entity += 1;
             self.hook = Some(Hook {
-                id: self.next_entity,
+                id: self.next_entity.get(),
                 position: start,
                 previous: start,
                 velocity: v,
@@ -1019,9 +1019,13 @@ impl Game<'_> {
         else {
             return;
         };
-        let forward = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
-        let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
-        let up = right.cross(forward).normalize_or_zero();
+        let q = self.camera_orientation_joml();
+        let axis = |v: [f32; 3]| {
+            let v = q.transform(v);
+            glam::DVec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))
+        };
+        let right = axis([1.0, 0.0, 0.0]);
+        let up = axis([0.0, 1.0, 0.0]);
         let s = 0.25;
         let uv = [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]];
         for p in hooks {
@@ -1088,8 +1092,8 @@ impl Game<'_> {
             let fov = self.settings.fov as i32 as f32;
             // Camera.getNearPlane(fov).getPointOnPlane(invert * 0.525, -0.1).
             let aspect = f64::from(size[0]) / f64::from(size[1].max(1));
-            let height =
-                (f64::from(fov * (std::f64::consts::PI / 180.0) as f32) / 2.0).tan() * 0.05;
+            let fov_y = fov * trig::DEG_TO_RAD;
+            let height = horizon_core::jmath::tan(f64::from(fov_y * 0.5)) * 0.05;
             let forward = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
             let left = -forward.cross(glam::DVec3::Y).normalize_or_zero();
             let up = forward.cross(left).normalize_or_zero();

@@ -91,15 +91,7 @@ impl Game<'_> {
             player.position.y + f64::from(player.dimensions.eye_height),
             player.position.z,
         ];
-        let (yaw, pitch) = (
-            f64::from(self.yaw).to_radians(),
-            f64::from(self.pitch).to_radians(),
-        );
-        let look = [
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        ];
+        let look = super::super::view_vector(self.yaw, self.pitch);
         let end = [0, 1, 2].map(|i| eye[i] + look[i] * 250.0);
         self.find_test_instance_blocks(center, 250)
             .into_iter()

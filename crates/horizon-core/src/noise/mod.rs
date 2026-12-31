@@ -6,7 +6,8 @@
 mod normal;
 mod perlin;
 mod simplex;
-mod stack;
+pub mod stack;
+pub mod v1215;
 mod volume;
 
 pub use normal::{

@@ -11,6 +11,8 @@
 
 use super::{Game, Result};
 use horizon_client::join_seq::{JoinSeq, Joined};
+use horizon_client::projectiles::{Projectile, ProjectileKind};
+use horizon_core::geometry::{Aabb, Vec3};
 use horizon_core::random::RandomSource as _;
 
 /// What this tick has ticked of the three kinds.
@@ -34,6 +36,21 @@ pub(super) struct OrderedTicks {
     /// Projectiles that joined after this tick began tick now too, in the one
     /// run that ticks them (`run_ordered_projectiles`).
     born_projectiles: bool,
+    /// Carts (`tick_carts`) waiting for an arrow that joined before them and
+    /// can hit them this tick, ticked after the level's projectiles.
+    pub(super) deferred_carts: Vec<u32>,
+    /// Boats (`tick_boats`) waiting for a projectile or trident that joined
+    /// before them and can reach them this tick.
+    pub(super) deferred_boats: Vec<u32>,
+    /// Tridents (`tick_tridents`) waiting for an earlier mob or exploding
+    /// TNT, or a mob's trident waiting for a later tick slot.
+    pub(super) deferred_tridents: Vec<JoinSeq>,
+    /// Firework rockets (`tick_rockets`) waiting for an earlier primed TNT
+    /// that explodes this tick.
+    pub(super) deferred_rockets: Vec<JoinSeq>,
+    /// Projectiles ticked before the mobs (`pre_tick_projectiles_for_mobs`)
+    /// so `run_ordered_projectiles` does not tick them a second time.
+    pub(super) pre_ticked_projectiles: horizon_client::fast_hash::FxHashSet<JoinSeq>,
     /// The level's entities out of the tick order or back in it at its end:
     /// each level keeps its own (`levels.rs` swaps it in with the lists).
     pub(super) restarts: TickRestarts,
@@ -60,6 +77,14 @@ impl OrderedTicks {
     /// joined, or where it last started ticking again.
     pub(super) fn tick_key(&self, join: JoinSeq) -> JoinSeq {
         self.restarts.restarted.get(&join).copied().unwrap_or(join)
+    }
+    /// Whether the entity that joined as `earlier` is still to tick this
+    /// tick, before the one that joined as `later`.
+    pub(super) fn pending_before(&self, earlier: JoinSeq, later: JoinSeq) -> bool {
+        earlier < later
+            && earlier < self.born
+            && earlier < self.announced
+            && self.done.is_none_or(|done| earlier > done)
     }
 }
 
@@ -192,6 +217,11 @@ impl Game<'_> {
             lava_random: None,
             breeze_jitter: None,
             born_projectiles: false,
+            deferred_carts: Vec::new(),
+            deferred_boats: Vec::new(),
+            deferred_tridents: Vec::new(),
+            deferred_rockets: Vec::new(),
+            pre_ticked_projectiles: Default::default(),
             restarts: std::mem::take(&mut self.ordered.restarts),
         };
     }
@@ -232,7 +262,9 @@ impl Game<'_> {
             .for_each(|e| offer(e.join, Pending::Falling));
         if !late {
             for p in self.creatures.projectiles.iter() {
-                if wanted_projectile(p.join) {
+                if wanted_projectile(p.join)
+                    && !self.ordered.pre_ticked_projectiles.contains(&p.join)
+                {
                     pending.push((p.join, Pending::Projectile, p.join));
                 }
             }
@@ -372,6 +404,140 @@ impl Game<'_> {
         }
         self.run_ordered_ticks(cut, false)
     }
+
+    /// Whether projectile `p` would hit `bounds` this tick (an arrow's or a
+    /// plain projectile's entity search, with its 0.3-block margin and the
+    /// block clip stopping it).
+    pub(super) fn projectile_hits_bounds(&self, p: &Projectile, bounds: Aabb) -> bool {
+        if p.stuck
+            || matches!(
+                p.kind,
+                ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
+            )
+        {
+            return false;
+        }
+        if let Some(a) = p.arrow.as_ref()
+            && (a.in_ground || a.no_physics)
+        {
+            return false;
+        }
+        let (from, movement) = (p.position, p.velocity);
+        let area = p
+            .bounds()
+            .expand_towards(movement)
+            .inflate(Vec3::new(1.0, 1.0, 1.0));
+        if !bounds.intersects(area) {
+            return false;
+        }
+        let end = horizon_client::arrows::clip_block_hit(
+            &self.world,
+            self.res.facts(),
+            self.collision,
+            from,
+            movement,
+        )
+        .map_or(from.add_vector(movement), |hit| hit.0);
+        bounds
+            .inflate(Vec3::new(0.3, 0.3, 0.3))
+            .clip(from, end)
+            .is_some()
+    }
+
+    /// Whether a wind charge's burst this tick could reach `bounds`: its path
+    /// inflated by the burst's diameter (distance <= radius * 2 from the
+    /// burst centre).
+    pub(super) fn wind_charge_reaches(&self, p: &Projectile, bounds: Aabb) -> bool {
+        let radius = if matches!(p.kind, ProjectileKind::BreezeWindCharge) {
+            3.0
+        } else {
+            1.2
+        };
+        let diameter = f64::from(radius * 2.0);
+        let from = p.position;
+        let to = from.add_vector(p.velocity);
+        let expanded = bounds.inflate(Vec3::new(diameter, diameter, diameter));
+        expanded.contains(from) || expanded.contains(to) || expanded.clip(from, to).is_some()
+    }
+
+    /// Whether an entity whose tick is about to run as part of an earlier fixed
+    /// batch (`boat`, `cart`) must wait for a projectile or trident that joined
+    /// before it and reaches it this tick.
+    pub(super) fn waits_for_earlier_projectile(&self, target: JoinSeq, bounds: Aabb) -> bool {
+        for p in &self.creatures.projectiles {
+            if !self.ordered.pending_before(p.join, target) {
+                continue;
+            }
+            let reaches = if matches!(
+                p.kind,
+                ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
+            ) {
+                self.wind_charge_reaches(p, bounds)
+            } else {
+                self.projectile_hits_bounds(p, bounds)
+            };
+            if reaches {
+                return true;
+            }
+        }
+        for t in &self.tridents {
+            if t.join < target && self.trident_could_hit_bounds(t, bounds) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Ticks, before the mob batch, projectiles that joined before a mob they
+    /// will hit this tick (`ServerLevel.tick` ticks entities in join order).
+    /// A projectile that also meets an earlier mob waits for the mob batch.
+    pub(super) fn pre_tick_projectiles_for_mobs(&mut self) -> Result<()> {
+        let mut joins = Vec::new();
+        for p in self.creatures.projectiles.iter() {
+            if matches!(
+                p.kind,
+                ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
+            ) || p.stuck
+                || self.ordered.pre_ticked_projectiles.contains(&p.join)
+            {
+                continue;
+            }
+            if let Some(a) = p.arrow.as_ref()
+                && (a.in_ground || a.no_physics)
+            {
+                continue;
+            }
+            let mut hits_later = false;
+            let mut hits_earlier = false;
+            for m in &self.mobs {
+                if !m.alive() || m.removed || !self.projectile_hits_bounds(p, m.bounds()) {
+                    continue;
+                }
+                if m.join < p.join {
+                    hits_earlier = true;
+                    break;
+                }
+                if self.ordered.pending_before(p.join, m.join) {
+                    hits_later = true;
+                }
+            }
+            if hits_later && !hits_earlier {
+                joins.push(p.join);
+            }
+        }
+        joins.sort_unstable();
+        joins.dedup();
+        for join in joins {
+            if self.ordered.pre_ticked_projectiles.contains(&join)
+                || find_join(&self.creatures.projectiles, join).is_none()
+            {
+                continue;
+            }
+            self.ordered.pre_ticked_projectiles.insert(join);
+            self.tick_one_projectile(join)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -421,6 +587,27 @@ mod tests {
         assert_eq!(ordered.tick_key(first), at_end);
         assert!(ordered.tick_key(first) > ordered.tick_key(second));
         assert_eq!(ordered.tick_key(second), second);
+    }
+
+    /// An entity that joined before another and has not ticked yet comes
+    /// before it; one already ticked, or not yet due this tick, does not.
+    #[test]
+    fn a_pending_entity_comes_before_a_later_join() {
+        let mut ordered = OrderedTicks::default();
+        ordered.born = JoinSeq::MAX;
+        ordered.announced = JoinSeq::MAX;
+        let earlier = JoinSeq::restart();
+        let later = JoinSeq::restart();
+        assert!(ordered.pending_before(earlier, later));
+        assert!(!ordered.pending_before(later, earlier));
+        ordered.done = Some(earlier);
+        assert!(!ordered.pending_before(earlier, later));
+        ordered.done = None;
+        ordered.born = earlier;
+        assert!(!ordered.pending_before(earlier, later));
+        ordered.born = JoinSeq::MAX;
+        ordered.announced = earlier;
+        assert!(!ordered.pending_before(earlier, later));
     }
 
     /// A walk cut after the last projectile includes it and nothing joined later.

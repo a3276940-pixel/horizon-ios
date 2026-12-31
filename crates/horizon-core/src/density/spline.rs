@@ -6,12 +6,10 @@ pub enum SplineError {
     EmptyPoints,
     NestingTooDeep,
     MissingCoordinate,
-    NanConstant,
 }
 impl std::fmt::Display for SplineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NanConstant => "a compiled constant spline cannot be NaN",
             Self::EmptyPoints => "a multipoint spline requires at least one point",
             Self::NestingTooDeep => "spline nesting exceeds 256 levels",
             Self::MissingCoordinate => "spline coordinate has no density sampler",
@@ -118,15 +116,42 @@ impl<C: Copy> CubicSpline<C> {
         &self,
         coordinate: &mut impl FnMut(C) -> Result<Interval, E>,
     ) -> Result<Interval, E> {
-        use super::arithmetic::{java_max, java_min};
+        fn java_min(a: f32, b: f32) -> f32 {
+            if a.is_nan() || b.is_nan() {
+                f32::NAN
+            } else if a == 0.0 && b == 0.0 {
+                f32::from_bits(a.to_bits() | b.to_bits())
+            } else if a <= b {
+                a
+            } else {
+                b
+            }
+        }
+        fn java_max(a: f32, b: f32) -> f32 {
+            if a.is_nan() || b.is_nan() {
+                f32::NAN
+            } else if a == 0.0 && b == 0.0 {
+                f32::from_bits(a.to_bits() & b.to_bits())
+            } else if a >= b {
+                a
+            } else {
+                b
+            }
+        }
         let node = match self {
-            Self::Constant(value) => return Interval::exact(*value).map_err(E::from),
+            Self::Constant(value) => {
+                return Interval::exact(f64::from(*value)).map_err(E::from);
+            }
             Self::Multipoint(node) => node,
         };
-        let input = coordinate(node.coordinate)?;
-        if input.is_nai() {
-            return Ok(input);
+        let input_range = coordinate(node.coordinate)?;
+        if input_range.is_nai() {
+            return Ok(input_range);
         }
+        // 1.21.5 CubicSpline arithmetic is float; the coordinate range is cast
+        // to float and the resulting bounds widen back to double.
+        let input_min = input_range.min() as f32;
+        let input_max = input_range.max() as f32;
         let mut minimum = f32::INFINITY;
         let mut maximum = f32::NEG_INFINITY;
         let first = &node.points[0];
@@ -138,17 +163,17 @@ impl<C: Copy> CubicSpline<C> {
                 value + point.derivative * (input - point.location)
             }
         };
-        if input.min() < first.location {
+        if input_min < first.location {
             let value = first.value.try_range(coordinate)?;
-            let low = extend(first, input.min(), value.min());
-            let high = extend(first, input.min(), value.max());
+            let low = extend(first, input_min, value.min() as f32);
+            let high = extend(first, input_min, value.max() as f32);
             minimum = java_min(minimum, java_min(low, high));
             maximum = java_max(maximum, java_max(low, high));
         }
-        if input.max() > last.location {
+        if input_max > last.location {
             let value = last.value.try_range(coordinate)?;
-            let low = extend(last, input.max(), value.min());
-            let high = extend(last, input.max(), value.max());
+            let low = extend(last, input_max, value.min() as f32);
+            let high = extend(last, input_max, value.max() as f32);
             minimum = java_min(minimum, java_min(low, high));
             maximum = java_max(maximum, java_max(low, high));
         }
@@ -158,13 +183,17 @@ impl<C: Copy> CubicSpline<C> {
             .map(|point| point.value.try_range(coordinate))
             .collect::<Result<Vec<_>, _>>()?;
         for range in &ranges {
-            minimum = java_min(minimum, range.min());
-            maximum = java_max(maximum, range.max());
+            minimum = java_min(minimum, range.min() as f32);
+            maximum = java_max(maximum, range.max() as f32);
         }
         for (points, ranges) in node.points.windows(2).zip(ranges.windows(2)) {
             let width = points[1].location - points[0].location;
             let left = ranges[0];
             let right = ranges[1];
+            let left_min = left.min() as f32;
+            let left_max = left.max() as f32;
+            let right_min = right.min() as f32;
+            let right_max = right.max() as f32;
             let derivative_left = points[0].derivative;
             let derivative_right = points[1].derivative;
             if derivative_left == 0.0 && derivative_right == 0.0 {
@@ -172,16 +201,114 @@ impl<C: Copy> CubicSpline<C> {
             }
             let tangent_left = derivative_left * width;
             let tangent_right = derivative_right * width;
-            let value_min = java_min(left.min(), right.min());
-            let value_max = java_max(left.max(), right.max());
-            let low_left = tangent_left - right.max() + left.min();
-            let high_left = tangent_left - right.min() + left.max();
-            let low_right = -tangent_right + right.min() - left.max();
-            let high_right = -tangent_right + right.max() - left.min();
+            let value_min = java_min(left_min, right_min);
+            let value_max = java_max(left_max, right_max);
+            let low_left = tangent_left - right_max + left_min;
+            let high_left = tangent_left - right_min + left_max;
+            let low_right = -tangent_right + right_min - left_max;
+            let high_right = -tangent_right + right_max - left_min;
             minimum = java_min(minimum, value_min + 0.25 * java_min(low_left, low_right));
             maximum = java_max(maximum, value_max + 0.25 * java_max(high_left, high_right));
         }
-        Interval::new(minimum, maximum).map_err(E::from)
+        Interval::new(f64::from(minimum), f64::from(maximum)).map_err(E::from)
+    }
+    /// 1.21.5 `CubicSpline.Multipoint.create` declared min/max computation in
+    /// f32, preserving signed zeros and NaNs exactly as Java's Math.min/max.
+    pub(super) fn declared_range<E>(
+        &self,
+        coordinate: &mut impl FnMut(C) -> Result<(f32, f32), E>,
+    ) -> Result<(f32, f32), E> {
+        fn java_min(a: f32, b: f32) -> f32 {
+            if a.is_nan() || b.is_nan() {
+                f32::NAN
+            } else if a == 0.0 && b == 0.0 {
+                f32::from_bits(a.to_bits() | b.to_bits())
+            } else if a <= b {
+                a
+            } else {
+                b
+            }
+        }
+        fn java_max(a: f32, b: f32) -> f32 {
+            if a.is_nan() || b.is_nan() {
+                f32::NAN
+            } else if a == 0.0 && b == 0.0 {
+                f32::from_bits(a.to_bits() & b.to_bits())
+            } else if a >= b {
+                a
+            } else {
+                b
+            }
+        }
+        let node = match self {
+            Self::Constant(value) => return Ok((*value, *value)),
+            Self::Multipoint(node) => node,
+        };
+        if node.points.is_empty() {
+            return Ok((f32::INFINITY, f32::NEG_INFINITY));
+        }
+        let extend = |point: &SplinePoint<C>, input: f32, value: f32| -> f32 {
+            if point.derivative == 0.0 {
+                value
+            } else {
+                value + point.derivative * (input - point.location)
+            }
+        };
+        let (coordinate_min, coordinate_max) = coordinate(node.coordinate)?;
+        let mut minimum = f32::INFINITY;
+        let mut maximum = f32::NEG_INFINITY;
+        let first = &node.points[0];
+        if coordinate_min < first.location {
+            let (value_min, value_max) = first.value.declared_range(coordinate)?;
+            let low = extend(first, coordinate_min, value_min);
+            let high = extend(first, coordinate_min, value_max);
+            minimum = java_min(minimum, java_min(low, high));
+            maximum = java_max(maximum, java_max(low, high));
+        }
+        let last = node.points.last().unwrap();
+        if coordinate_max > last.location {
+            let (value_min, value_max) = last.value.declared_range(coordinate)?;
+            let low = extend(last, coordinate_max, value_min);
+            let high = extend(last, coordinate_max, value_max);
+            minimum = java_min(minimum, java_min(low, high));
+            maximum = java_max(maximum, java_max(low, high));
+        }
+        let ranges = node
+            .points
+            .iter()
+            .map(|point| point.value.declared_range(coordinate))
+            .collect::<Result<Vec<_>, E>>()?;
+        for (value_min, value_max) in &ranges {
+            minimum = java_min(minimum, *value_min);
+            maximum = java_max(maximum, *value_max);
+        }
+        for (index, points) in node.points.windows(2).enumerate() {
+            let width = points[1].location - points[0].location;
+            let (left_min, left_max) = ranges[index];
+            let (right_min, right_max) = ranges[index + 1];
+            let derivative_left = points[0].derivative;
+            let derivative_right = points[1].derivative;
+            if derivative_left == 0.0 && derivative_right == 0.0 {
+                continue;
+            }
+            let tangent_left = derivative_left * width;
+            let tangent_right = derivative_right * width;
+            let value_min = java_min(left_min, right_min);
+            let value_max = java_max(left_max, right_max);
+            let low_left = tangent_left - right_max + left_min;
+            let high_left = tangent_left - right_min + left_max;
+            let low_right = -tangent_right + right_min - left_max;
+            let high_right = -tangent_right + right_max - left_min;
+            minimum = java_min(
+                minimum,
+                value_min + 0.25_f32 * java_min(low_left, low_right),
+            );
+            maximum = java_max(
+                maximum,
+                value_max + 0.25_f32 * java_max(high_left, high_right),
+            );
+        }
+        Ok((minimum, maximum))
     }
     pub(super) fn coordinates_mut(&mut self) -> Vec<&mut C> {
         match self {
@@ -274,9 +401,6 @@ impl SplineSampler {
         spline: &CubicSpline,
         inputs: &[Arc<dyn DensitySampler>],
     ) -> Result<Self, SplineError> {
-        if matches!(spline, CubicSpline::Constant(value) if value.is_nan()) {
-            return Err(SplineError::NanConstant);
-        }
         let mut coordinates = Vec::new();
         let spline = spline.compile(inputs, &mut HashMap::new(), &mut coordinates)?;
         Ok(Self {
@@ -293,34 +417,38 @@ impl DensitySampler for SplineSampler {
         &self,
         context: &mut SamplerContext,
         position: [i32; 3],
-    ) -> Result<f32, SampleError> {
+    ) -> Result<f64, SampleError> {
         context.with_buffer(self.coordinates.len(), |context, values| {
-            values.fill(f32::NAN);
-            self.spline.sample(&mut |id| {
+            values.fill(f64::NAN);
+            let value = self.spline.sample(&mut |id| {
                 if values[id].is_nan() {
-                    values[id] = self.coordinates[id].sample_value(context, position)?;
+                    // DensityFunctions.Spline.Coordinate casts the computed
+                    // density to float before the float spline evaluates.
+                    values[id] =
+                        f64::from(self.coordinates[id].sample_value(context, position)? as f32);
                 }
-                Ok(values[id])
-            })
+                Ok(values[id] as f32)
+            })?;
+            Ok(f64::from(value))
         })
     }
     fn sample_volume(
         &self,
         context: &mut SamplerContext,
-        output: &mut [f32],
+        output: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         check_buffer(output, volume)?;
         if let CubicSpline::Constant(value) = self.spline {
-            output.fill(value);
+            output.fill(f64::from(value));
             return Ok(());
         }
         check_exact_buffer(output, volume)?;
-        let mut buffers: Vec<Option<Vec<f32>>> =
+        let mut buffers: Vec<Option<Vec<f64>>> =
             (0..self.coordinates.len()).map(|_| None).collect();
         let result = (|| {
             for (index, value) in output.iter_mut().enumerate() {
-                *value = self.spline.sample(&mut |id| {
+                *value = f64::from(self.spline.sample(&mut |id| {
                     if buffers[id].is_none() {
                         let mut buffer = context.scratch.pop().unwrap_or_default();
                         buffer.resize(volume.size(), 0.0);
@@ -332,8 +460,8 @@ impl DensitySampler for SplineSampler {
                         }
                         buffers[id] = Some(buffer);
                     }
-                    Ok(buffers[id].as_ref().unwrap()[index])
-                })?;
+                    Ok(buffers[id].as_ref().unwrap()[index] as f32)
+                })?);
             }
             Ok(())
         })();

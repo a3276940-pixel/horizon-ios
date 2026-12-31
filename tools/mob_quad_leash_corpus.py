@@ -6,8 +6,8 @@ except ImportError:
 
 
 def mob_quad_leash(raw=False):
-    out = setup('/tick freeze', '/gamerule minecraft:spawn_mobs false',
-                '/gamerule minecraft:advance_time false', '/gamemode spectator',
+    out = setup('/tick freeze', '/gamerule doMobSpawning false',
+                '/gamerule doDaylightCycle false', '/gamemode spectator',
                 '/tp @s 0.5 115 0.5 0 0')
     out += [cmd('/forceload add -32 -32 31 31', expect_result=16), {'op': 'settle'}]
     for x in [-32, -16, 0, 16]:

@@ -50,7 +50,12 @@ impl Game<'_> {
     }
 
     pub(super) fn tick_allays(&mut self) {
-        let griefing = self.ui.rules.bool("mob_griefing");
+        // Servux's `fix_allay_gathering` (MixinMobEntity) bypasses the
+        // mob-griefing gate for allay item gathering while enabled.
+        let griefing = super::server_mods::servux::allay_gathering_allowed(
+            self.ui.rules.bool("mob_griefing"),
+            super::server_mods::servux::fix_allay_gathering_enabled(),
+        );
         // The playing jukeboxes, found at the first allay: no allay starts
         // or stops one, and the block entities run into the thousands.
         let mut jukeboxes: Option<Vec<(i32, i32, i32)>> = None;
@@ -163,7 +168,12 @@ impl Game<'_> {
                 let e = &mut self.dropped[j];
                 e.stack.count -= take;
                 if e.stack.count == 0 {
-                    self.remove_dropped(j);
+                    self.remove_dropped_reason(
+                        j,
+                        horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(
+                            "minecraft:allay".to_owned(),
+                        ),
+                    );
                 }
                 let at = [pos.x, pos.y, pos.z];
                 let pitch =

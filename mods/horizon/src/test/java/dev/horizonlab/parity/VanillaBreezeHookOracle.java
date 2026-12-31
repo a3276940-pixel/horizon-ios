@@ -13,7 +13,7 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.monster.breeze.Breeze;
 import net.minecraft.world.entity.projectile.FishingHook;
 import net.minecraft.world.entity.projectile.Projectile;
@@ -62,7 +62,7 @@ public final class VanillaBreezeHookOracle {
         var breezes = new Breeze[2];
         for (int i = 0; i < breezes.length; i++) {
             breezes[i] = (Breeze) allocate.invoke(unsafe, Breeze.class);
-            type.set(breezes[i], EntityTypes.BREEZE);
+            type.set(breezes[i], EntityType.BREEZE);
             level.set(breezes[i], world);
             position.set(breezes[i], new Vec3(i, 64, 0));
         }
@@ -70,19 +70,19 @@ public final class VanillaBreezeHookOracle {
             for (String line : Files.readAllLines(Path.of(args[0]))) {
                 var parts = line.split(" ");
                 var hook = (FishingHook) allocate.invoke(unsafe, FishingHook.class);
-                type.set(hook, EntityTypes.FISHING_BOBBER);
+                type.set(hook, EntityType.FISHING_BOBBER);
                 level.set(hook, world);
                 position.set(hook, Vec3.ZERO);
                 random.set(hook, RandomSource.create(Long.parseLong(parts[0])));
                 hook.setDeltaMovement(new Vec3(Double.parseDouble(parts[1]), Double.parseDouble(parts[2]), Double.parseDouble(parts[3])));
                 var trace = new ArrayList<String>();
                 for (int i = 4; i < parts.length; i++) {
-                    hook.needsSync = false;
+                    hook.hasImpulse = false;
                     world.sounds = world.lands = 0;
                     collision.invoke(hook, new EntityHitResult(breezes[Integer.parseInt(parts[i])]));
                     var velocity = hook.getDeltaMovement();
                     trace.add(bits(velocity.x) + "," + bits(velocity.y) + "," + bits(velocity.z)
-                        + ":" + world.sounds + ":" + world.lands + ":" + (hook.needsSync ? 1 : 0)
+                        + ":" + world.sounds + ":" + world.lands + ":" + (hook.hasImpulse ? 1 : 0)
                         + ":" + (attached.get(hook) == null ? 0 : 1));
                 }
                 out.println(String.join(" ", trace));

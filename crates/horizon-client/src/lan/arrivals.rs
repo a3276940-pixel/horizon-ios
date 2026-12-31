@@ -645,7 +645,7 @@ mod hub_tests {
     fn place(hub: &mut Hub, conn: u32) {
         let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
         let border = crate::worldborder::WorldBorder::default();
-        let mut next = 100;
+        let mut next = crate::entity_counter::EntityCounter::from_last(100);
         let mut ctx = TickCtx {
             world: &mut world,
             entities: &[],
@@ -667,7 +667,7 @@ mod hub_tests {
     fn tick_context<'a>(
         world: &'a mut crate::world::World,
         border: &'a crate::worldborder::WorldBorder,
-        next: &'a mut u32,
+        next: &'a mut crate::entity_counter::EntityCounter,
     ) -> TickCtx<'a> {
         TickCtx {
             world,
@@ -700,7 +700,7 @@ mod hub_tests {
             .unwrap();
         let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
         let border = crate::worldborder::WorldBorder::default();
-        let mut next = 100;
+        let mut next = crate::entity_counter::EntityCounter::from_last(100);
         let mut ctx = tick_context(&mut world, &border, &mut next);
         let events = hub.poll(&mut ctx);
         assert_eq!(
@@ -740,7 +740,7 @@ mod hub_tests {
         assert_eq!(reply["error"], super::OFF);
         let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
         let border = crate::worldborder::WorldBorder::default();
-        let mut next = 100;
+        let mut next = crate::entity_counter::EntityCounter::from_last(100);
         let mut ctx = tick_context(&mut world, &border, &mut next);
         assert!(hub.poll(&mut ctx).is_empty());
     }
@@ -1006,7 +1006,7 @@ mod hub_tests {
         g.inbox_bytes = 15;
         let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
         let border = crate::worldborder::WorldBorder::default();
-        let mut next = 100;
+        let mut next = crate::entity_counter::EntityCounter::from_last(100);
         let mut ctx = tick_context(&mut world, &border, &mut next);
         hub.drain_packets(&mut ctx);
         assert_eq!(
@@ -1073,7 +1073,7 @@ mod hub_tests {
         hub.guests[i].client_is_floating = true;
         let mut world = crate::world::World::new(horizon_world::registry::BlockStateId(0), 0);
         let border = crate::worldborder::WorldBorder::default();
-        let mut next = 100;
+        let mut next = crate::entity_counter::EntityCounter::from_last(100);
         let mut ctx = tick_context(&mut world, &border, &mut next);
         for _ in 0..200 {
             hub.drain_packets(&mut ctx);

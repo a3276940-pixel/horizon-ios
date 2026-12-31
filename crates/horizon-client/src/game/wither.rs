@@ -43,10 +43,11 @@ impl Game<'_> {
             let _ = self.level_set(pos, rose);
             return;
         }
+        let motion = super::dispenser::item_motion(&mut self.world.random);
         self.spawn_item(
             ItemStack::new("minecraft:wither_rose", 1),
             [m.position.x, m.position.y, m.position.z],
-            super::dispenser::new_item_motion(),
+            motion,
             0,
         );
     }

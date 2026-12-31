@@ -127,10 +127,10 @@ What was ported to get there:
 
 Exported facts used: `block-behaviours.json` (class chains, `isSolid`, full
 face sturdiness), `gameplay-facts.json` (`offset` flag, emission, shapes),
-the `#minecraft:blocks_fluid_flow` tag and the occlusion faces already loaded
-for face visibility. Offset types and maximum offsets, shade-brightness and
-emissive overrides are keyed by class or block name and checked by the facts
-gate.
+`BlockState.blocksMotion()` (legacy solidity except cobweb and bamboo sapling)
+and the occlusion faces already loaded for face visibility. Offset types and
+maximum offsets, shade-brightness and emissive overrides are keyed by class or
+block name and checked by the facts gate.
 
 ## What remains different or untested
 

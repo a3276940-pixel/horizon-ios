@@ -6,6 +6,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import net.minecraft.ChatFormatting;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
 import net.minecraft.network.chat.Component;
@@ -41,7 +42,7 @@ public final class VanillaScoreboardOracle {
         }
 
         ScoreboardSaveData.Packed store() {
-            return new ScoreboardSaveData.Packed(this.packObjectives(), this.packPlayerScores(), this.packDisplaySlots(), this.packPlayerTeams());
+            return new ScoreboardSaveData(this).pack();
         }
     }
 
@@ -239,7 +240,8 @@ public final class VanillaScoreboardOracle {
             JsonObject j = new JsonObject();
             j.addProperty("name", t.getName());
             j.add("display", json(t.getDisplayName()));
-            j.addProperty("color", t.getColor().map(TeamColor::getSerializedName).orElse(null));
+            var color = t.getColor();
+            j.addProperty("color", color == null || color == ChatFormatting.RESET ? null : color.getSerializedName());
             j.addProperty("ff", t.isAllowFriendlyFire());
             j.addProperty("si", t.canSeeFriendlyInvisibles());
             j.add("prefix", json(t.getPlayerPrefix()));
@@ -433,7 +435,17 @@ public final class VanillaScoreboardOracle {
                 JsonElement v = op.get("value");
                 switch (op.get("field").getAsString()) {
                     case "display" -> t.setDisplayName(component(v));
-                    case "color" -> t.setColor(v.isJsonNull() ? Optional.empty() : Optional.of(TeamColor.byName(v.getAsString())));
+                    case "color" -> {
+                        if (v.isJsonNull()) {
+                            t.setColor(ChatFormatting.RESET);
+                        } else {
+                            ChatFormatting color = ChatFormatting.getByName(v.getAsString());
+                            if (color == null && v.getAsString().equals("reset")) {
+                                color = ChatFormatting.RESET;
+                            }
+                            t.setColor(color);
+                        }
+                    }
                     case "ff" -> t.setAllowFriendlyFire(v.getAsBoolean());
                     case "si" -> t.setSeeFriendlyInvisibles(v.getAsBoolean());
                     case "prefix" -> t.setPlayerPrefix(component(v));

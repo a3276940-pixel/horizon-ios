@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no GuiGraphicsExtractor, renderpearl/RenderPipeline, CursorType, ActiveTextCollector, TextAlignment or net.minecraft.client.input; PackSelectionScreen lives under client.gui.screens.packs and renders via GuiGraphics/old widgets. It also defines helper stubs used by VanillaChatScreenOracle, so retiring it currently breaks both files.
+ * 1.21.5 replacement plan: Retire; rebuild a 1.21.5 pack-screen oracle with the real PackSelectionScreen and a GuiGraphics capture, and move/replace the shared StubGui/Capture stubs so ChatScreen and PackScreen can be rebuilt independently.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

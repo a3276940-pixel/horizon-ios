@@ -610,13 +610,7 @@ impl Game<'_> {
         alpha: f64,
         out: &mut Vec<Vertex>,
     ) {
-        let Some(s) = self
-            .gui
-            .atlas
-            .sprites
-            .get("entity/beacon_beam")
-            .copied()
-        else {
+        let Some(s) = self.gui.atlas.sprites.get("entity/beacon_beam").copied() else {
             return;
         };
         let time = (self.world.game_time.rem_euclid(40)) as f32 + alpha as f32;

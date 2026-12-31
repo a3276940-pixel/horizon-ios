@@ -43,18 +43,78 @@ TYPES = ['desert', 'jungle', 'plains', 'savanna', 'snow', 'swamp', 'taiga']
 GOSSIP = ['major_negative', 'minor_negative', 'minor_positive', 'major_positive', 'trading']
 
 
+def _legacy_wants(listing):
+    """The item ids a 1.21.5 VillagerTrades.ItemListing asks the player for."""
+    if not isinstance(listing, dict):
+        return []
+    kind = listing.get('type')
+    items = []
+
+    def add(v):
+        if isinstance(v, str):
+            items.append(v)
+        elif isinstance(v, dict) and 'item' in v and 'potion' not in v:
+            items.append(v['item'])
+
+    if kind == 'EmeraldForItems':
+        add(listing.get('itemStack'))
+    elif kind == 'ItemsForEmeralds':
+        add('minecraft:emerald')
+    elif kind == 'ItemsAndEmeraldsToItems':
+        add('minecraft:emerald')
+        add(listing.get('fromItem'))
+    elif kind in ('SuspiciousStewForEmerald', 'SuspiciousStewForEmeralds'):
+        add('minecraft:emerald')
+    elif kind == 'TippedArrowForItemsAndEmeralds':
+        add('minecraft:emerald')
+        add(listing.get('fromItem'))
+    elif kind == 'EmeraldsForVillagerTypeItem':
+        for v in (listing.get('trades') or {}).values():
+            add(v)
+    elif kind == 'TypeSpecificTrade':
+        for v in (listing.get('trades') or {}).values():
+            if isinstance(v, dict):
+                items.extend(_legacy_wants(v))
+    elif kind == 'EnchantBookForEmeralds':
+        add('minecraft:emerald')
+        add('minecraft:book')
+    elif kind in ('EnchantedItemForEmeralds', 'DyedArmorForEmeralds'):
+        add('minecraft:emerald')
+    elif kind == 'TreasureMapForEmeralds':
+        add('minecraft:emerald')
+        add('minecraft:compass')
+    return items
+
+
 def wanted(resources):
     """Items each profession's trades ask for (any level), and the wandering trader's."""
     root = resources / 'data/minecraft/villager_trade'
     out = {}
-    for d in sorted(root.iterdir()):
+    entries = sorted(root.iterdir()) if root.is_dir() else []
+    if entries:
+        for d in entries:
+            items = set()
+            for f in d.rglob('*.json'):
+                t = json.loads(f.read_text())
+                for k in ('wants', 'additional_wants'):
+                    if k in t and 'components' not in t[k]:
+                        items.add(t[k]['id'])
+            out[d.name] = sorted(items)
+        return out
+    # 1.21.5 keeps its trades in code: merchant_1215.json is VanillaTradesDump's
+    # dump of VillagerTrades.TRADES and WANDERING_TRADER_TRADES.
+    dump = json.loads((lab.ROOT / 'crates/horizon-client/src/merchant_1215.json').read_text())
+    for prof, levels in sorted(dump.get('professions', {}).items()):
         items = set()
-        for f in d.rglob('*.json'):
-            t = json.loads(f.read_text())
-            for k in ('wants', 'additional_wants'):
-                if k in t and 'components' not in t[k]:
-                    items.add(t[k]['id'])
-        out[d.name] = sorted(items)
+        for listings in levels.values():
+            for listing in listings or []:
+                items.update(_legacy_wants(listing))
+        out[prof] = sorted(items)
+    items = set()
+    for group in dump.get('wandering', []):
+        for listing in group.get('listings') or []:
+            items.update(_legacy_wants(listing))
+    out['wandering_trader'] = sorted(items)
     return out
 
 

@@ -7,7 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.monster.Shulker;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -34,12 +34,12 @@ public final class VanillaShulkerSpaceOracle {
                     var row = cell.getAsJsonArray();
                     var name = row.get(3).getAsString();
                     var state = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(
-                        net.minecraft.resources.Identifier.parse(name)).defaultBlockState();
+                        net.minecraft.resources.ResourceLocation.parse(name)).defaultBlockState();
                     row.set(3, new com.google.gson.JsonPrimitive(Block.getId(state)));
                 }
                 var world = VanillaBlockUpdateOracle.build(input);
                 world.registries = ParityData.access;
-                var shulker = new Shulker(EntityTypes.SHULKER, world);
+                var shulker = new Shulker(EntityType.SHULKER, world);
                 var current = input.getAsJsonArray("current");
                 shulker.setPos(current.get(0).getAsDouble(), current.get(1).getAsDouble(), current.get(2).getAsDouble());
                 var target = VanillaBlockUpdateOracle.readPos(input.getAsJsonArray("target"));

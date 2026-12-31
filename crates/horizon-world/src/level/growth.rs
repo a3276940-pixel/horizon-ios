@@ -302,6 +302,25 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         *self.random() = random;
         placed
     }
+    /// The inner placed feature of a `minecraft:flower` configured feature
+    /// (`GrassBlock` picks one from the biome's flower features).
+    pub(crate) fn place_flower_feature(&mut self, name: &str, pos: BlockPos) -> bool {
+        let b = self.b;
+        let Some(features) = b.live_features() else {
+            return false;
+        };
+        let mut random = self.random().clone();
+        let placed = {
+            let mut world = LevelFeatureWorld {
+                sim: self,
+                features,
+                entities: Vec::new(),
+            };
+            features.place_flower(name, &mut world, &mut random, [pos.x, pos.y, pos.z])
+        };
+        *self.random() = random;
+        placed
+    }
     fn feature_exists(&self, name: &str) -> bool {
         self.b
             .live_features()
@@ -391,27 +410,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         self.set_block(pos, state, flags::UPDATE_NONE);
         false
-    }
-    /// `TreeGrower.canGrow` (draws as vanilla: feature, then mega feature).
-    pub(crate) fn tree_can_grow(
-        &mut self,
-        grower: &TreeGrower,
-        pos: BlockPos,
-        state: BlockStateId,
-    ) -> bool {
-        let flowers = self.tree_has_flowers(pos);
-        let list = if flowers && !grower.flower_trees.is_empty() {
-            grower.flower_trees
-        } else {
-            grower.trees
-        };
-        let feature = weighted(list, self.random());
-        let mega = weighted(grower.mega_trees, self.random());
-        if feature.is_none() && mega.is_some() {
-            self.two_by_two(state, pos).is_some()
-        } else {
-            true
-        }
     }
     /// `TreeGrower.getMinimumHeight`: the shortest tree's trunk base height.
     pub(crate) fn tree_minimum_height(&self, grower: &TreeGrower) -> i32 {

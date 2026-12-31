@@ -29,7 +29,10 @@ use horizon_client::{
     tab_list::SPECTATOR,
     world::World,
 };
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Aabb, Vec3},
+    random::RandomSource,
+};
 use horizon_protocol::{
     entity_data::{ITEM_ENTITY_ITEM, Value},
     item::{Hashed, Stack},
@@ -44,6 +47,7 @@ use horizon_protocol::{
 };
 use horizon_world::{
     attachments::{Attachments, Holder},
+    block_collision::BlockCollisionRegistry,
     level::InteractionResult,
     nbt::Tag,
     registry::BlockStateId,
@@ -57,6 +61,11 @@ use std::{
 use winit::{event::MouseButton, keyboard::KeyCode};
 
 type BuiltinCache = Vec<(std::path::PathBuf, Arc<Builtin>)>;
+
+/// A block predicted ahead of the server: the sequence of the action that last
+/// changed it, the state the server last said it has, and where the player stood
+/// when the prediction was made.
+type Prediction = (i32, i32, Option<Vec3>);
 static BUILTIN: std::sync::Mutex<BuiltinCache> = std::sync::Mutex::new(Vec::new());
 
 /// The prepared resources' `registries.json`, parsed once per root: the
@@ -135,14 +144,14 @@ pub(super) fn remote_text(tag: &Tag) -> horizon_client::text::Text {
     comp_text(&tag_to_json(tag))
 }
 
-/// `Player.getVoicePitch`: a constant 1.0
-/// (`javap -p -c -constants net.minecraft.world.entity.player.Player`:
-/// `0: fconst_1  1: freturn`), so a player's own hurt and death sounds are
-/// neither raised for a baby nor jittered - `LivingEntity.getVoicePitch`, which
-/// the mobs port, does both. It takes no random, so it draws nothing from the
-/// level random either.
-pub(super) fn player_voice_pitch() -> f32 {
-    1.0
+/// `LivingEntity.getVoicePitch` (1.21.5 has no `Player` override):
+/// `(random.nextFloat() - random.nextFloat()) * 0.2F + 1.0F`. The local
+/// player's own hurt and death sounds in `handleDamageEvent` and
+/// `handleEntityEvent(3)` compute the same jittered pitch from their entity
+/// random; the client-only particle random stands in for that stream, as it
+/// does for the totem's activation offsets.
+pub(super) fn player_voice_pitch(random: &mut impl RandomSource) -> f32 {
+    (random.next_float() - random.next_float()) * 0.2 + 1.0
 }
 
 /// The hurt sound of a `ClientboundDamageEventPacket`'s damage type, by its
@@ -219,6 +228,16 @@ struct QueuedChat {
     sender: u128,
     /// The chat type's network ID (`ChatType.Bound.chatType`).
     chat_type: i32,
+}
+
+/// One player chat line for the Java mod host's facade (`Bridge.playerChatJson`): the decorated
+/// component JSON, the validated message signature bytes (empty when unsigned/disguised) and the
+/// trust tag (0 secure/normal, 1 modified, 2 not secure, 3 error).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JavaPlayerChat {
+    pub json: String,
+    pub signature: Vec<u8>,
+    pub tag: u8,
 }
 
 /// `ChatTrustLevel`; a modified message keeps the signed content it was
@@ -476,6 +495,99 @@ enum OwnProfile {
     Done(Option<horizon_client::skins::Textures>),
 }
 
+/// `ChunkBatchSizeCalculator`: the pace a client asks the server for, from
+/// how long the server's chunk batches take (`handleChunkBatchFinished`).
+#[derive(Debug, Clone, Copy)]
+struct ChunkBatchSizeCalculator {
+    aggregated_nanos_per_chunk: f64,
+    old_samples_weight: u32,
+    chunk_batch_start: Instant,
+}
+
+impl ChunkBatchSizeCalculator {
+    const MAX_OLD_SAMPLES_WEIGHT: u32 = 49;
+    const CLAMP_COEFFICIENT: f64 = 3.0;
+
+    fn new() -> Self {
+        Self {
+            aggregated_nanos_per_chunk: 2_000_000.0,
+            old_samples_weight: 1,
+            chunk_batch_start: Instant::now(),
+        }
+    }
+
+    /// `ChunkBatchSizeCalculator.onBatchStart`: the batch's clock starts now.
+    fn on_batch_start(&mut self) {
+        self.chunk_batch_start = Instant::now();
+    }
+
+    /// `ChunkBatchSizeCalculator.onBatchFinished`: fold this batch's time per
+    /// chunk into the running average, clamped to a factor of three either way.
+    fn on_batch_finished(&mut self, batch_size: i32) {
+        self.on_batch_finished_after(batch_size, self.chunk_batch_start.elapsed());
+    }
+
+    /// The arithmetic of `onBatchFinished` with the elapsed time given, for tests.
+    fn on_batch_finished_after(&mut self, batch_size: i32, elapsed: Duration) {
+        if batch_size <= 0 {
+            return;
+        }
+        let nanos_per_chunk = elapsed.as_nanos() as f64 / f64::from(batch_size);
+        let clamped = nanos_per_chunk.clamp(
+            self.aggregated_nanos_per_chunk / Self::CLAMP_COEFFICIENT,
+            self.aggregated_nanos_per_chunk * Self::CLAMP_COEFFICIENT,
+        );
+        let weight = f64::from(self.old_samples_weight);
+        self.aggregated_nanos_per_chunk =
+            (self.aggregated_nanos_per_chunk * weight + clamped) / (weight + 1.0);
+        self.old_samples_weight = Self::MAX_OLD_SAMPLES_WEIGHT.min(self.old_samples_weight + 1);
+    }
+
+    /// `ChunkBatchSizeCalculator.getDesiredChunksPerTick`: chunks per tick
+    /// for the 7 ms budget.
+    fn get_desired_chunks_per_tick(&self) -> f32 {
+        (7_000_000.0 / self.aggregated_nanos_per_chunk) as f32
+    }
+}
+
+/// `ClientLevel.shouldTickDeath`: a dead entity's death animation ticks only
+/// while it is within the server's simulation distance of the local player
+/// (chebyshev chunk distance, inclusive).
+fn should_tick_death(
+    entity_x: f64,
+    entity_z: f64,
+    player_x: f64,
+    player_z: f64,
+    simulation_distance: i32,
+) -> bool {
+    let chunk = |v: f64| (v.floor() as i32) >> 4;
+    (chunk(entity_x) - chunk(player_x))
+        .abs()
+        .max((chunk(entity_z) - chunk(player_z)).abs())
+        <= simulation_distance
+}
+
+/// `EntityType.updateInterval() + 1`: the steps `RemotePlayer.lerpMotion`
+/// gives a new motion (the type's update interval, plus one).
+fn motion_lerp_steps(kind: &str) -> i32 {
+    horizon_client::lan::tracking::settings(kind).1 as i32 + 1
+}
+
+/// `RemotePlayer.aiStep`: add a step's share of the gap between the current
+/// motion and the target (`Entity.addDeltaMovement`), then count the step off.
+fn step_player_motion(velocity: &mut Vec3, target: Vec3, steps: &mut i32) {
+    if *steps <= 0 {
+        return;
+    }
+    let n = f64::from(*steps);
+    *velocity = Vec3::new(
+        velocity.x + (target.x - velocity.x) / n,
+        velocity.y + (target.y - velocity.y) / n,
+        velocity.z + (target.z - velocity.z) / n,
+    );
+    *steps -= 1;
+}
+
 pub(super) struct Remote {
     pub session: Session,
     pub brand: String,
@@ -498,6 +610,62 @@ pub(super) struct Remote {
     pub(super) joined: bool,
     /// `ServerReconfigScreen` is up since this tick.
     pub(super) reconfiguring: Option<u64>,
+    /// The connection is in configuration (`Event::Configuring` ..
+    /// `Event::Joined`): custom payloads go as configuration packets.
+    pub(super) config_phase: bool,
+    /// The tab list header and footer as plain text, for the Java mod host.
+    pub(super) java_tab_header: String,
+    pub(super) java_tab_footer: String,
+    /// The same header and footer as JSON text components.
+    pub(super) java_tab_header_json: String,
+    pub(super) java_tab_footer_json: String,
+    /// The last SetTime game time, for the Java mod host.
+    pub(super) java_set_time: Option<i64>,
+    /// The last default spawn position, for the Java mod host.
+    pub(super) java_set_spawn: Option<[i32; 3]>,
+    /// System chat lines the Java mod host has not taken yet (past 64 the
+    /// oldest are dropped): plain text, component JSON, overlay flag.
+    pub(super) java_system_chat: VecDeque<(String, String, bool)>,
+    /// Player and disguised chat lines the Java mod host has not taken yet (past 64
+    /// the oldest are dropped): component JSON, signature bytes and trust tag.
+    pub(super) java_player_chat: VecDeque<JavaPlayerChat>,
+    /// The recipe displays the server's recipe book carries, for the Java mod
+    /// host, and a version bumped whenever the list changes.
+    pub(super) java_recipes: Vec<horizon_java_host::wire::JavaRecipe>,
+    pub(super) java_recipes_version: u64,
+    /// Raw block-entity NBT from the server for the Java host, by block position (network NBT).
+    pub(super) java_block_entity_nbt: HashMap<[i32; 3], Vec<u8>>,
+    /// Bumped whenever java_block_entity_nbt changes, so the Java world snapshot resyncs.
+    pub(super) java_block_entity_nbt_version: u64,
+    /// Bumped whenever the player list (`tab_players`/`listed`) changes, for the Java host.
+    pub(super) java_player_list_version: u64,
+    /// The server's last recipe-book settings, for the Java host, and a version bumped
+    /// whenever they change or are cleared.
+    pub(super) java_recipe_book_settings: Option<[(bool, bool); 4]>,
+    pub(super) java_recipe_book_settings_version: u64,
+    /// The server's ghost recipe (container and converted recipe), for the Java host, and a
+    /// version bumped whenever it changes or is cleared.
+    pub(super) java_ghost_recipe: Option<(i32, horizon_java_host::wire::JavaRecipe)>,
+    pub(super) java_ghost_recipe_version: u64,
+    /// Java facade screen capture: the open container id (0 = the inventory menu), its state id,
+    /// dense slots, carried stack and data values.
+    pub(super) java_screen_open: i32,
+    pub(super) java_screen_state: i32,
+    pub(super) java_screen_slots: Vec<Option<ItemStack>>,
+    pub(super) java_screen_carried: Option<ItemStack>,
+    pub(super) java_screen_data: std::collections::BTreeMap<i32, i32>,
+    /// Container 0 (InventoryMenu) capture, kept apart from another open menu's.
+    pub(super) java_inv_state: i32,
+    pub(super) java_inv_slots: Vec<Option<ItemStack>>,
+    pub(super) java_inv_carried: Option<ItemStack>,
+    /// Player inventory slots 0..=40 captured from `SetPlayerInventory`.
+    pub(super) java_player_inventory: Vec<Option<ItemStack>>,
+    /// Versions bumped whenever the Java facade's screen capture changes.
+    pub(super) java_screen_content_version: u64,
+    pub(super) java_screen_cursor_version: u64,
+    pub(super) java_screen_data_version: u64,
+    pub(super) java_screen_inventory_version: u64,
+    pub(super) java_screen_open_version: u64,
     /// `handleLogin` ran: vanilla's `Minecraft.player` exists from then on,
     /// while here the player is made at the first teleport.
     pub(super) logged_in: bool,
@@ -520,6 +688,8 @@ pub(super) struct Remote {
     pub(super) chunk_format: Arc<ChunkFormat>,
     /// Decodes chunk packets as they arrive, off the frame.
     decoder: ChunkDecoder,
+    /// ChunkBatchSizeCalculator: the pace asked of the server from batch timing.
+    chunk_batch: ChunkBatchSizeCalculator,
     /// Options.serverRenderDistance: the server's view distance from the
     /// login or the last chunk-cache-radius packet.
     pub(super) view_distance: i32,
@@ -545,17 +715,20 @@ pub(super) struct Remote {
     /// (`native_entity_refs.rs`): a fresh one for each client level, so a
     /// handle of the level before reads as None. None before the first.
     native_epoch: Option<horizon_client::mod_api::NativeWorldEpoch>,
-    /// `ClientPacketListener.levelLoadTracker`: the loading screen after a login
-    /// or respawn, until the player's section is shown.
-    pub(super) level_load: horizon_client::level_loading::LevelLoadTracker,
+    /// `ClientPacketListener.levelLoadStatusManager`: waits for the server's
+    /// level chunks and the player's compiled section after a login or respawn.
+    pub(super) level_load: horizon_client::level_loading::LevelLoadStatusManager,
+    /// `Minecraft.screen`'s `ReceivingLevelScreen`, while the level loads.
+    pub(super) receiving_level: Option<horizon_client::level_loading::ReceivingLevelScreen>,
     /// The ClientInformation last sent (`Options.broadcastOptions` sends it
     /// again when a view distance, Chat, skin or Main Hand option changes).
     sent_info: horizon_protocol::packets::configuration::ClientInformation,
     /// BlockStatePredictionHandler: blocks changed ahead of the server (a predicted break),
-    /// with the sequence of the last action that changed them and the state the server
-    /// last said they have. Until the server acknowledges that sequence its block updates
-    /// only replace the remembered state; then the block takes it.
-    predictions: HashMap<[i32; 3], (i32, i32)>,
+    /// with the sequence of the last action that changed them, the state the server
+    /// last said they have and where the player stood when predicting them. Until the
+    /// server acknowledges that sequence its block updates only replace the remembered
+    /// state; then the block takes it and a player inside it goes back to that position.
+    predictions: HashMap<[i32; 3], Prediction>,
     /// Open container: (window id, menu name).
     pub(super) menu: Option<(i32, String)>,
     /// The crafting result slot of the open menu as the server last set it
@@ -577,6 +750,9 @@ pub(super) struct Remote {
     stepped: HashMap<i32, SteppedInterpolation>,
     /// `LivingEntity.lerpHeadTo`: the head yaw and the ticks left to reach it.
     head_lerps: HashMap<i32, (f32, u32)>,
+    /// `RemotePlayer.lerpMotion` / `aiStep`: another player's target motion
+    /// and the ticks left to ease to it.
+    player_motion: HashMap<i32, (Vec3, i32)>,
     /// The happy ghast the player just got off, until the server's teleport
     /// puts the player on top of it (`place_ghast_under`).
     pub(super) ghast_dismount: Option<u32>,
@@ -730,6 +906,240 @@ pub(super) struct Remote {
     /// `ClientPacketListener.getDebugQueryHandler`: the F3+I query waiting
     /// for the server's data.
     pub(super) debug_query: super::debug_keys::DebugQuery,
+}
+
+impl Remote {
+    /// The Java host's display name for a player entity: its player-list display name as
+    /// component JSON, or empty when the server set none (or the entity is not listed).
+    pub(super) fn java_player_name_json(&self, entity_id: i32, uuid: Option<u128>) -> String {
+        let uuid = uuid.or_else(|| self.level_players.get(&entity_id).copied());
+        uuid.and_then(|u| self.tab_players.get(&u))
+            .and_then(|p| p.display_name.as_ref())
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    }
+
+    /// The player list as the Java host sees it (`Bridge.setPlayerList`), sorted by name then
+    /// UUID. Entries the wire format cannot carry (an empty or overlong name, an overlong
+    /// display name) are left out, and the list is capped at `wire::MAX_PLAYER_LIST`.
+    pub(super) fn java_player_list(&self) -> Vec<horizon_java_host::wire::JavaPlayerInfo> {
+        let mut entries: Vec<horizon_java_host::wire::JavaPlayerInfo> = self
+            .tab_players
+            .iter()
+            .filter_map(|(&uuid, p)| {
+                let display_name_json = p
+                    .display_name
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                if p.name.is_empty()
+                    || p.name.len() > horizon_java_host::wire::MAX_PLAYER_NAME
+                    || display_name_json.len() > u16::MAX as usize
+                {
+                    return None;
+                }
+                Some(horizon_java_host::wire::JavaPlayerInfo {
+                    uuid,
+                    name: p.name.clone(),
+                    display_name_json,
+                    game_mode: p.game_mode,
+                    latency: p.latency,
+                    listed: self.listed.contains(&uuid),
+                    list_order: p.list_order,
+                    show_hat: p.show_hat,
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.uuid.cmp(&b.uuid)));
+        entries.truncate(horizon_java_host::wire::MAX_PLAYER_LIST);
+        entries
+    }
+
+    /// Clears the ghost recipe for the Java host, bumping its version only when one was set.
+    pub(super) fn clear_java_ghost_recipe(&mut self) {
+        if self.java_ghost_recipe.take().is_some() {
+            self.java_ghost_recipe_version = self.java_ghost_recipe_version.wrapping_add(1);
+        }
+    }
+
+    /// Records that the server opened menu `container`: starts its capture empty at `state`,
+    /// bumping the open/content/cursor/data versions so the Java host resends the new menu.
+    pub(super) fn java_screen_open_menu(&mut self, container: i32, state: i32) {
+        self.java_screen_open = container;
+        self.java_screen_state = state;
+        self.java_screen_slots.clear();
+        self.java_screen_carried = None;
+        self.java_screen_data.clear();
+        self.java_screen_open_version = self.java_screen_open_version.wrapping_add(1);
+        self.java_screen_content_version = self.java_screen_content_version.wrapping_add(1);
+        self.java_screen_cursor_version = self.java_screen_cursor_version.wrapping_add(1);
+        self.java_screen_data_version = self.java_screen_data_version.wrapping_add(1);
+    }
+
+    /// Closes the Java host's open-menu capture: back to container 0 with no open-menu slots or
+    /// data; the container 0 (InventoryMenu) capture stays.
+    pub(super) fn java_screen_close(&mut self) {
+        self.java_screen_open = 0;
+        self.java_screen_state = 0;
+        self.java_screen_slots.clear();
+        self.java_screen_carried = None;
+        self.java_screen_data.clear();
+        self.java_screen_open_version = self.java_screen_open_version.wrapping_add(1);
+        self.java_screen_content_version = self.java_screen_content_version.wrapping_add(1);
+        self.java_screen_cursor_version = self.java_screen_cursor_version.wrapping_add(1);
+        self.java_screen_data_version = self.java_screen_data_version.wrapping_add(1);
+    }
+
+    /// Clears the Java host's whole screen capture (login, reconfiguration): open menu, container
+    /// 0 and player inventory capture, bumping every version.
+    pub(super) fn java_screen_clear(&mut self) {
+        self.java_screen_open = 0;
+        self.java_screen_state = 0;
+        self.java_screen_slots.clear();
+        self.java_screen_carried = None;
+        self.java_screen_data.clear();
+        self.java_inv_state = 0;
+        self.java_inv_slots.clear();
+        self.java_inv_carried = None;
+        self.java_player_inventory.clear();
+        self.java_screen_open_version = self.java_screen_open_version.wrapping_add(1);
+        self.java_screen_content_version = self.java_screen_content_version.wrapping_add(1);
+        self.java_screen_cursor_version = self.java_screen_cursor_version.wrapping_add(1);
+        self.java_screen_data_version = self.java_screen_data_version.wrapping_add(1);
+        self.java_screen_inventory_version = self.java_screen_inventory_version.wrapping_add(1);
+    }
+
+    /// Records a `ContainerSetContent` for the Java host: container 0 updates the InventoryMenu
+    /// capture and, while it is the open menu, the open-menu capture; another open container
+    /// updates the open-menu capture.
+    pub(super) fn java_screen_set_content(
+        &mut self,
+        container: i32,
+        state: i32,
+        slots: Vec<Option<ItemStack>>,
+        carried: Option<ItemStack>,
+    ) {
+        if container == 0 {
+            self.java_inv_state = state;
+            self.java_inv_carried = carried.clone();
+            self.java_screen_inventory_version =
+                self.java_screen_inventory_version.wrapping_add(1);
+            if self.java_screen_open == 0 {
+                self.java_inv_slots = slots.clone();
+                self.java_screen_state = state;
+                self.java_screen_slots = slots;
+                self.java_screen_carried = carried;
+                self.java_screen_content_version =
+                    self.java_screen_content_version.wrapping_add(1);
+                self.java_screen_cursor_version =
+                    self.java_screen_cursor_version.wrapping_add(1);
+            } else {
+                self.java_inv_slots = slots;
+            }
+        } else if self.java_screen_open == container {
+            self.java_screen_state = state;
+            self.java_screen_slots = slots;
+            self.java_screen_carried = carried;
+            self.java_screen_content_version = self.java_screen_content_version.wrapping_add(1);
+            self.java_screen_cursor_version = self.java_screen_cursor_version.wrapping_add(1);
+        }
+    }
+
+    /// Records one `ContainerSetSlot` for the Java host.
+    pub(super) fn java_screen_set_slot(
+        &mut self,
+        container: i32,
+        state: i32,
+        slot: i32,
+        stack: Option<ItemStack>,
+    ) {
+        if slot < 0 || slot as usize >= horizon_java_host::wire::screen::MAX_SLOTS {
+            return;
+        }
+        let slot = slot as usize;
+        if container == 0 {
+            if self.java_inv_slots.len() <= slot {
+                self.java_inv_slots.resize(slot + 1, None);
+            }
+            self.java_inv_slots[slot] = stack.clone();
+            self.java_inv_state = state;
+            self.java_screen_inventory_version =
+                self.java_screen_inventory_version.wrapping_add(1);
+            if self.java_screen_open == 0 {
+                if self.java_screen_slots.len() <= slot {
+                    self.java_screen_slots.resize(slot + 1, None);
+                }
+                self.java_screen_slots[slot] = stack;
+                self.java_screen_state = state;
+                self.java_screen_content_version =
+                    self.java_screen_content_version.wrapping_add(1);
+            }
+        } else if self.java_screen_open == container {
+            if self.java_screen_slots.len() <= slot {
+                self.java_screen_slots.resize(slot + 1, None);
+            }
+            self.java_screen_slots[slot] = stack;
+            self.java_screen_state = state;
+            self.java_screen_content_version = self.java_screen_content_version.wrapping_add(1);
+        }
+    }
+
+    /// Records `SetCursorItem` for the Java host.
+    pub(super) fn java_screen_set_cursor(&mut self, stack: Option<ItemStack>) {
+        if self.java_screen_open == 0 {
+            self.java_inv_carried = stack.clone();
+        }
+        self.java_screen_carried = stack;
+        self.java_screen_cursor_version = self.java_screen_cursor_version.wrapping_add(1);
+    }
+
+    /// Records one `ContainerSetData` for the Java host when it belongs to the open menu.
+    pub(super) fn java_screen_set_data(&mut self, container: i32, data_id: i32, value: i32) {
+        if container == self.java_screen_open {
+            self.java_screen_data.insert(data_id, value);
+            self.java_screen_data_version = self.java_screen_data_version.wrapping_add(1);
+        }
+    }
+
+    /// Records one `SetPlayerInventory` slot 0..=40 for the Java host.
+    pub(super) fn java_player_inventory_slot(&mut self, slot: i32, stack: Option<ItemStack>) {
+        let Ok(slot) = usize::try_from(slot) else {
+            return;
+        };
+        if slot > horizon_java_host::wire::screen::MAX_INVENTORY_SLOT as usize {
+            return;
+        }
+        if self.java_player_inventory.len() <= slot {
+            self.java_player_inventory.resize(slot + 1, None);
+        }
+        self.java_player_inventory[slot] = stack;
+        self.java_screen_inventory_version = self.java_screen_inventory_version.wrapping_add(1);
+    }
+}
+
+/// Most raw block-entity NBT payloads kept for the Java host (replacing an existing position
+/// always works).
+const MAX_JAVA_BLOCK_ENTITY_NBT: usize = 2048;
+
+/// Captures `tag` as network NBT for the Java host at world block position `pos`, bumping the
+/// version when the stored bytes change.
+fn remember_java_block_entity_nbt(r: &mut Remote, pos: [i32; 3], tag: &Tag) {
+    let Ok(bytes) = horizon_world::nbt::write_network(tag, horizon_world::nbt::Limits::default())
+    else {
+        return;
+    };
+    if bytes.is_empty() || bytes.len() > horizon_java_host::wire::world::MAX_ITEM_NBT {
+        return;
+    }
+    if !r.java_block_entity_nbt.contains_key(&pos)
+        && r.java_block_entity_nbt.len() >= MAX_JAVA_BLOCK_ENTITY_NBT
+    {
+        return;
+    }
+    if r.java_block_entity_nbt.get(&pos).map(Vec::as_slice) != Some(bytes.as_slice()) {
+        r.java_block_entity_nbt.insert(pos, bytes);
+        r.java_block_entity_nbt_version = r.java_block_entity_nbt_version.wrapping_add(1);
+    }
 }
 
 /// The time a frame spends on chunk packets before it leaves the rest of
@@ -1077,6 +1487,38 @@ impl Game<'_> {
             enchantments: None,
             joined: false,
             reconfiguring: None,
+            config_phase: false,
+            java_tab_header: String::new(),
+            java_tab_footer: String::new(),
+            java_tab_header_json: String::new(),
+            java_tab_footer_json: String::new(),
+            java_set_time: None,
+            java_set_spawn: None,
+            java_system_chat: VecDeque::new(),
+            java_player_chat: VecDeque::new(),
+            java_recipes: Vec::new(),
+            java_recipes_version: 0,
+            java_block_entity_nbt: HashMap::new(),
+            java_block_entity_nbt_version: 0,
+            java_player_list_version: 0,
+            java_recipe_book_settings: None,
+            java_recipe_book_settings_version: 0,
+            java_ghost_recipe: None,
+            java_ghost_recipe_version: 0,
+            java_screen_open: 0,
+            java_screen_state: 0,
+            java_screen_slots: Vec::new(),
+            java_screen_carried: None,
+            java_screen_data: std::collections::BTreeMap::new(),
+            java_inv_state: 0,
+            java_inv_slots: Vec::new(),
+            java_inv_carried: None,
+            java_player_inventory: Vec::new(),
+            java_screen_content_version: 0,
+            java_screen_cursor_version: 0,
+            java_screen_data_version: 0,
+            java_screen_inventory_version: 0,
+            java_screen_open_version: 0,
             logged_in: false,
             entity_id: 0,
             local_entity_silent: false,
@@ -1091,6 +1533,7 @@ impl Game<'_> {
                 7,
             )),
             decoder: ChunkDecoder::new(),
+            chunk_batch: ChunkBatchSizeCalculator::new(),
             view_distance: self.settings.render_distance,
             simulation_distance: self.settings.simulation_distance,
             sequence: 0,
@@ -1103,7 +1546,8 @@ impl Game<'_> {
             loaded_sent: false,
             heard_level: None,
             native_epoch: None,
-            level_load: horizon_client::level_loading::LevelLoadTracker::new(0),
+            level_load: horizon_client::level_loading::LevelLoadStatusManager::new(),
+            receiving_level: None,
             sent_info: info,
             predictions: HashMap::new(),
             menu: None,
@@ -1117,6 +1561,7 @@ impl Game<'_> {
             cart_lerps: HashMap::new(),
             stepped: HashMap::new(),
             head_lerps: HashMap::new(),
+            player_motion: HashMap::new(),
             ghast_dismount: None,
             first_passenger: false,
             passenger_index: 0,
@@ -1546,6 +1991,7 @@ impl Game<'_> {
             "italic": true,
         });
         let line = self.decorate_chat(chat_type, &error, Decoration::Chat);
+        let java_json = line.component().to_string();
         // saySystemChatQueued(boundChatType.decorateNarration(CHAT_VALIDATION_ERROR)).
         let narration = self
             .decorate_chat(chat_type, &error, Decoration::Narration)
@@ -1558,6 +2004,21 @@ impl Game<'_> {
             sender: 0,
             chat_type: chat_type.chat_type,
         });
+        self.push_java_player_chat(java_json, Vec::new(), 3);
+    }
+
+    /// Queues one player-chat line for the Java mod host, dropping the oldest past 64.
+    fn push_java_player_chat(&mut self, json: String, signature: Vec<u8>, tag: u8) {
+        if let Some(r) = self.remote.as_mut() {
+            if r.java_player_chat.len() >= 64 {
+                r.java_player_chat.pop_front();
+            }
+            r.java_player_chat.push_back(JavaPlayerChat {
+                json,
+                signature,
+                tag,
+            });
+        }
     }
 
     /// `ChatTrustLevel.evaluate` of a player message, with
@@ -1843,12 +2304,26 @@ impl Game<'_> {
             )
         });
         if loaded && self.remote.as_ref().is_some_and(|r| !r.loaded_sent) {
+            if let Some(r) = self.remote.as_mut() {
+                r.loaded_sent = true;
+                r.receiving_level = None;
+            }
             self.send(S::PlayerLoaded(Empty));
-            let r = self.remote.as_mut().unwrap();
-            r.loaded_sent = true;
-            r.level_load.finish();
         }
         Ok(())
+    }
+
+    /// `ClientCommonPacketListenerImpl.onPacketError`: a packet handler that
+    /// fails logs the error and disconnects with `disconnect.packetError`
+    /// (the crash report file is `storeDisconnectionReport`, skip:debug).
+    fn packet_error(&mut self, error: &str) -> Result<()> {
+        log::error!("Horizon: failed to handle packet, disconnecting: {error}");
+        let reason = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.lang.get("disconnect.packetError").cloned())
+            .unwrap_or_else(|| "Network Protocol Error".to_owned());
+        self.leave_server(Some(reason))
     }
 
     /// Process what the network thread received (once per frame, like the
@@ -1935,6 +2410,13 @@ impl Game<'_> {
                     name,
                     uuid,
                 } => {
+                    // Leave `config_phase` set while the host's configuration listener
+                    // finishes so its outbox payloads pass `java_host_outbox`'s gate;
+                    // `send_custom_payload` picks the packet phase from the session itself.
+                    self.java_host_end_configuration();
+                    if let Some(r) = self.remote.as_mut() {
+                        r.config_phase = false;
+                    }
                     self.set_registries(registries);
                     self.extras_joined();
                     if let Some(r) = self.remote.as_mut() {
@@ -1942,7 +2424,8 @@ impl Game<'_> {
                         // handleLogin: startWaitingForNewLevel with Reason.OTHER.
                         r.profile = uuid;
                         r.profile_name = name.clone();
-                        // LevelLoadingScreen's line: no player name.
+                        // The screen's line once the ReceivingLevelScreen is up;
+                        // no player name.
                         r.status = horizon_client::lang::get_or(
                             "multiplayer.downloadingTerrain",
                             "Loading terrain...",
@@ -1953,6 +2436,18 @@ impl Game<'_> {
                     if let Some(remote) = &mut self.remote {
                         remote.features = features;
                     }
+                }
+                Event::Configuring => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.config_phase = true;
+                    }
+                    self.java_host_begin_configuration();
+                }
+                Event::ConfigPayload { channel, data } => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.config_phase = true;
+                    }
+                    self.java_host_config_payload(&channel, &data);
                 }
                 Event::Brand(brand) => {
                     if let Some(remote) = &mut self.remote {
@@ -1975,6 +2470,10 @@ impl Game<'_> {
                     }
                 }
                 Event::Reconfiguring => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.config_phase = true;
+                    }
+                    self.java_host_begin_configuration();
                     // handleConfigurationStart: the held-back chat shows, then
                     // clearClientLevel opens ServerReconfigScreen over no level.
                     self.flush_chat_queue();
@@ -1983,6 +2482,28 @@ impl Game<'_> {
                     // offers its own far terrain, or none.
                     if let Some(remote) = &mut self.remote {
                         remote.far_terrain = None;
+                        remote.java_tab_header.clear();
+                        remote.java_tab_footer.clear();
+                        remote.java_tab_header_json.clear();
+                        remote.java_tab_footer_json.clear();
+                        remote.java_set_time = None;
+                        remote.java_set_spawn = None;
+                        remote.java_system_chat.clear();
+                        remote.java_player_chat.clear();
+                        remote.java_recipes.clear();
+                        remote.java_recipes_version = remote.java_recipes_version.wrapping_add(1);
+                        remote.java_block_entity_nbt.clear();
+                        remote.java_block_entity_nbt_version =
+                            remote.java_block_entity_nbt_version.wrapping_add(1);
+                        remote.java_player_list_version =
+                            remote.java_player_list_version.wrapping_add(1);
+                        remote.java_recipe_book_settings = None;
+                        remote.java_recipe_book_settings_version =
+                            remote.java_recipe_book_settings_version.wrapping_add(1);
+                        remote.java_ghost_recipe = None;
+                        remote.java_ghost_recipe_version =
+                            remote.java_ghost_recipe_version.wrapping_add(1);
+                        remote.java_screen_clear();
                     }
                     self.clear_lod();
                     if let Some(remote) = &self.remote {
@@ -2004,6 +2525,11 @@ impl Game<'_> {
                     }
                 }
                 Event::Reconfigured(registries) => {
+                    // As in `Event::Joined`: keep `config_phase` for the outbox drain.
+                    self.java_host_end_configuration();
+                    if let Some(r) = self.remote.as_mut() {
+                        r.config_phase = false;
+                    }
                     // handleConfigurationStart → clearClientLevel, and the next
                     // ClientPacketListener starts with no players or scoreboard,
                     // no waypoints (its own ClientWaypointManager: a proxy's next
@@ -2019,6 +2545,13 @@ impl Game<'_> {
                         r.players.clear();
                         r.tab_players.clear();
                         r.listed.clear();
+                        r.java_player_list_version = r.java_player_list_version.wrapping_add(1);
+                        r.java_recipe_book_settings = None;
+                        r.java_recipe_book_settings_version =
+                            r.java_recipe_book_settings_version.wrapping_add(1);
+                        r.java_ghost_recipe = None;
+                        r.java_ghost_recipe_version = r.java_ghost_recipe_version.wrapping_add(1);
+                        r.java_screen_clear();
                         r.signatures = Default::default();
                         r.custom_completions.clear();
                     }
@@ -2054,6 +2587,7 @@ impl Game<'_> {
                     key,
                     from_server,
                 } => {
+                    self.java_host_abort_configuration();
                     log::info!("Horizon: disconnected: {reason}");
                     // ClientboundTransferPacket left a target: connect there
                     // instead of showing the disconnect, the stored cookies
@@ -2074,7 +2608,12 @@ impl Game<'_> {
                     self.offer_reconnect(retry);
                     return Ok(());
                 }
-                Event::Packet(packet) => self.handle_packet(*packet)?,
+                Event::Packet(packet) => {
+                    if let Err(e) = self.handle_packet(*packet) {
+                        self.packet_error(&e.to_string())?;
+                        return Ok(());
+                    }
+                }
             }
             chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
             if self.remote.is_none() {
@@ -2214,6 +2753,9 @@ impl Game<'_> {
         // server switched levels without closing the previous container.
         self.remote_close_local();
         self.screen = Screen::Playing;
+        // ReceivingLevelScreen: `setScreen` releases the mouse until its
+        // `onClose` grabs it again (`capture_loaded_world`).
+        self.capture(false);
         let Some(r) = self.remote.as_mut() else {
             return;
         };
@@ -2242,14 +2784,13 @@ impl Game<'_> {
         r.game_mode = spawn.game_type;
         r.flat = spawn.flat;
         r.loaded_sent = false;
-        // A replacement LevelLoadingScreen starts its bar from nothing (the
-        // first one carries on from the server's start).
-        if self.player.is_some() {
-            self.loading_progress = 0.0;
-        }
-        // startWaitingForNewLevel: `LevelLoadTracker.startClientLoad` and the
-        // `LevelLoadingScreen`.
-        r.level_load.start_client_load(client_millis(), reason);
+        // startWaitingForNewLevel: a new `LevelLoadStatusManager` and
+        // `ReceivingLevelScreen` replace any previous load.
+        r.level_load = horizon_client::level_loading::LevelLoadStatusManager::new();
+        r.receiving_level = Some(horizon_client::level_loading::ReceivingLevelScreen::new(
+            client_millis(),
+            reason,
+        ));
         // A replacement LocalPlayer has a fresh sendPosition baseline.
         r.position_sender = Default::default();
         r.predictions.clear();
@@ -2281,7 +2822,9 @@ impl Game<'_> {
             let old = std::mem::take(&mut self.world.chunks);
             let count = old.len();
             horizon_client::chunk::free_columns(old, count);
-            self.world = World::new(self.res.facts().air, spawn.seed);
+            // ClientLevel extends Level: `Level.random = RandomSource.create()`.
+            // `spawn.seed` stays the biome hashed seed / BiomeZoom seed below.
+            self.world = World::unseeded(self.res.facts().air);
             self.world.shape = shape;
             self.world.game_time = time;
             self.world.day_time = day;
@@ -2298,6 +2841,7 @@ impl Game<'_> {
                 r.cart_lerps.clear();
                 r.stepped.clear();
                 r.head_lerps.clear();
+                r.player_motion.clear();
                 r.pending_items.clear();
                 // The entity ids are the old world's; the new dimension's
                 // player entities re-map to their profiles on AddEntity.
@@ -2306,6 +2850,8 @@ impl Game<'_> {
                 r.level_player_textures.clear();
                 // A new ClientLevel: a new chunk storage, centred on 0, 0.
                 r.chunk_center = (0, 0);
+                r.java_block_entity_nbt.clear();
+                r.java_block_entity_nbt_version = r.java_block_entity_nbt_version.wrapping_add(1);
             }
             self.clear_lod();
             self.pending_uploads.clear();
@@ -2382,6 +2928,12 @@ impl Game<'_> {
             .block_entities
             .retain(|k, _| !gone.contains(&(k.0 >> 4, k.2 >> 4)));
         if let Some(r) = self.remote.as_mut() {
+            let before = r.java_block_entity_nbt.len();
+            r.java_block_entity_nbt
+                .retain(|k, _| !gone.contains(&(k[0] >> 4, k[2] >> 4)));
+            if r.java_block_entity_nbt.len() != before {
+                r.java_block_entity_nbt_version = r.java_block_entity_nbt_version.wrapping_add(1);
+            }
             r.attachments.retain(|holder, _| match *holder {
                 Holder::Chunk([x, z]) => !gone.contains(&(x, z)),
                 Holder::BlockEntity([x, _, z]) => !gone.contains(&(x >> 4, z >> 4)),
@@ -2402,7 +2954,8 @@ impl Game<'_> {
         else {
             return;
         };
-        // A decorated pot is no block entity here: its tag is kept with the chunk.
+        // A decorated pot is no block entity here: its tag is kept with the chunk and the Java
+        // host's raw block-entity NBT table.
         if name == "minecraft:decorated_pot" {
             if let Tag::Compound(fields) = tag
                 && !fields.is_empty()
@@ -2412,7 +2965,11 @@ impl Game<'_> {
                 for (k, v) in ["x", "y", "z"].into_iter().zip(pos) {
                     full.insert(k.into(), Tag::Int(v));
                 }
-                super::spill::put_saved_entity(&mut self.world, pos, Tag::Compound(full));
+                let full_tag = Tag::Compound(full);
+                super::spill::put_saved_entity(&mut self.world, pos, full_tag.clone());
+                if let Some(r) = self.remote.as_mut() {
+                    remember_java_block_entity_nbt(r, pos, &full_tag);
+                }
                 // The section is drawn again with the pot's sherds.
                 let state = self.world.block(pos[0], pos[1], pos[2]);
                 let _ = self.world.set(pos[0], pos[1], pos[2], state);
@@ -2429,6 +2986,19 @@ impl Game<'_> {
         if let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&key) {
             if *self.res.facts().get(block).name == *name {
                 m.merge_update_tag(fields);
+                let mut tag = m.nbt.clone();
+                tag.entry("id".into())
+                    .or_insert_with(|| Tag::String(name.into()));
+                for (k, v) in ["x", "y", "z"].into_iter().zip(pos) {
+                    tag.entry(k.into()).or_insert(Tag::Int(v));
+                }
+                if let Some(r) = self.remote.as_mut() {
+                    remember_java_block_entity_nbt(
+                        r,
+                        [pos[0], pos[1], pos[2]],
+                        &Tag::Compound(tag),
+                    );
+                }
             }
             return;
         }
@@ -2443,9 +3013,11 @@ impl Game<'_> {
         for (k, v) in ["x", "y", "z"].into_iter().zip(pos) {
             full.insert(k.into(), Tag::Int(v));
         }
-        if let Some((_, mut loaded)) =
-            horizon_client::save::decode_block_entity(&Tag::Compound(full))
-        {
+        let full_tag = Tag::Compound(full);
+        if let Some(r) = self.remote.as_mut() {
+            remember_java_block_entity_nbt(r, [pos[0], pos[1], pos[2]], &full_tag);
+        }
+        if let Some((_, mut loaded)) = horizon_client::save::decode_block_entity(&full_tag) {
             keep_client_state(self.world.block_entities.get(&key), &mut loaded);
             let command_block = matches!(loaded, BlockEntity::CommandBlock(_));
             self.world.block_entities.insert(key, loaded);
@@ -2542,6 +3114,7 @@ impl Game<'_> {
                     if previous.is_some() {
                         self.forget_block_entity_attachments(pos);
                     }
+                    self.forget_java_block_entity_nbt(pos);
                     self.world.block_entities.insert(pos, entity);
                 }
             }
@@ -2549,6 +3122,7 @@ impl Game<'_> {
                 if previous.is_some() {
                     self.forget_block_entity_attachments(pos);
                 }
+                self.forget_java_block_entity_nbt(pos);
                 self.world.block_entities.remove(&pos);
             }
         }
@@ -2559,11 +3133,19 @@ impl Game<'_> {
             r.attachments.remove(&Holder::BlockEntity([x, y, z]));
         }
     }
+    /// The raw block-entity NBT the Java host kept for a block entity that goes away.
+    fn forget_java_block_entity_nbt(&mut self, (x, y, z): (i32, i32, i32)) {
+        if let Some(r) = self.remote.as_mut()
+            && r.java_block_entity_nbt.remove(&[x, y, z]).is_some()
+        {
+            r.java_block_entity_nbt_version = r.java_block_entity_nbt_version.wrapping_add(1);
+        }
+    }
     /// ClientLevel.setServerVerifiedBlockState: a block the client predicted keeps its
     /// predicted state until the server acknowledges the action; the server's state is
     /// remembered for then.
     fn server_block(&mut self, pos: [i32; 3], state: i32) {
-        if let Some((_, known)) = self
+        if let Some((_, known, _)) = self
             .remote
             .as_mut()
             .and_then(|r| r.predictions.get_mut(&pos))
@@ -2573,25 +3155,32 @@ impl Game<'_> {
         }
         self.set_block(pos, state);
     }
-    /// BlockStatePredictionHandler.endPredictionsUpTo (ClientboundBlockChangedAckPacket): the
-    /// actions up to `sequence` are settled, so the blocks they predicted take the state the
-    /// server gave them (a break the server refused comes back).
+    /// `BlockStatePredictionHandler.endPredictionsUpTo` (ClientboundBlockChangedAckPacket):
+    /// the actions up to `sequence` are settled, so the blocks they predicted take the
+    /// state the server gave them (a break the server refused comes back), and a player
+    /// the returned block now collides with goes back to where they predicted from
+    /// (`ClientLevel.syncBlockState`).
     fn end_predictions(&mut self, sequence: i32) {
         let Some(r) = self.remote.as_mut() else {
             return;
         };
-        let settled: Vec<_> = r
-            .predictions
-            .iter()
-            .filter(|(_, (s, _))| *s <= sequence)
-            .map(|(&pos, &(_, state))| (pos, state))
-            .collect();
-        for (pos, state) in settled {
-            if let Some(r) = self.remote.as_mut() {
-                r.predictions.remove(&pos);
-            }
+        let settled = take_settled_predictions(&mut r.predictions, sequence);
+        for (pos, state, origin) in settled {
             if self.world.block(pos[0], pos[1], pos[2]).0 as i32 != state {
                 self.set_block(pos, state);
+            }
+            if let Some(origin) = origin
+                && let Some(player) = self.player.as_mut()
+            {
+                snap_player_out_of_block(
+                    player,
+                    &mut self.previous_position,
+                    &self.world,
+                    self.collision,
+                    pos,
+                    BlockStateId(state.max(0) as u32),
+                    origin,
+                );
             }
         }
     }
@@ -2963,6 +3552,7 @@ impl Game<'_> {
             r.cart_lerps.remove(&id);
             r.stepped.remove(&id);
             r.head_lerps.remove(&id);
+            r.player_motion.remove(&id);
             r.pending_items.remove(&id);
         }
     }
@@ -3203,6 +3793,9 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_client::lan::recipes::CONTENT_CHANNEL => {
                 self.remote_recipe_content(&p.data);
             }
+            // Any other plugin channel (Servux, Carpet, ...): the Java mods' listener gets it
+            // (`ClientCommonPacketListenerImpl.handleCustomPayload`).
+            C::CustomPayload(p) => self.java_host_custom_payload(&p.channel, &p.data),
             // PingDebugMonitor.onPongReceived.
             C::PongResponse(p) => {
                 let delay = self.debug_millis() - p.time;
@@ -3217,6 +3810,22 @@ impl Game<'_> {
                 if let Some(r) = self.remote.as_mut() {
                     r.reconfiguring = None;
                     r.attachments.clear();
+                    r.java_tab_header_json.clear();
+                    r.java_tab_footer_json.clear();
+                    r.java_system_chat.clear();
+                    r.java_player_chat.clear();
+                    r.java_recipes.clear();
+                    r.java_recipes_version = r.java_recipes_version.wrapping_add(1);
+                    r.java_block_entity_nbt.clear();
+                    r.java_block_entity_nbt_version =
+                        r.java_block_entity_nbt_version.wrapping_add(1);
+                    r.java_player_list_version = r.java_player_list_version.wrapping_add(1);
+                    r.java_recipe_book_settings = None;
+                    r.java_recipe_book_settings_version =
+                        r.java_recipe_book_settings_version.wrapping_add(1);
+                    r.java_ghost_recipe = None;
+                    r.java_ghost_recipe_version = r.java_ghost_recipe_version.wrapping_add(1);
+                    r.java_screen_clear();
                 }
                 // handleLogin makes a new MultiPlayerGameMode (carried index 0) and a
                 // new LocalPlayer (slot 0, no effects, riding nothing: the server
@@ -3309,7 +3918,6 @@ impl Game<'_> {
                     // handleRespawn: the new LocalPlayer is the camera.
                     r.camera = None;
                 }
-                self.capture(true);
             }
             C::PlayerPosition(p) => self.remote_teleport(&p)?,
             C::PlayerRotation(p) => {
@@ -3337,10 +3945,19 @@ impl Game<'_> {
             C::ForgetLevelChunk(p) => {
                 self.forget_remote_columns(&mut [(p.pos[0], p.pos[1])].into_iter().collect());
             }
-            C::ChunkBatchFinished(_) => {
-                // ChunkBatchSizeCalculator's ceiling; meshing runs on workers.
+            C::ChunkBatchStart(_) => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.chunk_batch.on_batch_start();
+                }
+            }
+            C::ChunkBatchFinished(p) => {
+                let Some(r) = self.remote.as_mut() else {
+                    return Ok(());
+                };
+                r.chunk_batch.on_batch_finished(p.size);
+                let chunks_per_tick = r.chunk_batch.get_desired_chunks_per_tick();
                 self.send(S::ChunkBatchReceived(play::ChunkBatchReceived {
-                    chunks_per_tick: 64.0,
+                    chunks_per_tick,
                 }));
             }
             C::BlockUpdate(p) => self.server_block(p.pos, p.state),
@@ -3409,11 +4026,17 @@ impl Game<'_> {
                         .ok()
                         .filter(|s| *s < horizon_client::settings::SOUND_SOURCES.len())
                     {
-                        Some(source) => {
-                            self.audio
-                                .play_on(source, &name, Some(at), p.volume, p.pitch)
-                        }
-                        None => self.audio.play(&name, Some(at), p.volume, p.pitch),
+                        Some(source) => self.audio.play_seeded_on(
+                            source,
+                            &name,
+                            Some(at),
+                            p.volume,
+                            p.pitch,
+                            p.seed,
+                        ),
+                        None => self
+                            .audio
+                            .play_seeded(&name, Some(at), p.volume, p.pitch, p.seed),
                     }
                 }
             }
@@ -3478,6 +4101,7 @@ impl Game<'_> {
                 if let Some(r) = self.remote.as_mut() {
                     r.cart_lerps.remove(&p.id);
                     r.lerps.remove(&p.id);
+                    r.player_motion.remove(&p.id);
                 }
                 if !self.spawn_remote_object(
                     p.id,
@@ -4127,7 +4751,7 @@ impl Game<'_> {
                     }
                     if let Some(at) = at {
                         let sound = self.remote_hurt_sound(p.source_type);
-                        let pitch = player_voice_pitch();
+                        let pitch = player_voice_pitch(self.particles.random());
                         self.audio.play_on(
                             horizon_client::settings::sound_source(sound),
                             sound,
@@ -4267,7 +4891,7 @@ impl Game<'_> {
                 {
                     let at = [pl.position.x, pl.position.y, pl.position.z];
                     let sound = "minecraft:entity.player.death";
-                    let pitch = player_voice_pitch();
+                    let pitch = player_voice_pitch(self.particles.random());
                     self.audio.play_on(
                         horizon_client::settings::sound_source(sound),
                         sound,
@@ -4403,6 +5027,9 @@ impl Game<'_> {
                     pl.health.flash_health_change(p.health);
                 }
                 self.apply_remote_health();
+                if p.health <= 0.0 && !self.spectator() {
+                    self.close_container_on_death();
+                }
                 // The death screen opens (or the respawn is asked for) with the
                 // death packet when the rule hides it.
                 let shown = self.remote.as_ref().is_none_or(|r| r.show_death_screen);
@@ -4426,14 +5053,17 @@ impl Game<'_> {
                 // ClientPacketListener.handlePlayerCombatKill: the death
                 // screen, whatever health was last sent, or `respawn()` at
                 // once when it is hidden.
-                if me && self.screen != Screen::Dead && self.player.is_some() {
-                    if self.remote.as_ref().is_none_or(|r| r.show_death_screen) {
-                        self.screen = Screen::Dead;
-                        self.ui.death_time = 0;
-                        self.ui.death_confirm = None;
-                        self.capture(false);
-                    } else {
-                        self.respawn_player()?;
+                if me {
+                    self.close_container_on_death();
+                    if self.screen != Screen::Dead && self.player.is_some() {
+                        if self.remote.as_ref().is_none_or(|r| r.show_death_screen) {
+                            self.screen = Screen::Dead;
+                            self.ui.death_time = 0;
+                            self.ui.death_confirm = None;
+                            self.capture(false);
+                        } else {
+                            self.respawn_player()?;
+                        }
                     }
                 }
             }
@@ -4453,6 +5083,9 @@ impl Game<'_> {
             // sky follows game_time and looks inverted vs the server's day.
             C::SetTime(p) => {
                 self.world.game_time = p.game_time;
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_set_time = Some(p.game_time);
+                }
                 self.remote_clock_tick();
                 let clock = {
                     let r = self.remote.as_ref();
@@ -4590,17 +5223,26 @@ impl Game<'_> {
             }
             C::ContainerSetContent(p) => {
                 self.remote_menu_state(p.container, p.state);
-                for (slot, item) in p.items.iter().enumerate() {
-                    let stack = self.to_stack(item);
-                    self.set_menu_slot(p.container, slot as i32, stack);
+                let dense: Vec<Option<ItemStack>> = p
+                    .items
+                    .iter()
+                    .map(|item| self.to_stack(item))
+                    .collect();
+                for (slot, stack) in dense.iter().enumerate() {
+                    self.set_menu_slot(p.container, slot as i32, stack.clone());
                 }
-                self.carried = self.to_stack(&p.carried);
+                let carried = self.to_stack(&p.carried);
+                self.carried = carried.clone();
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_screen_set_content(p.container, p.state, dense, carried);
+                }
                 self.remote_synced();
             }
             C::ContainerSetSlot(p) => {
                 self.remote_menu_state(p.container, p.state);
                 let stack = self.to_stack(&p.item);
                 self.tutorial_get_item(stack.as_ref());
+                let capture_stack = stack.clone();
                 // ClientPacketListener.handleContainerSetSlot: a hotbar slot that
                 // gains items squeezes for 5 ticks.
                 if p.container == 0
@@ -4617,16 +5259,28 @@ impl Game<'_> {
                 }
                 let before = self.creative_stacks();
                 self.set_menu_slot(p.container, i32::from(p.slot), stack);
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_screen_set_slot(
+                        p.container,
+                        p.state,
+                        i32::from(p.slot),
+                        capture_stack,
+                    );
+                }
                 self.remote_synced_since(&before);
             }
             C::SetCursorItem(p) => {
                 let stack = self.to_stack(&p.item);
                 self.tutorial_get_item(stack.as_ref());
-                self.carried = stack;
+                self.carried = stack.clone();
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_screen_set_cursor(stack);
+                }
             }
             C::SetPlayerInventory(p) => {
                 let stack = self.to_stack(&p.item);
                 self.tutorial_get_item(stack.as_ref());
+                let capture_stack = stack.clone();
                 let before = self.creative_stacks();
                 let held = match p.slot {
                     0..=35 => self.inventory[p.slot as usize].as_ref(),
@@ -4644,16 +5298,32 @@ impl Game<'_> {
                     40 => self.offhand = stack,
                     _ => {}
                 }
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_player_inventory_slot(p.slot, capture_stack);
+                }
                 self.remote_synced_since(&before);
             }
             C::ContainerSetData(p) if self.open_menu_name(p.container) == "minecraft:lectern" => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_screen_set_data(p.container, i32::from(p.id), i32::from(p.value));
+                }
                 self.remote_lectern_page(i32::from(p.value));
             }
             C::ContainerSetData(p) if self.remote_station_open(p.container) => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_screen_set_data(p.container, i32::from(p.id), i32::from(p.value));
+                }
                 self.remote_station_data(usize::try_from(p.id).unwrap_or(usize::MAX), p.value);
             }
-            C::ContainerSetData(p) if self.native_screen_data(p.container, p.id, p.value) => {}
+            C::ContainerSetData(p) if self.native_screen_data(p.container, p.id, p.value) => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_screen_set_data(p.container, i32::from(p.id), i32::from(p.value));
+                }
+            }
             C::ContainerSetData(p) => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_screen_set_data(p.container, i32::from(p.id), i32::from(p.value));
+                }
                 let v = i32::from(p.value);
                 match self
                     .container
@@ -4685,12 +5355,39 @@ impl Game<'_> {
             }
             C::OpenScreen(p) => self.remote_open_screen(p),
             C::MountScreenOpen(p) => self.remote_open_mount(p),
-            C::RecipeBookAdd(p) => self.remote_recipe_book_add(p),
-            C::RecipeBookRemove(p) => self.remote_recipe_book_remove(p),
-            C::RecipeBookSettings(p) => self.remote_recipe_book_settings(p),
-            C::PlaceGhostRecipe(p) => self.remote_ghost_recipe(p),
+            C::RecipeBookAdd(p) => {
+                self.java_host_recipe_book_add(&p);
+                self.remote_recipe_book_add(p)
+            }
+            C::RecipeBookRemove(p) => {
+                self.java_host_recipe_book_remove(&p);
+                self.remote_recipe_book_remove(p)
+            }
+            C::RecipeBookSettings(p) => {
+                if let Some(r) = self.remote.as_mut()
+                    && r.java_recipe_book_settings != Some(p.books)
+                {
+                    r.java_recipe_book_settings = Some(p.books);
+                    r.java_recipe_book_settings_version =
+                        r.java_recipe_book_settings_version.wrapping_add(1);
+                }
+                self.remote_recipe_book_settings(p)
+            }
+            C::PlaceGhostRecipe(p) => {
+                if let Some(recipe) = self.java_host_recipe_from_display(&p.display, 0) {
+                    if let Some(r) = self.remote.as_mut() {
+                        r.java_ghost_recipe = Some((p.container, recipe));
+                        r.java_ghost_recipe_version = r.java_ghost_recipe_version.wrapping_add(1);
+                    }
+                }
+                self.remote_ghost_recipe(p)
+            }
             C::MerchantOffers(p) => self.remote_merchant_offers(p),
             C::ContainerClose(_) => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.clear_java_ghost_recipe();
+                    r.java_screen_close();
+                }
                 if !self.remote_lectern_closed() && self.screen == Screen::Inventory {
                     self.remote_close_local();
                     self.screen = Screen::Playing;
@@ -4750,6 +5447,14 @@ impl Game<'_> {
                 let mut text = remote_text(&p.content);
                 if !self.chat_received(true, p.overlay, 0, None, &mut text) {
                     return Ok(());
+                }
+                let plain_text = text.plain();
+                let json = horizon_client::scoreboard::tag_to_json(&p.content).to_string();
+                if let Some(r) = self.remote.as_mut() {
+                    if r.java_system_chat.len() >= 64 {
+                        r.java_system_chat.pop_front();
+                    }
+                    r.java_system_chat.push_back((plain_text, json, p.overlay));
                 }
                 if p.overlay {
                     self.say_system_queued(&text);
@@ -4866,6 +5571,16 @@ impl Game<'_> {
                     }
                     return Ok(());
                 }
+                let java_json = line.component().to_string();
+                let java_signature: Vec<u8> = signature
+                    .as_ref()
+                    .map_or_else(Vec::new, |s| s.to_vec());
+                let java_tag = match &trust {
+                    ChatTrust::Secure => 0,
+                    ChatTrust::Modified(_) => 1,
+                    ChatTrust::NotSecure => 2,
+                    ChatTrust::Error => 3,
+                };
                 self.handle_player_chat(QueuedChat {
                     line,
                     signature,
@@ -4874,6 +5589,7 @@ impl Game<'_> {
                     sender: p.sender,
                     chat_type: p.chat_type.chat_type,
                 });
+                self.push_java_player_chat(java_json, java_signature, java_tag);
             }
             C::DisguisedChat(p) => {
                 let content = horizon_client::scoreboard::tag_to_json(&p.message);
@@ -4881,6 +5597,7 @@ impl Game<'_> {
                     .decorate_chat(&p.chat_type, &content, Decoration::Narration)
                     .plain();
                 let line = self.decorate_chat(&p.chat_type, &content, Decoration::Chat);
+                let java_json = line.component().to_string();
                 self.handle_player_chat(QueuedChat {
                     line,
                     signature: None,
@@ -4889,6 +5606,7 @@ impl Game<'_> {
                     sender: 0,
                     chat_type: p.chat_type.chat_type,
                 });
+                self.push_java_player_chat(java_json, Vec::new(), 0);
             }
             C::DeleteChat(p) => self.handle_delete_chat(&p.signature)?,
             C::PlayerInfoUpdate(p) => {
@@ -4959,10 +5677,12 @@ impl Game<'_> {
                             r.players.insert(e.uuid, name);
                         }
                     }
+                    r.java_player_list_version = r.java_player_list_version.wrapping_add(1);
                 }
             }
             C::PlayerInfoRemove(p) => {
                 if let Some(r) = self.remote.as_mut() {
+                    let changed = !p.uuids.is_empty();
                     for u in p.uuids {
                         r.players.remove(&u);
                         r.tab_players.remove(&u);
@@ -4971,6 +5691,9 @@ impl Game<'_> {
                         r.skin_textures.remove(&u);
                         r.listed.remove(&u);
                         r.attachments.remove(&Holder::Player(u));
+                    }
+                    if changed {
+                        r.java_player_list_version = r.java_player_list_version.wrapping_add(1);
                     }
                 }
             }
@@ -4986,6 +5709,26 @@ impl Game<'_> {
                 };
                 self.tab_list.header = text(&p.header);
                 self.tab_list.footer = text(&p.footer);
+                let header = self
+                    .tab_list
+                    .header
+                    .as_ref()
+                    .map(|t| t.plain())
+                    .unwrap_or_default();
+                let footer = self
+                    .tab_list
+                    .footer
+                    .as_ref()
+                    .map(|t| t.plain())
+                    .unwrap_or_default();
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_tab_header = header;
+                    r.java_tab_footer = footer;
+                    r.java_tab_header_json =
+                        horizon_client::scoreboard::tag_to_json(&p.header).to_string();
+                    r.java_tab_footer_json =
+                        horizon_client::scoreboard::tag_to_json(&p.footer).to_string();
+                }
             }
             C::InitializeBorder(p) => {
                 let b = &mut self.border;
@@ -5074,6 +5817,9 @@ impl Game<'_> {
             // handleSetSpawn: ClientLevel.setRespawnData, which spawn compasses point at.
             C::SetDefaultSpawnPosition(p) => {
                 let [x, y, z] = p.pos.pos;
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_set_spawn = Some([x, y, z]);
+                }
                 self.spawn = (p.pos.dimension == "minecraft:overworld")
                     .then(|| Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5));
             }
@@ -5085,6 +5831,7 @@ impl Game<'_> {
                 self.clock.set_frozen(p.frozen);
             }
             C::TickingStep(p) => self.clock.set_frozen_ticks_to_run(p.steps),
+            C::SelectAdvancementsTab(p) => self.select_advancements_tab(p.tab.as_deref()),
             C::UpdateAdvancements(p) => {
                 let icons = p
                     .added
@@ -5778,11 +6525,24 @@ impl Game<'_> {
     }
     /// `Entity.lerpMotion` (and `recreateFromPacket`'s motion) for the
     /// entities whose own tick moves them on a client: dropped items, experience
-    /// orbs, falling blocks and primed TNT.
+    /// orbs, falling blocks and primed TNT. A remote player's motion eases in
+    /// instead (`RemotePlayer.lerpMotion` / `aiStep`).
     fn remote_motion(&mut self, id: i32, velocity: [f64; 3]) {
         self.remote_dragon_motion(id, velocity);
         let v = Vec3::new(velocity[0], velocity[1], velocity[2]);
-        if let Some(m) = self.mob_index.get_mut(&mut self.mobs, id as u32) {
+        let player = self.remote.as_ref().is_some_and(|r| {
+            r.entity_kinds
+                .get(&id)
+                .is_some_and(|kind| kind == "minecraft:player")
+        });
+        if player {
+            // RemotePlayer.lerpMotion: the server's motion is a target the
+            // tick eases toward over the update interval, not a snap.
+            if let Some(r) = self.remote.as_mut() {
+                r.player_motion
+                    .insert(id, (v, motion_lerp_steps("minecraft:player")));
+            }
+        } else if let Some(m) = self.mob_index.get_mut(&mut self.mobs, id as u32) {
             // Squid.aiStep derives its body pitch and roll from network motion.
             m.velocity = v;
         } else if let Some(d) = self.dropped.iter_mut().find(|d| d.id == id as u32) {
@@ -5974,59 +6734,83 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// `ClientPacketListener.tick`'s `LevelLoadTracker.tickClientLoad`: the
-    /// player's section is shown once its column is lit; when the level is
-    /// ready the loading screen closes and the server hears `PlayerLoaded`
-    /// (`notifyPlayerLoaded`).
+    /// `ClientPacketListener.tick`'s `LevelLoadStatusManager.tick` and
+    /// `ReceivingLevelScreen.tick`: the screen closes when the player's
+    /// section is compiled (`levelReady`) or after 30 s, narrating
+    /// `narrator.ready_to_play`; once the level is ready the server hears
+    /// `PlayerLoaded` (`notifyPlayerLoaded`).
     fn tick_client_load(&mut self) {
         let Some(player) = self.player.as_ref() else {
             return;
         };
-        if !self
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.level_load.is_active())
-        {
+        let Some(r) = self.remote.as_ref() else {
+            return;
+        };
+        if r.loaded_sent && r.receiving_level.is_none() {
             return;
         }
-        // `LevelRenderer`'s playerCompiledSectionCallback: the section holding
-        // the camera is there (the column is lit, as meshing needs).
+        let now = client_millis();
+        // `LevelLoadStatusManager.tick`: `player.blockPosition()`'s Y outside
+        // the build height, and `LevelRenderer.isSectionCompiled(blockPosition)`.
+        let shape = self.world.shape;
+        let block_y = player.position.y.floor() as i32;
+        let outside_build_height = block_y < shape.min_y || block_y >= shape.min_y + shape.height;
         let (cx, cz) = (
             (player.position.x.floor() as i32) >> 4,
             (player.position.z.floor() as i32) >> 4,
         );
-        let section_ready = self.streaming.is_lit(cx, cz);
-        let camera_y = (player.position.y + f64::from(self.eye)).floor() as i32;
-        let shape = self.world.shape;
+        let section_compiled = if outside_build_height {
+            false
+        } else {
+            let sy = (block_y - shape.min_y) >> 4;
+            match self.renderer.as_ref() {
+                Some(renderer) => renderer.is_section_compiled((cx, sy, cz)),
+                // No renderer (headless): the lit column stands in for its
+                // compiled sections.
+                None => self.streaming.is_lit(cx, cz),
+            }
+        };
         let check = horizon_client::level_loading::PlayerCheck {
-            outside_build_height: camera_y < shape.min_y || camera_y >= shape.min_y + shape.height,
+            outside_build_height,
+            section_compiled,
             spectator: player.spectator,
             alive: player.health.health() > 0.0,
         };
-        let now = client_millis();
-        // LevelLoadingScreen.tick.
-        self.tick_load_progress();
-        let Some(r) = self.remote.as_mut() else {
-            return;
+        let (level_ready, send_loaded) = match self.remote.as_mut() {
+            Some(r) => {
+                r.level_load.tick(check);
+                let ready = r.level_load.level_ready();
+                let send = ready && !r.loaded_sent;
+                if send {
+                    r.loaded_sent = true;
+                }
+                (ready, send)
+            }
+            None => return,
         };
-        if section_ready && r.level_load.wants_player_section() {
-            r.level_load.player_section_ready();
-        }
-        r.level_load.tick_client_load(now, check);
-        if !r.level_load.is_level_ready(now) {
-            return;
-        }
-        r.level_load.finish();
-        if !r.loaded_sent {
-            r.loaded_sent = true;
+        if send_loaded {
             self.send(S::PlayerLoaded(Empty));
         }
-        // LevelLoadingScreen.onClose.
-        self.say_system_now(&horizon_client::text::Text::translate(
-            "narrator.ready_to_play",
-            &[],
-        ));
-        self.capture_loaded_world();
+        // ReceivingLevelScreen.tick: `levelReceived` or the 30 s limit.
+        let closed = self.remote.as_mut().is_some_and(|r| {
+            let closed = r
+                .receiving_level
+                .as_mut()
+                .is_some_and(|screen| screen.tick(now, level_ready));
+            if closed {
+                r.receiving_level = None;
+            }
+            closed
+        });
+        if closed {
+            // ReceivingLevelScreen.onClose: narrator.ready_to_play, then
+            // setScreen(null) grabs the mouse.
+            self.say_system_now(&horizon_client::text::Text::translate(
+                "narrator.ready_to_play",
+                &[],
+            ));
+            self.capture_loaded_world();
+        }
     }
 
     /// One client tick while connected (Minecraft.tick with a ClientLevel).
@@ -6193,11 +6977,11 @@ impl Game<'_> {
         if self.player.is_none() {
             return Ok(());
         }
-        // The LevelLoadingScreen takes the input until the level is ready.
+        // The ReceivingLevelScreen takes the input until it closes.
         let loading = self
             .remote
             .as_ref()
-            .is_some_and(|r| r.level_load.is_active());
+            .is_some_and(|r| r.receiving_level.is_some());
         let playing = self.screen == Screen::Playing && !loading;
         let held = |k| playing && self.keys.contains(&k);
         let mut keys = Keys {
@@ -6279,6 +7063,11 @@ impl Game<'_> {
         );
         let was_flying = player.flying;
         self.sync_player_body();
+        // AbstractContainerScreen.tick: an open container closes when the
+        // player is dead, even if the death screen has already replaced it.
+        if self.screen == Screen::Dead && self.remote.as_ref().is_some_and(|r| r.menu.is_some()) {
+            self.close_container();
+        }
         // LivingEntity.tickDeath: the local player counts its deathTime once
         // per client tick while dead (the camera's death roll and zoom).
         if self.screen == Screen::Dead {
@@ -6797,13 +7586,17 @@ impl Game<'_> {
                     .collect()
             })
             .unwrap_or_default();
+        // `ClientLevel.shouldTickDeath` measures from `Minecraft.player`.
+        let player_death_center = self.player.as_ref().map(|p| (p.position.x, p.position.z));
         let Some(r) = self.remote.as_mut() else {
             return;
         };
+        let simulation_distance = r.simulation_distance;
         let mut lerps = std::mem::take(&mut r.lerps);
         let mut cart_lerps = std::mem::take(&mut r.cart_lerps);
         let stepped = &mut r.stepped;
         let head_lerps = &mut r.head_lerps;
+        let player_motion = &mut r.player_motion;
         let players = &r.level_players;
         let tab_players = &r.tab_players;
         let mut using = Vec::new();
@@ -6884,7 +7677,11 @@ impl Game<'_> {
             if m.hurt_time > 0 {
                 m.hurt_time -= 1;
             }
-            if !m.alive() {
+            if !m.alive()
+                && player_death_center.is_some_and(|(px, pz)| {
+                    should_tick_death(m.position.x, m.position.z, px, pz, simulation_distance)
+                })
+            {
                 m.death_time += 1;
             }
             // LivingEntity.updateSwingTime.
@@ -6903,6 +7700,11 @@ impl Game<'_> {
             {
                 m.head_yaw += wrap_degrees(*yaw - m.head_yaw) / *steps as f32;
                 *steps -= 1;
+            }
+            // RemotePlayer.aiStep: the smoothed delta movement eases toward
+            // the motion the server sent over the type's update interval.
+            if player && let Some((target, steps)) = player_motion.get_mut(&(m.id as i32)) {
+                step_player_motion(&mut m.velocity, *target, steps);
             }
             // Fox.tick: the head tilt and crouch follow the synched flags.
             if m.species() == horizon_client::mobs::Species::Fox {
@@ -7112,6 +7914,7 @@ impl Game<'_> {
             );
         }
         head_lerps.retain(|_, (_, steps)| *steps > 0);
+        player_motion.retain(|_, (_, steps)| *steps > 0);
         // Entity.doWaterSplashEffect on this window: Level.addParticle draws
         // the bubbles and splashes. ClientLevel.playSeededSound drops
         // Entity.playSound, so the sound stays the server's.
@@ -7623,11 +8426,15 @@ impl Game<'_> {
     fn predict_break(&mut self, pos: [i32; 3], state: BlockStateId, sequence: i32) {
         self.tutorial_destroy(state, 1.0);
         // BlockStatePredictionHandler.retainKnownServerState.
+        let player_pos = self.player.as_ref().map(|p| p.position);
         if let Some(r) = self.remote.as_mut() {
             r.predictions
                 .entry(pos)
-                .and_modify(|p| p.0 = sequence)
-                .or_insert((sequence, state.0 as i32));
+                .and_modify(|p| {
+                    p.0 = sequence;
+                    p.2 = player_pos;
+                })
+                .or_insert((sequence, state.0 as i32, player_pos));
         }
         // Block.playerWillDestroy's destroy event (particles and the break
         // sound), which BaseFireBlock skips: the server's extinguish sound
@@ -8018,22 +8825,18 @@ impl Game<'_> {
                 // and the click ends.
                 self.with_hand(hand, Game::swing_arm);
                 return true;
-            } else if let Some(stack) = held
+            } else if held
                 .as_ref()
-                .filter(|s| s.item.ends_with("_spawn_egg"))
-                .filter(|_| {
-                    self.may_build()
-                        || self.with_hand(hand, |g| g.can_place_on_in_adventure(hit.pos))
-                })
+                .is_some_and(|s| s.item.ends_with("_spawn_egg"))
+                && (self.may_build()
+                    || self.with_hand(hand, |g| g.can_place_on_in_adventure(hit.pos)))
             {
-                // SpawnEggItem.useOn on a client level: FAIL for a mob that
-                // cannot spawn (the click ends, no swing), else SUCCESS (swing).
-                // Either way no UseItem follows, so the server does not spawn
+                // SpawnEggItem.useOn on a client level: SUCCESS (swing)
+                // regardless of the mob or difficulty. This hand swings and the
+                // click ends. No UseItem follows, so the server does not spawn
                 // a second mob from the fluid ray (ItemStack.useOn passes in
                 // adventure mode off can_place_on, which the filter above keeps).
-                if self.spawn_egg_allowed(&stack.item) {
-                    self.with_hand(hand, Game::swing_arm);
-                }
+                self.with_hand(hand, Game::swing_arm);
                 return true;
             } else if let Some(stack) = held.as_ref()
                 && (self.predict_item_on_block(stack, &hit, hand)
@@ -8385,6 +9188,7 @@ impl Game<'_> {
     /// (`BlockStatePredictionHandler.retainKnownServerState`): a use the
     /// server refused goes back.
     pub(super) fn predict_blocks(&mut self, changes: &DryChanges, seq: i32) {
+        let player_pos = self.player.as_ref().map(|p| p.position);
         self.world.begin_player_edit();
         for &(p, state) in changes {
             let pos = [p.x, p.y, p.z];
@@ -8392,8 +9196,11 @@ impl Game<'_> {
             if let Some(r) = self.remote.as_mut() {
                 r.predictions
                     .entry(pos)
-                    .and_modify(|e| e.0 = seq)
-                    .or_insert((seq, before.0 as i32));
+                    .and_modify(|e| {
+                        e.0 = seq;
+                        e.2 = player_pos;
+                    })
+                    .or_insert((seq, before.0 as i32, player_pos));
             }
             self.set_block(pos, state.0 as i32);
         }
@@ -8568,9 +9375,10 @@ impl Game<'_> {
             return succeeded;
         }
         // SpawnEggItem.use on the client succeeds after a SOURCE_ONLY block
-        // hit; the server alone tests LiquidBlock and the placement permission.
+        // hit, regardless of difficulty; the server alone tests LiquidBlock,
+        // the placement permission and peaceful's checkDespawn.
         if held.item.ends_with("_spawn_egg") {
-            let succeeded = self.spawn_egg_allowed(&held.item) && self.bucket_hit().is_some();
+            let succeeded = self.bucket_hit().is_some();
             if succeeded {
                 self.with_hand(hand, Game::swing_arm);
             }
@@ -9723,6 +10531,14 @@ impl Game<'_> {
         self.send(S::ContainerClose(play::ContainerClose { container: id }));
         self.remote_close_local();
     }
+    /// `AbstractContainerScreen.tick`: a dead player closes an open container
+    /// (`LocalPlayer.closeContainer`), sending its `ContainerClose` so the
+    /// server drops the opener count and lid.
+    fn close_container_on_death(&mut self) {
+        if self.remote.as_ref().is_some_and(|r| r.menu.is_some()) {
+            self.close_container();
+        }
+    }
     fn remote_close_local(&mut self) {
         // `Gui.setScreen` clears the focus of the screen it takes down: the
         // container's keyboard focus must not outlive it (a Tab bound to the
@@ -9733,6 +10549,8 @@ impl Game<'_> {
             r.menu = None;
             r.menu_title = None;
             r.craft_result = None;
+            r.clear_java_ghost_recipe();
+            r.java_screen_close();
         }
         self.mount_menu_reset();
         // The client's menu has no level access: what it holds is the server's.
@@ -9762,6 +10580,7 @@ impl Game<'_> {
         if let Some(r) = self.remote.as_mut() {
             r.menu = Some((container, "minecraft:merchant".to_owned()));
             r.menu_title = Some(text);
+            r.java_screen_open_menu(container, 0);
         }
         let session = horizon_client::merchant::Session::new(Vec::new(), true);
         self.open_remote_merchant(session, (!title.is_empty()).then_some(title));
@@ -9813,6 +10632,9 @@ impl Game<'_> {
         // A new RecipeBookComponent owns fresh ghost slots and an overlay,
         // even when the server replaces a menu without a close packet.
         self.recipe_ui.reset_screen();
+        if let Some(r) = self.remote.as_mut() {
+            r.clear_java_ghost_recipe();
+        }
         let menu = self
             .remote
             .as_ref()
@@ -9844,6 +10666,7 @@ impl Game<'_> {
             // LecternScreen: the book and page come in the menu's content and data.
             if let Some(r) = self.remote.as_mut() {
                 r.menu = Some((p.container, menu));
+                r.java_screen_open_menu(p.container, 0);
             }
             self.remote_open_lectern(target.unwrap_or_default());
             return;
@@ -9852,6 +10675,9 @@ impl Game<'_> {
             let title = menu_title(&p.title);
             let pos = target.map_or([0, 0, 0], |t| [t.0, t.1, t.2]);
             self.remote_open_station(p.container, menu, kind, title, pos);
+            if let Some(r) = self.remote.as_mut() {
+                r.java_screen_open_menu(p.container, 0);
+            }
             return;
         }
         if menu == "minecraft:merchant" {
@@ -9915,6 +10741,9 @@ impl Game<'_> {
             ))),
             _ => {
                 // Unsupported menu: tell the server we closed it.
+                if let Some(r) = self.remote.as_mut() {
+                    r.java_screen_close();
+                }
                 self.send(S::ContainerClose(play::ContainerClose {
                     container: p.container,
                 }));
@@ -9931,6 +10760,7 @@ impl Game<'_> {
         if let Some(r) = self.remote.as_mut() {
             r.menu = Some((p.container, menu.clone()));
             r.menu_title = Some(title);
+            r.java_screen_open_menu(p.container, 0);
         }
         self.craft_size = if menu == "minecraft:crafting" { 3 } else { 2 };
         self.container = None;
@@ -9956,6 +10786,7 @@ impl Game<'_> {
                 if let Some(r) = self.remote.as_mut() {
                     r.menu = None;
                     r.menu_title = None;
+                    r.java_screen_close();
                 }
                 self.send(S::ContainerClose(play::ContainerClose {
                     container: p.container,
@@ -9971,6 +10802,9 @@ impl Game<'_> {
     fn remote_open_mount(&mut self, p: play::MountScreenOpen) {
         let columns = usize::try_from(p.columns).unwrap_or(0).min(5);
         if !self.open_remote_mount_menu(p.entity as u32, columns) {
+            if let Some(r) = self.remote.as_mut() {
+                r.java_screen_close();
+            }
             self.send(S::ContainerClose(play::ContainerClose {
                 container: p.container,
             }));
@@ -9979,6 +10813,7 @@ impl Game<'_> {
         if let Some(r) = self.remote.as_mut() {
             r.menu = Some((p.container, format!("{MOUNT_MENU}{columns}")));
             r.menu_title = None;
+            r.java_screen_open_menu(p.container, 0);
         }
     }
     /// The type of the menu a server opened (`MenuType`'s id).
@@ -10031,8 +10866,8 @@ impl Game<'_> {
     /// Connecting / loading screens; true when it covered the frame.
     pub(super) fn remote_overlay(&mut self, batch: &mut HudBatch) -> bool {
         let Some(r) = &self.remote else { return false };
-        let loading = r.level_load.is_active();
-        if self.player.is_some() && !loading {
+        let receiving = r.receiving_level.is_some();
+        if self.player.is_some() && !receiving {
             return false;
         }
         let (w, h) = (batch.width, batch.height);
@@ -10047,79 +10882,91 @@ impl Game<'_> {
             self.draw_reconfiguring(batch, since);
             return true;
         }
-        if r.joined || loading {
-            // LevelLoadingScreen: the world's terrain comes in. A server's
-            // chunk status view and progress are the integrated server's alone
-            // (`LevelLoadTracker.statusView`, `hasProgress`), and so is what
-            // the narrator says of it.
-            let progress = self
-                .integrated
-                .as_ref()
-                .map(|i| i.load_view())
-                .filter(|v| v.has_progress())
-                .map(|v| v.server_progress());
+        // ReceivingLevelScreen: the level after a login or respawn comes in,
+        // the same "Loading terrain..." screen for a server and single player.
+        if let Some(reason) = r.receiving_level.as_ref().map(|s| s.reason) {
+            horizon_client::widgets::begin_screen(|| super::screen_info::receiving_level());
+            self.draw_receiving_level_background(batch, reason);
+            horizon_client::level_loading::draw(batch, &self.gui.atlas, None, 0, None);
+            return true;
+        }
+        if r.logged_in {
+            // A play Login arrived, but the screen timed out before a player
+            // position did: keep the ReceivingLevelScreen's look.
+            horizon_client::widgets::begin_screen(|| super::screen_info::receiving_level());
+            self.draw_receiving_level_background(
+                batch,
+                horizon_client::level_loading::Reason::Other,
+            );
+            horizon_client::level_loading::draw(batch, &self.gui.atlas, None, 0, None);
+            return true;
+        }
+        // Single player: LevelLoadingScreen stays up from doWorldLoad until
+        // the play Login replaces it with ReceivingLevelScreen. Its chunk map
+        // and progress are the integrated server's.
+        if let Some(integrated) = &self.integrated {
+            let view = integrated.load_view();
+            let progress = view.has_progress().then(|| view.server_progress());
             horizon_client::widgets::begin_screen(|| {
                 super::screen_info::level_loading(progress, &super::screen_info::tr)
             });
-            self.draw_level_loading_background(batch, r.level_load.reason);
-            let atlas = &self.gui.atlas;
-            match self.integrated.as_ref().map(|i| i.load_view()) {
-                Some(view) => {
-                    let status = |x: i32, z: i32| view.status(x, z);
-                    let progress = view.has_progress().then_some(self.loading_progress);
-                    horizon_client::level_loading::draw(
-                        batch,
-                        atlas,
-                        Some(&status),
-                        view.diameter(),
-                        progress,
-                    );
-                }
-                None => horizon_client::level_loading::draw(batch, atlas, None, 0, None),
-            }
+            horizon_client::ui::menu_background(batch, &self.gui.atlas, 0.0, 0.0, w, h, false);
+            let status = |x: i32, z: i32| view.status(x, z);
+            let progress = view.has_progress().then(|| view.server_progress());
+            horizon_client::level_loading::draw(
+                batch,
+                &self.gui.atlas,
+                Some(&status),
+                view.diameter(),
+                progress,
+            );
             return true;
         }
         let cancel = self.connect_cancel((w, h)).is_some();
-        // ConnectScreen.extractRenderState: "Joining the world" every 2 s (a
-        // server's: single player's isn't joined through ConnectScreen).
-        if self.integrated.is_none()
-            && let Some(r) = self.remote.as_mut()
-            && r.joining_narrated
+        // ConnectScreen.extractRenderState: "Joining the world" every 2 s.
+        let narrate = self.remote.as_ref().is_some_and(|r| {
+            r.joining_narrated
                 .is_none_or(|t| t.elapsed() > Duration::from_millis(2000))
-        {
-            r.joining_narrated = Some(Instant::now());
+        });
+        if narrate {
+            if let Some(r) = self.remote.as_mut() {
+                r.joining_narrated = Some(Instant::now());
+            }
             self.say_system_now(&horizon_client::text::Text::translate(
                 "narrator.joining",
                 &[],
             ));
         }
         let Some(r) = &self.remote else { return false };
-        // ConnectScreen: `GameNarrator.NO_TITLE`, then its Cancel; single
-        // player's server is joined under its LevelLoadingScreen.
-        let single_player = self.integrated.is_some();
+        // ConnectScreen: `GameNarrator.NO_TITLE`, then its Cancel.
         horizon_client::widgets::begin_screen(|| {
-            if single_player {
-                super::screen_info::level_loading(None, &super::screen_info::tr)
-            } else {
-                horizon_client::widgets::ScreenInfo::new("connect", "")
-            }
+            horizon_client::widgets::ScreenInfo::new("connect", "")
         });
         let atlas = &self.gui.atlas;
         let status = horizon_client::text::Text::literal(r.status.as_str());
         horizon_client::level_loading::draw_connecting(batch, atlas, &status, self.cursor, cancel);
         true
     }
-    /// Connected or connecting with no player yet: `ConnectScreen`, then
-    /// `LevelLoadingScreen`, over the panorama with its blur.
+    /// The frame behind a connecting or loading screen is the title's
+    /// panorama with its blur: before a level, or a `ReceivingLevelScreen`
+    /// whose reason is `OTHER` (the portal reasons draw their portal instead).
     pub(super) fn remote_loading(&self) -> bool {
         use horizon_client::level_loading::Reason;
         self.remote.as_ref().is_some_and(|r| {
-            if r.level_load.is_active() {
+            if let Some(screen) = &r.receiving_level {
                 // The portal screens have no panorama, so no blur.
-                r.level_load.reason == Reason::Other
+                screen.reason == Reason::Other
             } else {
                 self.player.is_none()
             }
+        })
+    }
+    /// A connecting or loading screen is up and takes the input:
+    /// `ReceivingLevelScreen`, `ServerReconfigScreen`, or `ConnectScreen` /
+    /// `LevelLoadingScreen` before the player is in a world.
+    pub(super) fn remote_screen_open(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| {
+            r.receiving_level.is_some() || r.reconfiguring.is_some() || self.player.is_none()
         })
     }
     /// `ServerReconfigScreen`: a vertical layout of cells padded by 10, the
@@ -10321,6 +11168,70 @@ impl Game<'_> {
             "chat": r.chat.iter().rev().take(10).rev().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
         }))
     }
+}
+
+/// `BlockStatePredictionHandler.endPredictionsUpTo`'s settled predictions: the
+/// ones up to `sequence`, removed from the map, as `(pos, server state, player
+/// position at the prediction)`.
+fn take_settled_predictions(
+    predictions: &mut HashMap<[i32; 3], Prediction>,
+    sequence: i32,
+) -> Vec<([i32; 3], i32, Option<Vec3>)> {
+    let settled: Vec<_> = predictions
+        .iter()
+        .filter(|(_, (s, _, _))| *s <= sequence)
+        .map(|(&pos, &(_, state, origin))| (pos, state, origin))
+        .collect();
+    for &(pos, _, _) in &settled {
+        predictions.remove(&pos);
+    }
+    settled
+}
+
+/// `Entity.isColliding(pos, state)`: the box intersects the state's collision
+/// shape at `pos` (`BlockState.getCollisionShape(level, pos)`).
+fn state_collides_with(
+    world: &World,
+    collision: &BlockCollisionRegistry<'_>,
+    bounds: Aabb,
+    state: BlockStateId,
+    pos: [i32; 3],
+) -> bool {
+    let mut scene = horizon_client::collisions::SceneCollisions {
+        world,
+        binding: collision,
+        subject: None,
+    };
+    let context = horizon_world::collision_context::CollisionContext::empty(false);
+    let block_pos = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+    let Ok(shape) = collision.collision_shape_with_context(&mut scene, state, block_pos, &context)
+    else {
+        return false;
+    };
+    let offset = Vec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
+    shape
+        .bounds()
+        .is_some_and(|shape| shape.move_by(offset).intersects(bounds))
+}
+
+/// `ClientLevel.syncBlockState(pos, state, playerPos)`: after the server's block is
+/// back, a player whose box intersects it goes back to `origin` (`Entity.isColliding`
+/// -> `player.setPos(playerPos)`). Returns whether the player was moved.
+fn snap_player_out_of_block(
+    player: &mut PlayerMotion,
+    previous_position: &mut Vec3,
+    world: &World,
+    collision: &BlockCollisionRegistry<'_>,
+    pos: [i32; 3],
+    state: BlockStateId,
+    origin: Vec3,
+) -> bool {
+    if !state_collides_with(world, collision, player.bounds(), state, pos) {
+        return false;
+    }
+    *previous_position = player.position;
+    player.position = origin;
+    true
 }
 
 /// `Entity.lookAt`'s rotation from `from` towards `to`, as (yaw, pitch).
@@ -10847,6 +11758,11 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
 }
 
 impl Remote {
+    /// Sends a serverbound custom payload in the connection's phase (a Java
+    /// mod's configuration or play payload).
+    pub(super) fn send_custom_payload(&self, channel: &str, data: &[u8]) {
+        self.session.send_custom_payload(channel, data);
+    }
     /// `Minecraft.level != null`: from `handleLogin` until the next
     /// `handleConfigurationStart` (`clearClientLevel`). Minecraft.tick sends
     /// CLIENT_TICK_END only then, so a client waiting for the server's Login
@@ -10877,6 +11793,11 @@ impl Remote {
         }
         let uuid = *self.level_players.get(&id)?;
         Some((uuid, self.level_player_names.get(&id).map(String::as_str)))
+    }
+    /// `GameType` id of another player entity from the player list, when listed.
+    pub(super) fn level_player_game_mode(&self, id: i32) -> Option<i32> {
+        let uuid = self.level_players.get(&id)?;
+        self.tab_players.get(uuid).map(|t| t.game_mode)
     }
     /// `PlayerInfo.getMessageValidator().updateAndValidate(message)` for `message.sender`.
     fn validate_chat(
@@ -10965,6 +11886,16 @@ impl Remote {
     /// The kind and last sent position of a tracked server entity.
     pub(super) fn tracked(&self, id: i32) -> Option<(&str, [f64; 3])> {
         self.entities.get(&id).map(|t| (&*t.kind, t.position))
+    }
+    /// Number of tracked server entities (the Java mod host's entity signature).
+    pub(super) fn entities_len(&self) -> usize {
+        self.entities.len()
+    }
+    /// Walks every tracked server entity for the Java mod host's change signature.
+    pub(super) fn for_each_tracked(&self, mut f: impl FnMut(i32, &str, [f64; 3])) {
+        for (&id, t) in &self.entities {
+            f(id, &t.kind, t.position);
+        }
     }
 }
 
@@ -11520,6 +12451,23 @@ mod tests {
         assert_eq!(pitch(0.0, 120.0, false), 90.0);
     }
 
+    /// 1.21.5's `LivingEntity.getVoicePitch` (inherited by `Player`) jitters
+    /// `(r1 - r2) * 0.2 + 1.0`; a player's own hurt/death sounds are not 1.0.
+    #[test]
+    fn player_voice_pitch_jitters_like_living_entity() {
+        use horizon_core::random::{LegacyRandom, RandomSource};
+        let mut random = LegacyRandom::new(7);
+        let pitches: Vec<f32> = (0..16)
+            .map(|_| super::player_voice_pitch(&mut random))
+            .collect();
+        assert!(pitches.iter().all(|p| (0.8..=1.2).contains(p)));
+        assert!(pitches.iter().any(|p| *p != 1.0));
+        let mut expected = LegacyRandom::new(7);
+        assert_eq!(
+            pitches[0],
+            (expected.next_float() - expected.next_float()) * 0.2 + 1.0
+        );
+    }
     /// The hurt sound of `ClientboundDamageEventPacket` follows its damage
     /// type (`Player.getHurtSound`: the type's effects), with the codec's
     /// `hurt` default for an unknown type (#4149).
@@ -12043,5 +12991,449 @@ mod tests {
         assert_eq!(respawn.event, 11);
         assert_eq!(crafting.event, 12);
         assert!(crafting.param == 1.0);
+    }
+
+    #[test]
+    fn chunk_batch_size_calculator_tracks_batch_timing() {
+        let mut calc = super::ChunkBatchSizeCalculator::new();
+        // Constructor: 2 ms per chunk -> 7 ms / 2 ms = 3.5 chunks per tick.
+        assert_eq!(calc.get_desired_chunks_per_tick(), 3.5);
+
+        // 10 chunks over 30 ms = 3 ms/chunk, inside [2/3, 6] ms.
+        // (2 ms * 1 + 3 ms) / 2 = 2.5 ms/chunk, weight 2 -> 7 / 2.5 = 2.8.
+        calc.on_batch_finished_after(10, std::time::Duration::from_millis(30));
+        assert!((calc.get_desired_chunks_per_tick() - 2.8).abs() < 1e-5);
+        assert_eq!(calc.old_samples_weight, 2);
+
+        // Non-positive batch sizes change nothing.
+        calc.on_batch_finished_after(0, std::time::Duration::from_secs(1));
+        calc.on_batch_finished_after(-4, std::time::Duration::from_secs(1));
+        assert!((calc.get_desired_chunks_per_tick() - 2.8).abs() < 1e-5);
+        assert_eq!(calc.old_samples_weight, 2);
+
+        // 1 chunk over 1 s = 1e9 ns/chunk, clamped to 3 * 2.5 ms = 7.5 ms.
+        // (2.5 ms * 2 + 7.5 ms) / 3 = 4.1666... ms/chunk -> 7 / (12.5 / 3) = 1.68.
+        calc.on_batch_finished_after(1, std::time::Duration::from_secs(1));
+        assert!((calc.get_desired_chunks_per_tick() - 1.68).abs() < 1e-5);
+        assert_eq!(calc.old_samples_weight, 3);
+
+        // Low outlier on a fresh calculator: 100 chunks over 1 us = 10 ns/chunk,
+        // clamped to 2 ms / 3; (2 ms + 2/3 ms) / 2 = 4/3 ms -> 7 / (4/3) = 5.25.
+        let mut low = super::ChunkBatchSizeCalculator::new();
+        low.on_batch_finished_after(100, std::time::Duration::from_micros(1));
+        assert!((low.get_desired_chunks_per_tick() - 5.25).abs() < 1e-5);
+        assert_eq!(low.old_samples_weight, 2);
+        for _ in 0..100 {
+            low.on_batch_finished_after(1, std::time::Duration::from_millis(1));
+        }
+        assert_eq!(low.old_samples_weight, 49);
+    }
+
+    #[test]
+    fn should_tick_death_uses_chessboard_chunk_distance() {
+        // Same chunk and adiagonal at exactly the simulation distance tick.
+        assert!(super::should_tick_death(0.0, 0.0, 0.0, 0.0, 0));
+        assert!(super::should_tick_death(64.0, -64.0, 0.0, 0.0, 4));
+        assert!(!super::should_tick_death(64.0, -64.0, 0.0, 0.0, 3));
+        // Outside the radius along one axis only.
+        assert!(!super::should_tick_death(80.0, 0.0, 0.0, 0.0, 4));
+        assert!(super::should_tick_death(79.99, 0.0, 0.0, 0.0, 4));
+        // Negative coordinates use floor: -0.01 is chunk -1, -64 is chunk -4.
+        assert!(!super::should_tick_death(-0.01, 0.0, 0.0, 0.0, 0));
+        assert!(super::should_tick_death(-0.01, 0.0, 0.0, 0.0, 1));
+        assert!(super::should_tick_death(-64.0, 0.0, 0.0, 0.0, 4));
+        assert!(!super::should_tick_death(0.0, -80.0, 0.0, 0.0, 4));
+        // The whole first chunk, including its negative edge, is distance 0.
+        assert!(super::should_tick_death(15.99, 15.99, 0.0, 0.0, 0));
+    }
+
+    /// A predicted break the server refuses: `end_predictions` restores the
+    /// block (`ClientLevel.syncBlockState`); `Entity.isColliding` finds the
+    /// player box in the restored stone and puts the player back where they
+    /// predicted from instead of leaving them inside it.
+    #[test]
+    fn a_refused_predicted_break_inside_the_player_snaps_them_back() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        use crate::game::native_machines::tests::server_game;
+        let mut game = server_game();
+        let pos = [8, 64, 8];
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .expect("stone");
+        game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
+        let origin = horizon_core::geometry::Vec3::new(8.5, 66.0, 8.5);
+        let inside = horizon_core::geometry::Vec3::new(8.5, 64.0, 8.5);
+        let mut player = horizon_client::motion::PlayerMotion::new(game.motion, inside).unwrap();
+        let mut previous = inside;
+        // The client predicted the break (the block became air) and then
+        // settled it after the server refused: the server state comes back and
+        // the stored player position is where they predicted from.
+        let air = game.world.air;
+        game.world.set(pos[0], pos[1], pos[2], air).unwrap();
+        let server_state = stone.0 as i32;
+        let other = [9, 64, 8];
+        let mut predictions = std::collections::HashMap::new();
+        predictions.insert(pos, (5, server_state, Some(origin)));
+        predictions.insert(other, (6, server_state, None));
+        let settled = super::take_settled_predictions(&mut predictions, 5);
+        assert_eq!(settled, vec![(pos, server_state, Some(origin))]);
+        assert!(!predictions.contains_key(&pos));
+        assert!(
+            predictions.contains_key(&other),
+            "a later action is not settled"
+        );
+        let (settled_pos, state, stored) = settled[0];
+        game.set_block(settled_pos, state);
+        let stored_origin = stored.expect("the prediction stored the player position");
+        assert!(
+            super::snap_player_out_of_block(
+                &mut player,
+                &mut previous,
+                &game.world,
+                game.collision,
+                settled_pos,
+                horizon_world::registry::BlockStateId(state as u32),
+                stored_origin,
+            ),
+            "the restored stone collides with the player standing in it"
+        );
+        assert_eq!(player.position, stored_origin);
+        assert_eq!(previous, inside);
+        // Clear of the restored block: the player stays where they are.
+        let mut clear = horizon_client::motion::PlayerMotion::new(game.motion, origin).unwrap();
+        let mut clear_previous = origin;
+        assert!(!super::snap_player_out_of_block(
+            &mut clear,
+            &mut clear_previous,
+            &game.world,
+            game.collision,
+            settled_pos,
+            horizon_world::registry::BlockStateId(state as u32),
+            stored_origin,
+        ));
+        assert_eq!(clear.position, origin);
+        assert_eq!(clear_previous, origin);
+    }
+
+    /// `RemotePlayer.lerpMotion` takes `updateInterval() + 1` steps; each
+    /// `RemotePlayer.aiStep` adds `(target - velocity) / steps` and counts one
+    /// off, so the velocity reaches the target exactly on the last step.
+    #[test]
+    fn player_motion_lerp_eases_over_the_update_interval() {
+        use horizon_core::geometry::Vec3;
+        let target = Vec3::new(0.3, 0.4, -0.5);
+        let mut velocity = Vec3::ZERO;
+        let mut steps = super::motion_lerp_steps("minecraft:player");
+        assert_eq!(steps, 3, "player update interval 2 + 1");
+        for tick in 1..=3 {
+            super::step_player_motion(&mut velocity, target, &mut steps);
+            assert_eq!(steps, 3 - tick);
+            let share = f64::from(tick) / 3.0;
+            assert!((velocity.x - target.x * share).abs() < 1e-12);
+            assert!((velocity.y - target.y * share).abs() < 1e-12);
+            assert!((velocity.z - target.z * share).abs() < 1e-12);
+        }
+        assert_eq!(steps, 0);
+        let at_target = velocity;
+        super::step_player_motion(&mut velocity, target, &mut steps);
+        assert_eq!(velocity, at_target, "no step when the count is used up");
+    }
+
+    /// A client game on the prepared resources in `.local`, or None when they
+    /// are absent (the skip other resource-backed tests use too).
+    fn local_client_game() -> Option<Game<'static>> {
+        use super::super::{
+            Audio, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("items.json").exists() {
+            return None;
+        }
+        let settings = Settings::default();
+        let loaded = load_resources(
+            root.clone(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            true,
+            &Progress::new(),
+            &mut |_, _| unreachable!("no menu handoff"),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.execution_role = ExecutionRole::Client;
+        let res: &'static _ = Box::leak(Box::new(loaded.resources));
+        Some(
+            Game::new(
+                res,
+                loaded.pack,
+                loaded.gui.unwrap(),
+                options,
+                settings,
+                Audio::silent(&root),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// `ClientboundSetEntityMotionPacket` for another player goes through
+    /// `RemotePlayer.lerpMotion`: the server's motion becomes a target eased
+    /// over the player type's update interval + 1 ticks, not a snap.
+    #[test]
+    fn remote_player_set_entity_motion_eases_over_steps() {
+        use horizon_protocol::connection::Pipe;
+        use horizon_protocol::packets::play::{self, Clientbound as C};
+        let Some(mut game) = local_client_game() else {
+            return;
+        };
+        let (pipe, _server) = Pipe::pair();
+        game.connect_local(pipe, "Steve").unwrap();
+        let kind = game
+            .remote
+            .as_ref()
+            .unwrap()
+            .builtin
+            .get("minecraft:entity_type")
+            .unwrap()
+            .id("minecraft:player")
+            .unwrap();
+        game.handle_packet(C::Login(play::Login {
+            player_id: 7,
+            hardcore: false,
+            levels: vec!["minecraft:overworld".into()],
+            max_players: 20,
+            chunk_radius: 8,
+            simulation_distance: 8,
+            reduced_debug_info: false,
+            show_death_screen: true,
+            limited_crafting: false,
+            spawn: play::SpawnInfo {
+                dimension_type: 0,
+                dimension: "minecraft:overworld".into(),
+                seed: 1,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: false,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            },
+            online_mode: false,
+            enforces_secure_chat: false,
+        }))
+        .unwrap();
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: [0.5, 65.0, 0.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+        }))
+        .unwrap();
+        game.handle_packet(C::AddEntity(play::AddEntity {
+            id: 42,
+            uuid: 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff,
+            kind,
+            position: [2.5, 65.0, 2.5],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        }))
+        .unwrap();
+        let velocity = |game: &Game| {
+            game.mobs
+                .iter()
+                .find(|m| m.id == 42)
+                .map(|m| [m.velocity.x, m.velocity.y, m.velocity.z])
+                .expect("the remote player entity")
+        };
+        game.handle_packet(C::SetEntityMotion(play::SetEntityMotion {
+            id: 42,
+            velocity: [0.3, 0.4, -0.5],
+        }))
+        .unwrap();
+        assert_eq!(velocity(&game), [0.0; 3], "motion does not snap");
+        for tick in 1..=3 {
+            game.tick_remote_entities(true);
+            let v = velocity(&game);
+            let share = f64::from(tick) / 3.0;
+            assert!(
+                (v[0] - 0.3 * share).abs() < 1e-12,
+                "tick {tick}: x {}",
+                v[0]
+            );
+            assert!(
+                (v[1] - 0.4 * share).abs() < 1e-12,
+                "tick {tick}: y {}",
+                v[1]
+            );
+            assert!(
+                (v[2] + 0.5 * share).abs() < 1e-12,
+                "tick {tick}: z {}",
+                v[2]
+            );
+        }
+        assert!(
+            game.remote.as_ref().unwrap().player_motion.is_empty(),
+            "the steps are used up"
+        );
+    }
+
+    /// `AbstractContainerScreen.tick`: local death closes an open container
+    /// (`LocalPlayer.closeContainer`), so the menu is gone and its
+    /// `ContainerClose` goes to the server (which drops the opener count and
+    /// lid).
+    #[test]
+    fn a_dead_players_open_container_closes_with_a_packet() {
+        use horizon_protocol::connection::{Connection, Pipe};
+        use horizon_protocol::packets::{Empty, configuration as cfg, login, play};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let Some(mut game) = local_client_game() else {
+            return;
+        };
+        let (client_pipe, server_pipe) = Pipe::pair();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (close_tx, close_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut c = Connection::local(server_pipe);
+            // Handshake and login hello.
+            c.recv().unwrap();
+            c.recv().unwrap();
+            c.send(
+                &login::Clientbound::LoginFinished(login::LoginFinished {
+                    profile: login::GameProfile {
+                        uuid: 1,
+                        name: "Steve".into(),
+                        properties: vec![],
+                    },
+                    session: 0,
+                })
+                .encode(),
+            )
+            .unwrap();
+            // LoginAcknowledged, then the configuration brand and client info.
+            c.recv().unwrap();
+            c.recv().unwrap();
+            c.recv().unwrap();
+            c.send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+                .unwrap();
+            // The client's FinishConfiguration.
+            c.recv().unwrap();
+            // Play begins; the keep-alive answer proves the session left
+            // configuration and its writer is live.
+            c.send(&play::Clientbound::KeepAlive(cfg::KeepAlive { id: 1 }).encode())
+                .unwrap();
+            let (id, body) = c.recv().unwrap();
+            assert!(matches!(
+                play::Serverbound::decode(id, &body).unwrap(),
+                play::Serverbound::KeepAlive(_)
+            ));
+            ready_tx.send(()).unwrap();
+            loop {
+                let (id, body) = c.recv().unwrap();
+                if let play::Serverbound::ContainerClose(p) =
+                    play::Serverbound::decode(id, &body).unwrap()
+                {
+                    close_tx.send(p.container).unwrap();
+                    break;
+                }
+            }
+        });
+        game.connect_local(client_pipe, "Steve").unwrap();
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the client finished configuration");
+
+        game.handle_packet(play::Clientbound::Login(play::Login {
+            player_id: 7,
+            hardcore: false,
+            levels: vec!["minecraft:overworld".into()],
+            max_players: 20,
+            chunk_radius: 8,
+            simulation_distance: 8,
+            reduced_debug_info: false,
+            show_death_screen: true,
+            limited_crafting: false,
+            spawn: play::SpawnInfo {
+                dimension_type: 0,
+                dimension: "minecraft:overworld".into(),
+                seed: 1,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: false,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            },
+            online_mode: false,
+            enforces_secure_chat: false,
+        }))
+        .unwrap();
+        game.handle_packet(play::Clientbound::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: [0.5, 65.0, 0.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+        }))
+        .unwrap();
+        let menu = game
+            .remote
+            .as_ref()
+            .unwrap()
+            .builtin
+            .get("minecraft:menu")
+            .unwrap()
+            .id("minecraft:generic_9x3")
+            .unwrap();
+        game.handle_packet(play::Clientbound::OpenScreen(play::OpenScreen {
+            container: 7,
+            menu,
+            title: Tag::String("Loot".into()),
+        }))
+        .unwrap();
+        assert_eq!(
+            game.remote.as_ref().unwrap().menu.as_ref().map(|m| m.0),
+            Some(7),
+            "the container is open"
+        );
+        assert!(game.container.is_some());
+        game.handle_packet(play::Clientbound::SetHealth(play::SetHealth {
+            health: 0.0,
+            food: 0,
+            saturation: 0.0,
+        }))
+        .unwrap();
+        assert!(
+            game.remote.as_ref().unwrap().menu.is_none(),
+            "the dead player's container menu closes"
+        );
+        assert!(game.container.is_none(), "its container view closes");
+        assert!(game.screen == super::super::Screen::Dead, "death screen");
+        assert_eq!(
+            close_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("ContainerClose sent to the server"),
+            7
+        );
+        server.join().unwrap();
     }
 }

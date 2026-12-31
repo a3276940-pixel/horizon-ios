@@ -1236,12 +1236,16 @@ impl Items {
     pub fn has_loot_table(&self, id: &str) -> bool {
         self.loot.contains_key(id)
     }
-    /// `LootTable.getRandomItems` of an inline table.
+    /// `LootTable.getRandomItems` of an inline table. A 1.21.5 table's
+    /// `functions`/`function` and `condition` keys are normalized to the
+    /// engine's `modifier`/`type` first (idempotent).
     pub fn inline_loot_table<R: RandomSource>(
         &self,
         table: &Value,
         random: &mut R,
     ) -> Vec<ItemStack> {
+        let mut table = table.clone();
+        horizon_world::loot::normalize_1215(&mut table);
         let empty = horizon_world::chunk::BlockProperties::new();
         let ctx = LootContext {
             items: self,
@@ -1252,7 +1256,7 @@ impl Items {
             explosion_radius: None,
             this_entity: false,
         };
-        ctx.evaluate(table, random)
+        ctx.evaluate(&table, random)
     }
     /// The server random sequence the block's loot table draws from.
     pub fn block_loot_sequence(
@@ -1981,6 +1985,12 @@ impl LootContext<'_> {
             _ => return,
         };
         for f in list {
+            // A list inside a 1.21.5 `functions` list (an inner array) is
+            // applied recursively in order.
+            if f.is_array() {
+                self.modifiers(f, stack, random);
+                continue;
+            }
             if !self.conditions(f, random) {
                 continue;
             }
@@ -2106,6 +2116,38 @@ impl LootContext<'_> {
                         *stack = std::mem::replace(stack, ItemStack::new("minecraft:air", 0))
                             .with_potion(id);
                     }
+                }
+                // SetWrittenBookPagesFunction: pages through the list
+                // operation, resolved reset to false.
+                "minecraft:set_written_book_pages" => {
+                    let book = stack
+                        .data()
+                        .and_then(|d| d.written.clone())
+                        .unwrap_or_else(crate::item_data::WrittenBook::empty);
+                    let old: Vec<(String, horizon_world::nbt::Tag)> = book
+                        .pages
+                        .iter()
+                        .enumerate()
+                        .map(|(i, page)| {
+                            let tag = if book.page_tags.len() == book.pages.len() {
+                                book.page_tags[i].clone()
+                            } else {
+                                horizon_world::nbt::Tag::String(page.as_str().into())
+                            };
+                            (page.clone(), tag)
+                        })
+                        .collect();
+                    let new = crate::item_data::WrittenBook::pages_from_json(f.get("pages"));
+                    let pages = horizon_world::loot::apply_list_operation(f, &old, new);
+                    stack.data_mut().written = Some(book.with_replaced_pages(pages));
+                }
+                // SetBookCoverFunction: the named title, author or generation.
+                "minecraft:set_book_cover" => {
+                    let book = stack
+                        .data()
+                        .and_then(|d| d.written.clone())
+                        .unwrap_or_else(crate::item_data::WrittenBook::empty);
+                    stack.data_mut().written = Some(book.with_cover_json(f));
                 }
                 // EnchantWithLevelsFunction: EnchantmentHelper.enchantItem on
                 // the context's random (the End cities' gear).
@@ -2568,6 +2610,74 @@ mod tests {
         assert_eq!(roll("test:loop"), ["minecraft:stick 1"]);
     }
 
+    /// 1.21.5 inline `/loot` tables (`functions`/`function`, nested function
+    /// lists, `conditions`) normalize in `inline_loot_table`: set_count
+    /// applies, set_damage writes damage and draws its provider once (and not
+    /// at all for ineligible stacks).
+    #[test]
+    fn inline_loot_table_reads_1215_functions() {
+        let items = Items::for_tests(HashMap::new());
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",
+            "name":"minecraft:apple",
+            "functions":[{"function":"minecraft:set_count","count":4}]}]}]});
+        let drops = items.inline_loot_table(&table, &mut LegacyRandom::new(1));
+        assert_eq!(drops.len(), 1);
+        assert_eq!((&*drops[0].item, drops[0].count), ("minecraft:apple", 4));
+
+        // A function list nested inside `functions` (as the corpus writes
+        // multi-function modifiers) applies every function in order.
+        let nested = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",
+            "name":"minecraft:apple","functions":[[
+                {"function":"minecraft:set_count","count":2},
+                {"function":"minecraft:set_count","count":1,"add":true}]]}]}]});
+        let drops = items.inline_loot_table(&nested, &mut LegacyRandom::new(1));
+        assert_eq!(drops[0].count, 3);
+
+        // 1.21.5 conditions on the functions (all_of [] holds; inverted fails).
+        let conditional = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",
+            "name":"minecraft:apple","functions":[
+                {"function":"minecraft:set_count","count":7,
+                 "conditions":[{"condition":"minecraft:all_of","terms":[]}]},
+                {"function":"minecraft:set_count","count":1,"add":true,
+                 "conditions":[{"condition":"minecraft:inverted",
+                    "term":{"condition":"minecraft:all_of","terms":[]}}]}]}]}]});
+        let drops = items.inline_loot_table(&conditional, &mut LegacyRandom::new(1));
+        assert_eq!(drops[0].count, 7);
+
+        let Some(items) = super::prepared_items() else {
+            return;
+        };
+        let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",
+            "name":"minecraft:iron_sword",
+            "functions":[{"function":"minecraft:set_damage","damage":0.5}]}]}]});
+        let drops = items.inline_loot_table(&table, &mut LegacyRandom::new(1));
+        assert_eq!(drops[0].damage, 125);
+
+        let uniform = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",
+            "name":"minecraft:iron_sword","functions":[{"function":"minecraft:set_damage",
+            "damage":{"type":"minecraft:uniform","min":0.2,"max":0.8}}]}]}]});
+        let mut a = LegacyRandom::new(42);
+        let drops = items.inline_loot_table(&uniform, &mut a);
+        let mut b = LegacyRandom::new(42);
+        let f = b.next_float();
+        let remaining = (0.2_f32 + f * (0.8_f32 - 0.2_f32)).clamp(0.0, 1.0);
+        let expected = ((1.0 - remaining) * 250.0_f32).floor() as u32;
+        assert_eq!(drops[0].damage, expected);
+        assert_eq!(a.next_int_bound(1_000_000), b.next_int_bound(1_000_000));
+
+        // An ineligible item must leave the provider's random draw untouched.
+        let stone = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",
+            "name":"minecraft:stone","functions":[{"function":"minecraft:set_damage",
+            "damage":{"type":"minecraft:uniform","min":0.2,"max":0.8}}]}]}]});
+        let mut c = LegacyRandom::new(42);
+        let drops = items.inline_loot_table(&stone, &mut c);
+        let mut d = LegacyRandom::new(42);
+        assert_eq!(
+            (drops[0].damage, c.next_int_bound(1_000_000)),
+            (0, d.next_int_bound(1_000_000))
+        );
+    }
+
     /// `Blocks.wallVariant`: a wall block without a table of its own drops
     /// from its standing block's (vanilla's tables: `blocks/torch` for
     /// `wall_torch`, `blocks/oak_sign` for `oak_wall_sign`...).
@@ -2843,6 +2953,51 @@ mod tests {
                 .evaluate(&leaves, &mut random)
                 .is_empty()
         );
+    }
+
+    /// SetWrittenBookPagesFunction (all four list operations) and
+    /// SetBookCoverFunction run in the items engine's loot modifiers.
+    #[test]
+    fn loot_book_functions_set_pages_and_cover() {
+        let items = Items::for_tests(HashMap::new());
+        let props = horizon_world::chunk::BlockProperties::new();
+        let book = |modifier: Value| {
+            let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",
+                "name":"minecraft:written_book","modifier":modifier}]}]});
+            let drops = ctx(&items, None, &props, "").evaluate(&table, &mut LegacyRandom::new(1));
+            assert_eq!(drops.len(), 1);
+            drops[0].data().and_then(|d| d.written.clone())
+        };
+        let base = json!([
+            {"type":"minecraft:set_book_cover","title":"Cover","author":"Alex","generation":2},
+            {"type":"minecraft:set_written_book_pages","mode":"replace_all","pages":["one",{"text":"two"}]}
+        ]);
+        let written = book(base.clone()).unwrap();
+        assert_eq!(written.title, "Cover");
+        assert_eq!(written.author, "Alex");
+        assert_eq!(written.generation, 2);
+        assert_eq!(written.pages, ["one", "two"]);
+        assert!(!written.resolved);
+
+        let mut append = base.as_array().unwrap().clone();
+        append.push(json!({"type":"minecraft:set_written_book_pages","mode":"append","pages":["three"]}));
+        assert_eq!(book(Value::Array(append)).unwrap().pages, ["one", "two", "three"]);
+
+        let mut insert = base.as_array().unwrap().clone();
+        insert.push(json!({"type":"minecraft:set_written_book_pages","mode":"insert","offset":1,"pages":["mid"]}));
+        assert_eq!(book(Value::Array(insert)).unwrap().pages, ["one", "mid", "two"]);
+
+        let mut section = base.as_array().unwrap().clone();
+        section.push(json!({"type":"minecraft:set_written_book_pages","mode":"replace_section","offset":1,"size":1,"pages":["replaced","extra"]}));
+        assert_eq!(book(Value::Array(section)).unwrap().pages, ["one", "replaced", "extra"]);
+
+        // A plain book without written_book_content uses EMPTY (resolved),
+        // and pages replaced reset resolved to false.
+        let plain = json!([{"type":"minecraft:set_written_book_pages","mode":"replace_all","pages":["p"]}]);
+        let written = book(plain).unwrap();
+        assert_eq!(written.pages, ["p"]);
+        assert_eq!(written.title, "");
+        assert!(!written.resolved);
     }
 
     #[test]

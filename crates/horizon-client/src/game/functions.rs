@@ -383,7 +383,7 @@ impl Game<'_> {
             self.run_function_by_id(&f, None, source);
         }
     }
-    fn run_function_by_id(&mut self, id: &str, args: Option<&Tag>, source: Source) {
+    pub(super) fn run_function_by_id(&mut self, id: &str, args: Option<&Tag>, source: Source) {
         self.exec.commands = 0;
         if let Some(f) = self.fns.store.functions.get(id).cloned() {
             // `ServerFunctionManager.execute` logs a function that failed to
@@ -981,7 +981,7 @@ impl Game<'_> {
         self.ensure_datapacks();
         // ResourceOrIdArgument retains either an inline value or a named id.
         // Both use the same evaluator and command-source context below.
-        let json = if id.starts_with('{') {
+        let mut json = if id.starts_with('{') {
             let (tag, _) = horizon_world::nbt::parse_snbt(id)
                 .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
             horizon_client::scoreboard::tag_to_json(&tag)
@@ -993,9 +993,19 @@ impl Game<'_> {
                 .cloned()
                 .ok_or_else(|| err("argument.predicate.unknown", &[&id]))?
         };
+        // 1.21.5's `condition` and flat entity-predicate keys, also for a
+        // named predicate the pack loader kept raw.
+        horizon_world::loot::normalize_1215(&mut json);
         let source = self.command_source.unwrap_or_else(|| self.player_source());
         let view = source.entity.map(|t| self.entity_view_asked(t, &json));
-        Ok(self.conditions_hold(&json, view.as_ref(), source.pos))
+        // `LootContext.getRandom` for `random_chance`: the level's RNG, put
+        // back after the test (only a draw advances it).
+        let rng = self.world.random.clone();
+        let (matches, rng) = horizon_client::advancements::with_random(rng, || {
+            self.conditions_hold(&json, view.as_ref(), source.pos)
+        });
+        self.world.random = rng;
+        Ok(matches)
     }
 }
 

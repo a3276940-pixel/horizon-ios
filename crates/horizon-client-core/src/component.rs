@@ -257,8 +257,14 @@ fn parse_click_event(e: &serde_json::Map<String, Value>) -> Option<crate::text::
     }
 }
 
-/// The style fields of a component object.
-fn object_style(o: &serde_json::Map<String, Value>) -> Style {
+/// The style fields of a component object. `resolve` and `contents` are the
+/// component's own resolvers, used for a `show_text` hover's value
+/// (`ComponentUtils.resolveStyle` resolves the hover with updateForEntity).
+fn object_style(
+    o: &serde_json::Map<String, Value>,
+    resolve: &mut dyn FnMut(&str) -> Text,
+    contents: &mut dyn FnMut(&serde_json::Map<String, Value>) -> Option<Text>,
+) -> Style {
     let mut style = Style::default();
     if let Some(c) = o.get("color").and_then(Value::as_str) {
         style.color = named_color(c).or_else(|| hex_color(c));
@@ -285,7 +291,7 @@ fn object_style(o: &serde_json::Map<String, Value>) -> Style {
                     .or_else(|| e.get("contents"))
                     .or_else(|| e.get("text"));
                 if let Some(value) = value {
-                    style.hover = Some(Box::new(to_text(value, &mut |s| Text::literal(s))));
+                    style.hover = Some(Box::new(to_text_with(value, resolve, contents)));
                 }
             }
             Some("show_item") if e.get("id").is_some_and(Value::is_string) => {
@@ -356,7 +362,7 @@ pub fn to_text_with(
             // The siblings take the first component's own style, even when
             // its text is empty.
             let style = match first {
-                Value::Object(o) => object_style(o),
+                Value::Object(o) => object_style(o, resolve, contents),
                 _ => base
                     .spans
                     .first()
@@ -369,7 +375,7 @@ pub fn to_text_with(
             base
         }
         Value::Object(o) => {
-            let style = object_style(o);
+            let style = object_style(o, resolve, contents);
             let content = if let Some(t) = contents(o) {
                 t
             } else if let Some(object) = inline_object(o, resolve, contents) {
@@ -726,5 +732,33 @@ mod tests {
         let comp = Tag::compound([("text", Tag::String("Custom Name".into()))]);
         let text = name_text(&comp);
         assert_eq!(text.plain(), "Custom Name");
+    }
+
+    #[test]
+    fn show_text_hover_resolves_with_the_same_callbacks() {
+        let component = serde_json::json!({
+            "text": "A",
+            "hover_event": {"action": "show_text", "value": {"selector": "@s"}}
+        });
+        let text = to_text_with(
+            &component,
+            &mut |sel| Text::literal(format!("<{sel}>")),
+            &mut |_| None,
+        );
+        let hover = text.spans[0].style.hover.as_ref().unwrap();
+        assert_eq!(hover.plain(), "<@s>");
+
+        let component = serde_json::json!({
+            "text": "B",
+            "extra": [{"text": "C", "hover_event": {
+                "action": "show_text",
+                "value": {"nbt": "Items[0]"}
+            }}]
+        });
+        let text = to_text_with(&component, &mut |_| Text::empty(), &mut |o| {
+            o.contains_key("nbt").then(|| Text::literal("resolved-nbt"))
+        });
+        let hover = text.spans[1].style.hover.as_ref().unwrap();
+        assert_eq!(hover.plain(), "resolved-nbt");
     }
 }

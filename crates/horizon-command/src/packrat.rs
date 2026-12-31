@@ -594,16 +594,19 @@ impl<'g, V: Value> State<'g, V> {
                 self.skip_whitespace();
                 let cursor = self.cursor;
                 let mut r = self.reader();
-                if r.can_read() {
-                    let c = r.read();
-                    self.cursor = r.cursor;
-                    let ok = match accept {
+                let accepted = if r.can_read() {
+                    let c = r.peek();
+                    match accept {
                         Some(f) => f(c),
                         None => values.contains(&c),
-                    };
-                    if ok {
-                        return true;
                     }
+                } else {
+                    false
+                };
+                if accepted {
+                    r.skip();
+                    self.cursor = r.cursor;
+                    return true;
                 }
                 if !silent {
                     let joined = values
@@ -611,7 +614,9 @@ impl<'g, V: Value> State<'g, V> {
                         .map(char::to_string)
                         .collect::<Vec<_>>()
                         .join("|");
-                    let sugg = Sugg::Values(Rc::new(values.iter().map(char::to_string).collect()));
+                    let sugg = Sugg::Values(Rc::new(
+                        values.iter().map(char::to_string).collect(),
+                    ));
                     self.store(
                         cursor,
                         sugg,

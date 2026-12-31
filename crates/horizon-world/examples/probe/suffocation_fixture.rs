@@ -76,22 +76,12 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let collisions = Arc::new(BlockCollisionRegistry::new(cached)?);
     let definitions: BTreeMap<String, String> =
         serde_json::from_str(&fs::read_to_string(dir.join("definitions.json"))?)?;
-    let definitions = definitions
-        .into_iter()
-        .map(|(name, kind)| {
-            Ok((
-                name,
-                match kind.as_str() {
-                    "tagged_full" => SuffocationDefinition::TaggedFullCollision,
-                    "always" => SuffocationDefinition::Always,
-                    "never" => SuffocationDefinition::Never,
-                    "not_extended" => SuffocationDefinition::NotExtendedPiston,
-                    "closed_shulker" => SuffocationDefinition::ClosedShulker,
-                    _ => return Err(io::Error::other("unknown suffocation rule")),
-                },
-            ))
-        })
-        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    let blocks_motion: BTreeSet<BlockStateId> = serde_json::from_str::<Vec<u32>>(
+        &fs::read_to_string(dir.join("blocks_motion.json"))?,
+    )?
+    .into_iter()
+    .map(BlockStateId)
+    .collect();
     let resources: BTreeMap<String, String> =
         serde_json::from_str(&fs::read_to_string(dir.join("tags.json"))?)?;
     let mut tags = TagDefinitions::default();
@@ -102,20 +92,53 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !built.missing.is_empty() {
         return Err("unresolved native block tags".into());
     }
+    let has_causes_suffocation = built.tags.contains_key("minecraft:causes_suffocation");
+    let definitions = definitions
+        .into_iter()
+        .map(|(name, kind)| {
+            Ok((
+                name,
+                match kind.as_str() {
+                    "tagged_full" if has_causes_suffocation => {
+                        SuffocationDefinition::TaggedFullCollision
+                    }
+                    "tagged_full" => SuffocationDefinition::DefaultFullCollision,
+                    "always" => SuffocationDefinition::Always,
+                    "never" => SuffocationDefinition::Never,
+                    "not_extended" => SuffocationDefinition::NotExtendedPiston,
+                    "closed_shulker" => SuffocationDefinition::ClosedShulker,
+                    _ => return Err(io::Error::other("unknown suffocation rule")),
+                },
+            ))
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
     let natural = built
         .tags
         .get("minecraft:causes_suffocation")
-        .ok_or("missing suffocation tag")?
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>();
+        .map(|tag| tag.iter().cloned().collect::<BTreeSet<_>>())
+        .unwrap_or_default();
     let all = (0..registry.len())
         .map(|i| registry.state(BlockStateId(i as u32)).unwrap().name.clone())
         .collect::<BTreeSet<_>>();
     let bindings = [
-        SuffocationRegistry::new(collisions.clone(), &definitions, &natural)?,
-        SuffocationRegistry::new(collisions.clone(), &definitions, &BTreeSet::new())?,
-        SuffocationRegistry::new(collisions.clone(), &definitions, &all)?,
+        SuffocationRegistry::with_blocks_motion(
+            collisions.clone(),
+            &definitions,
+            &natural,
+            Some(&blocks_motion),
+        )?,
+        SuffocationRegistry::with_blocks_motion(
+            collisions.clone(),
+            &definitions,
+            &BTreeSet::new(),
+            Some(&blocks_motion),
+        )?,
+        SuffocationRegistry::with_blocks_motion(
+            collisions.clone(),
+            &definitions,
+            &all,
+            Some(&blocks_motion),
+        )?,
     ];
     let mut out = io::BufWriter::new(fs::File::create(dir.join("rust.txt"))?);
     for line in fs::read_to_string(dir.join("inputs.txt"))?.lines() {

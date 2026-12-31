@@ -128,6 +128,43 @@ fn details() -> Vec<(&'static str, String)> {
     DETAILS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// `CrashReportCategory.formatLocation`: the world, section and region around
+/// a block position, with the level's minimum and maximum build height.
+pub fn format_location(min_y: i32, max_y: i32, [x, y, z]: [i32; 3]) -> String {
+    let (sx, sy, sz) = (x >> 4, y >> 4, z >> 4);
+    let (lx, ly, lz) = (x & 15, y & 15, z & 15);
+    let (chunk_x0, chunk_x1) = (sx << 4, ((sx + 1) << 4) - 1);
+    let (chunk_z0, chunk_z1) = (sz << 4, ((sz + 1) << 4) - 1);
+    let (rx, rz) = (x >> 9, z >> 9);
+    let (chunks_x0, chunks_x1) = (rx << 5, ((rx + 1) << 5) - 1);
+    let (chunks_z0, chunks_z1) = (rz << 5, ((rz + 1) << 5) - 1);
+    let (blocks_x0, blocks_x1) = (rx << 9, ((rx + 1) << 9) - 1);
+    let (blocks_z0, blocks_z1) = (rz << 9, ((rz + 1) << 9) - 1);
+    format!(
+        "World: ({x},{y},{z}), Section: (at {lx},{ly},{lz} in {sx},{sy},{sz}; \
+         chunk contains blocks {chunk_x0},{min_y},{chunk_z0} to {chunk_x1},{max_y},{chunk_z1}), \
+         Region: ({rx},{rz}; contains chunks {chunks_x0},{chunks_z0} to {chunks_x1},{chunks_z1}, \
+         blocks {blocks_x0},{min_y},{blocks_z0} to {blocks_x1},{max_y},{blocks_z1})"
+    )
+}
+
+/// `CrashReportCategory.formatLocation`: the double-coordinate overload, the
+/// block position floored and the decimals printed before the location.
+pub fn format_location_at(min_y: i32, max_y: i32, [x, y, z]: [f64; 3]) -> String {
+    let block = [x.floor() as i32, y.floor() as i32, z.floor() as i32];
+    format!(
+        "{x:.2},{y:.2},{z:.2} - {}",
+        format_location(min_y, max_y, block)
+    )
+}
+
+/// `CrashReportCategory.populateBlockDetails`: the block state text and its
+/// location in the report's flat detail list.
+pub fn populate_block_details(block: impl Into<String>, min_y: i32, max_y: i32, pos: [i32; 3]) {
+    set_detail("Block", block);
+    set_detail("Block location", format_location(min_y, max_y, pos));
+}
+
 /// Vanilla picks a line from a list of jokes; these only say what happened.
 const COMMENTS: &[&str] = &[
     "Something went wrong.",
@@ -340,6 +377,147 @@ fn memory() -> String {
     }
 }
 
+/// `SystemReport.sizeInMiB`: bytes as MiB, with Java's float arithmetic.
+fn size_in_mib(bytes: u64) -> f32 {
+    bytes as f32 / 1_048_576.0
+}
+
+/// What `/proc/meminfo` gives for the virtual and swap memory details
+/// (`LinuxGlobalMemory` and `LinuxVirtualMemory`).
+#[derive(Debug, PartialEq, Eq)]
+struct MemInfo {
+    mem_total: u64,
+    mem_available: u64,
+    swap_total: u64,
+    swap_free: u64,
+    commit_limit: u64,
+}
+
+/// Reads `/proc/meminfo` the way OSHI's Linux memory classes do: values in
+/// kB are bytes, and without `MemAvailable` the available memory is
+/// `MemFree + Active(file) + Inactive(file) + SReclaimable`.
+fn parse_meminfo(text: &str) -> MemInfo {
+    let mut mem_total = 0;
+    let mut mem_available = None;
+    let mut mem_free = 0;
+    let mut active_file = 0;
+    let mut inactive_file = 0;
+    let mut sreclaimable = 0;
+    let mut swap_total = 0;
+    let mut swap_free = 0;
+    let mut commit_limit = 0;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(value) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        let value = if parts.next() == Some("kB") {
+            value.saturating_mul(1024)
+        } else {
+            value
+        };
+        match key {
+            "MemTotal:" => mem_total = value,
+            "MemAvailable:" => mem_available = Some(value),
+            "MemFree:" => mem_free = value,
+            "Active(file):" => active_file = value,
+            "Inactive(file):" => inactive_file = value,
+            "SReclaimable:" => sreclaimable = value,
+            "SwapTotal:" => swap_total = value,
+            "SwapFree:" => swap_free = value,
+            "CommitLimit:" => commit_limit = value,
+            _ => {}
+        }
+    }
+    let mem_available =
+        mem_available.unwrap_or_else(|| mem_free + active_file + inactive_file + sreclaimable);
+    MemInfo {
+        mem_total,
+        mem_available,
+        swap_total,
+        swap_free,
+        commit_limit,
+    }
+}
+
+fn virtual_memory_rows(info: &MemInfo) -> Vec<(&'static str, String)> {
+    let swap_used = info.swap_total.saturating_sub(info.swap_free);
+    let virtual_used = info
+        .mem_total
+        .saturating_sub(info.mem_available)
+        .saturating_add(swap_used);
+    let mib = |bytes: u64| format!("{:.2}", size_in_mib(bytes));
+    vec![
+        ("Virtual memory max (MiB)", mib(info.commit_limit)),
+        ("Virtual memory used (MiB)", mib(virtual_used)),
+        ("Swap memory total (MiB)", mib(info.swap_total)),
+        ("Swap memory used (MiB)", mib(swap_used)),
+    ]
+}
+
+/// `SystemReport.putVirtualMemory`: virtual memory max and used, swap total
+/// and used, in MiB. This follows OSHI's Linux formulas (CommitLimit,
+/// SwapTotal/SwapFree and total - available + swap used); other systems report
+/// no lines.
+pub fn virtual_memory_details() -> Vec<(&'static str, String)> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let Some(text) = read("/proc/meminfo") else {
+        return Vec::new();
+    };
+    virtual_memory_rows(&parse_meminfo(&text))
+}
+
+/// `SystemReport.putSpaceForPath`: one `Space in storage for <name> (MiB)`
+/// detail: available and total MiB, `<path not set>` when there is no path,
+/// `<invalid path>` for a NUL path and `ERR` when the filesystem cannot be
+/// asked.
+pub fn space_for_path(name: &str, path: Option<&Path>) -> (String, String) {
+    let key = format!("Space in storage for {name} (MiB)");
+    let value = match path {
+        None => "<path not set>".to_owned(),
+        Some(path) if path.as_os_str().as_encoded_bytes().contains(&0) => {
+            "<invalid path>".to_owned()
+        }
+        Some(path) => {
+            // Java's `Path.of("")` is the current directory, which
+            // `putStorage`'s `workdir` supplier passes.
+            let path = if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            };
+            match (fs4::available_space(path), fs4::total_space(path)) {
+                (Ok(available), Ok(total)) => space_text(available, total),
+                _ => "ERR".to_owned(),
+            }
+        }
+    };
+    (key, value)
+}
+
+/// `available: %.2f, total: %.2f` in MiB, as `putSpaceForPath` writes it.
+fn space_text(available: u64, total: u64) -> String {
+    format!(
+        "available: {:.2}, total: {:.2}",
+        size_in_mib(available),
+        size_in_mib(total)
+    )
+}
+
+/// `SystemReport.putStorage`: the storage space for the temporary and working
+/// directories. Rust has no JNA, LWJGL or Netty temp-directory properties, so
+/// those Java-property lines have no counterpart.
+pub fn storage_details() -> Vec<(String, String)> {
+    let temp = std::env::temp_dir();
+    vec![
+        space_for_path("tmpdir", Some(temp.as_path())),
+        space_for_path("workdir", Some(Path::new(""))),
+    ]
+}
+
 /// The report's details: Horizon's and the machine's, then what the game set as it ran. A dedicated
 /// server renders nothing: it leaves out the render settings it read from options.txt.
 pub fn system_details(side: &str) -> Vec<(String, String)> {
@@ -353,6 +531,12 @@ pub fn system_details(side: &str) -> Vec<(String, String)> {
         ("CPU".to_owned(), cpu()),
         ("Memory".to_owned(), memory()),
     ];
+    out.extend(
+        virtual_memory_details()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v)),
+    );
+    out.extend(storage_details());
     out.extend(
         details()
             .into_iter()
@@ -429,6 +613,24 @@ pub fn report_watchdog(home: &Path, side: &'static str, message: String) -> Opti
             log: crate::logging::recent_lines(),
         },
     )
+}
+
+/// `MinecraftServer.reportPacketHandlingException`: a server packet handler's
+/// exception is logged and kept for the crash report's details, under
+/// `Packet error`, naming the packet type and the stack where it was raised.
+pub fn report_packet_error(packet_type: impl AsRef<str>, error: impl std::fmt::Display) {
+    let packet_type = packet_type.as_ref();
+    let error = error.to_string();
+    log::error!("Error handling packet {packet_type}: {error}");
+    let stack = stack_lines(
+        &std::backtrace::Backtrace::force_capture().to_string(),
+        false,
+    );
+    let mut detail = format!("{packet_type}: {error}");
+    for line in stack.lines() {
+        let _ = write!(detail, "\n\tat {line}");
+    }
+    set_detail("Packet error", detail);
 }
 
 fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -816,8 +1018,16 @@ mod tests {
         assert_eq!(error.to_string(), "Manually triggered debug crash");
         let debug = error.downcast_ref::<DebugCrash>().unwrap();
         // The stack starts where the crash was raised (DebugCrash::new, in this file).
+        // Debuginfo adds the file and line; stripped builds (`fast`) keep only the symbol.
         let first = debug.stack.lines().next().unwrap();
-        assert!(first.contains("crash.rs"), "{}", debug.stack);
+        assert!(
+            first.contains("DebugCrash") && first.contains("new"),
+            "{}",
+            debug.stack
+        );
+        if first.contains(" (") {
+            assert!(first.contains("crash.rs"), "{}", debug.stack);
+        }
     }
 
     #[test]
@@ -863,9 +1073,17 @@ mod tests {
         assert!(!report.error.contains("native mod"));
         assert!(report.error.contains("the test crash"));
         assert!(report.error.contains("crash.rs"));
-        // The first frame is the test's own code, not the panic machinery.
+        // The first frame is the test's own code, not the panic machinery. With debuginfo
+        // it names the file too; stripped builds (`fast`) keep only the symbol.
         let first = report.stack.lines().next().unwrap();
-        assert!(first.contains("crash.rs"), "{}", report.stack);
+        assert!(
+            first.contains("a_panic_becomes_a_report"),
+            "{}",
+            report.stack
+        );
+        if first.contains(" (") {
+            assert!(first.contains("crash.rs"), "{}", report.stack);
+        }
         let text = report.text();
         assert!(text.contains("Description: Unexpected error"));
         assert!(text.contains(&format!(
@@ -885,5 +1103,135 @@ mod tests {
                 .ends_with("-client.txt")
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn locations_are_printed_like_crash_report_category() {
+        assert_eq!(
+            format_location(-64, 319, [100, -64, -300]),
+            "World: (100,-64,-300), Section: (at 4,0,4 in 6,-4,-19; chunk contains blocks 96,-64,-304 to 111,319,-289), Region: (0,-1; contains chunks 0,-32 to 31,-1, blocks 0,-64,-512 to 511,319,-1)"
+        );
+        assert_eq!(
+            format_location(-64, 319, [0, 0, 0]),
+            "World: (0,0,0), Section: (at 0,0,0 in 0,0,0; chunk contains blocks 0,-64,0 to 15,319,15), Region: (0,0; contains chunks 0,0 to 31,31, blocks 0,-64,0 to 511,319,511)"
+        );
+        assert_eq!(
+            format_location_at(-64, 319, [100.5, -63.2, -299.9]),
+            format!(
+                "100.50,-63.20,-299.90 - {}",
+                format_location(-64, 319, [100, -64, -300])
+            )
+        );
+    }
+
+    #[test]
+    fn block_details_carry_the_state_and_location() {
+        populate_block_details("minecraft:stone", -64, 319, [100, -64, -300]);
+        let has = |key: &str, value: &str| details().iter().any(|(k, v)| *k == key && v == value);
+        assert!(has("Block", "minecraft:stone"));
+        assert!(has(
+            "Block location",
+            &format_location(-64, 319, [100, -64, -300])
+        ));
+        clear_detail("Block");
+        clear_detail("Block location");
+        assert!(!has("Block", "minecraft:stone"));
+    }
+
+    #[test]
+    fn a_packet_error_records_its_packet_type_and_stack() {
+        clear_detail("Packet error");
+        report_packet_error(
+            "minecraft:set_creative_mode_slot",
+            "Invalid packet: count 100 is not in 1..=99",
+        );
+        let detail = details()
+            .into_iter()
+            .find(|(key, _)| *key == "Packet error")
+            .map(|(_, value)| value)
+            .expect("a packet error detail is recorded");
+        assert!(
+            detail.contains("minecraft:set_creative_mode_slot"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Invalid packet: count 100 is not in 1..=99"),
+            "{detail}"
+        );
+        let mut lines = detail.lines();
+        let first = lines.next().expect("packet error line");
+        assert!(first.starts_with("minecraft:set_creative_mode_slot: "), "{detail}");
+        let stack = lines.next().expect("the exception stack is recorded");
+        assert!(stack.starts_with("\tat "), "{detail}");
+        assert!(
+            stack.contains("report_packet_error")
+                || stack.contains("a_packet_error_records_its_packet_type"),
+            "{detail}"
+        );
+        clear_detail("Packet error");
+    }
+
+    #[test]
+    fn virtual_memory_lines_are_oshi_mebibytes() {
+        let info = parse_meminfo(
+            "MemTotal:       16777216 kB\n\
+             MemAvailable:    8388608 kB\n\
+             SwapTotal:       1048576 kB\n\
+             SwapFree:         524288 kB\n\
+             CommitLimit:    12582912 kB\n",
+        );
+        assert_eq!(
+            virtual_memory_rows(&info),
+            [
+                ("Virtual memory max (MiB)", "12288.00".to_owned()),
+                ("Virtual memory used (MiB)", "8704.00".to_owned()),
+                ("Swap memory total (MiB)", "1024.00".to_owned()),
+                ("Swap memory used (MiB)", "512.00".to_owned()),
+            ]
+        );
+        // OSHI's fallback when the kernel has no MemAvailable line.
+        let fallback = parse_meminfo(
+            "MemTotal:       1048576 kB\n\
+             MemFree:         262144 kB\n\
+             Active(file):    131072 kB\n\
+             Inactive(file):   65536 kB\n\
+             SReclaimable:     32768 kB\n",
+        );
+        assert_eq!(
+            fallback.mem_available,
+            (262144 + 131072 + 65536 + 32768) * 1024
+        );
+        assert_eq!(size_in_mib(1024 * 1024 * 1024), 1024.0);
+    }
+
+    #[test]
+    fn storage_space_lines_have_vanillas_text_and_error_cases() {
+        let (key, value) = space_for_path("x", None);
+        assert_eq!(key, "Space in storage for x (MiB)");
+        assert_eq!(value, "<path not set>");
+        let bad = std::ffi::OsString::from("bad\0path");
+        let (_, value) = space_for_path("bad", Some(Path::new(&bad)));
+        assert_eq!(value, "<invalid path>");
+        assert_eq!(
+            space_text(512 * 1024 * 1024, 1024 * 1024 * 1024),
+            "available: 512.00, total: 1024.00"
+        );
+        let temp = std::env::temp_dir();
+        let (_, value) = space_for_path("tmp", Some(temp.as_path()));
+        assert!(
+            value.starts_with("available: ") && value.contains(", total: "),
+            "{value}"
+        );
+        let missing = temp.join(format!("horizon-no-such-crash-path-{}", std::process::id()));
+        let (_, value) = space_for_path("missing", Some(missing.as_path()));
+        assert_eq!(value, "ERR");
+        let keys: Vec<String> = storage_details().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            keys,
+            [
+                "Space in storage for tmpdir (MiB)",
+                "Space in storage for workdir (MiB)"
+            ]
+        );
     }
 }

@@ -306,7 +306,12 @@ impl GameplayAttributes {
         if out.biomes.get(CAN_PILLAGER_PATROL_SPAWN).is_none()
             && let Some(v) = read(data.join("tags/worldgen/biome/without_patrol_spawns.json"))
         {
-            for biome in v["values"].as_array().into_iter().flatten().filter_map(|b| b.as_str()) {
+            for biome in v["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| b.as_str())
+            {
                 out.biomes
                     .entry(CAN_PILLAGER_PATROL_SPAWN.into())
                     .or_default()

@@ -9,6 +9,7 @@ use horizon_client::{
     containers::{BlockEntity, FurnaceKind},
     hud::{HudBatch, Rect, rgba},
     items::ItemStack,
+    lang,
     menu::place::{PostPlace, Stacked},
     recipe_book::{Book, BookType, ClientBook, Collection, Entry, GhostTarget, Tab},
     recipe_book_screen::{
@@ -113,6 +114,20 @@ fn sprite(name: &str) -> String {
     format!("gui/sprites/recipe_book/{name}")
 }
 
+/// `RecipeBookComponent.pirateSpeechForThePeople`'s language switch: typing
+/// `excitedze` exactly in the recipe search selects pirate English (`en_pt`),
+/// when another language is in use and `en_pt` is available.
+fn pirate_language(
+    text: &str,
+    current: &str,
+    available: &[lang::LanguageInfo],
+) -> Option<&'static str> {
+    (text == "excitedze"
+        && current != "en_pt"
+        && available.iter().any(|language| language.code == "en_pt"))
+    .then_some("en_pt")
+}
+
 impl Game<'_> {
     /// The book the open screen has, if any.
     fn active_book(&self) -> Option<BookType> {
@@ -167,6 +182,28 @@ impl Game<'_> {
             s.reset_blink();
         }
     }
+    /// `RecipeBookComponent.pirateSpeechForThePeople`: typing `excitedze`
+    /// exactly in the search box switches to pirate English (`en_pt`) when
+    /// another language is selected and `en_pt` is available, saving the
+    /// option and loading its translations.
+    fn pirate_speech_for_the_people(&mut self) {
+        let value = match self.recipe_ui.search.as_ref() {
+            Some(search) if search.value == "excitedze" => search.value.clone(),
+            _ => return,
+        };
+        let current = lang::code();
+        if current == "en_pt" {
+            return;
+        }
+        let root = self.options.resources.clone();
+        let available = lang::available(&[&root]);
+        let Some(code) = pirate_language(&value, &current, &available) else {
+            return;
+        };
+        self.settings.language = code.to_owned();
+        self.load_language(code);
+        self.settings.save(&Self::options_path());
+    }
     /// Text typed (or one backspace) into the search box.
     pub(super) fn recipe_text(&mut self, text: Option<&str>, backspace: bool) {
         let Some(search) = self.recipe_ui.search.as_mut() else {
@@ -177,12 +214,14 @@ impl Game<'_> {
         } else if let Some(text) = text {
             search.insert_text(text);
         }
+        self.pirate_speech_for_the_people();
     }
     /// Ctrl+A/C/V/X in the search box.
     pub(super) fn recipe_shortcut(&mut self, shortcut: horizon_client::clipboard::EditShortcut) {
         if let Some(search) = self.recipe_ui.search.as_mut() {
             search.shortcut(shortcut, &mut self.clipboard);
         }
+        self.pirate_speech_for_the_people();
     }
     /// A key press while the search box has focus.
     pub(super) fn recipe_key(&mut self, event: &horizon_client_input::events::KeyInput) {
@@ -209,6 +248,7 @@ impl Game<'_> {
             search.insert_text(&text);
         }
         search.reset_blink();
+        self.pirate_speech_for_the_people();
     }
 
     /// `RecipeToast.addOrUpdate` for each display of the recipes just
@@ -929,7 +969,9 @@ impl Game<'_> {
         });
         Some((true, hovered))
     }
-    /// The grid, result and furnace slots clicks on which end a ghost recipe.
+    /// `CraftingRecipeBookComponent.isCraftingSlot` (and
+    /// `FurnaceRecipeBookComponent.isCraftingSlot`): the grid, result and
+    /// furnace slots: a click on them ends a ghost recipe.
     fn is_book_slot(&self, book: BookType, slot: usize) -> bool {
         match book {
             BookType::Crafting => (100..109).contains(&slot) || slot == 200,
@@ -1618,5 +1660,52 @@ fn sub_rect(r: Rect, [x, y, w, h]: [f32; 4]) -> Rect {
         v1: r.v0 + (y + h) * dv,
         w: w as u32,
         h: h as u32,
+    }
+}
+
+#[cfg(test)]
+mod pirate_speech_tests {
+    use super::pirate_language;
+    use horizon_client::lang::LanguageInfo;
+
+    fn language(code: &str) -> LanguageInfo {
+        LanguageInfo {
+            code: code.to_owned(),
+            name: String::new(),
+            region: String::new(),
+            bidirectional: false,
+        }
+    }
+
+    #[test]
+    fn excitedze_selects_pirate_english_only_when_available_and_not_selected() {
+        let languages = [language("en_us"), language("en_pt")];
+        assert_eq!(
+            pirate_language("excitedze", "en_us", &languages),
+            Some("en_pt")
+        );
+        // Already pirate English: nothing to switch or save.
+        assert_eq!(pirate_language("excitedze", "en_pt", &languages), None);
+        // The search text must be exactly `excitedze`.
+        for text in [
+            "excitedze ",
+            " excitedze",
+            "excitedz",
+            "EXCITEDZE",
+            "excitedze1",
+            "",
+        ] {
+            assert_eq!(
+                pirate_language(text, "en_us", &languages),
+                None,
+                "{text:?}"
+            );
+        }
+        // Without en_pt among the languages it is not selectable.
+        assert_eq!(
+            pirate_language("excitedze", "en_us", &[language("en_us")]),
+            None
+        );
+        assert_eq!(pirate_language("excitedze", "en_us", &[]), None);
     }
 }

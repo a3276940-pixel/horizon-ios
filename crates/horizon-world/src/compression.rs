@@ -31,6 +31,37 @@ impl TryFrom<u8> for Compression {
 }
 
 impl Compression {
+    /// The `region-file-compression` names vanilla accepts
+    /// (`RegionFileVersion`'s registered option names).
+    pub const OPTION_NAMES: [&str; 4] = ["deflate", "gzip", "lz4", "none"];
+
+    /// `RegionFileVersion`'s `VERSIONS_BY_NAME` lookup.
+    pub fn from_option_name(name: &str) -> Option<Self> {
+        match name {
+            "gzip" => Some(Self::Gzip),
+            "deflate" => Some(Self::Zlib),
+            "none" => Some(Self::None),
+            "lz4" => Some(Self::Lz4),
+            _ => None,
+        }
+    }
+
+    /// `RegionFileVersion.configure`: a registered option name selects its
+    /// codec; any other value logs vanilla's error and keeps `current`
+    /// (deflate by default).
+    pub fn configure(name: &str, current: Self) -> Self {
+        match Self::from_option_name(name) {
+            Some(codec) => codec,
+            None => {
+                log::error!(
+                    "Invalid `region-file-compression` value `{name}` in server.properties. Please use one of: {}",
+                    Self::OPTION_NAMES.join(", ")
+                );
+                current
+            }
+        }
+    }
+
     pub fn decode(self, bytes: &[u8], max_output: usize) -> io::Result<Vec<u8>> {
         let mut output = Vec::new();
         self.decode_into(bytes, max_output, &mut output)?;
@@ -316,6 +347,49 @@ mod tests {
             ))
             .unwrap(),
             [0; 16]
+        );
+    }
+    /// RegionFileVersion.configure: each property name selects its codec, and
+    /// an unknown name logs and keeps the current codec (deflate at startup).
+    #[test]
+    fn region_file_compression_names_select_codecs_and_keep_current_on_invalid() {
+        assert_eq!(
+            Compression::from_option_name("deflate"),
+            Some(Compression::Zlib)
+        );
+        assert_eq!(
+            Compression::from_option_name("gzip"),
+            Some(Compression::Gzip)
+        );
+        assert_eq!(
+            Compression::from_option_name("lz4"),
+            Some(Compression::Lz4)
+        );
+        assert_eq!(
+            Compression::from_option_name("none"),
+            Some(Compression::None)
+        );
+        assert!(Compression::from_option_name("zlib").is_none());
+        assert!(Compression::from_option_name("LZ4").is_none());
+        for (name, codec) in [
+            ("deflate", Compression::Zlib),
+            ("gzip", Compression::Gzip),
+            ("lz4", Compression::Lz4),
+            ("none", Compression::None),
+        ] {
+            assert_eq!(
+                Compression::configure(name, Compression::Zlib),
+                codec,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            Compression::configure("bogus", Compression::Lz4),
+            Compression::Lz4
+        );
+        assert_eq!(
+            Compression::configure("bogus", Compression::Zlib),
+            Compression::Zlib
         );
     }
     #[test]

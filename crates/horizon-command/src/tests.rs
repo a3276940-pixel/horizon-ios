@@ -282,6 +282,54 @@ fn suggestions_like_vanilla() {
         ["dark_red", "red", "reset"]
     );
 }
+
+/// A failed terminal character at EOF is stored like one before the end, so
+/// the parser's completion list keeps the next terminal (brackets, suffixes,
+/// parentheses, quotes) after an argument that already parsed.
+#[test]
+fn suggestions_at_end_of_arguments_include_the_next_terminal() {
+    // ItemPredicateArgument: `[` is the next terminal after an item or `*`.
+    assert_eq!(suggestions("clear @s minecraft:stone"), ["["]);
+    assert_eq!(suggestions("clear @s *"), ["["]);
+    let clear = suggestions("clear @s ");
+    let first_two: Vec<&str> = clear.iter().take(2).map(String::as_str).collect();
+    assert_eq!(first_two, ["#", "*"]);
+    assert!(clear.contains(&"minecraft:stone".to_owned()));
+
+    // SNBT literals: the number suffixes and delimiters of the next term.
+    assert_eq!(
+        suggestions("data modify entity @s foo insert 0 value 1"),
+        [".", "b", "B", "d", "D", "e", "E", "f", "F", "i", "I", "l", "L", "s", "S", "u", "U"]
+    );
+    assert_eq!(
+        suggestions("data modify entity @s foo insert 0 value 0"),
+        [
+            ".", "b", "B", "d", "D", "e", "E", "f", "F", "i", "I", "l", "L", "s", "S", "u", "U",
+            "x", "X"
+        ]
+    );
+    assert_eq!(
+        suggestions("data modify entity @s foo insert 0 value 1.5"),
+        ["d", "D", "e", "E", "f", "F"]
+    );
+    assert_eq!(
+        suggestions("data modify entity @s foo insert 0 value 1s"),
+        ["b", "B", "i", "I", "l", "L", "s", "S"]
+    );
+
+    // Text components: the unquoted-string builtin call, quote starts and
+    // escapes, and the closing bracket of a list.
+    assert_eq!(suggestions("bossbar add minecraft:stone true"), ["("]);
+    assert_eq!(
+        suggestions("bossbar add minecraft:stone \""),
+        ["\"", "'", "\\"]
+    );
+    assert_eq!(
+        suggestions("bossbar add minecraft:stone [{\"text\":\"a\"},"),
+        ["]"]
+    );
+    assert_eq!(suggestions("team add word extra"), ["("]);
+}
 /// ClientSuggestionProvider: block and column positions offer the targeted
 /// block (`getRelevantCoordinates`), `Vec3` and `Vec2` the exact hit point
 /// with two decimals (`getAbsoluteCoordinates`); with no block hit, `~`.
@@ -1159,4 +1207,235 @@ fn deeply_nested_execute_run_is_rejected_not_overflowed() {
 fn shallow_execute_run_still_parses() {
     assert!(run("execute if entity @s run say hi").is_ok());
     assert!(run("execute as @a at @s run tp @s 0 0 0").is_ok());
+}
+
+/// `GameType.isValidId`: only the four game mode ids 0..=3 are valid, and
+/// `GameMode::id` is the inverse of `from_name` for every mode.
+#[test]
+fn game_mode_ids_match_vanilla_game_types() {
+    assert!(GameMode::is_valid_id(0) && GameMode::is_valid_id(3));
+    assert!(!GameMode::is_valid_id(-1));
+    assert!(!GameMode::is_valid_id(4));
+    for mode in GameMode::ALL {
+        assert!(GameMode::is_valid_id(mode.id()));
+        assert_eq!(GameMode::from_name(mode.name()), Some(mode));
+    }
+    assert_eq!(
+        GameMode::ALL.map(GameMode::id),
+        [0, 1, 2, 3],
+        "GameType.SURVIVAL .. SPECTATOR ids"
+    );
+}
+
+#[test]
+fn recipe_suggestions_offer_only_the_wildcard_in_the_oracle() {
+    // RecipeCommand uses ResourceKeyArgument.key(Registries.RECIPE). The
+    // parity oracle's Src lacks the RECIPE registry, so only `*` is suggested
+    // here; a real 1.21.5 server suggests all 1373 recipe ids as well.
+    let mut reg = reg();
+    reg.learnable_recipes = vec!["minecraft:stick".into(), "minecraft:planks".into()];
+    let d = vanilla::dispatcher();
+    let suggest = |input: &str| -> Vec<String> {
+        let parse = d.parse(input, &reg);
+        d.suggestions(&parse, input.len(), &reg)
+            .1
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    };
+    assert_eq!(suggest("recipe give @s "), ["*"]);
+    assert_eq!(suggest("recipe take @s "), ["*"]);
+    assert!(suggest("recipe give @s minecraft:stick").is_empty());
+}
+
+#[test]
+fn player_selectors_limit_the_type_option() {
+    for (line, cursor) in [
+        ("execute if entity @a[type=player]", 25),
+        ("execute if entity @p[type=zombie]", 25),
+        ("execute if entity @r[type=!player]", 25),
+        ("execute if entity @e[type=pig,type=!pig]", 34),
+        ("execute if entity @e[type=!pig,type=pig]", 36),
+        ("execute if entity @e[type=!pig,type=#tag]", 36),
+        ("execute if entity @e[type=pig,type=#tag]", 34),
+    ] {
+        let e = run(line).unwrap_err();
+        assert_eq!(
+            e.message.plain(),
+            "argument.entity.options.inapplicable",
+            "{line}"
+        );
+        assert_eq!(e.cursor, cursor, "{line}");
+    }
+    assert!(run("execute if entity @e[type=pig]").is_ok());
+    assert!(run("execute if entity @s[type=pig]").is_ok());
+    assert!(run("execute if entity @e[type=!pig,type=!zombie]").is_ok());
+    assert!(run("execute if entity @e[type=!pig,type=!pig]").is_ok());
+    assert!(run("execute if entity @e[type=#tag,type=pig]").is_ok());
+}
+
+#[test]
+fn selector_option_errors_report_after_the_option_key() {
+    let reg = reg();
+    for (text, key, cursor) in [
+        ("@e[a=1]", "argument.entity.options.unknown", 3),
+        ("@e[limit]", "argument.entity.options.valueless", 3),
+        ("@e[team]", "argument.entity.options.valueless", 3),
+        ("@a[type=player]", "argument.entity.options.inapplicable", 7),
+        (
+            "@e[type=pig,type=!pig]",
+            "argument.entity.options.inapplicable",
+            16,
+        ),
+        (
+            "@e[type=!pig,type=pig]",
+            "argument.entity.options.inapplicable",
+            18,
+        ),
+    ] {
+        let mut r = Reader::new(text);
+        let e = selector::parse(&mut r, &reg, true).unwrap_err();
+        assert_eq!(e.key, key, "{text}");
+        assert_eq!(e.cursor, cursor, "{text}");
+    }
+    assert!(selector::parse(&mut Reader::new("@e[team=!red,team=blue]"), &reg, true).is_ok());
+}
+
+#[test]
+fn block_property_missing_value_orders_its_arguments() {
+    let e = run("setblock 1 2 3 oak_stairs[facing]").unwrap_err();
+    assert_eq!(e.key, "argument.block.property.novalue");
+    let c = e.message.component();
+    assert_eq!(c["translate"], "argument.block.property.novalue");
+    assert_eq!(c["with"][0]["text"], "minecraft:oak_stairs");
+    assert_eq!(c["with"][1]["text"], "facing");
+}
+
+#[test]
+fn component_nbt_sources_and_content_types_match_1215() {
+    let decode = |text: &str| {
+        let (tag, _) = horizon_world::nbt::parse_snbt(text).unwrap();
+        component::decode(&tag)
+    };
+    assert_eq!(decode(r#"{"nbt":"a","entity":"@x"}"#), Ok(()));
+    assert_eq!(decode(r#"{"nbt":"a","block":"not a pos"}"#), Ok(()));
+    assert_eq!(decode(r#"{"nbt":"a[","entity":"@s"}"#), Ok(()));
+    assert_eq!(decode(r#"{"nbt":"a","entity":"@s","separator":5}"#), Ok(()));
+    assert_eq!(decode(r#"{"nbt":"a","entity":5,"storage":"a:b"}"#), Ok(()));
+    assert_eq!(decode(r#"{"nbt":"a","source":"storage","storage":"a:b"}"#), Ok(()));
+    assert_eq!(decode(r#"{"nbt":"a","storage":"..:x"}"#), Ok(()));
+    assert!(decode(r#"{"nbt":"a","source":"storage","entity":"@s"}"#).is_err());
+    assert!(decode(r#"{"nbt":"a"}"#).is_err());
+    assert!(
+        decode(r#"{"nbt":"a","storage":"Bad"}"#)
+            .unwrap_err()
+            .contains("No matching codec found")
+    );
+    assert!(
+        decode(r#"{"object":"atlas","sprite":"item/porkchop"}"#)
+            .unwrap_err()
+            .contains("No matching codec found")
+    );
+    assert!(
+        decode(r#"{"type":"nope"}"#)
+            .unwrap_err()
+            .contains("Unknown element name:nope")
+    );
+}
+
+#[test]
+fn component_1215_content_style_and_nested_codecs() {
+    let decode = |text: &str| {
+        let (tag, _) = horizon_world::nbt::parse_snbt(text).unwrap();
+        component::decode(&tag)
+    };
+    // Typed content errors are the content codec's own errors.
+    assert!(
+        decode(r#"{"type":"text"}"#)
+            .unwrap_err()
+            .contains("No key text in MapLike[{type:\"text\"}]")
+    );
+    assert!(
+        decode(r#"{"type":"selector","selector":"@x"}"#)
+            .unwrap_err()
+            .contains(
+                "Invalid selector component: @x: argument.entity.selector.unknown at position 1: @<--[HERE]"
+            )
+    );
+    // Selector accepts trailing text after a valid selector.
+    assert_eq!(decode(r#"{"selector":"@a extra"}"#), Ok(()));
+    // Click event actions, missing action error, and style fields.
+    assert_eq!(
+        decode(r#"{"text":"x","click_event":{"action":"custom","id":"a:b"}}"#),
+        Err("Unknown element name:custom".into())
+    );
+    assert_eq!(
+        decode(r#"{"text":"x","click_event":{"url":"https://a.b"}}"#),
+        Err(r#"Input does not contain a key [action]: MapLike[{url:"https://a.b"}]"#.into())
+    );
+    assert_eq!(decode(r#"{"text":"x","shadow_color":-1}"#), Ok(()));
+    assert_eq!(
+        decode(r#"{"text":"x","shadow_color":[1.0,0.0,0.0,1.0]}"#),
+        Ok(())
+    );
+    assert!(decode(r#"{"text":"x","shadow_color":"red"}"#).is_err());
+    // Translatable fallback is lenient; with elements are validated.
+    assert_eq!(decode(r#"{"translate":"x","fallback":5}"#), Ok(()));
+    assert_eq!(decode(r#"{"translate":"x","with":[1,true,"a"]}"#), Ok(()));
+    assert!(
+        decode(r#"{"translate":"x","with":[{"bad":1}]}"#)
+            .unwrap_err()
+            .contains("No matching codec found")
+    );
+    // non_empty_list counts partial element errors as contents.
+    assert_eq!(
+        decode(r#"{"text":"x","extra":[{"text":"x","color":"nope"}]}"#),
+        Err("Invalid color name: nope".into())
+    );
+}
+
+#[test]
+fn block_particle_accepts_block_state_nbt_and_trailing_space_reaches_dispatcher() {
+    assert!(run("particle minecraft:block{block_state:{Name:\"minecraft:stone\"}} ~ ~ ~").is_ok());
+    assert!(run(
+        "particle minecraft:block{block_state:{Name:\"minecraft:oak_stairs\",Properties:{facing:\"north\"}}} ~ ~ ~"
+    )
+    .is_ok());
+    assert!(run("particle minecraft:block{block_state:{Name:\"minecraft:stone\",Properties:5}} ~ ~ ~").is_ok());
+    assert!(run("particle minecraft:block{block_state:\"stone\"} ~ ~ ~").is_ok());
+    assert!(run("particle minecraft:flash{} ~ ~ ~").is_ok());
+    let invalid = |line: &str| -> String {
+        let e = run(line).unwrap_err();
+        e.message.component()["with"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        invalid("particle minecraft:block{block_state:\"minecraft:nope\"}"),
+        r#"Failed to parse either. First: Not a map: "minecraft:nope"; Second: Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: minecraft:nope"#
+    );
+    assert_eq!(
+        invalid("particle minecraft:block{block_state:\"Bad\"}"),
+        r#"Failed to parse either. First: Not a map: "Bad"; Second: Not a valid resource location: Bad Non [a-z0-9/._-] character in path of location: minecraft:Bad"#
+    );
+    assert_eq!(
+        invalid("particle minecraft:block{block_state:{}}"),
+        "Failed to parse either. First: Input does not contain a key [Name]: MapLike[{}]; Second: Not a string"
+    );
+    assert_eq!(
+        invalid("particle minecraft:block{block_state:{Name:5}}"),
+        "Failed to parse either. First: Not a string; Second: Not a string"
+    );
+    assert_eq!(
+        invalid("particle minecraft:block{block_state:5}"),
+        "Failed to parse either. First: Not a map: 5; Second: Not a string"
+    );
+    assert_eq!(
+        invalid("particle minecraft:block{block_state:{Name:\"minecraft:nope\"}}"),
+        "Failed to parse either. First: Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: minecraft:nope; Second: Not a string"
+    );
+    let e = run("particle minecraft:block{block_state:{Name:\"minecraft:stone\"}} ").unwrap_err();
+    assert_eq!(e.message.plain(), "command.unknown.argument");
+    assert_eq!(e.cursor, 62);
 }

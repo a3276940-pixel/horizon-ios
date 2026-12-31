@@ -1,4 +1,4 @@
-"""The test arrangement of tools/test_save_roundtrip_parity.py: one of every vanilla 26.3
+"""The test arrangement of tools/test_save_roundtrip_parity.py: one of every vanilla 1.21.5
 block entity type and many entity types, placed by console commands in a flat world.
 
 BLOCK_ENTITIES entries are (block id and states, block entity NBT in SNBT or '').
@@ -43,16 +43,17 @@ FULL = [
     ('soul_campfire', ''),
     ('chiseled_bookshelf', '{Items:[{Slot:0b,id:"minecraft:book",count:1},{Slot:3b,id:"minecraft:book",count:1}],'
                            'last_interacted_slot:3}'),
-    ('oak_shelf', f'{{Items:[{APPLE}],align_items_to_bottom:1b}}'),
     ('crafter', f'{{crafting_ticks_remaining:3,disabled_slots:[I;2,4],triggered:1,Items:[{APPLE}]}}'),
-    ('decorated_pot', '{sherds:{back:"minecraft:brick",left:"minecraft:brick",right:"minecraft:angler_pottery_sherd",'
-                      'front:{id:"minecraft:brick"}},item:{id:"minecraft:diamond",count:2}}'),
+    ('decorated_pot', '{sherds:["minecraft:brick","minecraft:brick","minecraft:angler_pottery_sherd","minecraft:brick"],'
+                      'item:{id:"minecraft:diamond",count:2}}'),
     ('suspicious_sand', '{item:{id:"minecraft:diamond",count:1}}'),
     ('suspicious_gravel', f'{{{LOOT}}}'),
     ('jukebox', '{RecordItem:{id:"minecraft:music_disc_13",count:1},ticks_since_song_started:5L}'),
     ('lectern', f'{{Book:{BOOK},Page:1}}'),
     ('beacon', f'{{Levels:0,primary_effect:"minecraft:speed",secondary_effect:"minecraft:regeneration",{NAME}}}'),
     ('bell', ''),
+    # 1.21.5 keeps a block entity for each half of a bed (removed in 26.x).
+    ('red_bed[facing=north,part=foot]', ''),
     ('white_banner', '{patterns:[{pattern:"minecraft:stripe_top",color:"red"},'
                      '{pattern:"minecraft:creeper",color:"black"}],CustomName:{text:"Flag"}}'),
     ('skeleton_skull', '{note_block_sound:"minecraft:block.note_block.imitate.skeleton",custom_name:{text:"Skully"}}'),
@@ -75,7 +76,7 @@ FULL = [
     ('command_block', f'{{Command:"say hi",auto:1b,TrackOutput:0b,{NAME}}}'),
     ('chain_command_block', '{Command:"say chain",conditionMet:1b}'),
     ('comparator', '{OutputSignal:5}'),
-    ('conduit', ''),
+    ('conduit[waterlogged=false]', ''),
     ('daylight_detector', ''),
     ('enchanting_table', f'{{{NAME}}}'),
     ('end_gateway', '{Age:20L,exit_portal:[I;0,70,0],ExactTeleport:1b}'),
@@ -93,8 +94,6 @@ FULL = [
     ('bee_nest', ''),
     ('test_block', '{mode:"accept",message:"hello",powered:1b}'),
     ('test_instance_block', ''),
-    ('copper_golem_statue', ''),
-    ('potent_sulfur', '{countdown:7}'),
 ]
 
 # The same blocks with no NBT: vanilla fills every field with its default, which
@@ -108,36 +107,38 @@ ENTITIES = [
     ('villager', 'VillagerData:{profession:"minecraft:farmer",level:2,type:"minecraft:plains"},Xp:15,'
                  'Offers:{Recipes:[{buy:{id:"minecraft:wheat",count:20},sell:{id:"minecraft:emerald",count:1},'
                  'maxUses:16,uses:2,xp:2,priceMultiplier:0.05f,demand:0}]}'),
-    ('zombie', 'IsBaby:1b,ArmorItems:[{},{},{},{id:"minecraft:iron_helmet",count:1}],HandItems:[{id:"minecraft:iron_sword",count:1},{}]'),
+    ('zombie', 'IsBaby:1b,equipment:{head:{id:"minecraft:iron_helmet",count:1},mainhand:{id:"minecraft:iron_sword",count:1}}'),
     ('skeleton', ''), ('creeper', 'powered:1b,Fuse:20s'), ('spider', ''), ('enderman', ''),
     ('bee', 'HasNectar:1b,Anger:0'), ('axolotl', 'Variant:2'), ('frog', ''), ('fox', 'Type:"snow"'),
     ('parrot', 'Variant:3'), ('llama', 'Strength:3,Variant:1'), ('rabbit', 'RabbitType:2'),
     ('allay', ''), ('iron_golem', 'PlayerCreated:1b'), ('snow_golem', 'Pumpkin:0b'),
-    ('armor_stand', 'ShowArms:1b,Small:1b,Pose:{Head:[10f,20f,30f]},ArmorItems:[{},{},{},{id:"minecraft:diamond_helmet",count:1}]'),
+    ('armor_stand', 'ShowArms:1b,Small:1b,Pose:{Head:[10f,20f,30f]},equipment:{head:{id:"minecraft:diamond_helmet",count:1}}'),
     ('item', 'Item:{id:"minecraft:diamond",count:5},Age:100,PickupDelay:20s'),
     ('experience_orb', 'Value:7s,Age:30s'),
     ('item_frame', 'Facing:3b,Item:{id:"minecraft:apple",count:1},ItemRotation:2b,ItemDropChance:0.5f'),
     ('glow_item_frame', 'Facing:2b'),
-    ('painting', 'Facing:3b,variant:"minecraft:kebab"'),
+    ('painting', 'facing:3b,variant:"minecraft:kebab"'),
     ('arrow', 'inGround:1b,life:5s,damage:2.0d'),
     # Time starts far below 600, after which FallingBlockEntity drops itself as an item.
-    ('falling_block', 'BlockState:{id:"minecraft:anvil",properties:{facing:"east"}},Time:-100000,HurtEntities:1b,FallHurtAmount:2f'),
-    ('tnt', 'fuse:50s,block_state:{id:"minecraft:tnt",properties:{unstable:"true"}}'),
-    ('oak_boat', ''), ('chest_boat', ''),
+    ('falling_block', 'BlockState:{Name:"minecraft:anvil",Properties:{facing:"east"}},Time:-100000,HurtEntities:1b,FallHurtAmount:2f'),
+    # Fuse 20000 keeps it primed: 50 ticks (2.5 s) exploded before the save.
+    ('tnt', 'fuse:20000s,block_state:{Name:"minecraft:tnt",Properties:{unstable:"true"}}'),
+    ('oak_boat', ''), ('oak_chest_boat', ''),
     ('minecart', ''), ('chest_minecart', 'Items:[{Slot:0b,id:"minecraft:apple",count:2}]'),
     ('hopper_minecart', ''), ('furnace_minecart', 'Fuel:100s'), ('tnt_minecart', 'TNTFuse:-1'),
     ('text_display', 'text:{text:"Hello"},billboard:"center",line_width:100,background:1234,alignment:"left"'),
-    ('block_display', 'block_state:{id:"minecraft:oak_stairs",properties:{facing:"east"}},transformation:{translation:[1f,0f,0f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],scale:[2f,2f,2f]}'),
+    ('block_display', 'block_state:{Name:"minecraft:oak_stairs",Properties:{facing:"east"}},transformation:{translation:[1f,0f,0f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],scale:[2f,2f,2f]}'),
     ('item_display', 'item:{id:"minecraft:stone",count:1},item_display:"head"'),
     ('interaction', 'width:2f,height:3f,response:1b'),
     ('marker', 'data:{a:1,b:"two"}'),
-    ('area_effect_cloud', 'Radius:3f,Duration:200,Particle:{type:"minecraft:entity_effect",color:16711680},Potion:"minecraft:poison"'),
+    # Duration is ticks before it vanishes: 200 (10 s) expired before the save.
+    ('area_effect_cloud', 'Radius:3f,Duration:20000,Particle:{type:"minecraft:entity_effect",color:16711680},potion_contents:{potion:"minecraft:poison"}'),
     ('end_crystal', 'ShowBottom:0b'),
     ('snowball', ''), ('ender_pearl', ''), ('small_fireball', ''), ('wither_skull', 'dangerous:1b'),
-    ('glow_squid', ''), ('turtle', 'HomePosX:1,HomePosY:-60,HomePosZ:1,HasEgg:1b'),
+    ('glow_squid', ''), ('turtle', 'home_pos:[I;1,-60,1],has_egg:1b'),
     ('ghast', ''), ('piglin', ''), ('hoglin', ''), ('strider', 'Saddle:1b'), ('warden', ''),
     ('trader_llama', ''), ('mooshroom', 'Type:"brown"'), ('panda', 'MainGene:"lazy"'),
-    ('copper_golem', ''), ('creaking', ''),
+    ('creaking', ''),
     # Riders (an entity saves inside its vehicle). The riders
     # have their own UUIDs, so a dropped or reordered one shows in the vehicle's Passengers diff.
     ('pig', 'Passengers:[{id:"minecraft:zombie",UUID:[I;28673,0,0,1],NoAI:1b,Silent:1b,NoGravity:1b,Invulnerable:1b}]'),
@@ -148,14 +149,24 @@ ENTITIES = [
 
 # Leads. A leashed mob saves `leash` as [I;x,y,z] (a fence knot at that block) or
 # {UUID:[I;..]} (a holder entity); vanilla restores the holder on the first tick after
-# loading and drops the lead if the holder is not found, so the knot and the holder
-# are summoned first, with fixed UUIDs, and within a few blocks of what they hold.
-# SETBLOCKS run before the entities.
-SETBLOCKS = ['setblock 40 -60 40 minecraft:oak_fence']
+# loading and drops the lead if the holder is not found, so the fence and the holder
+# are placed first, with fixed UUIDs, and within a few blocks of what they hold.
+# 1.21.5 registers LeashKnot `.noSave()`, so a knot entity never reaches the save: a
+# marker takes its list slot to keep the fixed UUID numbering, while the cow's
+# block-position leash on the oak fence and the oak boat's entity-holder leash to the
+# pig still exercise both leash encodings.
+# SETBLOCKS run before the entities; the stone blocks are the supports behind the
+# item frames and painting, which break on their first survives() check without them.
+SETBLOCKS = [
+    'setblock 40 -60 40 minecraft:oak_fence',
+    'setblock 21 -60 41 minecraft:stone',  # behind item_frame E26, Facing 3 (south)
+    'setblock 24 -60 43 minecraft:stone',  # behind glow_item_frame E27, Facing 2 (north)
+    'setblock 26 -60 42 minecraft:stone',  # behind painting E28, facing 3 (east, 2D)
+]
 _NOAI = 'NoAI:1b,Silent:1b,NoGravity:1b,Invulnerable:1b'
 _first = len(ENTITIES)
 ENTITIES += [
-    ('leash_knot', 'block_pos:[I;40,-60,40],Pos:[40.5d,-59.5d,40.5d]'),
+    ('marker', 'Pos:[40.5d,-59.5d,40.5d]'),
     ('cow', 'Pos:[42.5d,-60.0d,40.5d],leash:[I;40,-60,40]'),
     ('pig', 'Pos:[44.5d,-60.0d,44.5d]'),
     ('oak_boat', f'Pos:[44.5d,-60.0d,42.5d],leash:{{UUID:[I;28672,0,0,{_first + 2}]}}'),

@@ -124,6 +124,15 @@ impl ChunkPos {
     pub const fn region_local(self) -> (u8, u8) {
         ((self.x & 31) as u8, (self.z & 31) as u8)
     }
+
+    /// `ChunkPos.maxFromRegion`: the chunk at the positive corner of region
+    /// `(region_x, region_z)`, `(region_x << 5) + 31` with Java's wrapping add.
+    pub const fn max_from_region(region_x: i32, region_z: i32) -> Self {
+        Self::new(
+            (region_x << 5).wrapping_add(31),
+            (region_z << 5).wrapping_add(31),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -146,6 +155,12 @@ mod tests {
         }
         assert_eq!(ChunkPos::new(-1, -33).region(), ChunkPos::new(-1, -2));
         assert_eq!(ChunkPos::new(-1, -33).region_local(), (31, 31));
+        assert_eq!(ChunkPos::max_from_region(0, 0), ChunkPos::new(31, 31));
+        assert_eq!(ChunkPos::max_from_region(-1, -2), ChunkPos::new(-1, -33));
+        assert_eq!(
+            ChunkPos::max_from_region(1 << 26, 0).x,
+            i32::MIN.wrapping_add(31)
+        );
     }
 
     #[test]

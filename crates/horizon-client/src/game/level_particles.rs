@@ -11,6 +11,12 @@ use horizon_core::{geometry::trig, position::BlockPos, random::RandomSource};
 use horizon_world::level::LevelEvent;
 use horizon_world::registry::BlockStateId;
 
+/// `(random.nextFloat() - random.nextFloat()) * spread + 1.0F`, as the level
+/// event handler pitches these sounds.
+fn pitch_jitter(random: &mut impl RandomSource, spread: f32) -> f32 {
+    (random.next_float() - random.next_float()) * spread + 1.0
+}
+
 impl Game<'_> {
     pub(super) fn dragon_egg_particles(&mut self, pos: [i32; 3], data: i32) {
         self.particles.block_teleportation(pos, data, [16, 8, 16]);
@@ -426,6 +432,106 @@ impl Game<'_> {
                 velocity,
             );
         }
+        // LevelEventHandler plays the break sound after the particles, at
+        // the block center, pitched by the client level's random.
+        let pitch = self.particles.level_random().next_float() * 0.1 + 0.9;
+        self.audio.play_unshared(
+            "minecraft:entity.splash_potion.break",
+            Some([
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            ]),
+            1.0,
+            pitch,
+        );
+    }
+    /// `LevelEventHandler.levelEvent` sounds not handled by another arm:
+    /// dispenser and crafter clicks/launches/shots (with their smoke), the
+    /// mob level-event sounds (ghast, dragon, blaze, doors, wither, bat,
+    /// phantom, conversions), brewing stand, and the dragon summon roar.
+    /// Each client plays these from the level event itself; nothing is captured
+    /// for the server to broadcast as a duplicate sound packet.
+    pub(super) fn level_event_sound(&mut self, id: i32, pos: BlockPos, data: i32) {
+        if matches!(
+            id,
+            1000 | 1001 | 1002 | 1004 | 1018 | 1049 | 1050 | 1051 | 2000 | 2010
+        ) {
+            let capture = self.audio.capture.take();
+            self.dispenser_event(id, (pos.x, pos.y, pos.z), data);
+            self.audio.capture = capture;
+            return;
+        }
+        let center = Some([
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ]);
+        let (name, volume, pitch) = match id {
+            1015 => (
+                "minecraft:entity.ghast.warn",
+                10.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1016 => (
+                "minecraft:entity.ghast.shoot",
+                10.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1017 => (
+                "minecraft:entity.ender_dragon.shoot",
+                10.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1020 => (
+                "minecraft:entity.zombie.attack_iron_door",
+                2.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1022 => (
+                "minecraft:entity.wither.break_block",
+                2.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1024 => (
+                "minecraft:entity.wither.shoot",
+                2.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1025 => (
+                "minecraft:entity.bat.takeoff",
+                0.05,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1035 => ("minecraft:block.brewing_stand.brew", 1.0, 1.0),
+            1039 => (
+                "minecraft:entity.phantom.bite",
+                0.3,
+                self.particles.level_random().next_float() * 0.1 + 0.9,
+            ),
+            1040 => (
+                "minecraft:entity.zombie.converted_to_drowned",
+                2.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1041 => (
+                "minecraft:entity.husk.converted_to_zombie",
+                2.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            1048 => (
+                "minecraft:entity.skeleton.converted_to_stray",
+                2.0,
+                pitch_jitter(self.particles.level_random(), 0.2),
+            ),
+            3001 => (
+                "minecraft:entity.ender_dragon.growl",
+                64.0,
+                self.particles.level_random().next_float() * 0.3 + 0.8,
+            ),
+            _ => return,
+        };
+        self.audio.play_unshared(name, center, volume, pitch);
     }
     /// Queue and play level event `id` at `pos` (`Level.levelEvent`).
     pub(super) fn level_event_at(&mut self, id: i32, pos: [i32; 3], data: i32) {

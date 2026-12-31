@@ -53,7 +53,7 @@ public final class VanillaGhostRecipeOracle {
         RecipeManager recipes = new RecipeManager(ParityData.lookup);
         recipes.finalizeRecipeLoading(FeatureFlags.VANILLA_SET);
         VanillaMenuOracle.recipes = recipes;
-        ContextMap context = ContextMap.builder().set(SlotDisplayContext.REGISTRIES, ParityData.access).buildAndValidate(SlotDisplayContext.CONTEXT);
+        ContextMap context = new ContextMap.Builder().withParameter(SlotDisplayContext.REGISTRIES, ParityData.lookup).withOptionalParameter(SlotDisplayContext.FUEL_VALUES, net.minecraft.world.level.block.entity.FuelValues.vanillaBurnTimes(ParityData.lookup, FeatureFlags.VANILLA_SET)).create(SlotDisplayContext.CONTEXT);
         Field ghostField = GhostSlots.class.getDeclaredField("ingredients");
         ghostField.setAccessible(true);
         Field menuField = RecipeBookComponent.class.getDeclaredField("menu");

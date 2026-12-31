@@ -65,7 +65,15 @@ impl Game<'_> {
         };
         let value: serde_json::Value =
             serde_json::from_str(json).map_err(|e| err("argument.component.invalid", &[&e]))?;
-        if let Some(message) = invalid_selector(&value, &self.ui.registries) {
+        self.resolve_component_value(&value)
+    }
+    /// A parsed component with its selectors, scores and nbt contents resolved
+    /// for the current command source (`ComponentUtils.updateForEntity`).
+    pub(in crate::game) fn resolve_component_value(
+        &mut self,
+        value: &serde_json::Value,
+    ) -> R<Text> {
+        if let Some(message) = invalid_selector(value, &self.ui.registries) {
             return Err(err("argument.component.invalid", &[&message]));
         }
         // NbtContents.resolve: the path's values in the entity, block or
@@ -93,7 +101,7 @@ impl Game<'_> {
                     _ => {}
                 }
             }
-            walk(&value, &mut collect);
+            walk(value, &mut collect);
         }
         let mut resolved: Vec<(serde_json::Map<String, serde_json::Value>, Text)> = Vec::new();
         for o in nbt_values.into_inner() {
@@ -106,11 +114,9 @@ impl Game<'_> {
         }
         let mut resolve = |raw: &str| -> Text {
             let mut reader = horizon_client::command::Reader::new(raw);
-            let entities = horizon_client::command::args::ArgType::Entity {
-                single: false,
-                players: false,
-            };
-            let Ok(Arg::Entity(sel)) = entities.parse(&mut reader, &self.ui.registries) else {
+            let Ok(sel) =
+                horizon_client::command::selector::parse(&mut reader, &self.ui.registries, true)
+            else {
                 return Text::literal(raw);
             };
             let found = self.select(&sel);
@@ -124,7 +130,7 @@ impl Game<'_> {
             out
         };
         Ok(horizon_client::component::to_text_with(
-            &value,
+            value,
             &mut resolve,
             &mut |o| {
                 resolved
@@ -135,7 +141,7 @@ impl Game<'_> {
         ))
     }
     /// The text of a `score` component (ScoreContents.resolve): the named
-    /// holder's score, `*` being the player the command runs for.
+    /// holder's score; `*` is the source's entity, none for a null source.
     fn resolve_score_component(
         &mut self,
         o: &serde_json::Map<String, serde_json::Value>,
@@ -149,12 +155,9 @@ impl Game<'_> {
         // findTargetName: a selector that matches one entity is that entity,
         // one that matches none is just the name.
         let mut reader = horizon_client::command::Reader::new(name);
-        let ty = horizon_client::command::args::ArgType::Entity {
-            single: false,
-            players: false,
-        };
         let mut holder = name.to_owned();
-        if let Ok(Arg::Entity(sel)) = ty.parse(&mut reader, &self.ui.registries)
+        if let Ok(sel) =
+            horizon_client::command::selector::parse(&mut reader, &self.ui.registries, true)
             && !reader.can_read()
         {
             let found = self.select(&sel);
@@ -166,7 +169,16 @@ impl Game<'_> {
             }
         }
         if holder == "*" {
-            holder = self.acting_player_name().to_owned();
+            // ScoreContents.resolve: the entity the source runs as, none for
+            // a source without one (a sign's load source).
+            let entity = match self.command_source {
+                Some(source) => source.entity,
+                None => self.player.is_some().then_some(Target::Player),
+            };
+            let Some(name) = entity.and_then(|t| self.holder_name(t)) else {
+                return Ok(Text::empty());
+            };
+            holder = name;
         }
         let board = &self.score.board;
         let (Some(objective), Some(score)) =
@@ -189,11 +201,9 @@ impl Game<'_> {
         let mut sources: Vec<Tag> = Vec::new();
         if let Some(sel) = o.get("entity").and_then(|v| v.as_str()) {
             let mut reader = horizon_client::command::Reader::new(sel);
-            let ty = horizon_client::command::args::ArgType::Entity {
-                single: false,
-                players: false,
-            };
-            if let Ok(Arg::Entity(s)) = ty.parse(&mut reader, &self.ui.registries) {
+            if let Ok(s) =
+                horizon_client::command::selector::parse(&mut reader, &self.ui.registries, true)
+            {
                 for t in self.select(&s) {
                     if let Ok(tag) = self.data_of(&super::data::DataRef::Entity(t)) {
                         sources.push(tag);
@@ -221,7 +231,6 @@ impl Game<'_> {
         let Ok(compiled) = horizon_client::nbt_path::NbtPath::parse(path) else {
             return Text::empty();
         };
-        let plain = o.get("plain").and_then(|v| v.as_bool()) == Some(true);
         let interpret = o.get("interpret").and_then(|v| v.as_bool()) == Some(true);
         let mut out = Text::empty();
         let mut first = true;
@@ -235,10 +244,8 @@ impl Game<'_> {
                     horizon_client::scoreboard::comp_text(&horizon_client::scoreboard::tag_to_json(
                         &tag,
                     ))
-                } else if plain {
-                    Text::literal(horizon_client::snbt::pretty(&tag).plain())
                 } else {
-                    horizon_client::snbt::pretty(&tag)
+                    Text::literal(horizon_client::snbt::pretty(&tag).plain())
                 };
                 out.push(piece);
             }

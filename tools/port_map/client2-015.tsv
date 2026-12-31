@@ -32,7 +32,7 @@ WorldOptionsScreen.DifficultyButtons.isDifficultyLocked	inline	crates/horizon-cl
 StatsScreen.onStatsUpdated	inline	crates/horizon-client/src/game/stats_screen.rs::Game::draw_stats	the lists are rebuilt from the stored values on every draw; the AwardStats arm in remote.rs only stores them
 StatsScreen.setTabActiveStateAndTooltip	port	crates/horizon-client/src/game/stats_screen.rs::stats_tab_active	the Items and Mobs tabs are selectable only with rows; hovering an empty tab draws its gui.stats.none_found tooltip (split at 170) in Game::draw_stats
 StatsScreen.repositionElements	skip:ui		layout only: tab bar placement and header height
-StatsScreen.keyPressed	missing		minor: no keyboard tab switching on the statistics screen; Escape still closes it
+StatsScreen.keyPressed	skip:java		26.3-only keyboard tab switching on the statistics screen; absent in 1.21.5, where Escape still closes it
 StatsScreen.extractRenderState	inline	crates/horizon-client/src/game/stats_screen.rs::Game::draw_stats	footer separator is drawn with the tab bar in draw_stats
 StatsScreen.extractMenuBackground	inline	crates/horizon-client/src/game/stats_screen.rs::Game::draw_stats	background drawn at the start of draw_stats
 StatsScreen.GeneralStatisticsList.Entry.getValueText	port	crates/horizon-client/src/game/stats_screen.rs::format	value text by the stat's format (time, distance, tenths, plain)
@@ -82,7 +82,7 @@ AdvancementWidget.isMouseOver	port	crates/horizon-client/src/game/advancements_s
 AdvancementWidget.attachToParent	inline	crates/horizon-client/src/game/advancements_screen.rs::Game::adv_view	parent link set when the view is built
 AdvancementsScreen.init	port	crates/horizon-client/src/game/advancements_screen.rs::Game::open_advancements	opens on the kept tab; gap: minor: no tab pages with < and > buttons, the view shows at most 26 tabs
 AdvancementsScreen.repositionElements	skip:ui		layout only: window position
-AdvancementsScreen.removed	missing		minor: the server is not sent the closed-screen packet when the advancements screen closes
+AdvancementsScreen.removed	port	crates/horizon-client/src/game/advancements_screen.rs::Game::close_advancements	when connected sends ServerboundSeenAdvancementsPacket action 1 (CLOSED_SCREEN) with no tab
 AdvancementsScreen.tick	port	crates/horizon-client/src/game/advancements_screen.rs::Game::adv_tick_hover	hover tracking and card fade; gap: minor: runs from the frame, not the 20 Hz tick
 AdvancementsScreen.mouseClicked	port	crates/horizon-client/src/game/advancements_screen.rs::Game::advancements_mouse	left click selects a tab, Done closes; gap: minor: tab pages are not filtered
 AdvancementsScreen.keyPressed	port	crates/horizon-client/src/game.rs::Game::key_pressed	the advancements key (L) closes the screen
@@ -111,7 +111,7 @@ GameModeSwitcherScreen.extractBackground	port	crates/horizon-client/src/game/gam
 GameModeSwitcherScreen.switchToHoveredGameMode	port	crates/horizon-client/src/game/gamemode_switcher.rs::Game::close_gamemode_switcher	applies the selected mode on close when gamemaster and it differs
 GameModeSwitcherScreen.keyPressed	port	crates/horizon-client/src/game/debug_keys.rs::Game::debug_key	the switch key cycles the selection
 GameModeSwitcherScreen.keyReleased	port	crates/horizon-client/src/game/debug_keys.rs::Game::debug_key	releasing the debug modifier applies and closes
-GameModeSwitcherScreen.mouseReleased	missing		minor: a debug modifier bound to a mouse button does not close the switcher; debug keys are keyboard only
+GameModeSwitcherScreen.mouseReleased	skip:java		26.3-only debug modifier bound to a mouse button closing the switcher; absent in 1.21.5, where debug keys are keyboard only
 GameModeSwitcherScreen.GameModeIcon.getNext	port	crates/horizon-client/src/game_mode_switcher.rs::GameModeSwitcher::cycle	creative, survival, adventure, spectator, then creative
 GameModeSwitcherScreen.GameModeIcon.getFromGameType	inline	crates/horizon-client/src/game/gamemode_switcher.rs::Game::close_gamemode_switcher	compares the chosen mode with the current one before sending
 GameModeSwitcherScreen.GameModeSlot.extractWidgetRenderState	inline	crates/horizon-client/src/game/gamemode_switcher.rs::Game::draw_gamemode_switcher	slot, selection frame and icon per mode

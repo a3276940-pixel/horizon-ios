@@ -7,7 +7,7 @@
 //! below), drawn the way the texture's letters are built (a face with darker
 //! sides and a light bottom edge, a dark extrusion under it, a black outline
 //! and a soft rim) in the shades sampled from the texture itself. Only
-//! vanilla 26.3's exact texture is rebuilt: a resource pack's edition.png
+//! vanilla 1.21.5's exact texture is rebuilt: a resource pack's edition.png
 //! stays as its author drew it.
 
 use std::collections::{HashMap, VecDeque};
@@ -17,8 +17,8 @@ use std::ops::Range;
 pub const SPRITE: &str = "gui/title/edition";
 const WIDTH: usize = 512;
 const HEIGHT: usize = 64;
-/// FNV-1a over the size and RGBA pixels of 26.3's edition.png.
-const VANILLA: u64 = 0x4249_0538_6dfb_181f;
+/// FNV-1a over the size and RGBA pixels of 1.21.5's edition.png.
+const VANILLA: u64 = 0x16cb_7113_72dc_3c90;
 /// "EDITION", outline included, starts at this column; left of it is "JAVA".
 const EDITION_START: usize = 204;
 /// The columns of the "T"'s body (face and extrusion) inside "EDITION".

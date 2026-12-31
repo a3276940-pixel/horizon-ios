@@ -163,6 +163,12 @@ impl Trip {
     pub(super) fn is(&self, conn: u32) -> bool {
         self.conn == conn
     }
+    /// `/player shadow` replaces a guest's connection: a trip under way follows it.
+    pub(super) fn retarget_conn(&mut self, from: u32, to: u32) {
+        if self.conn == from {
+            self.conn = to;
+        }
+    }
 }
 
 impl Game<'_> {
@@ -1006,5 +1012,31 @@ mod tests {
         assert!(carts.is_empty());
         assert!(take_vehicle(&mut mobs, 9, at, 0.0, Vec3::ZERO).is_none());
         assert!(mobs.is_empty());
+    }
+
+    /// `/player shadow` gives the guest a new connection while its level trip
+    /// is still loading; the trip follows it instead of being dropped.
+    #[test]
+    fn a_trip_follows_the_connection_a_shadow_replaces() {
+        let mut trip = Trip {
+            conn: 7,
+            dim: Dim::Nether,
+            source: Dim::Overworld,
+            target: Vec3::new(1.5, 70.0, -2.5),
+            end: false,
+            plan: None,
+            vehicle: None,
+            gateway: None,
+            respawn: None,
+            world_spawn: false,
+            finder: None,
+            placed: false,
+            left: Some(Dim::Overworld),
+        };
+        trip.retarget_conn(8, 9);
+        assert_eq!(trip.conn, 7, "another guest's trip is untouched");
+        trip.retarget_conn(7, 9);
+        assert_eq!(trip.conn, 9);
+        assert!(!trip.is(7) && trip.is(9));
     }
 }

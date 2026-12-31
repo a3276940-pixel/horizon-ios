@@ -47,6 +47,9 @@ pub struct EntityState {
     pub head_yaw: f32,
     pub on_ground: bool,
     pub velocity: [f64; 3],
+    /// Whether it is a `LivingEntity`: `ServerEntity.sendPairingData` sends
+    /// `SetEntityMotion` only for the entities that are not.
+    pub living: bool,
     /// NewMinecartBehavior steps drained from the simulation since its last
     /// export. None selects the ordinary entity movement packets.
     pub minecart_steps: Option<Vec<play::MinecartStep>>,
@@ -101,6 +104,7 @@ impl EntityState {
         (self.yaw, self.pitch, self.head_yaw) = (0.0, 0.0, 0.0);
         self.on_ground = false;
         self.velocity = [0.0; 3];
+        self.living = false;
         self.minecart_steps = None;
         self.data = 0;
         self.meta.clear();
@@ -197,7 +201,7 @@ fn acceleration_power(kind: &str) -> Option<f64> {
 }
 
 /// Who rides what this tick (`Entity.getPassengers`, `isPassenger`).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Riding {
     /// Each vehicle's passengers, in order.
     pub passengers: crate::fast_hash::FxHashMap<i32, Vec<i32>>,
@@ -375,6 +379,13 @@ impl ServerEntity {
             out.push(play::Clientbound::UpdateAttributes(UpdateAttributes {
                 id: e.id,
                 values: e.attributes.clone(),
+            }));
+        }
+        // sendPairingData: a non-living entity's last sent movement, even at rest.
+        if self.track_deltas && !e.living {
+            out.push(play::Clientbound::SetEntityMotion(SetEntityMotion {
+                id: e.id,
+                velocity: self.velocity,
             }));
         }
         if !self.equipment.is_empty() {
@@ -1318,6 +1329,7 @@ mod tests {
             head_yaw: 0.0,
             on_ground: true,
             velocity: [0.0; 3],
+            living: true,
             minecart_steps: None,
             data: 0,
             meta: Vec::new(),
@@ -1666,8 +1678,8 @@ mod tests {
         assert_eq!(
             data.values,
             vec![
-                (9, serializer::ITEM_STACK, Value::Item(None)),
-                (10, serializer::INT, Value::Int(0)),
+                (8, serializer::ITEM_STACK, Value::Item(None)),
+                (9, serializer::INT, Value::Int(0)),
             ]
         );
     }

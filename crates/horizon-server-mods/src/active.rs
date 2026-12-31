@@ -45,6 +45,14 @@ impl AcUpdateOrder {
 pub struct ActiveRules {
     /// Carpet `stackableShulkerBoxes` + ShulkerFix's rules.
     pub shulker: shulker_fix::Settings,
+    /// Servux `stackable_shulkers`: empty shulker box stacks use
+    /// `servux_stackable_shulkers_count` as their max (the provider toggle does not gate this).
+    pub servux_stackable_shulkers: bool,
+    /// Servux `stackable_shulkers_count` (valid 1..=99; 0 while Servux is off).
+    pub servux_stackable_shulkers_count: i32,
+    /// Servux `stackable_shulkers_fix`: hoppers treat shulker box slots as full and do not
+    /// merge shulker boxes while `servux_stackable_shulkers` is on.
+    pub servux_stackable_shulkers_fix: bool,
     /// TIS `dustTrapdoorReintroduced`: `getConnectingSide` ignores trapdoors.
     pub wire_ignores_trapdoors: bool,
     /// TIS `dustTrapdoorReintroduced`: in `updateShape` wire survives on any block below.
@@ -53,6 +61,12 @@ pub struct ActiveRules {
     pub fast_redstone_dust: bool,
     /// Alternate Current, when loaded and `enabled=true`.
     pub alternate_current: Option<AcUpdateOrder>,
+    /// Carpet `hopperCounters`: hoppers facing wool count/destroy their items.
+    pub hopper_counters: bool,
+    /// TIS `opPlayerNoCheat`: player-issued /gamemode /give /setblock /summon /tp are denied.
+    pub op_player_no_cheat: bool,
+    /// TIS `lifeTimeTrackerConsidersMobcap` (the lifetime tracker's strategy rule).
+    pub life_time_tracker_considers_mobcap: bool,
 }
 
 static ACTIVE: RwLock<Option<ActiveRules>> = RwLock::new(None);

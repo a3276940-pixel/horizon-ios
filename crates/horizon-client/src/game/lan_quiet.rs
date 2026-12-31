@@ -26,6 +26,16 @@ pub(super) struct QuietBatch {
     dropped: usize,
 }
 
+impl QuietBatch {
+    /// `/player shadow` replaces a guest's connection: its waiting quiet
+    /// batches keep running for the new one.
+    pub(super) fn retarget_conn(&mut self, from: u32, to: u32) {
+        if self.conn == from {
+            self.conn = to;
+        }
+    }
+}
+
 impl Game<'_> {
     /// A `horizon:quiet_commands` payload from `conn`: queued (or logged as
     /// refused when it breaks the payload's caps).
@@ -172,5 +182,21 @@ mod tests {
         );
         let b = QuietBatch { dropped: 5, ..b };
         assert!(summary("Alex", &b).ends_with(", 5 dropped (more than 4096 waiting)"));
+    }
+
+    #[test]
+    fn a_batch_follows_the_connection_a_shadow_replaces() {
+        let mut b = QuietBatch {
+            conn: 7,
+            mod_id: "orbital".into(),
+            lines: VecDeque::new(),
+            ran: 0,
+            failed: 0,
+            dropped: 0,
+        };
+        b.retarget_conn(8, 9);
+        assert_eq!(b.conn, 7);
+        b.retarget_conn(7, 9);
+        assert_eq!(b.conn, 9);
     }
 }

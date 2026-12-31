@@ -3,9 +3,9 @@
 use super::*;
 use horizon_core::{
     density::{
-        BlendedNoise, CubicSpline, DistanceMetric, RoundMode, ShiftNoiseKind, SplinePoint,
-        TilingMode, WorldField,
-        graph::{DensityGraph, FunctionId, GraphBinary, GraphNode, GraphUnary, NoiseId},
+        BlendedNoise, CubicSpline, DistanceMetric, EndIslandMode, RoundMode, ShiftNoiseKind,
+        SpaghettiRarity, SplinePoint, TilingMode, WorldField,
+        graph::{DensityGraph, FunctionId, GraphBinary, GraphNode, GraphUnary, MarkerKind, NoiseId},
     },
     geometry::Axis,
 };
@@ -32,13 +32,15 @@ pub(super) fn identifier(name: &str) -> Result<String, DecodeError> {
 fn string(raw: &RawValue) -> Result<String, DecodeError> {
     Ok(serde_json::from_str(raw.get())?)
 }
-fn float(raw: &RawValue) -> Result<f32, DecodeError> {
+fn float32(raw: &RawValue) -> Result<f32, DecodeError> {
     number_text(raw)?
         .parse()
         .map_err(|_| DecodeError::Field("float"))
 }
-fn noise_value(raw: &RawValue) -> Result<f32, DecodeError> {
-    let value = float(raw)?;
+fn noise_value(raw: &RawValue) -> Result<f64, DecodeError> {
+    let value: f64 = number_text(raw)?
+        .parse()
+        .map_err(|_| DecodeError::Field("float"))?;
     if (-1e6..=1e6).contains(&value) {
         Ok(value)
     } else {
@@ -54,9 +56,27 @@ fn axis(raw: &RawValue) -> Result<Axis, DecodeError> {
     }
 }
 
+fn has_field(object: &Object, name: &str) -> bool {
+    optional(object, name).is_some()
+}
+fn required_alias_optional<'a>(object: &'a Object, names: &[&'static str]) -> Option<&'a RawValue> {
+    names.iter().find_map(|name| optional(object, name))
+}
+fn required_alias<'a>(
+    object: &'a Object,
+    names: &[&'static str],
+) -> Result<&'a RawValue, DecodeError> {
+    for name in names {
+        if let Some(raw) = optional(object, name) {
+            return Ok(raw);
+        }
+    }
+    Err(DecodeError::Field(names[0]))
+}
+
 /// All entries are loaded atomically. Named child references resolve through
 /// distinct registry holders; returned entry values are their direct graphs.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DensityRegistry {
     graph: DensityGraph,
     values: BTreeMap<String, FunctionId>,
@@ -109,6 +129,11 @@ impl DensityRegistry {
     pub fn into_graph(self) -> DensityGraph {
         self.graph
     }
+    /// Rewrite 1.21.5 pass-through `interpolated` marker nodes in this registry's graph
+    /// into explicit block-interpolation nodes with the settings' cell sizes.
+    pub fn resolve_interpolated_markers(&mut self, cell_xz: i32, cell_y: i32) -> usize {
+        self.graph.resolve_interpolated_markers(cell_xz, cell_y)
+    }
     pub fn entries(&self) -> impl Iterator<Item = (&str, FunctionId)> {
         self.values.iter().map(|(name, id)| (name.as_str(), *id))
     }
@@ -121,6 +146,24 @@ impl DensityRegistry {
     /// Decode direct roots against this registry, retaining shared named holders.
     /// All roots are added atomically; a failure leaves existing IDs and graphs
     /// intact. Roots are not registered as additional named density entries.
+    /// Decode one root with 1.21.5 `DensityFunctions.DIRECT_CODEC` rules
+    /// (inline constant or object, never a registry string reference).
+    pub fn decode_direct_root(&mut self, json: &str) -> Result<FunctionId, DecodeError> {
+        let raw: Box<RawValue> = serde_json::from_str(json)?;
+        if raw.get().trim_start().starts_with('"') {
+            return Err(DecodeError::Field("direct density root"));
+        }
+        let mut loader = Loader {
+            graph: self.graph.clone(),
+            noises: self.noises.clone(),
+            definitions: BTreeMap::new(),
+            values: BTreeMap::new(),
+            active: BTreeSet::new(),
+        };
+        let root = loader.decode(&raw, 0)?;
+        self.graph = loader.graph;
+        Ok(root)
+    }
     pub fn decode_functions(&mut self, json: &[&str]) -> Result<Vec<FunctionId>, DecodeError> {
         let mut loader = Loader {
             graph: self.graph.clone(),
@@ -179,11 +222,40 @@ impl Loader {
     ) -> Result<FunctionId, DecodeError> {
         self.decode(required(object, name)?, depth + 1)
     }
+    fn input_alias(
+        &mut self,
+        object: &Object,
+        names: &[&'static str],
+        depth: usize,
+    ) -> Result<FunctionId, DecodeError> {
+        self.decode(required_alias(object, names)?, depth + 1)
+    }
+    /// 1.21.5 `DensityFunction.DIRECT_CODEC`: inline constant or object only,
+    /// no registry string reference (used by `clamp.input`).
+    fn direct_input(&mut self, object: &Object, name: &'static str, depth: usize) -> Result<FunctionId, DecodeError> {
+        let raw = required(object, name)?;
+        if raw.get().trim_start().starts_with('"') {
+            return Err(DecodeError::Field("direct density input"));
+        }
+        self.decode(raw, depth + 1)
+    }
+    fn optional_input_alias(
+        &mut self,
+        object: &Object,
+        names: &[&'static str],
+        fallback: f64,
+        depth: usize,
+    ) -> Result<FunctionId, DecodeError> {
+        match required_alias_optional(object, names) {
+            Some(raw) => self.decode(raw, depth + 1),
+            None => Ok(self.graph.insert(GraphNode::Constant(fallback))?),
+        }
+    }
     fn optional_input(
         &mut self,
         object: &Object,
         name: &'static str,
-        fallback: f32,
+        fallback: f64,
         depth: usize,
     ) -> Result<FunctionId, DecodeError> {
         match optional(object, name) {
@@ -191,10 +263,15 @@ impl Loader {
             None => Ok(self.graph.insert(GraphNode::Constant(fallback))?),
         }
     }
-    fn noise(&self, object: &Object) -> Result<NoiseId, DecodeError> {
-        let raw = required(object, "noise")?;
-        if !raw.get().starts_with('"') {
-            return Err(DecodeError::Field("inline noise holder unsupported"));
+    fn noise(&mut self, object: &Object, names: &[&'static str]) -> Result<NoiseId, DecodeError> {
+        let raw = required_alias(object, names)?;
+        let text = raw.get().trim_start();
+        if text.starts_with('{') {
+            let parameters = decode_noise(text)?;
+            return Ok(self.graph.register_anonymous_noise(parameters));
+        }
+        if !text.starts_with('"') {
+            return Err(DecodeError::Field("noise holder"));
         }
         let name = identifier(&string(raw)?)?;
         self.noises
@@ -206,10 +283,11 @@ impl Loader {
         if depth > 256 {
             return Err(DecodeError::Field("density nesting"));
         }
-        if raw.get().starts_with('"') {
+        let text = raw.get().trim_start();
+        if text.starts_with('"') {
             return self.resolve(&identifier(&string(raw)?)?, depth);
         }
-        if !raw.get().starts_with('{') {
+        if !text.starts_with('{') {
             return Ok(self.graph.insert(GraphNode::Constant(noise_value(raw)?))?);
         }
         let object: Object = serde_json::from_str(raw.get())?;
@@ -240,27 +318,44 @@ impl Loader {
         let node = if let Some(kind) = unary {
             GraphNode::Unary {
                 kind,
-                input: self.input(&object, "input", depth)?,
+                input: self.input_alias(&object, &["input", "argument"], depth)?,
             }
         } else if let Some(kind) = binary {
             GraphNode::Binary {
                 kind,
-                left: self.input(&object, "left", depth)?,
-                right: self.input(&object, "right", depth)?,
+                left: self.input_alias(&object, &["left", "argument1"], depth)?,
+                right: self.input_alias(&object, &["right", "argument2"], depth)?,
             }
         } else {
             match kind.as_str() {
                 "minecraft:constant" => {
-                    GraphNode::Constant(noise_value(required(&object, "value")?)?)
+                    GraphNode::Constant(noise_value(required_alias(&object, &["value", "argument"])?)?)
                 }
                 "minecraft:blend_alpha" => GraphNode::WorldField(WorldField::BlendAlpha),
                 "minecraft:blend_offset" => GraphNode::WorldField(WorldField::BlendOffset),
                 "minecraft:beardifier" => GraphNode::WorldField(WorldField::Beardifier),
-                "minecraft:end_outer_islands" => GraphNode::EndIslands,
+                "minecraft:end_islands" => GraphNode::EndIslands(EndIslandMode::Full),
+                "minecraft:end_outer_islands" => GraphNode::EndIslands(EndIslandMode::OuterOnly),
                 "minecraft:cache" => GraphNode::Cache(self.input(&object, "input", depth)?),
-                "minecraft:blend_density" => {
-                    GraphNode::BlendDensity(self.input(&object, "input", depth)?)
-                }
+                "minecraft:cache_once" => GraphNode::Marker {
+                    kind: MarkerKind::CacheOnce,
+                    input: self.input_alias(&object, &["argument"], depth)?,
+                },
+                "minecraft:cache_2d" => GraphNode::Marker {
+                    kind: MarkerKind::Cache2D,
+                    input: self.input_alias(&object, &["argument"], depth)?,
+                },
+                "minecraft:flat_cache" => GraphNode::Marker {
+                    kind: MarkerKind::FlatCache,
+                    input: self.input_alias(&object, &["argument"], depth)?,
+                },
+                "minecraft:cache_all_in_cell" => GraphNode::Marker {
+                    kind: MarkerKind::CacheAllInCell,
+                    input: self.input_alias(&object, &["argument"], depth)?,
+                },
+                "minecraft:blend_density" => GraphNode::BlendDensity(
+                    self.input_alias(&object, &["input", "argument"], depth)?,
+                ),
                 "minecraft:pow" => GraphNode::Power {
                     base: self.input(&object, "base", depth)?,
                     exponent: self.input(&object, "exponent", depth)?,
@@ -273,7 +368,7 @@ impl Loader {
                             "minecraft:ceil" => RoundMode::Ceil,
                             _ => RoundMode::Truncate,
                         },
-                        input: self.input(&object, "input", depth)?,
+                        input: self.input_alias(&object, &["input", "argument"], depth)?,
                         multiple: self.optional_input(&object, "multiple", 1.0, depth)?,
                     }
                 }
@@ -302,17 +397,37 @@ impl Loader {
                         high: noise_value(required(&object, "to_value")?)?,
                     }
                 }
+                "minecraft:y_clamped_gradient" => {
+                    let from = int_range(required(&object, "from_y")?, "from_y", -4064, 4062)?;
+                    let to = int_range(required(&object, "to_y")?, "to_y", -4064, 4062)?;
+                    GraphNode::Gradient {
+                        axis: Axis::Y,
+                        tiling: TilingMode::ClampToEdge,
+                        from,
+                        to,
+                        low: noise_value(required(&object, "from_value")?)?,
+                        high: noise_value(required(&object, "to_value")?)?,
+                    }
+                }
                 "minecraft:noise" => GraphNode::Noise {
-                    noise: self.noise(&object)?,
+                    noise: self.noise(&object, &["noise"])?,
                     xz_scale: double(required(&object, "xz_scale")?)?,
                     y_scale: double(required(&object, "y_scale")?)?,
-                    shift_x: self.optional_input(&object, "shift_x", 0.0, depth)?,
-                    shift_y: self.optional_input(&object, "shift_y", 0.0, depth)?,
-                    shift_z: self.optional_input(&object, "shift_z", 0.0, depth)?,
+                    shift_x: self.optional_input_alias(&object, &["shift_x"], 0.0, depth)?,
+                    shift_y: self.optional_input_alias(&object, &["shift_y"], 0.0, depth)?,
+                    shift_z: self.optional_input_alias(&object, &["shift_z"], 0.0, depth)?,
+                },
+                "minecraft:shifted_noise" => GraphNode::Noise {
+                    noise: self.noise(&object, &["noise"])?,
+                    xz_scale: double(required(&object, "xz_scale")?)?,
+                    y_scale: double(required(&object, "y_scale")?)?,
+                    shift_x: self.input(&object, "shift_x", depth)?,
+                    shift_y: self.input(&object, "shift_y", depth)?,
+                    shift_z: self.input(&object, "shift_z", depth)?,
                 },
                 "minecraft:shift" | "minecraft:shift_a" | "minecraft:shift_b" => {
                     GraphNode::OffsetNoise {
-                        noise: self.noise(&object)?,
+                        noise: self.noise(&object, &["argument", "noise"])?,
                         kind: match kind.as_str() {
                             "minecraft:shift" => ShiftNoiseKind::Shift,
                             "minecraft:shift_a" => ShiftNoiseKind::ShiftA,
@@ -352,21 +467,30 @@ impl Loader {
                     coordinate: integer(required(&object, "coordinate")?)?,
                     input: self.input(&object, "input", depth)?,
                 },
-                "minecraft:interpolated" => GraphNode::Interpolated {
-                    input: self.input(&object, "input", depth)?,
-                    xz: int_range(
-                        required(&object, "cell_size_xz")?,
-                        "cell_size_xz",
-                        1,
-                        i32::MAX,
-                    )?,
-                    y: int_range(
-                        required(&object, "cell_size_y")?,
-                        "cell_size_y",
-                        1,
-                        i32::MAX,
-                    )?,
-                },
+                "minecraft:interpolated" => {
+                    if has_field(&object, "argument") {
+                        GraphNode::Marker {
+                            kind: MarkerKind::Interpolated,
+                            input: self.input_alias(&object, &["argument"], depth)?,
+                        }
+                    } else {
+                        GraphNode::Interpolated {
+                            input: self.input(&object, "input", depth)?,
+                            xz: int_range(
+                                required(&object, "cell_size_xz")?,
+                                "cell_size_xz",
+                                1,
+                                i32::MAX,
+                            )?,
+                            y: int_range(
+                                required(&object, "cell_size_y")?,
+                                "cell_size_y",
+                                1,
+                                i32::MAX,
+                            )?,
+                        }
+                    }
+                }
                 "minecraft:find_top_surface" => GraphNode::Surface {
                     density: self.input(&object, "density", depth)?,
                     upper: self.input(&object, "upper_bound", depth)?,
@@ -386,11 +510,8 @@ impl Loader {
                 "minecraft:clamp" => {
                     let min = noise_value(required(&object, "min")?)?;
                     let max = noise_value(required(&object, "max")?)?;
-                    if max < min {
-                        return Err(DecodeError::Field("clamp bounds"));
-                    }
                     GraphNode::Clamp {
-                        input: self.input(&object, "input", depth)?,
+                        input: self.direct_input(&object, "input", depth)?,
                         min,
                         max,
                     }
@@ -402,6 +523,18 @@ impl Loader {
                     inside: self.input(&object, "when_in_range", depth)?,
                     outside: self.input(&object, "when_out_of_range", depth)?,
                 },
+                "minecraft:weird_scaled_sampler" => {
+                    let input = self.input(&object, "input", depth)?;
+                    let noise = self.noise(&object, &["noise"])?;
+                    let mapper = string(required(&object, "rarity_value_mapper")?)?;
+                    let mapper = SpaghettiRarity::parse(&mapper)
+                        .ok_or(DecodeError::Field("rarity_value_mapper"))?;
+                    GraphNode::WeirdScaledSampler {
+                        input,
+                        noise,
+                        mapper,
+                    }
+                }
                 "minecraft:lerp" => GraphNode::Lerp {
                     alpha: self.input(&object, "alpha", depth)?,
                     first: self.input(&object, "first", depth)?,
@@ -410,7 +543,7 @@ impl Loader {
                 "minecraft:interval_select" => {
                     let thresholds: Vec<Box<RawValue>> =
                         serde_json::from_str(required(&object, "thresholds")?.get())?;
-                    let thresholds: Vec<f32> = thresholds
+                    let thresholds: Vec<f64> = thresholds
                         .iter()
                         .map(|raw| noise_value(raw))
                         .collect::<Result<_, _>>()?;
@@ -472,8 +605,8 @@ impl Loader {
         if depth > 256 {
             return Err(DecodeError::Field("spline nesting"));
         }
-        if !raw.get().starts_with('{') {
-            return Ok(CubicSpline::Constant(float(raw)?));
+        if !raw.get().trim_start().starts_with('{') {
+            return Ok(CubicSpline::Constant(float32(raw)?));
         }
         let object: Object = serde_json::from_str(raw.get())?;
         let coordinate = self.input(&object, "coordinate", depth)?;
@@ -483,8 +616,8 @@ impl Loader {
             .map(|raw| {
                 let point: Object = serde_json::from_str(raw.get())?;
                 Ok(SplinePoint {
-                    location: float(required(&point, "location")?)?,
-                    derivative: float(required(&point, "derivative")?)?,
+                    location: float32(required(&point, "location")?)?,
+                    derivative: float32(required(&point, "derivative")?)?,
                     value: self.spline(required(&point, "value")?, depth + 1)?,
                 })
             })
@@ -519,7 +652,7 @@ mod tests {
                 .sample_value(&mut context, [0; 3])
                 .unwrap()
                 .to_bits(),
-            0x8000_0000
+            0x8000_0000_0000_0000
         );
         assert_eq!(
             compiler
@@ -528,7 +661,7 @@ mod tests {
                 .sample_value(&mut context, [0; 3])
                 .unwrap()
                 .to_bits(),
-            0x3f80_0001
+            0x3ff0_0000_1000_0000
         );
     }
     #[test]
@@ -563,7 +696,6 @@ mod tests {
             r#"{"type":"interval_select","input":0,"thresholds":[0,-0],"functions":[0,1,2]}"#,
             r#"{"type":"interpolated","input":0,"cell_size_xz":0,"cell_size_y":8}"#,
             r#"{"type":"spline","spline":{"coordinate":0,"points":[]}}"#,
-            r#"{"type":"clamp","input":0,"min":1,"max":-1}"#,
         ] {
             assert!(
                 DensityRegistry::from_json(
@@ -574,5 +706,162 @@ mod tests {
                 "{json}"
             );
         }
+        // 1.21.5 clamp bounds are not validated by the codec (Mth.clamp takes
+        // them verbatim), and y_clamped_gradient permits from_y == to_y.
+        let registry = DensityRegistry::from_json(
+            &BTreeMap::new(),
+            &BTreeMap::from([
+                (
+                    "minecraft:clamp".into(),
+                    r#"{"type":"clamp","input":0,"min":1,"max":-1}"#.into(),
+                ),
+                (
+                    "minecraft:y".into(),
+                    r#"{"type":"y_clamped_gradient","from_y":0,"to_y":0,"from_value":-1,"to_value":1}"#.into(),
+                ),
+            ]),
+        );
+        assert!(registry.is_ok());
+    }
+    #[test]
+    fn native_1215_field_aliases_markers_and_types_decode() {
+        let noises = BTreeMap::from([
+            (
+                "minecraft:noise_a".into(),
+                r#"{"firstOctave":-3,"amplitudes":[1.0,0.5,0.0]}"#.into(),
+            ),
+            (
+                "minecraft:noise_b".into(),
+                r#"{"firstOctave":-7,"amplitudes":[1.0,1.0]}"#.into(),
+            ),
+        ]);
+        let densities = BTreeMap::from([
+            ("minecraft:ref".into(), r#"{"type":"constant","argument":0.5}"#.into()),
+            (
+                "minecraft:arg".into(),
+                r#"{"type":"add","argument1":{"type":"abs","argument":"minecraft:ref"},"argument2":0.25}"#.into(),
+            ),
+            (
+                "minecraft:y".into(),
+                r#"{"type":"y_clamped_gradient","from_y":-64,"to_y":320,"from_value":1.5,"to_value":-1.5}"#.into(),
+            ),
+            (
+                "minecraft:shifted".into(),
+                r#"{"type":"shifted_noise","shift_x":"minecraft:ref","shift_y":0.0,"shift_z":"minecraft:ref","xz_scale":0.25,"y_scale":0.0,"noise":"minecraft:noise_a"}"#.into(),
+            ),
+            (
+                "minecraft:shift_a".into(),
+                r#"{"type":"shift_a","argument":"minecraft:noise_b"}"#.into(),
+            ),
+            (
+                "minecraft:weird".into(),
+                r#"{"type":"weird_scaled_sampler","input":0.4,"noise":"minecraft:noise_a","rarity_value_mapper":"type_2"}"#.into(),
+            ),
+            ("minecraft:end".into(), r#"{"type":"end_islands"}"#.into()),
+            (
+                "minecraft:marker".into(),
+                r#"{"type":"cache_once","argument":{"type":"flat_cache","argument":{"type":"interpolated","argument":{"type":"noise","noise":"minecraft:noise_a","xz_scale":0.5,"y_scale":0.25}}}}"#.into(),
+            ),
+            (
+                "minecraft:inline".into(),
+                r#"{"type":"noise","noise":{"firstOctave":-3,"amplitudes":[1.0]},"xz_scale":1.0,"y_scale":1.0}"#.into(),
+            ),
+            (
+                "minecraft:blended".into(),
+                r#"{"type":"old_blended_noise","xz_scale":0.5,"y_scale":1.0,"xz_factor":2.0,"y_factor":3.0,"smear_scale_multiplier":4.0}"#.into(),
+            ),
+        ]);
+        let registry = DensityRegistry::from_json(&noises, &densities).unwrap();
+        assert_eq!(registry.entries().count(), densities.len());
+        for name in densities.keys() {
+            assert!(registry.value(name).is_some(), "{name}");
+        }
+        // Clamp input uses DIRECT_CODEC and rejects a string reference.
+        let mut registry = DensityRegistry::from_json(&noises, &densities).unwrap();
+        assert!(registry
+            .decode_direct_root(r#"{"type":"minecraft:abs","argument":"minecraft:ref"}"#)
+            .is_ok());
+        assert!(registry
+            .decode_direct_root(r#"{"type":"clamp","input":"minecraft:ref","min":-1,"max":1}"#)
+            .is_err());
+        assert!(registry
+            .decode_direct_root(r#""minecraft:ref""#)
+            .is_err());
+        // Marker counts suppress structural duplicates while preserving distinct kinds.
+        let graded = DensityRegistry::from_json(
+            &noises,
+            &BTreeMap::from([(
+                "minecraft:markers".into(),
+                r#"{"type":"add","argument1":{"type":"cache_once","argument":{"type":"constant","argument":1.0}},"argument2":{"type":"cache_once","argument":{"type":"constant","argument":1.0}}}"#.into(),
+            )]),
+        )
+        .unwrap();
+        let root = graded.value("minecraft:markers").unwrap();
+        assert_eq!(graded.graph().marker_count(root).unwrap(), 1);
+    }
+    #[test]
+    fn resolving_interpolated_markers_matches_explicit_block_interpolation() {
+        let densities = BTreeMap::from([
+            (
+                "minecraft:marker".into(),
+                r#"{"type":"interpolated","argument":{"type":"square","argument":{"type":"y_clamped_gradient","from_y":0,"to_y":8,"from_value":0,"to_value":8}}}"#.into(),
+            ),
+            (
+                "minecraft:explicit".into(),
+                r#"{"type":"interpolated","input":{"type":"square","argument":{"type":"y_clamped_gradient","from_y":0,"to_y":8,"from_value":0,"to_value":8}},"cell_size_xz":2,"cell_size_y":2}"#.into(),
+            ),
+        ]);
+        let mut registry = DensityRegistry::from_json(&BTreeMap::new(), &densities).unwrap();
+        let marker = registry.value("minecraft:marker").unwrap();
+        let explicit = registry.value("minecraft:explicit").unwrap();
+        let before = DensityCompiler::new(registry.graph().clone());
+        let mut context = SamplerContext::default();
+        // The 1.21.5 marker is a pass-through: square(4) is 16 at y = 4.
+        assert_eq!(
+            before
+                .compile_raw(marker)
+                .unwrap()
+                .sample_value(&mut context, [0, 4, 0])
+                .unwrap(),
+            16.0
+        );
+        // The explicit 2-block cell interpolates square(0) = 0 and square(2) = 4.
+        assert_eq!(
+            before
+                .compile_raw(explicit)
+                .unwrap()
+                .sample_value(&mut context, [0, 1, 0])
+                .unwrap(),
+            2.0
+        );
+        assert_eq!(registry.resolve_interpolated_markers(4, 8), 1);
+        let after = DensityCompiler::new(registry.into_graph());
+        let mut context = SamplerContext::default();
+        // Interpolating the square over [0, 8] gives (0 + 64) / 2 at y = 4.
+        assert_eq!(
+            after
+                .compile_raw(marker)
+                .unwrap()
+                .sample_value(&mut context, [0, 4, 0])
+                .unwrap(),
+            32.0
+        );
+        // The explicit node keeps its own cell sizes and interpolation behavior.
+        assert_eq!(
+            after
+                .compile_raw(explicit)
+                .unwrap()
+                .sample_value(&mut context, [0, 1, 0])
+                .unwrap(),
+            2.0
+        );
+        assert_eq!(
+            after
+                .compile_raw(explicit)
+                .unwrap()
+                .sample_value(&mut context, [0, 4, 0])
+                .unwrap(),
+            16.0
+        );
     }
 }

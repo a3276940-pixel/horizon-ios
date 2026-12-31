@@ -11,12 +11,12 @@ Strider.getDismountLocationForPassenger	port	crates/horizon-client/src/game/moun
 Strider.tickRidden	port	crates/horizon-client/src/mobs/equine.rs::ridden_step	strider branch: rider yaw, half pitch, boost factor, cold slowdown
 Strider.playStepSound	port	crates/horizon-client/src/mobs/ai.rs::step_sound	lava or normal step sound
 Strider.isBeingTempted	inline	crates/horizon-client/src/mobs/ai.rs::play_ambient	the Tempt goal running check is folded into the ambient sound guard
-Strider.canAddPassenger	missing		no boarding rule of its own: `mobs/riders.rs::start_riding` tests the mount and the cooldown only, so a player can still board a saddled strider whose head is in lava where vanilla refuses (`isEyeInFluid` LAVA)
+Strider.canAddPassenger	port	crates/horizon-client/src/mobs/strider.rs::can_add_passenger	no rider aboard (`isVehicle`) and `isEyeInFluid` LAVA at the eye (`Entity.updateFluidOnEyes`); `game/mounts.rs::interact_steerable` asks it before a player boards, as `Entity.startRiding`
 Strider.getLeashOffset	port	crates/horizon-client/src/mobs/leash.rs::leash_offset	0.6 of the eye height, the default width/2 forwards
 Strider.StriderPathNavigation.createPathFinder	port	crates/horizon-client/src/mobs/nav.rs::Navigation::evaluator	ground nav kind gets the walk evaluator, as WalkNodeEvaluator
 Strider.StriderPathNavigation.isStableDestination	port	crates/horizon-client/src/mobs/nav.rs::Mob::stable_destination	lava counts as stable for lava walkers
 Vex.registerGoals	port	crates/horizon-client/src/mobs/vex.rs::register	float, charge, random move, look goals, owner and player targets
-Vex.restoreFrom	missing		no mob `restoreFrom`: a vex that changes dimension keeps no owner link
+Vex.restoreFrom	port	crates/horizon-client/src/mobs/vex.rs::restore_from	the owner (`extra.counter2`) is not saved to NBT; a dimension move carries it in a transient tag (`add_restore_owner` in `mob_tree_nbt_moving`/`vehicle_tree_nbt_moving`, used by portals and `/tp`) and `load_mob` restores it and consumes the key; gap: minor: the owner stays a mob id, so `CopyOwnerTarget` only matches it in the same level
 Vex.getVexFlag	inline	crates/horizon-client/src/mobs/vex.rs::Charge::can_continue	the charging bit is the plain extra.flag; there is no flags byte
 Vex.setVexFlag	inline	crates/horizon-client/src/mobs/vex.rs::Charge::start	start sets extra.flag; stop and tick clear it
 Vex.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	Vex arm: populate (sword) then enchant
@@ -42,10 +42,10 @@ Breeze.createAttributes	skip:data		attribute defaults come from the data tables 
 Breeze.makeBrain	port	crates/horizon-client/src/mobs/monster_brain.rs::init	breezes get the fight default activity
 Breeze.onSyncedDataUpdated	port	crates/horizon-client/src/mobs/breeze.rs::ai_step	client pose change restarts the matching animation
 Breeze.resetAnimations	inline	crates/horizon-client/src/mobs/breeze.rs::ai_step	the stop calls of the pose-change branch
-Breeze.emitJumpTrailParticles	missing		`mobs/breeze.rs` has no particle call (only `dangerous_block`), so no block dust follows a long jump
+Breeze.emitJumpTrailParticles	port	crates/horizon-client/src/mobs/breeze.rs::emit_jump_trail_particles	`Breeze.tick` on the long-jump pose: `counter` is `jumpTrailStartedTick`, reset in standing, shooting and inhaling (`reset_jump_trail`); the first five ticks push three rest crumbs of the block it is in (else the one it stands on) at position plus velocity and 0.1F up
 Breeze.emitGroundParticles	port	crates/horizon-client/src/mobs/breeze.rs::emit_ground_particles	the block it stands in (else the one it stands on) crumbled at the centre of its box and its feet; twenty crumbs while sliding, one while standing, shooting or inhaling; none as a passenger or over a block that draws nothing
 Breeze.playWhirlSound	port	crates/horizon-client/src/mobs/breeze.rs::tick	whirl sound on a random clock, as a local sound
-Breeze.deflection	port	crates/horizon-client/src/game/creatures.rs::Game::tick_projectiles	breeze turns projectiles back, except wind charges
+Breeze.deflection	port	crates/horizon-client/src/game/creatures.rs::Game::tick_one_projectile	breeze turns projectiles back, except wind charges
 Breeze.getHurtBy	port	crates/horizon-client/src/mobs/monster_brain.rs::hurt_by_entity	the living source of the last hurt
 Breeze.registerDebugValues	skip:debug		debug subscription values
 BreezeAi.initCoreActivity	port	crates/horizon-client/src/mobs/monster_brain.rs::breeze_packages	core swim and look-at-target sink
@@ -72,8 +72,8 @@ Creaking.canUsePortal	port	crates/horizon-client/src/mobs/creaking.rs::can_use_p
 Creaking.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	home_pos is read back as the transient home
 Creaking.checkEyeBlink	inline	crates/horizon-client/src/mobs/creaking.rs::animate	eye flicker timing on the dying creaking
 Creaking.knockback	port	crates/horizon-client/src/mobs.rs::Mob::knockback	
-Creaking.CreakingPathNavigation.createPathFinder	missing		no home-distance node evaluator: `m.extra.home` is read for damage, tearing down and the save, never by the pathfinder
-Creaking.HomeNodeEvaluator.getPathType	missing		no node is marked blocked for being more than 32 blocks from the heart
+Creaking.CreakingPathNavigation.createPathFinder	inline	crates/horizon-client/src/mobs/path.rs::Finder::new	the ground path finder over `Mob::path_mob`: `PathMob.home` carries the heart and `can_pass_doors` is true as `setCanPassDoors(true)`; the HomeNodeEvaluator rule is in `Finder::walk_path_type`
+Creaking.HomeNodeEvaluator.getPathType	port	crates/horizon-client/src/mobs/path.rs::creaking_home_blocks	a cell more than 1024 squared from the heart and at least as far from it as the mob block is blocked by `Finder::walk_path_type`; a heartless creaking carries no home and gets the walk type
 Creaking.getHurtSound	port	crates/horizon-client/src/mobs/ai.rs::voice_sounds	the sway while it is bound to a heart, `Monster.getHurtSound` (the hostile hurt) otherwise
 CreakingAi.initCoreActivity	port	crates/horizon-client/src/mobs/monster_brain.rs::creaking_packages	core swim, look-at-target and move sink
 CreakingAi.initIdleActivity	port	crates/horizon-client/src/mobs/monster_brain.rs::creaking_packages	idle: attack active creakings, look sometimes, stroll, look-walk or do nothing
@@ -81,7 +81,7 @@ CreakingAi.initFightActivity	port	crates/horizon-client/src/mobs/monster_brain.r
 AbstractCubeMob.registerGoals	port	crates/horizon-client/src/mobs/cube.rs::register	float, random direction, keep jumping, attack goal and player and golem targets
 AbstractCubeMob.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	Size stored minus one, and wasOnGround
 AbstractCubeMob.refreshDimensions	skip:other		bounds are read from the size on each use, so there is no separate refresh; the position is never reset
-AbstractCubeMob.onSyncedDataUpdated	missing		no size sync from a spawn or a data update: `mobs/living.rs` takes a mob's dimensions from its own size, and `game/remote.rs` applies no cube size
+AbstractCubeMob.onSyncedDataUpdated	inline	crates/horizon-client/src/game/remote_mob_data.rs::apply_with_events	1.21.5 `Slime.onSyncedDataUpdated(ID_SIZE)` (inherited by MagmaCube): the ID_SIZE arm sets `extra.size` (the box follows in `Mob::dims`, so refreshDimensions is dynamic) and calls `mobs/sync.rs::cube_size_synced` for the yaw/body turn to `head_yaw` and the `isInWater && nextInt(20) == 0` splash roll; gap: minor: the server `cube::set_size` does not run the water splash roll
 AbstractCubeMob.setUpSplitCube	port	crates/horizon-client/src/game/creatures.rs::Game::mob_died	gap: minor: children get half size and the same fixed offsets, but no random yaw
 AbstractCubeMob.push	inline	crates/horizon-client/src/mobs/cube.rs::hurt_touching_golems	an iron golem whose box overlaps a cube that can deal damage is hurt through dealDamage (MobEvent::CubeHurtMob, with the attack sound after a landed hit)
 AbstractCubeMob.dealDamage	inline	crates/horizon-client/src/mobs/cube.rs::ai_step	the player touch (CubeHurtPlayer) and a golem's overlap (CubeHurtMob, hurt_touching_golems): alive, teams allow damage, in melee range, line of sight, then mobAttack for getAttackDamage

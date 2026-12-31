@@ -71,9 +71,6 @@ fn previous_y(cart: bool) -> f32 {
     if cart { 150.0 } else { 135.0 }
 }
 
-/// `EditBox.textColorUneditable`.
-const UNEDITABLE: u32 = 0xFF70_7070;
-
 impl CommandBlockScreen {
     /// `AbstractCommandBlockEditScreen.init` and `CommandBlockEditScreen`'s
     /// buttons, in GUI pixels of a `w`×`h` screen.
@@ -598,7 +595,7 @@ impl Game<'_> {
         let mut previous = EditBox::new(0.0, previous_y(cart.is_some()), 276.0, 20.0);
         previous.message = super::screen_info::tr("advMode.previousOutput", &[]);
         previous.max_length = 32500;
-        previous.text_color = UNEDITABLE;
+        previous.set_editable(false);
         previous.focused = false;
         let mut screen = CommandBlockScreen {
             pos,

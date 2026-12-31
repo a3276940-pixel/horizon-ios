@@ -76,8 +76,6 @@ pub struct Assets {
     pub registry: &'static BlockRegistry,
     pub properties: Properties,
     pub material_states: [BlockStateId; 6],
-    /// Block names in `#minecraft:blocks_fluid_flow` (fluid flow vectors).
-    pub blocks_fluid_flow: BTreeSet<String>,
 }
 /// The block models and their baked sprites, read from the pack at `root` over
 /// an existing block registry: everything the mesher and renderer need.
@@ -244,13 +242,6 @@ impl Assets {
             .iter()
             .map(String::as_str)
             .collect();
-        let blocks_fluid_flow = built
-            .tags
-            .get("minecraft:blocks_fluid_flow")
-            .ok_or_else(|| invalid("missing fluid flow tag"))?
-            .iter()
-            .cloned()
-            .collect();
         // 1.21.5's heightmaps test BlockState.blocksMotion(), a property of each state (its
         // shape), where 26.x reads the tags: facts.json gives it per state when it can.
         let per_state = motion_columns(root)?;
@@ -294,7 +285,6 @@ impl Assets {
             registry,
             properties,
             material_states,
-            blocks_fluid_flow,
         })
     }
     /// The models and sprites of another resource root over these blocks

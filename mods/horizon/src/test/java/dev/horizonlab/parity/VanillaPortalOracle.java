@@ -121,7 +121,7 @@ public final class VanillaPortalOracle {
         BlockState entryState = source.getBlockState(entry);
         if (entryState.hasProperty(NetherPortalBlock.AXIS)) {
             var axis = entryState.getValue(NetherPortalBlock.AXIS);
-            var area = net.minecraft.util.BlockUtil.getLargestRectangleAround(entry, axis, 21, net.minecraft.core.Direction.Axis.Y, 21, q -> source.getBlockState(q) == entryState);
+            var area = net.minecraft.BlockUtil.getLargestRectangleAround(entry, axis, 21, net.minecraft.core.Direction.Axis.Y, 21, q -> source.getBlockState(q) == entryState);
             out.add("entry " + VanillaBlockUpdateOracle.pos(area.minCorner) + " " + area.axis1Size + "x" + area.axis2Size);
             var offset = entity.getRelativePortalPosition(axis, area);
             out.add(String.format("offset %016x %016x %016x", Double.doubleToLongBits(offset.x), Double.doubleToLongBits(offset.y), Double.doubleToLongBits(offset.z)));

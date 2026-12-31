@@ -32,6 +32,7 @@ impl Default for SignText {
             color: BLACK,
             glowing: false,
             click: Default::default(),
+            raw_messages: Default::default(),
         }
     }
 }
@@ -158,13 +159,30 @@ impl SignData {
         out
     }
     pub fn decode(&mut self, tag: &Tag) {
-        let side = |t: Option<&Tag>| -> SignText {
+        self.decode_with(tag, &mut |_| None);
+    }
+    /// Decode from NBT, resolving each stored message component with
+    /// `resolve` (`SignBlockEntity.loadLines`/`loadLine`): `resolve` gets the
+    /// line's component tag and returns its resolved plain text, or None to
+    /// keep the literal component text. Messages whose selectors, scores or
+    /// nbt contents still wait for a resolver are kept in
+    /// [`SignText::raw_messages`] for [`SignData::resolve_with`].
+    pub fn decode_with(&mut self, tag: &Tag, resolve: &mut dyn FnMut(&Tag) -> Option<String>) {
+        let mut side = |t: Option<&Tag>| -> SignText {
             let mut out = SignText::default();
             let Some(t) = t else { return out };
             if let Some(Tag::List(messages)) = t.get("messages") {
-                for ((line, click), m) in out.lines.iter_mut().zip(&mut out.click).zip(messages) {
-                    *line = component_text(m);
-                    *click = click_event(m);
+                for (i, m) in messages.iter().take(4).enumerate() {
+                    out.click[i] = click_event(m);
+                    match resolve(m) {
+                        Some(text) => out.lines[i] = text,
+                        None => {
+                            out.lines[i] = component_text(m);
+                            if needs_resolution(m) {
+                                out.raw_messages[i] = Some(m.clone());
+                            }
+                        }
+                    }
                 }
             }
             if let Some(Tag::String(c)) = t.get("color") {
@@ -180,22 +198,61 @@ impl SignData {
         self.back = side(tag.get("back_text"));
         self.waxed = matches!(tag.get("is_waxed"), Some(Tag::Byte(b)) if *b != 0);
     }
+    /// Whether any stored message component still waits for its selector,
+    /// score or nbt contents to be resolved (`SignBlockEntity.loadLine`).
+    pub fn has_unresolved(&self) -> bool {
+        self.front.raw_messages.iter().any(Option::is_some)
+            || self.back.raw_messages.iter().any(Option::is_some)
+    }
+    /// Resolve the stored messages [`SignData::decode`] kept: `resolve` gets
+    /// each line's component tag and returns its resolved plain text (None
+    /// keeps the literal text), and the line's stored `click_event` stays as
+    /// it was.
+    pub fn resolve_with(&mut self, resolve: &mut dyn FnMut(&Tag) -> Option<String>) {
+        for side in [&mut self.front, &mut self.back] {
+            for i in 0..4 {
+                let Some(raw) = side.raw_messages[i].take() else {
+                    continue;
+                };
+                if let Some(text) = resolve(&raw) {
+                    side.lines[i] = text;
+                }
+            }
+        }
+    }
 }
 /// The `click_event` in the style of a stored line: the one of a component
-/// object, or of the first component of a list (`createFromList` copies it
-/// and appends the rest as siblings).
-fn click_event(tag: &Tag) -> Option<Tag> {
+/// object, of the first component of a list (`createFromList` copies it and
+/// appends the rest as siblings), or of a legacy JSON component string.
+pub fn click_event(tag: &Tag) -> Option<Tag> {
     let root = match tag {
         Tag::List(list) => list.first()?,
         other => other,
     };
-    match root.get("click_event") {
-        Some(event @ Tag::Compound(_)) => Some(event.clone()),
-        _ => None,
+    let event = match root {
+        Tag::String(s) => {
+            let value: serde_json::Value = serde_json::from_str(&s.to_string_lossy()).ok()?;
+            let object = match value {
+                serde_json::Value::Object(o) => o,
+                serde_json::Value::Array(a) => match a.first()? {
+                    serde_json::Value::Object(o) => o.clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            crate::scoreboard::json_to_tag(object.get("click_event")?)
+        }
+        other => other.get("click_event")?.clone(),
+    };
+    if matches!(&event, Tag::Compound(_)) {
+        Some(event)
+    } else {
+        None
     }
 }
-/// Plain text of a stored text component (string, `{text: ...}` or JSON string).
-fn component_text(tag: &Tag) -> String {
+/// Plain text of a stored text component (string, `{text: ...}` or JSON string),
+/// without resolving selectors, scores or nbt contents.
+pub fn component_text(tag: &Tag) -> String {
     match tag {
         Tag::String(s) => {
             let s = s.to_string_lossy();
@@ -208,10 +265,42 @@ fn component_text(tag: &Tag) -> String {
             }
         }
         // Component.getString: translations and key binds resolved.
-        Tag::Compound(_) => {
+        Tag::Compound(_) | Tag::List(_) => {
             crate::scoreboard::comp_text(&crate::scoreboard::tag_to_json(tag)).plain()
         }
         _ => String::new(),
+    }
+}
+/// Whether a stored message component carries a selector, score or nbt
+/// component (`SignBlockEntity.loadLine` resolves them).
+fn needs_resolution(tag: &Tag) -> bool {
+    match tag {
+        Tag::Compound(map) => {
+            tag.get("selector").is_some()
+                || tag.get("score").is_some()
+                || tag.get("nbt").is_some()
+                || map.values().any(needs_resolution)
+        }
+        Tag::List(list) => list.iter().any(needs_resolution),
+        Tag::String(s) => {
+            let s = s.to_string_lossy();
+            serde_json::from_str::<serde_json::Value>(&s)
+                .ok()
+                .is_some_and(|v| v.is_object() && json_needs_resolution(&v))
+        }
+        _ => false,
+    }
+}
+fn json_needs_resolution(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(o) => {
+            o.contains_key("selector")
+                || o.contains_key("score")
+                || o.contains_key("nbt")
+                || o.values().any(json_needs_resolution)
+        }
+        serde_json::Value::Array(a) => a.iter().any(json_needs_resolution),
+        _ => false,
     }
 }
 /// Whether a vanilla block's name is a sign (standing, wall, hanging or wall
@@ -258,6 +347,52 @@ mod tests {
         let mut decoded = SignData::default();
         decoded.decode(&tag);
         assert_eq!(decoded, data);
+    }
+    #[test]
+    fn a_resolver_replaces_stored_messages_and_keeps_click_events() {
+        let click = Tag::compound([
+            ("action", Tag::String("run_command".into())),
+            ("command", Tag::String("/say hi".into())),
+        ]);
+        let tag = Tag::compound([(
+            "front_text",
+            Tag::compound([(
+                "messages",
+                Tag::List(vec![
+                    Tag::compound([
+                        ("selector", Tag::String("@p".into())),
+                        ("click_event", click.clone()),
+                    ]),
+                    Tag::String("plain".into()),
+                    Tag::String("".into()),
+                    Tag::String("".into()),
+                ]),
+            )]),
+        )]);
+        let mut decoded = SignData::default();
+        decoded.decode(&tag);
+        // Without a resolver the selector stays literal and waits for one.
+        assert_eq!(decoded.front.lines[0], "@p");
+        assert_eq!(decoded.front.click[0], Some(click.clone()));
+        assert!(decoded.has_unresolved());
+        decoded.resolve_with(&mut |m| match m.get("selector") {
+            Some(Tag::String(s)) => Some(format!("<{}>", s.to_string_lossy())),
+            _ => None,
+        });
+        assert_eq!(decoded.front.lines[0], "<@p>");
+        assert_eq!(decoded.front.lines[1], "plain");
+        assert_eq!(decoded.front.click[0], Some(click));
+        assert!(!decoded.has_unresolved());
+
+        let mut direct = SignData::default();
+        direct.decode_with(&tag, &mut |m| match m.get("selector") {
+            Some(Tag::String(s)) => Some(format!("<{}>", s.to_string_lossy())),
+            _ => None,
+        });
+        assert_eq!(direct.front.lines[0], "<@p>");
+        assert_eq!(direct.front.lines[1], "plain");
+        assert!(direct.front.click[0].is_some());
+        assert!(!direct.has_unresolved());
     }
     #[test]
     fn a_mods_sign_like_name_does_not_make_it_a_sign() {

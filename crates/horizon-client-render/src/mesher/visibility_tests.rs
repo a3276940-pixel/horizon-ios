@@ -90,7 +90,7 @@ fn info(solid: bool) -> Info {
         leaves: false,
         pane: false,
         opaque_cube: solid,
-        blocks_flow: false,
+        blocks_motion: false,
         ice: false,
         sturdy: 0,
         face: [0; 6],

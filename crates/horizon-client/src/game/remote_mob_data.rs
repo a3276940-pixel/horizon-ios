@@ -5,8 +5,8 @@
 use super::Game;
 use horizon_client::mobs::render::{PROFESSIONS, VILLAGER_TYPES};
 use horizon_client::mobs::{
-    Mob, Species, Who, armadillo, bat, bee, camel, creaking, drops, equine, finalize, illusioner,
-    panda, phantom, raider, sniffer, sync, tame, zombie_villager,
+    Mob, MobEvent, Species, Who, armadillo, bat, bee, camel, creaking, drops, equine, finalize,
+    illusioner, panda, phantom, raider, sniffer, sync, tame, zombie_villager,
 };
 use horizon_client::particles::{ParticleOptions, ParticleType};
 use horizon_protocol::entity_data::{Particle, ParticleData, Value};
@@ -17,6 +17,16 @@ use horizon_world::registry::BlockStateId;
 /// indices (Entity 0..=7, LivingEntity 8..=14, Mob 15, then the subclasses).
 /// `builtin` names the ids of built-in registries.
 fn apply(m: &mut Mob, values: &[(u8, i32, Value)], builtin: &Builtin, local_entity: i32) {
+    let mut events = Vec::new();
+    apply_with_events(m, values, builtin, local_entity, &mut events);
+}
+fn apply_with_events(
+    m: &mut Mob,
+    values: &[(u8, i32, Value)],
+    builtin: &Builtin,
+    local_entity: i32,
+    events: &mut Vec<MobEvent>,
+) {
     let species = m.species();
     let baby = super::lan::baby_index(species);
     if &*m.kind.id == "minecraft:player" {
@@ -174,9 +184,11 @@ fn apply(m: &mut Mob, values: &[(u8, i32, Value)], builtin: &Builtin, local_enti
             (Species::Wolf, 21, Value::Int(c)) | (Species::Cat, 23, Value::Int(c)) => {
                 m.extra.color = (*c & 15) as u8;
             }
-            // AbstractCubeMob.ID_SIZE: its size and box (refreshDimensions).
+            // AbstractCubeMob.ID_SIZE: its size and box (refreshDimensions),
+            // then Slime.onSyncedDataUpdated's yaw and water splash roll.
             (Species::Slime | Species::MagmaCube | Species::SulfurCube, 18, Value::Int(size)) => {
                 m.extra.size = (*size).clamp(1, 127);
+                sync::cube_size_synced(m, events);
             }
             // SulfurCube.MAX_FUSE: onSyncedDataUpdated copies it into the fuse
             // the client ticks for swell / white flash (#4548).
@@ -415,7 +427,11 @@ fn apply_registry_data(
                 continue;
             }
             (Species::Bee, 19, Value::Int(left)) => {
-                let end = if *left > 0 { game_time + i64::from(*left) } else { -1 };
+                let end = if *left > 0 {
+                    game_time + i64::from(*left)
+                } else {
+                    -1
+                };
                 bee::set_synced(m, None, Some(end));
                 continue;
             }
@@ -512,14 +528,18 @@ impl Game<'_> {
             (14, _, Value::OptPos(bed)) => Some(bed.map_or(0, |b| self.bed_facing(b))),
             _ => None,
         });
+        let mut events = Vec::new();
         if let Some(m) = self.mob_index.get_mut(&mut self.mobs, id as u32) {
-            apply(m, values, &r.builtin, r.entity_id);
+            apply_with_events(m, values, &r.builtin, r.entity_id, &mut events);
             apply_registry_data(m, values, &r.registries, self.world.game_time);
             if let Some(code) = bed
                 && m.species() == Species::Villager
             {
                 m.extra.ints[1] = code;
             }
+        }
+        if !events.is_empty() {
+            let _ = self.handle_mob_events(events);
         }
     }
 }
@@ -1099,8 +1119,16 @@ mod tests {
                 return;
             };
             assert_eq!(m.extra.size, 1);
+            m.yaw = 10.0;
+            m.body_yaw = 20.0;
+            m.head_yaw = 90.0;
             apply(&mut m, &[(18, s::INT, Value::Int(2))]);
             assert_eq!(m.extra.size, 2);
+            assert_eq!(
+                (m.yaw, m.body_yaw),
+                (90.0, 90.0),
+                "the size update turns the body to the head"
+            );
             if kind == "sulfur_cube" {
                 assert!(!m.is_baby());
             }

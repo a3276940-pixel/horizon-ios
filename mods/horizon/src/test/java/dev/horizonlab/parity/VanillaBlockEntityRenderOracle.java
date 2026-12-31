@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 26.3 render-state/submit API (SubmitNodeCollector, extractRenderState, renderer.rendertype.RenderType, UvMapping, SpriteGetter/SpriteId, ItemStackTemplate, CameraRenderState, client.model.object.* layout) is absent in 1.21.5.
+ * 1.21.5 replacement plan: Rebuild as a 1.21.5 oracle capturing vertices, text and items from a recording MultiBufferSource around the old BlockEntityRenderer.render(BlockEntity, float, PoseStack, MultiBufferSource, int, int) contract, with a new Rust fixture.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

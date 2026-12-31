@@ -637,25 +637,34 @@ mod tests {
             "prismarine",
             "magma",
             "kelp",
-            "straw_bed",
         ] {
             sprites
                 .insert(&root, &format!("minecraft:block/{name}"))
                 .unwrap();
         }
         sprites.finish();
-        assert_eq!(sprites.size, 64);
+        // 1.21.5's water_flow frames are 32x32; the others are 16x16.
+        assert_eq!(sprites.size, 32);
         assert_eq!(sprites.animations.len(), 9);
+        let mut repeated = false;
         for animation in &sprites.animations {
             for frame in 0..animation.frame_count() {
                 let pixels = animation.pixels(frame);
-                let (expected, _) =
-                    super::super::mip_chain(pixels, 64, &sprites.mips, animation.layer, 1);
-                let (chain, edge) = source_chain(pixels, 64, &sprites.mips, animation.layer);
-                assert!(edge < 64, "layer {}", animation.layer);
-                assert_eq!(reference(&chain, &chain, 0, edge, 64), expected);
+                let (expected, _) = super::super::mip_chain(
+                    pixels,
+                    sprites.size,
+                    &sprites.mips,
+                    animation.layer,
+                    1,
+                );
+                let (chain, edge) =
+                    source_chain(pixels, sprites.size, &sprites.mips, animation.layer);
+                assert!(edge <= sprites.size, "layer {}", animation.layer);
+                repeated |= edge < sprites.size;
+                assert_eq!(reference(&chain, &chain, 0, edge, sprites.size), expected);
             }
         }
+        assert!(repeated, "at least one animation repeats its smaller chain");
     }
 
     #[test]

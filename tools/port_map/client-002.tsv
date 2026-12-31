@@ -43,7 +43,7 @@ ClientPacketListener.openDemoIntroScreen	skip:other		demo mode only (GameEvent 5
 ClientPacketListener.startWaitingForNewLevel	inline	crates/horizon-client/src/game/remote.rs::Game::enter_remote_dimension	the tracker starts and the LevelLoadingScreen draws until the player's section is shown
 ClientPacketListener.handleMapItemData	port	crates/horizon-client/src/game/maps.rs::Game::remote_map_item_data	
 ClientPacketListener.handleUpdateAdvancementsPacket	port	crates/horizon-client/src/game/advancements.rs::Game::remote_advancements	UpdateAdvancements arm passes the added icons
-ClientPacketListener.handleSelectAdvancementsTab	missing		minor: the server's advancement tab choice is ignored
+ClientPacketListener.handleSelectAdvancementsTab	port	crates/horizon-client/src/game/remote.rs::Game::handle_packet	SelectAdvancementsTab arm calls adv_ui tab selection: the named advancement's tree node becomes the selected tab, none clears it, an unknown id is ignored (ClientAdvancements.setSelectedTab(tab, false))
 ClientPacketListener.handleCommands	port	crates/horizon-client/src/game/remote.rs::Game::handle_packet	Commands arm: command tree from the packet, merged with Horizon's own
 ClientPacketListener.handleStopSoundEvent	port	crates/horizon-client/src/game/remote.rs::Game::handle_packet	StopSound arm: audio stop_sounds
 ClientPacketListener.handleUpdateRecipes	skip:data		Horizon reads recipes from its own tables; the server's list is not read
@@ -102,7 +102,7 @@ ClientPacketListener.handleDebugEvent	skip:debug		debug overlay events from the 
 ClientPacketListener.handleGameTestHighlightPos	skip:debug		game test block highlight (developer tool)
 ClientPacketListener.isAcceptingMessages	inline	crates/horizon-client/src/game/remote.rs::Game::send_chat	gap: minor: only the chat abilities are checked; no connection-open check
 ClientPacketListener.getPlayerInfo	skip:java		a map lookup by UUID; Horizon keeps the player list in remote.tab_players and remote.players
-ClientPacketListener.getPlayerInfoIgnoreCase	missing		unsure: a case-insensitive name lookup for profiles (LocalPlayerResolver); Horizon has none
+ClientPacketListener.getPlayerInfoIgnoreCase	skip:java		26.3-only: 1.21.5 only has exact-case getPlayerInfo; Horizon's tab_players is UUID-keyed
 ClientPacketListener.markMessageAsProcessed	port	crates/horizon-client/src/game/remote_chat.rs::Game::mark_message_processed	when the chat takes the message, past any Chat Delay
 ClientPacketListener.sendChatAcknowledgement	port	crates/horizon-client/src/game/remote_chat.rs::Game::send_chat_acknowledgement	the tracker's offset, and a ServerboundChatAck when it is above zero; after a configuration transition too
 ClientPacketListener.sendCommand	port	crates/horizon-client/src/game/remote_chat.rs::Game::send_command	message arguments signed with a chat session; the unsigned packet otherwise

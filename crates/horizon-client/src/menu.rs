@@ -3298,8 +3298,16 @@ impl Menu {
         }
     }
     /// `MerchantMenu.removed` for a living player: the payment goes back to
-    /// the inventory (`placeItemBackInInventory`), or is dropped.
+    /// the inventory (`placeItemBackInInventory`), or is dropped; a villager's
+    /// special prices reset (`Villager.stopTrading` / `resetSpecialPrices`).
     pub fn merchant_close(&mut self, env: &Env) {
+        if let Some(m) = self.merchant.as_mut()
+            && m.villager
+        {
+            for o in &mut m.offers {
+                o.special_price_diff = 0;
+            }
+        }
         // AbstractContainerMenu.removed: the carried stack first.
         if let Some(mut carried) = self.carried.take() {
             self.place_back(env, &mut carried);

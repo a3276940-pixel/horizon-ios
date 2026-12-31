@@ -52,7 +52,7 @@ public final class VanillaRecipeOracle {
                 var found = recipes.getRecipeFor(RecipeType.CRAFTING, input, null);
                 if (found.isEmpty()) return "none";
                 var recipe = found.get().value();
-                var result = recipe.assemble(input);
+                var result = recipe.assemble(input, ParityData.lookup);
                 var rest = recipe.getRemainingItems(input);
                 StringJoiner joiner = new StringJoiner(";");
                 for (int i = 0; i < rest.size(); i++) {
@@ -76,7 +76,7 @@ public final class VanillaRecipeOracle {
                 StringJoiner joiner = new StringJoiner(";");
                 for (var entry : recipes.getSynchronizedStonecutterRecipes().selectByInput(stack).entries()) {
                     var holder = entry.recipe().recipe().get();
-                    joiner.add(holder.id().location().getPath() + "=" + ParityData.canon(holder.value().assemble(new SingleRecipeInput(stack))));
+                    joiner.add(holder.id().location().getPath() + "=" + ParityData.canon(holder.value().assemble(new SingleRecipeInput(stack), ParityData.lookup)));
                 }
                 return joiner.toString();
             }
@@ -84,7 +84,7 @@ public final class VanillaRecipeOracle {
                 var input = new SmithingRecipeInput(ParityData.stack(f[1]), ParityData.stack(f[2]), ParityData.stack(f[3]));
                 var found = recipes.getRecipeFor(RecipeType.SMITHING, input, null);
                 if (found.isEmpty()) return "none";
-                return ParityData.canon(found.get().value().assemble(input));
+                return ParityData.canon(found.get().value().assemble(input, ParityData.lookup));
             }
             default:
                 throw new IllegalArgumentException(f[0]);
@@ -97,7 +97,7 @@ public final class VanillaRecipeOracle {
         var found = recipes.getRecipeFor(type, input, null);
         if (found.isEmpty()) return "none";
         var recipe = found.get().value();
-        return found.get().id().location().getPath() + "\t" + ParityData.canon(recipe.assemble(input)) + "\t" + recipe.experience() + "\t" + recipe.cookingTime();
+        return found.get().id().location().getPath() + "\t" + ParityData.canon(recipe.assemble(input, ParityData.lookup)) + "\t" + recipe.experience() + "\t" + recipe.cookingTime();
     }
 
     static String items(Ingredient ingredient) {

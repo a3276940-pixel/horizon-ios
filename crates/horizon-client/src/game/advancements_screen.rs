@@ -10,6 +10,7 @@ use horizon_client::{
     text::{Style, Text},
     ui,
 };
+use horizon_protocol::packets::play::{self, Serverbound as S};
 use std::{sync::Arc, time::Instant};
 
 const INSIDE_W: i32 = 234;
@@ -144,12 +145,37 @@ impl Game<'_> {
         self.screen = Screen::Advancements;
         self.capture(false);
     }
+    /// `AdvancementsScreen.removed`: a server's client sends
+    /// ServerboundSeenAdvancementsPacket with action 1 (CLOSED_SCREEN), no tab.
     pub(super) fn close_advancements(&mut self) {
+        if self.remote.is_some() {
+            self.send(S::SeenAdvancements(play::SeenAdvancements {
+                action: 1,
+                tab: None,
+            }));
+        }
         if self.adv_ui.from_pause {
             self.screen = Screen::Paused;
         } else {
             self.screen = Screen::Playing;
             self.capture(true);
+        }
+    }
+    /// `ClientPacketListener.handleSelectAdvancementsTab`:
+    /// `ClientAdvancements.setSelectedTab(tab, false)`. The server names the
+    /// tab by its root advancement's id, none clears the selection, and an id
+    /// the loaded tree does not hold is ignored.
+    pub(super) fn select_advancements_tab(&mut self, tab: Option<&str>) {
+        let next = match tab {
+            None => None,
+            Some(id) => match self.adv.tree.by_id.get(id) {
+                Some(&i) => Some(i),
+                None => return,
+            },
+        };
+        if self.adv_ui.tab != next {
+            self.adv_ui.tab = next;
+            self.adv_ui.scroll = None;
         }
     }
     fn adv_cache(&mut self) {
@@ -806,5 +832,70 @@ impl Game<'_> {
     pub(super) fn advancements_scroll(&mut self, x: f32, y: f32) {
         let view = self.adv_view();
         self.adv_scroll_by(&view, f64::from(x) * 16.0, f64::from(y) * 16.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_client::advancements::Advancement;
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+
+    fn root(id: &str) -> Advancement {
+        Advancement {
+            id: id.to_owned(),
+            parent: None,
+            display: None,
+            criteria: Vec::new(),
+            requirements: Vec::new(),
+            rewards: Default::default(),
+        }
+    }
+
+    /// `ClientPacketListener.handleSelectAdvancementsTab` /
+    /// `ClientAdvancements.setSelectedTab(tab, false)`: the packet selects
+    /// the matching advancement's tab, clears it for none, and ignores an id
+    /// the loaded tree lacks.
+    #[test]
+    fn the_select_advancements_tab_packet_selects_and_clears_the_tab() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut game = super::super::native_machines::tests::server_game();
+        let mut tree = Tree::default();
+        tree.list = vec![root("minecraft:story/root"), root("minecraft:nether/root")];
+        for (i, a) in tree.list.iter().enumerate() {
+            tree.by_id.insert(a.id.clone(), i);
+        }
+        game.adv.tree = Arc::new(tree);
+        let packet = |tab: Option<&str>| {
+            C::SelectAdvancementsTab(play::SelectAdvancementsTab {
+                tab: tab.map(str::to_owned),
+            })
+        };
+        game.handle_packet(packet(Some("minecraft:nether/root"))).unwrap();
+        assert_eq!(game.adv_ui.tab, Some(1));
+        game.handle_packet(packet(Some("minecraft:missing/root"))).unwrap();
+        assert_eq!(game.adv_ui.tab, Some(1), "an unknown id is ignored");
+        game.handle_packet(packet(None)).unwrap();
+        assert_eq!(game.adv_ui.tab, None, "no tab clears the selection");
+    }
+
+    /// `AdvancementsScreen.removed`: closing returns to the pause menu when
+    /// opened from it, else to gameplay.
+    #[test]
+    fn closing_advancements_returns_to_the_screen_it_came_from() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut game = super::super::native_machines::tests::server_game();
+        game.screen = Screen::Advancements;
+        game.adv_ui.from_pause = false;
+        game.close_advancements();
+        assert!(game.screen == Screen::Playing);
+        game.screen = Screen::Advancements;
+        game.adv_ui.from_pause = true;
+        game.close_advancements();
+        assert!(game.screen == Screen::Paused);
     }
 }

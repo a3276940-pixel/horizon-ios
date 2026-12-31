@@ -96,11 +96,11 @@ impl SavedOldWorld {
             Some(Tag::List(list)) => Some(
                 list.iter()
                     .map(|v| match v {
-                        Tag::Float(bits) => f32::from_bits(*bits),
-                        Tag::Double(bits) => f64::from_bits(*bits) as f32,
-                        _ => f32::MAX,
+                        Tag::Float(bits) => f64::from(f32::from_bits(*bits)),
+                        Tag::Double(bits) => f64::from_bits(*bits),
+                        _ => f64::MAX,
                     })
-                    .collect::<Vec<f32>>(),
+                    .collect::<Vec<f64>>(),
             ),
             _ => None,
         };
@@ -142,10 +142,9 @@ impl OldWorld for SavedOldWorld {
                 if bits.iter().all(|word| *word == 0) {
                     continue;
                 }
-                for x in (center.x - range).max(rx << 5)..=(center.x + range).min((rx << 5) + 31) {
-                    for z in
-                        (center.z - range).max(rz << 5)..=(center.z + range).min((rz << 5) + 31)
-                    {
+                let max = ChunkPos::max_from_region(rx, rz);
+                for x in (center.x - range).max(rx << 5)..=(center.x + range).min(max.x) {
+                    for z in (center.z - range).max(rz << 5)..=(center.z + range).min(max.z) {
                         let index = ((x & 31) + (z & 31) * 32) as usize;
                         if bits[index / 64] & (1 << (index % 64)) != 0 {
                             return true;

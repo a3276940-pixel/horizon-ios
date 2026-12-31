@@ -64,40 +64,9 @@ PROPERTIES = {
     'spawn-animals': 'false',
     'spawn-npcs': 'false',
 }
-# Cells where Horizon differs from vanilla on current main, and why. Filled from the measured run (see the pull request).
-R_order_wind = (
-    "vanilla's result depends on which joined first; Horizon ticks this kind in its own fixed place relative to the wind charge")
-R_order_blast = (
-    "vanilla's result depends on which joined first; Horizon ticks this kind in its own fixed place relative to the primed TNT")
-R_order_other = (
-    "vanilla's result depends on which joined first; Horizon's does not (it ticks by kind)")
-R_same = (
-    "differs the same in both orders, so not a join-order result (vanilla's does not depend on it): placement or damage, left as measured")
-KNOWN = {
-    'wind:wind_charge+oak_boat:a-first': R_order_wind,
-    'wind:wind_charge+minecart:a-first': R_order_wind,
-    'blast:tnt+trident:a-first': R_order_blast,
-    'blast:tnt+firework_rocket:a-first': R_order_blast,
-    'blast:tnt+pig:a-first': R_same,
-    'hit:arrow+pig:a-first': R_order_other,
-    'hit:arrow+oak_boat:a-first': R_same,
-    'hit:snowball+pig:a-first': R_order_other,
-    'hit:snowball+oak_boat:a-first': R_same,
-    'hit:snowball+minecart:a-first': R_same,
-    'hit:trident+pig:a-first': R_order_other,
-    'hit:trident+oak_boat:a-first': R_order_other,
-    'hit:trident+minecart:a-first': R_order_other,
-    'ride:pig+oak_boat:a-first': R_same,
-    'ride:pig+minecart:a-first': R_same,
-    'ride:pig+pig:a-first': R_same,
-    'blast:tnt+pig:b-first': R_same,
-    'hit:trident+pig:b-first': R_order_other,
-    'hit:trident+oak_boat:b-first': R_order_other,
-    'hit:trident+minecart:b-first': R_order_other,
-    'ride:pig+oak_boat:b-first': R_same,
-    'ride:pig+minecart:b-first': R_same,
-    'ride:pig+pig:b-first': R_same,
-}
+# Cells where Horizon still differs from vanilla on current main, and why. Filled from the measured run (see the pull request).
+# Every cell now matches vanilla; keep this list for cells a later change makes differ again.
+KNOWN = {}
 
 CELL = 10  # blocks between cell origins, 20 for the blasts' reach (see cell_origin)
 PER_ROW = 10

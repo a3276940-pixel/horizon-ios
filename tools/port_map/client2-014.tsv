@@ -31,8 +31,8 @@ CreateFlatWorldScreen.DetailsList.LayerEntry.getDisplayItem	port	crates/horizon-
 CreateFlatWorldScreen.DetailsList.LayerEntry.blitSlot	port	crates/horizon-client/src/title/flat.rs::slot	slot frame and icon
 CreditsAndAttributionScreen.init	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::layout	Credits page: Credits, Attribution and Licenses buttons; gap: unsure whether Attribution and Licenses open links here
 CreditsAndAttributionScreen.openCreditsScreen	port	crates/horizon-client/src/game/win.rs::Game::open_win_screen	rolls the credits without the poem, then returns here
-DatapackLoadFailureScreen.init	missing		gap: minor: no datapack failure screen; a pack that fails to install is logged (game.rs:12109-12111) and the world opens with the packs it has
-DatapackLoadFailureScreen.extractRenderState	missing		gap: minor: same as init, there is no failure screen to draw; a failed pack install only reaches the log
+DatapackLoadFailureScreen.init	port	crates/horizon-client/src/title.rs::Title::datapack_failure	Mode::DatapackFailure: the title is wrapped to width - 50, centred at width / 2, 70 and drawn by Title::draw, with Safe Mode and Back in Title::buttons (150 wide, width / 2 - 155 and + 5, height / 6 + 96); shown when Create World's pack install fails (Game::open_world); Safe Mode retries fresh with only the vanilla data pack and drops the temp pack folder; Back returns to the create screen and keeps the folder; gap: minor: malformed packs in an existing world are still logged as warnings and do not open this screen
+DatapackLoadFailureScreen.extractRenderState	skip:java		26.3-only: 1.21.5 DatapackLoadFailureScreen has no extractRenderState (javap: constructor, init, render, shouldCloseOnEsc only); its render() draws the type (message) as a centred MultiLineLabel at width / 2, 70, which Title::draw's Mode::DatapackFailure arm does
 DeathScreen.exitToTitleScreen	port	crates/horizon-client/src/game/screens.rs::Game::death_confirm_answer	Yes leaves the world; gap: minor: the leave and title hand-off is one close_world call
 DeathScreen.extractRenderState	port	crates/horizon-client/src/game/screens.rs::Game::draw_death_screen	gap: minor: no draft-report badge on the title button (reporting service)
 DeathScreen.visitText	port	crates/horizon-client/src/game/screens.rs::Game::draw_death_screen	title at double size, cause and score lines
@@ -53,10 +53,10 @@ ErrorScreen.extractBackground	port	crates/horizon-client/src/title.rs::Title::dr
 FaviconTexture.forWorld	port	crates/horizon-client/src/title.rs::Title::icon	the world row's icon texture
 FaviconTexture.forServer	port	crates/horizon-client/src/multiplayer.rs::ping_all	server icon keyed by address, from the ping
 FaviconTexture.clear	inline	crates/horizon-client/src/multiplayer.rs::ping_all	icon dropped when the ping has no favicon
-FileFixerAbortedScreen.getNarrationMessage	missing		the aborted-upgrade screen does not exist (see init), so nothing narrates it
-FileFixerAbortedScreen.init	missing		gap: minor: FileFixerProgressScreen exists with its Cancel button (level_loading.rs::draw_file_fixer), but a cancelled upgrade goes straight back to the title (game.rs:19411-19416); no aborted screen
-FileFixerAbortedScreen.addButtons	missing		gap: minor: Back and Report Bug have no aborted screen to sit on (see init)
-FileFixerAbortedScreen.keyPressed	missing		gap: minor: Escape on the aborted screen; the screen does not exist (see init)
+FileFixerAbortedScreen.getNarrationMessage	skip:java		26.3-only: FileFixerAbortedScreen is absent from the 1.21.5 named client/server-game jars (the filefix package is present in 26.3 server-game.jar); see init
+FileFixerAbortedScreen.init	skip:java		26.3-only: FileFixerAbortedScreen and net/minecraft/util/filefix are absent from the 1.21.5 named client/server-game jars (present in 26.3 server-game.jar); 1.21.5 has no FileFixerUpper (docs/port-1.21.5.md), old worlds upgrade in place
+FileFixerAbortedScreen.addButtons	skip:java		26.3-only: FileFixerAbortedScreen is absent from the 1.21.5 named jars (see init)
+FileFixerAbortedScreen.keyPressed	skip:java		26.3-only: FileFixerAbortedScreen is absent from the 1.21.5 named jars (see init)
 GenericMessageScreen.init	port	crates/horizon-client-render/src/level_loading.rs::draw_progress	centred message line while a world opens; gap: minor: no progress bar, the text is the loader's stage line
 GenericMessageScreen.repositionElements	skip:ui		layout only
 GenericMessageScreen.extractBackground	port	crates/horizon-client-render/src/ui.rs::menu_background	the menu background behind the message
@@ -75,7 +75,7 @@ LevelLoadingScreen.extractChunksForRendering	port	crates/horizon-client-render/s
 LevelLoadingScreen.getNetherPortalSprite	port	crates/horizon-client-render/src/hud_overlays.rs::portal_overlay	draws the block/nether_portal sprite
 LoadingOverlay.extractRenderState	port	crates/horizon-client/src/game.rs::Game::render	the reload screen's progress bar; gap: player: no Mojang logo and no fade in or out
 LoadingOverlay.tick	port	crates/horizon-client/src/game/server_packs.rs::Game::tick_server_packs	finishes the reload; gap: minor: no fade-out before it finishes
-LoadingOverlay.isReadyToFadeOut	missing		minor: no one-second fade-in before the reload can finish
+LoadingOverlay.isReadyToFadeOut	skip:java		26.3-only: 1.21.5 LoadingOverlay has no isReadyToFadeOut (javap: render, drawProgressBar, isPauseScreen only); its render() waits one second of fade-in inline (fadeInStart elapsed / 500 >= 2) before finishing the reload
 LoadingOverlay.extractProgressBar	port	crates/horizon-client-render/src/level_loading.rs::draw_progress	200 by 2 bar; gap: minor: no fade alpha
 LoadingOverlay.LogoTexture.loadContents	skip:other		Horizon ships no Mojang logo (title_edition.rs)
 ManageServerScreen.init	port	crates/horizon-client/src/multiplayer.rs::Screen::buttons	name and address fields, resource packs cycle, Done and Cancel (Screen::Edit arm)
@@ -86,9 +86,9 @@ MenuScreens.create	port	crates/horizon-client/src/game/remote.rs::Game::remote_o
 MenuScreens.register	skip:data		registry of menu types; Horizon reads them from tables
 MenuScreens.selfTest	skip:debug		startup check that every menu has a screen
 MenuScreens.ScreenConstructor.fromPacket	port	crates/horizon-client/src/game/remote.rs::Game::remote_open_screen	builds the screen from the open-screen packet and sets the container menu
-NoticeWithLinkScreen.init	missing		minor: no symlink warning when a world or pack folder is a symlink
-NoticeWithLinkScreen.getNarrationMessage	missing		the symlink warning screen does not exist (see init), so nothing narrates it
-OutOfMemoryScreen.init	missing		minor: unsure: no out-of-memory screen; Horizon does not handle allocation failures this way
+NoticeWithLinkScreen.init	port	crates/horizon-client/src/title.rs::Title::buttons	the world-folder symlink warning is the Mode::Error alert with Alert::Symlink (built in Title::play, drawn in Title::draw; the Back button is the Mode::Error arm of Title::buttons); gap: minor: one Back button instead of Open in Browser / Copy Link to Clipboard / Back, the message keeps its %s help-link placeholder, and pack-folder symlinks are not refused
+NoticeWithLinkScreen.getNarrationMessage	port	crates/horizon-client/src/title.rs::Title::narration	Mode::Error joins the title and message for the narrator (Alert::Symlink: symlink_warning.title.world and the message), as CommonComponents.joinForNarration does; gap: minor: the message's %s link placeholder is not filled
+OutOfMemoryScreen.init	skip:other		1.21.5 Minecraft's run loop opens OutOfMemoryScreen only after catching OutOfMemoryError (javap Minecraft references it in the catch around emergencySave); Rust aborts on allocation failure with no catch/recover path, so there is no trigger for an OOM screen (see rest-022 MemoryReserve.release)
 PauseScreen.added	skip:service		friend list listener on the pause screen (social)
 PauseScreen.init	port	crates/horizon-client/src/game/screens.rs::pause_buttons	button layout; the title is drawn in draw_pause_menu
 PauseScreen.createPauseMenu	port	crates/horizon-client/src/game/screens.rs::pause_buttons	gap: minor: no Mods button; the report bugs, feedback, friends and player reporting icons are all live (icon_active, screens.rs:144-151)
@@ -105,7 +105,7 @@ PresetFlatWorldScreen.resize	skip:ui		layout only; the screen keeps its state
 PresetFlatWorldScreen.extractRenderState	port	crates/horizon-client/src/title/flat.rs::draw_presets	title, labels and share box
 PresetFlatWorldScreen.updateButtonValidity	inline	crates/horizon-client/src/title/flat.rs::buttons	Select is enabled with a preset or a share text longer than 1
 PresetFlatWorldScreen.PresetsList.setSelected	inline	crates/horizon-client/src/title/flat.rs::State::select_preset	selecting a preset fills the share text
-PresetFlatWorldScreen.PresetsList.keyPressed	missing		minor: unsure: no keyboard selection of a preset found in title/flat.rs
+PresetFlatWorldScreen.PresetsList.keyPressed	port	crates/horizon-client/src/game/key_focus.rs::act	Enter, Space and keypad Enter are Nav::Select; on a focused preset row (Kind::Row with rows_take_enter false) it returns Act::Press, which Game::key_focus_key and StartupMenu::menu_key_focus turn into a click on the row, calling flat::State::select_preset (Entry.select) to put the preset in the share box; arrows step rows through focus_world_row
 PresetFlatWorldScreen.PresetsList.Entry.extractContent	port	crates/horizon-client/src/title/flat.rs::draw_presets	preset icon and name
 PresetFlatWorldScreen.PresetsList.Entry.select	port	crates/horizon-client/src/title/flat.rs::State::select_preset	fills the share text with the preset's layers
 PresetFlatWorldScreen.PresetsList.Entry.blitSlot	port	crates/horizon-client/src/title/flat.rs::slot	slot frame and icon

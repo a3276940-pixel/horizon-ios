@@ -434,7 +434,17 @@ pub fn iron_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
         attack
     };
     let from = [m.position.x, m.position.y, m.position.z];
-    // The hit, then the toss only if it landed (game/creatures.rs).
+    // The hit, then the toss only if it landed (game/creatures.rs). A fatal
+    // hit on a mob ends the golem's persistent anger (and target) in the same
+    // tick, in `IronGolem.aiStep` -> `updatePersistentAnger` after the hit,
+    // before the probe applies the deferred damage event.
+    let fatal = match who {
+        Who::Mob(id) => cx.w.seen(id).is_some_and(|s| s.alive && s.health <= amount),
+        Who::Player => false,
+    };
+    if fatal && m.extra.angry_at == Some(who) {
+        super::tame::stop_being_angry(m);
+    }
     cx.events.push(MobEvent::IronGolemHit {
         target: who,
         amount,

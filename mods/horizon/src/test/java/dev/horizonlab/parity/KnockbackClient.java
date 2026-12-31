@@ -50,9 +50,9 @@ import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
-import net.minecraft.network.protocol.game.ServerboundAttackPacket;
+import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
-import net.minecraft.network.protocol.game.ServerboundPunchPacket;
+import net.minecraft.network.protocol.game.ServerboundSwingPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
@@ -83,7 +83,7 @@ import net.minecraft.world.phys.Vec3;
  * at that place, on the ground or not), {@code use-pos NAME X Y Z YAW PITCH GROUND}
  * (use the item, then move, in one network write), {@code sprint NAME on|off}, {@code
  * sync NAME} (a round trip through the server thread; "synced NAME" on stdout when
- * it is back), {@code attack NAME TARGET} (ServerboundAttackPacket then the swing; TARGET is a
+ * it is back), {@code attack NAME TARGET} (the attack packet then the swing; TARGET is a
  * player's name or an entity type's path, the last one added), {@code use
  * NAME} (ServerboundUseItemPacket, main hand) and {@code end}. Each player
  * records the ClientboundSetEntityMotionPacket it receives, the push each
@@ -138,7 +138,7 @@ public final class KnockbackClient {
                             new net.minecraft.world.phys.BlockHitResult(new Vec3(bx + 0.5, by + 1.0, bz + 0.5), net.minecraft.core.Direction.UP,
                                 new net.minecraft.core.BlockPos(bx, by, bz), false), 0));
                     }
-                    case "punch" -> players.get(w[1]).send(net.minecraft.network.protocol.game.ServerboundPunchPacket.INSTANCE);
+                    case "punch" -> players.get(w[1]).send(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
                     case "sync" -> {
                         try {
                             players.get(w[1]).sync();
@@ -294,8 +294,18 @@ public final class KnockbackClient {
                 record("error no " + target + " to attack");
                 return;
             }
-            send(new ServerboundAttackPacket(entity));
-            send(ServerboundPunchPacket.INSTANCE);
+            send(attackPacket(entity));
+            send(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
+        }
+
+        private static ServerboundInteractPacket attackPacket(int entity) throws Exception {
+            // ServerboundInteractPacket's only public factories take an Entity: build its attack packet directly.
+            var actionClass = Class.forName("net.minecraft.network.protocol.game.ServerboundInteractPacket$Action");
+            var constructor = ServerboundInteractPacket.class.getDeclaredConstructor(int.class, boolean.class, actionClass);
+            constructor.setAccessible(true);
+            var action = ServerboundInteractPacket.class.getDeclaredField("ATTACK_ACTION");
+            action.setAccessible(true);
+            return constructor.newInstance(entity, false, action.get(null));
         }
 
         void close() throws Exception {
@@ -321,7 +331,7 @@ public final class KnockbackClient {
                     send(ServerboundLoginAcknowledgedPacket.INSTANCE);
                     break;
                 } else if (p instanceof ClientboundLoginDisconnectPacket d) {
-                    throw new IllegalStateException("login refused: " + d.reason().getString());
+                    throw new IllegalStateException("login refused: " + d.getReason().getString());
                 }
             }
             outbound = ConfigurationProtocols.SERVERBOUND;
@@ -348,11 +358,6 @@ public final class KnockbackClient {
                 public boolean hasInfiniteMaterials() {
                     return true;
                 }
-
-                @Override
-                public boolean canUseCommandBlocks() {
-                    return true;
-                }
             };
             outbound = GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(ParityData.access), context);
             inbound = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(ParityData.access));
@@ -370,21 +375,21 @@ public final class KnockbackClient {
                         id = l.playerId();
                         seen.put(id, "self");
                     } else if (p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a) {
-                        String who = a.getType() == net.minecraft.world.entity.EntityTypes.PLAYER
+                        String who = a.getType() == net.minecraft.world.entity.EntityType.PLAYER
                             ? NAMES.getOrDefault(a.getUUID(), "uuid?")
                             : net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(a.getType()).getPath();
                         if (who.equals("wind_charge")) {
                             // Inaccuracy is random. These buckets distinguish the old source from
                             // the later position eight blocks away (and its eight-block velocity).
-                            record("wind source x=" + (int) Math.floor(a.getX()) + " vx=" + Math.round(a.getMovement().x));
+                            record("wind source x=" + (int) Math.floor(a.getX()) + " vx=" + Math.round(a.getXa()));
                         }
                         seen.put(a.getId(), who);
                         last.put(who, a.getId());
                     } else if (p instanceof ClientboundSetEntityMotionPacket m) {
-                        Vec3 v = m.movement();
+                        Vec3 v = new Vec3(m.getXa(), m.getYa(), m.getZa());
                         record(String.format(java.util.Locale.ROOT, "motion %s %.5f %.5f %.5f",
-                            seen.getOrDefault(m.id(), "id" + m.id()), v.x, v.y, v.z));
-                        if (m.id() == id) {
+                            seen.getOrDefault(m.getId(), "id" + m.getId()), v.x, v.y, v.z));
+                        if (m.getId() == id) {
                             synchronized (replyLock) {
                                 pushes++;
                                 replyLock.notifyAll();
@@ -402,7 +407,7 @@ public final class KnockbackClient {
                         }
                     } else if (p instanceof ClientboundSystemChatPacket c
                         && c.content().getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents t
-                        && t.getKey().equals("commands.time.query.gametime")) {
+                        && t.getKey().equals("commands.time.query")) {
                         synchronized (replyLock) {
                             syncs++;
                             replyLock.notifyAll();
@@ -423,7 +428,7 @@ public final class KnockbackClient {
                         if (loaded) {
                             record(String.format(java.util.Locale.ROOT, "teleport %.3f %.3f %.3f", at.x, at.y, at.z));
                         }
-                        send(new ServerboundAcceptTeleportationPacket(t.id(), at.x, at.y, at.z, position.yRot(), position.xRot()));
+                        send(new ServerboundAcceptTeleportationPacket(t.id()));
                         if (!loaded) {
                             send(new ServerboundMovePlayerPacket.PosRot(at, position.yRot(), position.xRot(), false, false));
                             send(new ServerboundPlayerLoadedPacket());

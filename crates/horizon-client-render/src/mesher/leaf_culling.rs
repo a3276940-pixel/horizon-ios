@@ -341,7 +341,7 @@ mod tests {
             leaves,
             pane: false,
             opaque_cube: opaque,
-            blocks_flow: false,
+            blocks_motion: false,
             ice: false,
             sturdy: 0,
             face: [0; 6],

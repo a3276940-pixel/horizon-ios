@@ -63,7 +63,7 @@ ServerLevel.sendBlockUpdated	inline	crates/horizon-client-render/src/world.rs::W
 ServerLevel.neighborChanged	port	crates/horizon-world/src/level/hooks.rs::Sim::neighbor_changed	
 ServerLevel.getDestroyType	port	crates/horizon-client/src/game.rs::Game::explode	mob explosions pick Keep, Destroy or DestroyWithDecay from mob_griefing and mob_explosion_drop_decay
 ServerLevel.doBlockEvent	inline	crates/horizon-world/src/level/pistons.rs::Behaviours::run_block_events	
-ServerLevel.getEntityInAnyDimension	missing		minor: owner and target references resolve in the level in place only; parked levels are not searched
+ServerLevel.getEntityInAnyDimension	skip:java		26.3-only; absent in 1.21.5
 ServerLevel.getEntityOrPart	inline	crates/horizon-client/src/game/lan_actions.rs::Game::look_at_entity	an entity id from a guest finds a mob, an object or a tracked dragon part or end crystal
 ServerLevel.findClosestBiome3d	port	crates/horizon-client/src/vanillagen.rs::VanillaTerrain::find_closest_biome	
 ServerLevel.getWorldBorder	inline	crates/horizon-client/src/game/scoreboard.rs::Game::load_scoreboard	the border is unpacked from saved data next to the scoreboard
@@ -142,5 +142,5 @@ ServerPlayer.startRiding	inline	crates/horizon-client/src/game/lan_entities.rs::
 ServerPlayer.removeVehicle	inline	crates/horizon-client/src/game/lan_entities.rs::Game::lan_riding	gap: minor: SetPassengers updates, vehicle effects are not removed from the rider
 ServerPlayer.getKnownSpeed	port	crates/horizon-client/src/game/spear.rs::Game::known_player_movement	a rider's speed is its root vehicle's (mob_speed walks up the mounts); a guest's is the movement it last reported
 ServerPlayer.onEquippedItemBroken	port	crates/horizon-client/src/game.rs::Game::damage_held	gap: minor: only the held item counts toward the broken statistic; breaking armour is not counted
-ServerPlayer.registerAndUpdateEnderPearlTicket	missing		minor: a thrown ender pearl holds no chunk of its own (no ENDER_PEARL ticket); it is saved only with a chunk that saves, so one in an unloaded chunk is gone
+ServerPlayer.registerAndUpdateEnderPearlTicket	port	crates/horizon-client/src/ticket_levels.rs::ChunkTickets::tick_pearls	pearl ticket radius 2, 40 ticks, resets empty time; called from game/creatures.rs::Game::finish_projectiles
 ServerPlayer.debugSubscriptions	skip:debug		debug subscriptions for the debug screen

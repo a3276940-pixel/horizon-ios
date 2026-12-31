@@ -11,6 +11,7 @@ the block under test.
 import argparse
 import json
 import os
+from pathlib import Path
 import random
 import subprocess
 try:
@@ -30,6 +31,14 @@ NEIGHBOUR_PALETTE = [
 DIRS = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
 
 
+def state_properties(entry):
+    """A prepared state row's properties: 1.21.5 codec `Properties` or 26.3 `properties`."""
+    state = entry[4]
+    if not isinstance(state, dict):
+        return {}
+    return state.get('properties', state.get('Properties', {}))
+
+
 class Facts:
     def __init__(self, resources):
         facts = json.loads((resources / 'facts.json').read_text())
@@ -40,6 +49,9 @@ class Facts:
             self.by_block.setdefault(state[0], []).append(index)
         self.palette = [name for name in ('minecraft:' + n for n in NEIGHBOUR_PALETTE) if name in self.by_block]
         self.names = list(self.by_block)
+
+    def properties(self, index):
+        return state_properties(self.states[index])
 
     def describe(self, index):
         return self.states[index][3].replace('Block{', '').replace('}', '', 1)
@@ -135,10 +147,21 @@ def execute(name, cases, args, facts, origin_of=None):
     java_root = lab.ROOT / 'mods/horizon/src/test/java'
     run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none', '-sourcepath', str(java_root), '-nowarn',
                     '-cp', dependencies, '-d', str(classes), str(java_root / 'dev/horizonlab/parity/VanillaBlockUpdateOracle.java')])
-    run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaBlockUpdateOracle',
-                    str(resources), str(work / 'cases.jsonl'), str(work / 'native.txt')])
-    run(['cargo', 'run', '-q', '--release', '-p', 'horizon-world', '--example', 'world_probe', '--',
-                    'block_update_fixture', str(resources), str(work / 'cases.jsonl'), str(work / 'rust.txt')], cwd=lab.ROOT, env={**os.environ, 'CARGO_BUILD_JOBS': '3'})
+    run(['cargo', 'build', '-q', '--release', '-p', 'horizon-world', '--example', 'world_probe'], cwd=lab.ROOT,
+        env={**os.environ, 'CARGO_BUILD_JOBS': '3'})
+    metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
+                                                  cwd=lab.ROOT, text=True))
+    binary = Path(metadata['target_directory']) / 'release/examples' / ('world_probe.exe' if os.name == 'nt' else 'world_probe')
+    try:
+        base.run_logged_parallel(work, [
+            ('native', ['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + dependencies,
+                        'dev.horizonlab.parity.VanillaBlockUpdateOracle', str(resources), str(work / 'cases.jsonl'),
+                        str(work / 'native.txt')]),
+            ('rust', [binary, 'block_update_fixture', str(resources), str(work / 'cases.jsonl'), str(work / 'rust.txt')]),
+        ])
+    except subprocess.CalledProcessError as error:
+        print((work / (error.job_name + '.log')).read_text(errors='replace')[-3000:])
+        raise SystemExit(f'{error.cmd[0]} failed')
     ignore = tuple(prefix + ' ' for prefix in args.ignore.split(',') if prefix)
     native = split_cases((work / 'native.txt').read_text(), ignore)
     rust = split_cases((work / 'rust.txt').read_text(), ignore)

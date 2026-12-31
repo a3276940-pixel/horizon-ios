@@ -87,6 +87,17 @@ pub struct Ai {
     pub swing_duration: i32,
     /// Walked distance and the next footstep.
     pub steps: super::living::Steps,
+    /// `NeutralMob.getPersistentAngerTarget` read from a save as a UUID
+    /// (`EntityReference`): cleared once resolved to a mob, kept while the
+    /// target is absent so the save names the same entity again.
+    pub angry_at_ref: Option<[i32; 4]>,
+    /// Accepted hits of a villager not yet counted as gossip
+    /// (`Villager.setLastHurtByMob`), drained by the reputation tick. The
+    /// option is the hitting player's UUID when the hit carried one.
+    pub pending_hurt_by: Vec<(Who, Option<[i32; 4]>)>,
+    /// The dimensions of a villager's `job_site`, `home` and `meeting_point`
+    /// brain memories (`GlobalPos.CODEC`), in that order.
+    pub villager_memory_dimensions: [Option<&'static str>; 3],
 }
 impl Ai {
     /// `Mob.getHomePosition`, including the position retained by clearHome.
@@ -102,6 +113,29 @@ impl Ai {
     pub fn clear_home(&mut self) {
         self.last_home_position = self.home_position();
         self.home = None;
+    }
+}
+
+/// Queue an accepted hit on a villager for the reputation tick
+/// (`Villager.setLastHurtByMob`). `player_uuid` is the verified causing
+/// player when the hit carried one.
+pub fn queue_hurt_by(m: &mut Mob, who: Who, player_uuid: Option<[i32; 4]>) {
+    if m.species() == Species::Villager {
+        let stamped = (who == Who::Player).then_some(player_uuid).flatten();
+        m.ai.pending_hurt_by.push((who, stamped));
+    }
+}
+
+/// Stamp `uuid` onto the newest queued player hit that has none yet: the hit
+/// that just landed, whose `Who::Player` the game has now named.
+pub fn stamp_pending_hurt_by_player(m: &mut Mob, uuid: [i32; 4]) {
+    if let Some((_, stamped)) =
+        m.ai.pending_hurt_by
+            .iter_mut()
+            .rev()
+            .find(|(who, uuid)| *who == Who::Player && uuid.is_none())
+    {
+        *stamped = Some(uuid);
     }
 }
 impl Mob {
@@ -599,7 +633,7 @@ fn drop_invalid_player_target(m: &mut Mob, w: &MobWorld) {
     if m.ai.target == Some(Who::Player)
         && w.player.as_ref().is_some_and(|p| p.creative || p.spectator)
     {
-        m.ai.target = None;
+        m.set_target(None);
         if matches!(m.species(), Species::ZombifiedPiglin | Species::IronGolem) {
             m.extra.anger = 0;
         }
@@ -1518,35 +1552,17 @@ fn ageable_step(
     level_random: &mut LegacyRandom,
     events: &mut Vec<MobEvent>,
 ) {
-    // AgeableMob.aiStep: a forced age-up's particles (`sendParticles`, so the
-    // players are sent them), then the age.
-    if m.extra.forced_age_timer > 0 {
-        if m.extra.forced_age_timer % 4 == 0 {
-            let (w, h) = (f64::from(m.width()), f64::from(m.height()));
-            let r = &mut m.random;
-            let x = m.position.x + w * (2.0 * r.next_double() - 1.0);
-            let y = m.position.y + h * r.next_double() + 0.5;
-            let z = m.position.z + w * (2.0 * r.next_double() - 1.0);
-            // sendParticles(HAPPY_VILLAGER, x, y, z, 1, 0, 0, 0, 0): exactly there, at rest.
-            events.push(MobEvent::LevelParticles {
-                kind: "happy_villager",
-                at: [x, y, z],
-                spread: [0.0; 3],
-                speed: 0.0,
-                count: 1,
-            });
-        }
-        m.extra.forced_age_timer -= 1;
-    }
-    // AgeableMob.aiStep: an age counts only for its subclasses (a tadpole
-    // counts its own age up, a zombie's baby age never moves). `canAgeUp`:
-    // a baby grows unless an age lock holds it; a breeding pause counts down.
+    // AgeableMob.aiStep: 1.21.5 draws the forced-age happy-villager particles
+    // on the client only (`level().isClientSide`); the server's age clock
+    // draws no random numbers and does not tick `forcedAgeTimer`.
+    // counts its own age up, a zombie's baby age never moves).
     if m.alive() && super::finalize::ageable(m.species()) {
-        if can_age_up(m) {
-            let (bw, bh, _) = m.dims();
-            // AgeableMob.setAge(getAge() + 1): the crossing is where a species'
-            // ageBoundaryReached runs (a goat's and a hoglin's attack damage, a
-            // sulfur cube's size), which the age write used to skip.
+        let (bw, bh, _) = m.dims();
+        // AgeableMob.setAge(getAge() + 1): the crossing is where a species'
+        // ageBoundaryReached runs (a goat's and a hoglin's attack damage, a
+        // sulfur cube's size), which the age write used to skip. 1.21.5 has
+        // no age lock: a baby grows, and a positive breeding pause counts down.
+        if m.is_baby() {
             let next = m.extra.age + 1;
             super::finalize::set_age(m, next);
             // setAge at the age boundary: refreshDimensions.
@@ -1687,6 +1703,25 @@ fn drop_tiny_motion(m: &mut Mob) {
         if v.z.abs() < 0.003 { 0.0 } else { v.z },
     );
 }
+/// A hit queued earlier in this tick that kills `id`: vanilla applies it
+/// during the attacker's tick, before its `pushEntities`, so a mob killed by
+/// a melee hit is not pushed (nor are the golem's `doPush` draws made) later
+/// in that same tick. Horizon's event queue defers the health loss, so the
+/// snapshot still shows the target alive.
+fn queued_fatal(events: &[MobEvent], id: u32, health: f32) -> bool {
+    events.iter().any(|e| match e {
+        MobEvent::AttackMob { target, amount, .. }
+        | MobEvent::AttackMobWithEffect { target, amount, .. } => {
+            *target == id && *amount >= health
+        }
+        MobEvent::IronGolemHit {
+            target: Who::Mob(target),
+            amount,
+            ..
+        } => *target == id && *amount >= health,
+        _ => false,
+    })
+}
 /// LivingEntity.pushEntities: every pushable entity overlapping the box is
 /// pushed apart from this one (`doPush(e)` = `e.push(this)`); pushes of other
 /// mobs are `Push` events their tick picks up.
@@ -1716,7 +1751,12 @@ fn push_entities(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     }
     let root = root_vehicle(w, m.id, m.extra.mount);
     for o in w.others_near(bounds) {
-        if o.id != m.id && o.alive && o.pushable && o.bounds.intersects(bounds) {
+        if o.id != m.id
+            && o.alive
+            && o.pushable
+            && o.bounds.intersects(bounds)
+            && !queued_fatal(events, o.id, o.health)
+        {
             let same = root_vehicle(w, o.id, o.vehicle) == root;
             targets.push((Who::Mob(o.id), o.position, o.passenger, same, o.is_vehicle));
         }
@@ -1783,7 +1823,22 @@ fn push_entities(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// `Mob.aiStep` -> `Mob.burnUndead`: undead burn in daylight. It runs with
 /// or without AI (`NoAI` only skips `serverAiStep`).
 fn burn_undead(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if m.kind.flags.burns_in_day && m.alive() && sun_burn_tick(m, w) {
+    // Zombie.isSunSensitive is true for the whole Zombie family, including
+    // the fire-immune zombified piglin: `isSunBurnTick` still draws its
+    // random roll even when the ignition is harmless.
+    let sun_sensitive = m.kind.flags.burns_in_day || m.species() == Species::ZombifiedPiglin;
+    if sun_sensitive
+        && (m.alive()
+            || matches!(
+                m.species(),
+                Species::Skeleton
+                    | Species::Stray
+                    | Species::Bogged
+                    | Species::Parched
+                    | Species::WitherSkeleton
+            ))
+        && sun_burn_tick(m, w)
+    {
         // The head is the sun-protection slot, or the body for the species
         // whose body item is their armour (a zombie horse's, a nautilus's).
         let protected = if super::drops::body_slot_species(m.species()) {
@@ -2269,7 +2324,7 @@ pub fn takes_food(m: &Mob) -> bool {
     // turtle that already carries an egg refuses its food instead of breeding.
     let breedable =
         m.extra.in_love <= 0 && !(m.species() == Species::Turtle && super::turtle::has_egg(m));
-    (m.extra.age == 0 && breedable) || (m.extra.age < 0 && !m.extra.age_locked)
+    (m.extra.age == 0 && breedable) || m.extra.age < 0
 }
 /// `Animal.mobInteract` with its food in hand: an adult that can fall in
 /// love does, a baby grows up by a tenth, and either plays its eating sound
@@ -2304,9 +2359,9 @@ pub fn feed_animal(
     }
     Some(sound)
 }
-/// `AgeableMob.canAgeUp`: a baby that no age lock holds back.
+/// `AgeableMob` has no age lock in 1.21.5: every baby grows.
 pub fn can_age_up(m: &Mob) -> bool {
-    m.is_baby() && !m.extra.age_locked
+    m.is_baby()
 }
 /// `AgeableMob.canUseGoldenDandelion`: a golden dandelion in hand, a baby
 /// whose particle timer has run out, and a type outside
@@ -2379,8 +2434,8 @@ pub fn age_up(m: &mut Mob, seconds: i32, forced: bool) {
     }
 }
 /// `Animal.playEatingSound` (empty) and its overrides, as (sound, volume,
-/// pitch); `level` is the level's random. Pigs and cats play their sound
-/// variant's set.
+/// pitch); `level` is the level's random. In 1.21.5 only cats have a variant
+/// `eat` sound (and pigs have none: `Animal.playEatingSound` is empty).
 pub fn eating_sound(
     m: &mut Mob,
     level: &mut impl RandomSource,
@@ -2389,12 +2444,9 @@ pub fn eating_sound(
     let mut between = || level.next_float() * 0.4 + 0.8;
     let (sound, volume, pitch, entity_sound) = match m.species() {
         // makeSound: getSoundVolume, getVoicePitch.
-        Species::Armadillo | Species::Pig | Species::SulfurCube => {
+        Species::Armadillo | Species::SulfurCube => {
             let sound = match m.species() {
                 Species::Armadillo => "entity.armadillo.eat",
-                Species::Pig => {
-                    super::finalize::variant_sound(m, "eat").unwrap_or("entity.pig.eat")
-                }
                 _ => "entity.small_sulfur_cube.eat",
             };
             let pitch = m.voice_pitch();
@@ -2508,6 +2560,14 @@ pub fn walk_target_value(m: &Mob, w: &MobWorld, p: [i32; 3]) -> f32 {
         )
     {
         return -light();
+    }
+    // MushroomCow.getWalkTargetValue: mycelium, else the light cost.
+    if m.species() == Species::Mooshroom {
+        return if w.block_name(p[0], p[1] - 1, p[2]) == "minecraft:mycelium" {
+            10.0
+        } else {
+            light()
+        };
     }
     if m.kind.flags.animal {
         if w.block_name(p[0], p[1] - 1, p[2]) == "minecraft:grass_block" {
@@ -2693,10 +2753,14 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
         m.velocity = Vec3::new(m.velocity.x * 0.6, m.velocity.y, m.velocity.z * 0.6);
     }
     // Zombies set their target on fire while burning (Zombie.doHurtTarget).
-    if m.fire_ticks > 0 && matches!(m.species(), Species::Zombie) && m.random.next_float() < 0.3 {
+    let effective = cx.w.difficulty.effective;
+    if m.fire_ticks > 0
+        && matches!(m.species(), Species::Zombie)
+        && m.random.next_float() < effective * 0.3
+    {
         cx.events.push(MobEvent::Ignite {
             target: who,
-            seconds: 2,
+            seconds: 2 * effective as i32,
         });
     }
     // The effect picked above goes with the hit: it applies only when the
@@ -2913,9 +2977,10 @@ fn tick_effects(m: &mut Mob, mods: Option<&dyn super::ModEffectTicks>) {
         // A refused mod effect is left at 0 ticks for the retain below.
         let mut expired = false;
         match effect {
-            "minecraft:poison"
-                if count % interval(25) == 0 && !m.kind.flags.undead && m.health > 1.0 =>
-            {
+            // PoisonMobEffect.applyEffectTick: hurts any mob above 1 HP. Only
+            // `canBeAffected` (asked by addEffect) keeps poison off an undead
+            // mob; one loaded with it from its saved data is hurt (#20836).
+            "minecraft:poison" if count % interval(25) == 0 && m.health > 1.0 => {
                 m.damage(1.0, Damage::of(DamageKind::Magic));
             }
             "minecraft:wither" if count % interval(40) == 0 => {
@@ -2933,9 +2998,9 @@ fn tick_effects(m: &mut Mob, mods: Option<&dyn super::ModEffectTicks>) {
                     1.0,
                 );
             }
-            "minecraft:regeneration"
-                if count % interval(50) == 0 && !m.kind.flags.undead && m.alive() =>
-            {
+            // RegenerationMobEffect.applyEffectTick: heals any mob, undead
+            // included when its saved data carries the effect (#20836).
+            "minecraft:regeneration" if count % interval(50) == 0 && m.alive() => {
                 m.heal(1.0);
             }
             id if horizon_client_core::potions::is_mod_effect(id) => {
@@ -3241,16 +3306,35 @@ mod poison_effect_tests {
             "living mob should take 1.0 damage from poison"
         );
 
-        // Zombie is undead: immune to poison damage.
+        // LivingEntity.canBeAffected: addEffect refuses poison on an undead mob.
         let zombie_kind = Arc::new(data.types.get("minecraft:zombie").unwrap().clone());
-        let mut zombie = Mob::new(2, zombie_kind, Vec3::new(0.0, 4.0, 0.0), 0.0);
+        let mut zombie = Mob::new(2, zombie_kind.clone(), Vec3::new(0.0, 4.0, 0.0), 0.0);
         zombie.add_effect("poison", 100, 0);
+        assert!(zombie.extra.effects.is_empty(), "addEffect refuses poison");
         let initial_zombie_health = zombie.health;
         tick_effects(&mut zombie, None);
         assert_eq!(
             zombie.health, initial_zombie_health,
-            "undead mobs are immune to poison"
+            "a refused poison never hurts the zombie"
         );
+
+        // A saved effect is loaded without canBeAffected, and the effect tick
+        // does not check the undead tag again: a zombie loaded with Poison is
+        // hurt and one loaded with Regeneration is healed (#20836).
+        let mut poisoned = Mob::new(3, zombie_kind.clone(), Vec3::new(0.0, 4.0, 0.0), 0.0);
+        poisoned.extra.effects.push(("minecraft:poison", 25, 0));
+        let health = poisoned.health;
+        tick_effects(&mut poisoned, None);
+        assert_eq!(poisoned.health, health - 1.0, "saved poison hurts a zombie");
+
+        let mut healing = Mob::new(4, zombie_kind, Vec3::new(0.0, 4.0, 0.0), 0.0);
+        healing.health = 5.0;
+        healing
+            .extra
+            .effects
+            .push(("minecraft:regeneration", 50, 0));
+        tick_effects(&mut healing, None);
+        assert_eq!(healing.health, 6.0, "saved regeneration heals a zombie");
     }
 
     /// A mob's effects act on it: instant health and harm (inverted for the
@@ -3958,10 +4042,10 @@ mod feed_tests {
     use crate::mobs::MobTypes;
     use std::sync::Arc;
 
-    /// `Animal.mobInteract` (#2780): food grows a tamed baby cat or wolf
-    /// (`canAgeUp`), so `Wolf.mobInteract` and `Cat.mobInteract` see the click
-    /// consumed and do not make it sit. Only an adult that cannot breed now,
-    /// or an age-locked baby, leaves the food to the sit toggle.
+    /// `Animal.mobInteract` (#2780): food grows a tamed baby cat or wolf,
+    /// so `Wolf.mobInteract` and `Cat.mobInteract` see the click consumed and
+    /// do not make it sit. Only an adult that cannot breed tnow leaves the
+    /// food to the sit toggle (1.21.5 has no age lock).
     #[test]
     fn food_grows_a_tamed_baby_cat_or_wolf() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3984,7 +4068,10 @@ mod feed_tests {
             assert_eq!(m.extra.in_love, 0, "{id}: a baby does not fall in love");
 
             m.extra.age_locked = true;
-            assert!(!takes_food(&m), "{id}: an age-locked baby cannot grow");
+            assert!(
+                takes_food(&m),
+                "{id}: 1.21.5 has no age lock, a baby still takes its food"
+            );
             m.extra.age_locked = false;
 
             m.extra.age = 0;
@@ -4277,10 +4364,10 @@ mod age_up_tests {
     use super::*;
     use std::sync::Arc;
 
-    /// Official Java 26.3: NoAI leaves both age clocks running. AgeLocked
-    /// holds a baby's age, but a positive breeding cooldown still expires.
+    /// Official Java 1.21.5: NoAI leaves both age clocks running, and the
+    /// age-lock flag of later versions is ignored.
     #[test]
-    fn age_clocks_tick_with_no_ai_and_respect_baby_age_lock() {
+    fn age_clocks_tick_with_no_ai_and_ignore_baby_age_lock() {
         let ran = crate::mobs::world::with_test_world(&[], |w, types| {
             for species in ["pig", "cow", "horse", "turtle"] {
                 for no_ai in [true, false] {
@@ -4295,13 +4382,7 @@ mod age_up_tests {
                             m.extra.age_locked = locked;
                             super::super::finalize::set_age(&mut m, age);
                             let (mut random, mut events) = (LegacyRandom::new(0), Vec::new());
-                            let expected = if age > 0 {
-                                [1, 0, 0, 0]
-                            } else if locked {
-                                [-2, -2, -2, -2]
-                            } else {
-                                [-1, 0, 0, 0]
-                            };
+                            let expected = if age > 0 { [1, 0, 0, 0] } else { [-1, 0, 0, 0] };
                             for (elapsed, expected_age) in expected.into_iter().enumerate() {
                                 let previous_age = m.extra.age;
                                 let previous_position = m.position;
@@ -4320,7 +4401,7 @@ mod age_up_tests {
                                     }
                                 }
                             }
-                            if species == "turtle" && age < 0 && !locked {
+                            if species == "turtle" && age < 0 {
                                 assert_eq!(
                                     events
                                         .iter()
@@ -4759,6 +4840,64 @@ mod silverfish_walk_target_tests {
 }
 
 #[cfg(test)]
+mod mooshroom_walk_target_tests {
+    use super::*;
+    use crate::mobs::world::with_built_test_world;
+
+    /// `MushroomCow.getWalkTargetValue`: mycelium is worth 10, otherwise
+    /// only the light value (not the Animal grass rule).
+    #[test]
+    fn a_mooshroom_prefers_mycelium_and_ignores_grass() {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            let grass = registry.default_state("minecraft:grass_block").unwrap();
+            let mycelium = registry.default_state("minecraft:mycelium").unwrap();
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -1..1 {
+                for cz in -1..1 {
+                    world.chunks.insert(
+                        (cx, cz),
+                        std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                    );
+                }
+            }
+            for x in -4..4 {
+                for z in -4..4 {
+                    world.set(x, 64, z, stone).unwrap();
+                }
+            }
+            world.set(0, 64, 0, grass).unwrap();
+            world.set(2, 64, 0, mycelium).unwrap();
+        };
+        let ran = with_built_test_world(&[], build, |w, types| {
+            let m = Mob::new(
+                1,
+                std::sync::Arc::new(types.types["minecraft:mooshroom"].clone()),
+                Vec3::new(0.5, 65.0, 0.5),
+                0.0,
+            );
+            assert_eq!(
+                walk_target_value(&m, w, [2, 65, 0]),
+                10.0,
+                "standing on mycelium"
+            );
+            let light = w.brightness(0, 65, 0) - 0.5;
+            assert_eq!(
+                walk_target_value(&m, w, [0, 65, 0]),
+                light,
+                "grass is not mycelium for a mooshroom"
+            );
+            assert_eq!(
+                walk_target_value(&m, w, [-2, 65, 0]),
+                w.brightness(-2, 65, 0) - 0.5,
+                "stone falls through to the light value"
+            );
+        });
+        let _ = ran;
+    }
+}
+
+#[cfg(test)]
 mod iron_golem_push_tests {
     use super::*;
     use crate::mobs::world::with_test_world;
@@ -5013,10 +5152,47 @@ mod air_tests {
 
     /// A copper golem is in `#can_breathe_under_water`: its air stays full.
     #[test]
+    #[ignore = "26.3-only: minecraft:copper_golem is not in the 1.21.5 prepared entity-types data"]
     fn a_copper_golem_breathes_under_water() {
         let Some(air) = air_after("minecraft:copper_golem", 300, 10) else {
             return;
         };
         assert_eq!(air, 300);
+    }
+}
+
+#[cfg(test)]
+mod hurt_queue_tests {
+    use super::*;
+
+    /// Every accepted hit on a villager queues its attacker for the
+    /// reputation tick; a player hit carrying a verified UUID keeps it so two
+    /// players hitting in the same tick gossip against each their own (#22108).
+    #[test]
+    fn accepted_villager_hits_queue_their_attackers() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = Species::Villager;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        m.age = 50;
+        let a = [1, 2, 3, 4];
+        let b = [5, 6, 7, 8];
+        assert!(m.damage_with_player_uuid(1.0, Damage::player([0.0; 3]), a, None));
+        assert!(m.damage_with_player_uuid(3.0, Damage::player([0.0; 3]), b, None));
+        assert!(m.damage(6.0, Damage::mob(9, [0.0; 3])));
+        assert_eq!(
+            m.ai.pending_hurt_by,
+            vec![
+                (Who::Player, Some(a)),
+                (Who::Player, Some(b)),
+                (Who::Mob(9), None),
+            ]
+        );
+        // A hit carrying no verified player UUID is stamped by the game when
+        // its credit lands.
+        let mut stale = Mob::new(2, m.kind.clone(), Vec3::ZERO, 0.0);
+        stale.age = 50;
+        assert!(stale.damage(1.0, Damage::player([0.0; 3])));
+        stamp_pending_hurt_by_player(&mut stale, a);
+        assert_eq!(stale.ai.pending_hurt_by, vec![(Who::Player, Some(a))]);
     }
 }

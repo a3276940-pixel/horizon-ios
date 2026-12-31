@@ -23,21 +23,21 @@ class NoiseRunnerTests(unittest.TestCase):
         commands = list(parity.corpus())
         self.assertEqual(commands, list(parity.corpus()))
         counts = Counter(line.split()[0] for line in commands)
-        self.assertGreater(counts["query"], 190000)
-        self.assertEqual(counts["local"], 38400)
-        creates = [line.split() for line in commands if line.startswith("create ")]
-        self.assertEqual({(line[1], line[2], line[4]) for line in creates},
-                         {(kind, stream, skip) for stream in ["legacy", "xoroshiro"]
-                          for kind, skip in [("perlin", "0"), ("simplex", "0"), ("simplex", "1"), ("smeared", "0")]})
-        self.assertEqual({line.split()[-1] for line in commands if line.startswith("volume ")}, {"0", "1", "2", "3"})
+        self.assertEqual(len(commands), 6230)
+        self.assertGreater(sum(count for name, count in counts.items() if name.endswith(("_query", "_get"))), 1500)
+        create_commands = {"improved", "simplex", "perlin_oct", "perlin_amps",
+                           "perlin_legacy_blended", "perlin_legacy_nether",
+                           "perlinsimplex", "blended_seeded", "normal_create"}
+        self.assertEqual({line.split()[1] for line in commands
+                          if line.split()[0] in create_commands}, {"legacy", "xoroshiro"})
+        self.assertEqual({line.split()[-1] for line in commands if line.startswith("perlin_scaled ")}, {"0", "1"})
         wrapped = {line.split()[1] for line in commands if line.startswith("wrap ")}
         self.assertTrue({"8000000000000000", "7ff0000000000000", "fff0000000000000", "7ff8000000000000", "0000000000000001"} <= wrapped)
-        normal = [line.split() for line in commands if line.startswith("normal ")]
-        self.assertEqual({line[1] for line in normal}, {"legacy", "xoroshiro"})
-        self.assertEqual({line[3] for line in normal}, {"0", "1", "2", "3"})
-        self.assertEqual({line[6] for line in normal}, {"0", "1", "2"})
-        self.assertIn("stack 0 ", commands)
-
+        self.assertEqual({line.split()[3] for line in commands if line.startswith("normal_create ")}, {"0", "1"})
+        self.assertEqual({line.split()[-1] for line in commands if line.startswith("perlinsimplex_get ")}, {"0", "1"})
+        self.assertEqual({line.split()[2] for line in commands if line.startswith("blended_clone ")}, {"legacy", "xoroshiro"})
+        self.assertGreater(counts["normal_get"], 0)
+        self.assertGreater(counts["blended_compute"], 0)
 
 if __name__ == "__main__":
     unittest.main()

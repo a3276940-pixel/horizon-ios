@@ -67,22 +67,15 @@ fn custom_components_survive_save_wire_and_nested_stacks() {
     assert!(!custom::permitted(&removed, false).unwrap());
     for kind in [
         component::USE_REMAINDER,
-        component::POT_DECORATIONS,
         component::CONTAINER,
         component::SULFUR_CUBE_CONTENT,
     ] {
         let mut bytes = Writer::new();
         if kind == component::CONTAINER {
             bytes.varint(1);
-        }
-        if kind == component::POT_DECORATIONS || kind == component::CONTAINER {
-            bytes.bool(true);
-        }
-        Template::write(&removed, &mut bytes);
-        if kind == component::POT_DECORATIONS {
-            for _ in 0..3 {
-                bytes.bool(false);
-            }
+            Slot::write(&Some(removed.clone()), &mut bytes);
+        } else {
+            Template::write(&removed, &mut bytes);
         }
         let mut outer = Stack::new(0, 1);
         outer
@@ -91,6 +84,26 @@ fn custom_components_survive_save_wire_and_nested_stacks() {
         assert!(!custom::permitted(&outer, false).unwrap(), "kind {kind}");
         assert!(custom::permitted(&outer, true).unwrap());
     }
+    let mut bytes = Writer::new();
+    bytes.varint(4);
+    for id in 0..4 {
+        bytes.varint(id);
+    }
+    let mut decorations = Stack::new(0, 1);
+    decorations.added.push((
+        component::POT_DECORATIONS,
+        horizon_protocol::item::Component::Raw(bytes.data),
+    ));
+    assert!(custom::permitted(&decorations, false).unwrap());
+    let mut bytes = Writer::new();
+    bytes.varint(1);
+    Slot::write(&Some(Stack::new(0, 1)), &mut bytes);
+    let mut plain_container = Stack::new(0, 1);
+    plain_container.added.push((
+        component::CONTAINER,
+        horizon_protocol::item::Component::Raw(bytes.data),
+    ));
+    assert!(custom::permitted(&plain_container, false).unwrap());
     let hash = Hashed::create(&stack, &names);
     assert_eq!(hash.added.len(), 1);
     assert_eq!(hash.removed, [FIRST_CUSTOM_ID + 1]);

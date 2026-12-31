@@ -336,6 +336,253 @@ impl EntityFluidInteraction {
     }
 }
 
+/// Java `(int) value`: truncation toward zero with NaN -> 0 and clamping.
+fn mth_floor(value: f64) -> i32 {
+    let cast = value as i32;
+    if value < f64::from(cast) {
+        cast.wrapping_sub(1)
+    } else {
+        cast
+    }
+}
+fn mth_ceil(value: f64) -> i32 {
+    let cast = value as i32;
+    if value > f64::from(cast) {
+        cast.wrapping_add(1)
+    } else {
+        cast
+    }
+}
+/// 1.21.5's Entity fluid immersion fields: `fluidHeight` per tag and
+/// `fluidOnEyes`. (`wasTouchingWater` lives on the entity/world callbacks below.)
+#[derive(Clone, Default)]
+pub struct EntityFluidState {
+    fluid_height: Vec<(FluidTagId, f64)>,
+    fluid_on_eyes: Vec<FluidTagId>,
+    was_eye_in_water: bool,
+}
+impl EntityFluidState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn clear_fluid_height(&mut self) {
+        self.fluid_height.clear();
+    }
+    pub fn put_fluid_height(&mut self, tag: FluidTagId, height: f64) {
+        if let Some((_, value)) = self.fluid_height.iter_mut().find(|(t, _)| *t == tag) {
+            *value = height;
+        } else {
+            self.fluid_height.push((tag, height));
+        }
+    }
+    pub fn fluid_height(&self, tag: FluidTagId) -> f64 {
+        self.fluid_height
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map_or(0.0, |(_, height)| *height)
+    }
+    pub fn is_eye_in_fluid(&self, tag: FluidTagId) -> bool {
+        self.fluid_on_eyes.contains(&tag)
+    }
+    pub fn fluid_on_eyes(&self) -> &[FluidTagId] {
+        &self.fluid_on_eyes
+    }
+    pub fn was_eye_in_water(&self) -> bool {
+        self.was_eye_in_water
+    }
+}
+/// The entity and level queries of 1.21.5's
+/// `updateFluidHeightAndDoFluidPushing`, `updateInWaterStateAndDoFluidPushing`
+/// and `updateFluidOnEyes`.
+pub trait FluidPushingWorld: FluidMembership {
+    type Error;
+    /// `Entity.getBoundingBox()`.
+    fn bounding_box(&self) -> Aabb;
+    /// `LevelReader.hasChunk(section_x, section_z)`.
+    fn has_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> Result<bool, Self::Error>;
+    fn fluid_state(&mut self, position: BlockPos) -> Result<FluidState, Self::Error>;
+    fn fluid_height(&mut self, state: FluidState, position: BlockPos) -> Result<f32, Self::Error>;
+    fn flow(&mut self, state: FluidState, position: BlockPos) -> Result<Vec3, Self::Error>;
+    fn is_pushed_by_fluid(&mut self) -> Result<bool, Self::Error>;
+    fn is_player_class(&self) -> bool;
+    fn get_delta_movement(&mut self) -> Result<Vec3, Self::Error>;
+    fn set_delta_movement(&mut self, velocity: Vec3) -> Result<(), Self::Error>;
+    fn eye_y(&mut self) -> Result<f64, Self::Error>;
+    fn position_x(&self) -> f64;
+    fn position_z(&self) -> f64;
+    /// Every tag the fluid state's registry holder belongs to.
+    fn fluid_tags(&self, state: FluidState) -> Vec<FluidTagId>;
+    /// `Level.dimensionType().ultraWarm()`.
+    fn ultra_warm(&self) -> bool;
+    fn first_tick(&self) -> bool;
+    fn was_touching_water(&self) -> bool;
+    fn set_was_touching_water(&mut self, value: bool);
+    fn do_water_splash_effect(&mut self) -> Result<(), Self::Error>;
+    fn reset_fall_distance(&mut self) -> Result<(), Self::Error>;
+    fn water_current_suppressed_by_boat(&self) -> bool {
+        false
+    }
+    fn eye_blocked_by_boat(&self, _eye_y: f64) -> bool {
+        false
+    }
+}
+impl EntityFluidState {
+    fn touching_unloaded_chunk<W: FluidPushingWorld>(world: &mut W) -> Result<bool, W::Error> {
+        let inflated = world.bounding_box().inflate(Vec3::new(1.0, 1.0, 1.0));
+        let min_x = mth_floor(inflated.min_position().x);
+        let max_x = mth_ceil(inflated.max_position().x);
+        let min_z = mth_floor(inflated.min_position().z);
+        let max_z = mth_ceil(inflated.max_position().z);
+        // LevelReader.hasChunksAt(minX, minZ, maxX, maxZ): X then Z, inclusive.
+        for x in (min_x >> 4)..=(max_x >> 4) {
+            for z in (min_z >> 4)..=(max_z >> 4) {
+                if !world.has_chunk(x, z)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// `Entity.updateFluidHeightAndDoFluidPushing(tag, speed)`: measures one
+    /// tag's depth and pushes its current immediately.
+    pub fn update_fluid_height_and_do_fluid_pushing<W: FluidPushingWorld>(
+        &mut self,
+        world: &mut W,
+        tag: FluidTagId,
+        speed: f64,
+    ) -> Result<bool, W::Error> {
+        if Self::touching_unloaded_chunk(world)? {
+            return Ok(false);
+        }
+        let deflated = world
+            .bounding_box()
+            .deflate(Vec3::new(0.001, 0.001, 0.001));
+        let min_x = mth_floor(deflated.min_position().x);
+        let max_x = mth_ceil(deflated.max_position().x);
+        let min_y = mth_floor(deflated.min_position().y);
+        let max_y = mth_ceil(deflated.max_position().y);
+        let min_z = mth_floor(deflated.min_position().z);
+        let max_z = mth_ceil(deflated.max_position().z);
+        let box_min_y = deflated.min_position().y;
+        let mut depth = 0.0f64;
+        let pushed = world.is_pushed_by_fluid()?;
+        let mut found = false;
+        let mut accumulated = Vec3::ZERO;
+        let mut count: i32 = 0;
+        for x in min_x..max_x {
+            for y in min_y..max_y {
+                for z in min_z..max_z {
+                    let position = BlockPos::new(x, y, z);
+                    let state = world.fluid_state(position)?;
+                    if world.fluid_in_tag(state.kind(), tag) {
+                        let height = world.fluid_height(state, position)?;
+                        let top = (y as f32 + height) as f64;
+                        if top >= box_min_y {
+                            found = true;
+                            depth = java_max(top - box_min_y, depth);
+                            if pushed {
+                                let mut flow = world.flow(state, position)?;
+                                if depth < 0.4 {
+                                    flow = flow.scale(depth);
+                                }
+                                accumulated = accumulated.add_vector(flow);
+                                count = count.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if accumulated.length() > 0.0 {
+            if count > 0 {
+                accumulated = accumulated.scale(1.0 / f64::from(count));
+            }
+            if !world.is_player_class() {
+                accumulated = accumulated.normalize();
+            }
+            let velocity = world.get_delta_movement()?;
+            accumulated = accumulated.scale(speed);
+            if velocity.x.abs() < 0.003
+                && velocity.z.abs() < 0.003
+                && accumulated.length() < 0.0045000000000000005
+            {
+                accumulated = accumulated.normalize().scale(0.0045000000000000005);
+            }
+            let next = world.get_delta_movement()?.add_vector(accumulated);
+            world.set_delta_movement(next)?;
+        }
+        self.put_fluid_height(tag, depth);
+        Ok(found)
+    }
+    fn update_in_water_state_and_do_water_current_pushing<W: FluidPushingWorld>(
+        &mut self,
+        world: &mut W,
+        water: FluidTagId,
+    ) -> Result<(), W::Error> {
+        if world.water_current_suppressed_by_boat() {
+            world.set_was_touching_water(false);
+        } else if self.update_fluid_height_and_do_fluid_pushing(world, water, 0.014)? {
+            if !world.was_touching_water() && !world.first_tick() {
+                world.do_water_splash_effect()?;
+            }
+            world.reset_fall_distance()?;
+            world.set_was_touching_water(true);
+        } else {
+            world.set_was_touching_water(false);
+        }
+        Ok(())
+    }
+    /// `Entity.updateInWaterStateAndDoFluidPushing()`: clears the height map,
+    /// updates water (with entry effects) and lava (ultraWarm speed), and
+    /// returns `isInWater() || lavaFound`.
+    pub fn update_in_water_state_and_do_fluid_pushing<W: FluidPushingWorld>(
+        &mut self,
+        world: &mut W,
+        water: FluidTagId,
+        lava: FluidTagId,
+    ) -> Result<bool, W::Error> {
+        self.clear_fluid_height();
+        self.update_in_water_state_and_do_water_current_pushing(world, water)?;
+        let lava_speed = if world.ultra_warm() {
+            0.007
+        } else {
+            0.0023333333333333335
+        };
+        let lava_found =
+            self.update_fluid_height_and_do_fluid_pushing(world, lava, lava_speed)?;
+        Ok(world.was_touching_water() || lava_found)
+    }
+    /// `Entity.updateFluidOnEyes()`.
+    pub fn update_fluid_on_eyes<W: FluidPushingWorld>(
+        &mut self,
+        world: &mut W,
+        water: FluidTagId,
+    ) -> Result<(), W::Error> {
+        self.was_eye_in_water = self.is_eye_in_fluid(water);
+        self.fluid_on_eyes.clear();
+        let eye = world.eye_y()?;
+        if world.eye_blocked_by_boat(eye) {
+            return Ok(());
+        }
+        let position = BlockPos::new(
+            mth_floor(world.position_x()),
+            mth_floor(eye),
+            mth_floor(world.position_z()),
+        );
+        let state = world.fluid_state(position)?;
+        let height = world.fluid_height(state, position)?;
+        let top = (position.y as f32 + height) as f64;
+        if top > eye {
+            for tag in world.fluid_tags(state) {
+                if !self.fluid_on_eyes.contains(&tag) {
+                    self.fluid_on_eyes.push(tag);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,21 +9,25 @@ use horizon_client::{
     mobs::leash::{self, Holder, Pending},
     mod_api::NativeLootDrops,
 };
+use horizon_core::geometry::trig;
 use horizon_world::nbt::Tag;
 
-/// `Vec3.yRot(angle)`.
 /// `LocalPlayer.getRopeHoldPosition`'s `Mth.lerp(partialTick * 0.5F, getYRot(),
 /// yRotO)` and the same for the pitch, in radians.
-fn rope_hold_angles(now: (f32, f32), old: (f32, f32), alpha: f32) -> (f64, f64) {
+fn rope_hold_angles(now: (f32, f32), old: (f32, f32), alpha: f32) -> (f32, f32) {
     let t = alpha * 0.5;
     let lerp = |a: f32, b: f32| a + t * (b - a);
     (
-        f64::from(lerp(now.0, old.0) * (std::f32::consts::PI / 180.0)),
-        f64::from(lerp(now.1, old.1) * (std::f32::consts::PI / 180.0)),
+        lerp(now.0, old.0) * trig::DEG_TO_RAD,
+        lerp(now.1, old.1) * trig::DEG_TO_RAD,
     )
 }
-fn rot_y(v: glam::DVec3, angle: f64) -> glam::DVec3 {
-    let (s, c) = (angle.sin(), angle.cos());
+/// `Vec3.yRot(angle)` with `Mth.cos`/`Mth.sin` of its float angle.
+fn rot_y(v: glam::DVec3, angle: f32) -> glam::DVec3 {
+    let (s, c) = (
+        f64::from(trig::sin(f64::from(angle))),
+        f64::from(trig::cos(f64::from(angle))),
+    );
     glam::DVec3::new(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
 }
 /// `Entity.getRopeHoldPosition` of a boat: 0.7 of its eye height (0.5625) up.
@@ -43,7 +47,7 @@ struct Rope {
     /// `getPosition(partialTicks)`.
     here: glam::DVec3,
     /// `getPreciseBodyRotation` in radians.
-    body: f64,
+    body: f32,
     /// `getLeashOffset`.
     offset: [f64; 3],
     /// `getQuadLeashOffsets`, when the entity supports a quad lead.
@@ -166,10 +170,10 @@ impl Game<'_> {
             })
             .collect()
     }
-    /// `Entity.spawnAtLocation(level, Items.LEAD)`: the item entity draws its
-    /// motion from its own random, not the level's.
+    /// `Entity.spawnAtLocation(level, Items.LEAD)`: 1.21.5's `new ItemEntity`
+    /// draws its motion from the level random.
     pub(super) fn drop_lead_item(&mut self, at: [f64; 3]) {
-        let v = super::dispenser::new_item_motion();
+        let v = super::dispenser::item_motion(&mut self.world.random);
         self.spawn_item(ItemStack::new("minecraft:lead", 1), at, v, 10);
     }
     /// `Leashable.dropLeash` / `removeLeash`: the lead falls as an item.
@@ -232,7 +236,7 @@ impl Game<'_> {
         self.native_loot_drops(&context, &mut drops);
         for stack in drops {
             if stack.count > 0 && &*stack.item != "minecraft:air" {
-                let v = super::dispenser::new_item_motion();
+                let v = super::dispenser::item_motion(&mut self.world.random);
                 self.spawn_item(stack, at, v, 10);
             }
         }
@@ -450,10 +454,8 @@ impl Game<'_> {
         // EntityRenderer.extractRenderState: a leashed mob or boat (an
         // `AbstractBoat` is `Leashable` too) with where it hangs.
         let body_of = |previous: f32, current: f32| {
-            f64::from(
-                previous + horizon_client::mobs::living::wrap(current - previous) * alpha as f32,
-            )
-            .to_radians()
+            (previous + horizon_client::mobs::living::wrap(current - previous) * alpha as f32)
+                * trig::DEG_TO_RAD
         };
         let mut ropes: Vec<Rope> = Vec::new();
         for m in &self.mobs {
@@ -646,14 +648,17 @@ impl Game<'_> {
                 rope_hold_angles((self.yaw, self.pitch), self.rope_rot_old, alpha as f32);
             let v = glam::DVec3::new(0.39 * hand_dir, -0.6, 0.3);
             // Vec3.xRot(-pitch) then yRot(-yaw).
-            let (s, c) = ((-pitch).sin(), (-pitch).cos());
+            let (s, c) = (
+                f64::from(trig::sin(f64::from(-pitch))),
+                f64::from(trig::cos(f64::from(-pitch))),
+            );
             let v = glam::DVec3::new(v.x, v.y * c + v.z * s, v.z * c - v.y * s);
             // Entity.getEyePosition(partialTick).
             let feet = self.previous_position.lerp(p.position, alpha);
             let eye = glam::DVec3::new(feet.x, feet.y + f64::from(p.dimensions.eye_height), feet.z);
             return rot_y(v, -yaw) + eye;
         }
-        let yaw = f64::from(self.yaw.to_radians());
+        let yaw = self.yaw * trig::DEG_TO_RAD;
         let crouching = self.keys.contains(&winit::keyboard::KeyCode::ShiftLeft);
         let v = glam::DVec3::new(
             0.22 * hand_dir,
@@ -671,16 +676,17 @@ mod rope_hold_tests {
         rope_hold_angles, write_mob_leash_tag,
     };
     use horizon_client::lan::playerdata::uuid_ints;
+    use horizon_core::geometry::trig;
     use horizon_protocol::crypto::offline_uuid;
 
     #[test]
     fn rope_hold_angles_lerp_by_half_the_partial_tick() {
         // Mth.lerp(pt * 0.5, yRot, yRotO): at pt 1 the view is halfway to the old one.
         let (y, x) = rope_hold_angles((90.0, 20.0), (50.0, 0.0), 1.0);
-        assert!((y - 70.0_f64.to_radians()).abs() < 1e-6);
-        assert!((x - 10.0_f64.to_radians()).abs() < 1e-6);
+        assert_eq!(y, 70.0f32 * trig::DEG_TO_RAD);
+        assert_eq!(x, 10.0f32 * trig::DEG_TO_RAD);
         let (y, _) = rope_hold_angles((90.0, 20.0), (50.0, 0.0), 0.0);
-        assert!((y - 90.0_f64.to_radians()).abs() < 1e-6);
+        assert_eq!(y, 90.0f32 * trig::DEG_TO_RAD);
     }
 
     #[test]

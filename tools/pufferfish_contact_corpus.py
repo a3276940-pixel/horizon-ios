@@ -8,10 +8,10 @@ def advancements():
     def criterion(source=None):
         conditions={'effects':{'minecraft:poison':{}}}
         if source is not None:
-            predicate={'minecraft:entity_type':source}
+            predicate={'type':source}
             if source=='minecraft:pufferfish':
-                predicate['minecraft:distance']={'absolute':{'max':0.01}}
-            conditions['source']={'type':'minecraft:entity_properties','entity':'this','predicate':predicate}
+                predicate['distance']={'absolute':{'max':0.01}}
+            conditions['source']={'condition':'minecraft:entity_properties','entity':'this','predicate':predicate}
         return {'criteria':{'poison':{'trigger':'minecraft:effects_changed','conditions':conditions}}}
     return dict(zip(IDS,[criterion(),criterion('minecraft:pufferfish'),criterion('minecraft:axolotl')]))
 

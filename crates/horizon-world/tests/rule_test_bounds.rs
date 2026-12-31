@@ -37,24 +37,30 @@ fn registry() -> BlockRegistry {
     .unwrap()
 }
 #[test]
-fn rule_decoding_bounds_nested_and_branching_data() {
+fn rule_decoding_accepts_1215_types_and_rejects_26_3_only_types() {
     let registry = registry();
     let bindings = FeatureBlockBindings::new(&registry, BTreeSet::new()).unwrap();
     let leaf = r#"{"predicate_type":"always_true"}"#;
-    let mut nested = leaf.to_owned();
-    for _ in 0..130 {
-        nested = format!(r#"{{"predicate_type":"not","rule":{nested}}}"#);
+    assert!(RuleTest::from_json(leaf, &bindings).is_ok());
+    for unsupported in [
+        format!(r#"{{"predicate_type":"not","rule":{leaf}}}"#),
+        format!(r#"{{"predicate_type":"all_of","rules":[{leaf}]}}"#),
+        format!(r#"{{"predicate_type":"any_of","rules":[{leaf}]}}"#),
+        r#"{"predicate_type":"height_match","min_inclusive":-64,"max_inclusive":63}"#.to_owned(),
+    ] {
+        assert!(RuleTest::from_json(&unsupported, &bindings).is_err(), "{unsupported}");
     }
-    assert!(RuleTest::from_json(&nested, &bindings).is_err());
-    let branch = format!(
-        r#"{{"predicate_type":"all_of","rules":[{}]}}"#,
-        vec![leaf; 8192].join(",")
-    );
-    let tree = format!(
-        r#"{{"predicate_type":"all_of","rules":[{}]}}"#,
-        [branch.as_str(); 9].join(",")
-    );
-    assert!(RuleTest::from_json(&tree, &bindings).is_err());
+    assert!(RuleTest::from_json(
+        r#"{"predicate_type":"blockstate_match","block_state":{"Name":"minecraft:stone"}}"#,
+        &bindings
+    )
+    .is_ok());
+    for legacy_state in [
+        r#"{"predicate_type":"blockstate_match","block_state":"stone"}"#,
+        r#"{"predicate_type":"blockstate_match","block_state":{"id":"minecraft:stone"}}"#,
+    ] {
+        assert!(RuleTest::from_json(legacy_state, &bindings).is_err(), "{legacy_state}");
+    }
 }
 #[test]
 fn binding_rejects_unknown_tag_blocks_and_duplicate_canonical_tags() {

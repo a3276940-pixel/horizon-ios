@@ -20,7 +20,7 @@ AbstractBoat.clampRotation	inline	crates/horizon-client/src/game/remote_vehicles
 AbstractBoat.calculatePassengerBodyYRot	inline	crates/horizon-client/src/game/boat_passengers.rs::Game::seat_boat_mobs	animal turned 90 or 270 degrees when the boat is full
 AbstractBoat.onPassengerTurned	inline	crates/horizon-client/src/game/remote_vehicles.rs::Game::remote_ride	the rider's turn is clamped each tick
 AbstractBoat.remove	inline	crates/horizon-client/src/game/boats.rs::Game::hurt_boat	destroyed boats eject mobs and drop the boat; gap: minor: no leash drop, since boats cannot be leashed here
-AbstractBoat.checkFallDamage	missing		minor: boats keep no fall distance; boats take no fall damage either way
+AbstractBoat.checkFallDamage	skip:other		updates only lastYd and fallDistance, never damages; Horizon boats take no fall damage either way
 AbstractBoat.getPaddleState	port	crates/horizon-client/src/game/boats.rs::Boat::rowing_time	paddle flag, set only while a rider drives
 AbstractBoat.getControllingPassenger	inline	crates/horizon-client/src/game/boat_passengers.rs::Game::boat_contacts	a riding player is the controller; mobs never steer
 AbstractBoat.setInput	inline	crates/horizon-client/src/game/lan_vehicles.rs::Game::guest_paddle_boat	the paddle packet's flags are the controller's input
@@ -32,9 +32,9 @@ AbstractChestBoat.createMenu	inline	crates/horizon-client/src/game/boats.rs::Gam
 AbstractMinecart.setInitialPos	port	crates/horizon-client/src/game/minecarts.rs::Minecart::new	spawn sets the position and its previous copy
 AbstractMinecart.createMinecart	port	crates/horizon-client/src/game/minecarts.rs::Game::place_minecart	placing on a rail: the rail offset for slopes and the item's kind; gap: minor: no rail snap, which only the experimental behaviour does
 AbstractMinecart.defineSynchedData	skip:java		synched display block and offset; Horizon keeps the kind and its display offset on the Minecart struct
-AbstractMinecart.getPassengerAttachmentPoint	missing		minor: a villager or wandering trader in a cart sits at a lowered seat in vanilla; Horizon seats only the player in a cart
+AbstractMinecart.getPassengerAttachmentPoint	port	crates/horizon-client/src/game/minecarts.rs::cart_seat	villager and wandering trader riders use LOWERED_PASSENGER_ATTACHMENT (y 0), others the 0.1875 passenger seat
 AbstractMinecart.getDismountLocationForPassenger	port	crates/horizon-client/src/game/minecarts.rs::Game::dismount_cart	beside the cart, else on top; gap: minor: the side comes from the yaw, and there is no pose or ceiling check
-AbstractMinecart.getBlockSpeedFactor	missing		minor: a cart that has left the rails takes no block speed factor (soul sand, honey); on rails the factor is 1.0 in vanilla and Horizon has no such slowdown
+AbstractMinecart.getBlockSpeedFactor	port	crates/horizon-client/src/game/minecarts.rs::Game::come_off_track	motion::block_speed_factor_at scales the velocity after a derailed cart's move (soul sand, honey); rail moves re-apply the track velocity, so the factor is 1.0 there
 AbstractMinecart.animateHurt	port	crates/horizon-client/src/game/minecarts.rs::Game::hurt_cart	sets the hurt wobble and time; gap: minor: the damage is the server x10, with no separate client wobble value
 AbstractMinecart.getCurrentBlockPosOrRailBelow	port	crates/horizon-client/src/game/minecarts.rs::Game::rail_block	the rail one block below counts; the experimental y offset is not used
 AbstractMinecart.comeOffTrack	port	crates/horizon-client/src/game/minecarts.rs::Game::come_off_track	clamps speed, halves it on the ground, moves and drags in the air

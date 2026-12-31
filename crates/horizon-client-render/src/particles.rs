@@ -596,10 +596,8 @@ impl Burst {
 /// burst of `handleEntityEvent(event)` for the entity type `entity`.
 pub fn entity_event_burst(entity: &str, event: u8) -> Option<(&'static str, Burst)> {
     let entity = entity.strip_prefix("minecraft:").unwrap_or(entity);
-    let tamable = matches!(
-        entity,
-        "wolf" | "cat" | "parrot" | "nautilus" | "zombie_nautilus"
-    );
+    // 1.21.5 has no nautilus entity (only the shell item): neither 26.3 mob is tamed by events.
+    let tamable = matches!(entity, "wolf" | "cat" | "parrot");
     let horse = matches!(
         entity,
         "horse"
@@ -3101,8 +3099,9 @@ impl ParticleEngine {
                     (0.07, 10.0, true, false, 2.0, 0.021)
                 };
                 let mut q = Particle::at(r, ty, p);
-                let rot_speed = (if r.next_boolean() { -30.0f32 } else { 30.0 }).to_radians();
-                let spin = (if r.next_boolean() { -5.0f32 } else { 5.0 }).to_radians();
+                let rot_speed =
+                    (if r.next_boolean() { -30.0f32 } else { 30.0 }) * trig::DEG_TO_RAD;
+                let spin = (if r.next_boolean() { -5.0f32 } else { 5.0 }) * trig::DEG_TO_RAD;
                 q.lifetime = 300;
                 q.gravity = fall * 1.2 * 0.0025;
                 let s = scale * if r.next_boolean() { 0.05 } else { 0.075 };
@@ -3111,11 +3110,12 @@ impl ParticleEngine {
                 q.friction = 1.0;
                 q.velocity[1] = -f64::from(start);
                 let pr = r.next_float();
+                let angle = pr * 60.0f32 * trig::DEG_TO_RAD;
                 let flow_scale = [
-                    f64::from(pr * 60.0).to_radians().cos() * f64::from(side),
-                    f64::from(pr * 60.0).to_radians().sin() * f64::from(side),
+                    f64::from(trig::cos(f64::from(angle)) * side),
+                    f64::from(trig::sin(f64::from(angle)) * side),
                 ];
-                let swirl_period = f64::from(1000.0 + pr * 3000.0).to_radians();
+                let swirl_period = f64::from((1000.0f32 + pr * 3000.0f32) * trig::DEG_TO_RAD);
                 if ty == T::TintedLeaves {
                     q.set_color(o.color[0], o.color[1], o.color[2]);
                 }
@@ -3686,8 +3686,8 @@ impl ParticleEngine {
                 while sub <= 1.0 {
                     let mut xa = (ox + (tx - ox) * sub) * speed;
                     let ya = (oy + (ty - oy) * sub) * speed;
-                    let za = xa * angle.sin();
-                    xa *= angle.cos();
+                    let za = xa * horizon_core::jmath::sin(angle);
+                    xa *= horizon_core::jmath::cos(angle);
                     for flip in [-1.0, 1.0] {
                         self.spark_from(s, [xa * flip, ya, za * flip], colors, e);
                     }
@@ -4124,8 +4124,8 @@ impl ParticleEngine {
                     p.removed = true;
                     return;
                 }
-                p.velocity[0] += f64::from(0.6 * angle.cos());
-                p.velocity[2] += f64::from(0.6 * angle.sin());
+                p.velocity[0] += f64::from(0.6 * trig::cos(f64::from(angle)));
+                p.velocity[2] += f64::from(0.6 * trig::sin(f64::from(angle)));
                 p.velocity[0] *= 0.07;
                 p.velocity[2] *= 0.07;
                 p.move_by(level, p.velocity);
@@ -4409,8 +4409,10 @@ impl ParticleEngine {
                     }
                     if swirl {
                         let rel = f64::from(relative);
-                        xa += rel * (rel * swirl_period).cos() * f64::from(wind);
-                        za += rel * (rel * swirl_period).sin() * f64::from(wind);
+                        xa +=
+                            rel * horizon_core::jmath::cos(rel * swirl_period) * f64::from(wind);
+                        za +=
+                            rel * horizon_core::jmath::sin(rel * swirl_period) * f64::from(wind);
                     }
                     p.velocity[0] += xa * f64::from(0.0025f32);
                     p.velocity[2] += za * f64::from(0.0025f32);
@@ -4686,9 +4688,13 @@ impl ParticleEngine {
         light_at: &dyn Fn([i32; 3]) -> u8,
         out: &mut Vec<Vertex>,
     ) {
-        // Camera.setRotation: rotationYXZ(PI - yRot, -xRot, 0).
-        let base = Quat::from_rotation_y(std::f32::consts::PI - yaw.to_radians())
-            * Quat::from_rotation_x(-pitch.to_radians());
+        // Camera.setRotation: rotationYXZ(PI - yRot, -xRot, 0) in JOML.
+        let q = crate::camera::joml::Quat::rotation_yxz(
+            std::f32::consts::PI - yaw * trig::DEG_TO_RAD,
+            -pitch * trig::DEG_TO_RAD,
+            0.0,
+        );
+        let base = Quat::from_xyzw(q.x, q.y, q.z, q.w);
         let mut light_cache = ParticleLightCache::default();
         let mut section_cache =
             (CULL && frustum.is_some()).then(ParticleSectionFrustumCache::default);
@@ -4802,7 +4808,9 @@ impl ParticleEngine {
                     ..
                 } => {
                     let sway =
-                        ((p.age as f32 + partial - std::f32::consts::TAU) * 0.05).sin() * 2.0;
+                        trig::sin(f64::from(
+                            (p.age as f32 + partial - std::f32::consts::TAU) * 0.05,
+                        )) * 2.0;
                     let lerped_rot = rot_o + (rot - rot_o) * partial;
                     let lerped_pitch =
                         pitch_o + (pitch - pitch_o) * partial + std::f32::consts::FRAC_PI_2;

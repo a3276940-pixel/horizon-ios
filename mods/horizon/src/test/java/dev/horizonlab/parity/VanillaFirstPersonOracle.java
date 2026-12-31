@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 26.3 FirstPersonHandsAndItems, SwingAnimation, itemUsed(InteractionHand) and LocalPlayer constructor/state do not exist in 1.21.5; first-person hand rendering lives in ItemInHandRenderer and swing state in old LivingEntity/player fields.
+ * 1.21.5 replacement plan: Replace with a focused 1.21.5 ItemInHandRenderer/swing oracle calling the real renderer/setup methods and recording the hand pose, and update first_person_fixture to the 1.21.5 state schema.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

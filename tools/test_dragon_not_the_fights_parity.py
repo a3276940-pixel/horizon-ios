@@ -126,7 +126,7 @@ def run_side(label, command, client_command, out):
                                       stdout=log, stderr=subprocess.STDOUT)
             server.wait_for(rf'<{PLAYER}> summon the scene', timeout=180)
             reply('tick freeze')
-            reply('gamerule minecraft:spawn_mobs false')
+            reply('gamerule doMobSpawning false')
             # The exit portal's column, every gateway's place and where the player stands.
             reply(END + 'forceload add -100 -100 99 99')
             deadline = time.monotonic() + 300

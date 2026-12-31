@@ -38,7 +38,7 @@ CopperGolemStatueSpecialRenderer.getExtents	port	crates/horizon-client/src/item_
 CopperGolemStatueSpecialRenderer.Unbaked.bake	inline	crates/horizon-client/src/item_render/special.rs::load_parts	COPPER_GOLEM_LAYERS are baked once
 CopperGolemStatueSpecialRenderer.Unbaked.getModel	port	crates/horizon-client/src/item_render/special.rs::statue_layer	pose to model layer
 DecoratedPotSpecialRenderer.submit	port	crates/horizon-client/src/item_render/special.rs::submit	DecoratedPot arm
-EndCubeSpecialRenderer.Unbaked.bake	missing		minor: no bundled item uses the end cube model (special.rs notes it), so no end portal or gateway effect in hand
+EndCubeSpecialRenderer.Unbaked.bake	skip:java		26.3-only: absent from the 1.21.5 named client jar; no bundled item uses the end cube model (special.rs notes it), so no end portal or gateway effect in hand
 PlayerHeadSpecialRenderer.submit	port	crates/horizon-client/src/item_render/special.rs::submit	PlayerHead arm
 PlayerHeadSpecialRenderer.getExtents	port	crates/horizon-client/src/item_render/special.rs::extents	PlayerHead arm
 PlayerHeadSpecialRenderer.extractArgument	port	crates/horizon-client-render/src/skins.rs::head_skin	profile to skin lookup

@@ -25,6 +25,8 @@ pub struct TargetInfo {
     pub can_be_seen_as_enemy: bool,
     pub is_player: bool,
     pub creative: bool,
+    /// `Player.isSpectator`.
+    pub spectator: bool,
     /// `isPassenger`.
     pub passenger: bool,
 }
@@ -113,6 +115,47 @@ impl MobWorld<'_> {
             }
         }
         best.map(|(_, p)| p)
+    }
+    /// `AnimalPanic.lookForWater`: the first water block within 5 blocks
+    /// horizontally and 1 vertically of `at`, in `BlockPos.withinManhattan`
+    /// order (distance, x, y, +z before -z). A mob whose bounding-box width
+    /// rounds up to 2 needs all four blocks of the south-east square to be
+    /// water. Empty when `at` itself has a collision shape.
+    pub fn look_for_water(&self, at: [i32; 3], wide: bool) -> Option<[i32; 3]> {
+        if self.collision_bounds(at).is_some() {
+            return None;
+        }
+        let water = |p: [i32; 3]| self.fluid(p[0], p[1], p[2]) == Fluid::Water;
+        let matches = |p: [i32; 3]| {
+            water(p)
+                && (!wide
+                    || (water([p[0], p[1], p[2] + 1])
+                        && water([p[0] + 1, p[1], p[2]])
+                        && water([p[0] + 1, p[1], p[2] + 1])))
+        };
+        for depth in 0i32..=5 + 1 + 5 {
+            let max_x = 5.min(depth);
+            for x in -max_x..=max_x {
+                let max_y = 1.min(depth - x.abs());
+                for y in -max_y..=max_y {
+                    let z = depth - x.abs() - y.abs();
+                    if z > 5 {
+                        continue;
+                    }
+                    let p = [at[0] + x, at[1] + y, at[2] + z];
+                    if matches(p) {
+                        return Some(p);
+                    }
+                    if z != 0 {
+                        let p = [at[0] + x, at[1] + y, at[2] - z];
+                        if matches(p) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
     /// Level.clip with COLLIDER shapes (optionally stopping at any fluid): true on a miss.
     pub fn clear_between(&self, from: Vec3, to: Vec3, fluids_block: bool) -> bool {
@@ -327,6 +370,7 @@ impl MobWorld<'_> {
                 can_be_seen_as_enemy: true,
                 is_player: true,
                 creative: p.creative,
+                spectator: p.spectator,
                 passenger: p.passenger,
             }),
             Who::Mob(id) => self.seen(id).map(|s| TargetInfo {
@@ -337,6 +381,7 @@ impl MobWorld<'_> {
                 can_be_seen_as_enemy: !s.playing_dead,
                 is_player: false,
                 creative: false,
+                spectator: false,
                 passenger: s.passenger,
             }),
         }
@@ -618,5 +663,75 @@ mod scaffolding_sight_tests {
             },
         );
         let _ = ran;
+    }
+
+    #[test]
+    fn animal_panic_looks_for_water_in_manhattan_order() {
+        let ran = super::with_built_test_world(
+            &[],
+            |world, registry| {
+                world.chunks.insert(
+                    (-1, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(-1, 0)),
+                );
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let water = registry.default_state("minecraft:water").unwrap();
+                // Two equally near waters: x ascending visits -2 before 0.
+                world.set(-2, 64, 0, water).unwrap();
+                world.set(0, 64, 2, water).unwrap();
+                // A solid block at the entity's position stops the search.
+                world
+                    .set(8, 64, 0, registry.default_state("minecraft:stone").unwrap())
+                    .unwrap();
+                world.set(9, 64, 0, water).unwrap();
+            },
+            |w, _| {
+                assert_eq!(w.look_for_water([0, 64, 0], false), Some([-2, 64, 0]));
+                assert_eq!(w.look_for_water([8, 64, 0], false), None);
+            },
+        );
+        let _ = ran;
+    }
+
+    #[test]
+    fn animal_panic_wide_mobs_need_the_four_block_water_square() {
+        let partial = super::with_built_test_world(
+            &[],
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let water = registry.default_state("minecraft:water").unwrap();
+                world.set(3, 64, 0, water).unwrap();
+                world.set(4, 64, 0, water).unwrap();
+                world.set(3, 64, 1, water).unwrap();
+            },
+            |w, _| {
+                assert_eq!(w.look_for_water([0, 64, 0], true), None);
+                assert_eq!(w.look_for_water([0, 64, 0], false), Some([3, 64, 0]));
+            },
+        );
+        let complete = super::with_built_test_world(
+            &[],
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let water = registry.default_state("minecraft:water").unwrap();
+                world.set(3, 64, 0, water).unwrap();
+                world.set(4, 64, 0, water).unwrap();
+                world.set(3, 64, 1, water).unwrap();
+                world.set(4, 64, 1, water).unwrap();
+            },
+            |w, _| {
+                assert_eq!(w.look_for_water([0, 64, 0], true), Some([3, 64, 0]));
+            },
+        );
+        let _ = (partial, complete);
     }
 }

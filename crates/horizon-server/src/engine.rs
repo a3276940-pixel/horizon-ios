@@ -238,9 +238,10 @@ pub fn spawn(
     resources: &Path,
     dir: &Path,
     low_memory: bool,
+    files_in_ram: bool,
     transfers: Option<&str>,
 ) -> std::io::Result<Child> {
-    command(program, resources, dir, low_memory, transfers)?.spawn()
+    command(program, resources, dir, low_memory, files_in_ram, transfers)?.spawn()
 }
 
 /// The command `spawn` runs.
@@ -249,6 +250,7 @@ fn command(
     resources: &Path,
     dir: &Path,
     low_memory: bool,
+    files_in_ram: bool,
     transfers: Option<&str>,
 ) -> std::io::Result<Command> {
     // The game runs in the server folder, so a folder given relative to ours (`--dir srv`) would put its
@@ -265,10 +267,18 @@ fn command(
     if let Some(transfers) = transfers {
         command.arg("--transfers").arg(transfers);
     }
+    // `[engine] files_in_ram`: the game keeps the world's save files in memory.
+    if files_in_ram {
+        command.arg("--files-in-ram");
+    }
     command
         .args(["--dedicated", "--nogui"])
         .current_dir(&dir)
         .env("HORIZON_NO_AUDIO", "1")
+        // The supervisor serves RCON and query itself, so the game leaves its listeners off.
+        .env("HORIZON_SUPERVISOR", "1")
+        // The server folder, so the game and the supervisor share `.horizon/backup.lock`.
+        .env("HORIZON_SERVER_ROOT", &dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -347,7 +357,8 @@ mod tests {
         let thp = |low_memory| {
             let dir = std::env::temp_dir();
             let command =
-                command(Path::new("horizon-client"), &dir, &dir, low_memory, None).unwrap();
+                command(Path::new("horizon-client"), &dir, &dir, low_memory, false, None)
+                    .unwrap();
             command
                 .get_envs()
                 .find(|(k, _)| *k == "MIMALLOC_ALLOW_THP")
@@ -358,11 +369,62 @@ mod tests {
     }
 
     #[test]
+    fn the_supervisor_flag_tells_the_game_not_to_serve_rcon_and_query() {
+        let dir = std::env::temp_dir();
+        let client = Path::new("horizon-client");
+        let command = command(client, &dir, &dir, false, false, None).unwrap();
+        let flag = command
+            .get_envs()
+            .find(|(k, _)| *k == "HORIZON_SUPERVISOR")
+            .and_then(|(_, v)| v.map(|v| v.to_owned()));
+        assert_eq!(flag.as_deref(), Some(std::ffi::OsStr::new("1")));
+    }
+
+    #[test]
+    fn the_server_folder_reaches_the_game_for_the_shared_backup_lock() {
+        let dir = std::env::temp_dir();
+        let command =
+            command(Path::new("horizon-client"), &dir, &dir, false, false, None).unwrap();
+        let root = command
+            .get_envs()
+            .find(|(k, _)| *k == "HORIZON_SERVER_ROOT")
+            .and_then(|(_, v)| v.map(|v| v.to_owned()));
+        let expected = std::path::absolute(&dir).unwrap();
+        assert_eq!(root.as_deref(), Some(expected.as_os_str()));
+    }
+
+    #[test]
+    fn files_in_ram_reaches_the_game_only_when_it_is_on() {
+        let args = |files_in_ram: bool| {
+            let dir = std::env::temp_dir();
+            let command = command(
+                Path::new("horizon-client"),
+                &dir,
+                &dir,
+                false,
+                files_in_ram,
+                None,
+            )
+            .unwrap();
+            command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(!args(false).iter().any(|a| a == "--files-in-ram"));
+        let on = args(true);
+        let at = on.iter().position(|a| a == "--files-in-ram").unwrap();
+        // Before `--dedicated`: what follows it is vanilla's server arguments.
+        assert!(at < on.iter().position(|a| a == "--dedicated").unwrap());
+    }
+
+    #[test]
     fn transfers_reach_the_game_only_when_they_are_on() {
         let args = |transfers: Option<&str>| {
             let dir = std::env::temp_dir();
             let command =
-                command(Path::new("horizon-client"), &dir, &dir, false, transfers).unwrap();
+                command(Path::new("horizon-client"), &dir, &dir, false, false, transfers)
+                    .unwrap();
             command
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
@@ -541,6 +603,7 @@ mod tests {
                 &std::path::absolute(&game).unwrap(),
                 &root.join("res"),
                 &server,
+                false,
                 false,
                 None,
             ) {

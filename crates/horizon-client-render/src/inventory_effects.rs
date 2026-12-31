@@ -111,7 +111,10 @@ pub fn paint(
         icon.clear();
         horizon_client_core::potions::push_sprite(&mut icon, &panel.icon.id);
         if let Some(r) = atlas.sprite_or_missing(&icon) {
-            let (x, y) = ((panel.x + if large { 6 } else { 7 }) as f32, (panel.y + 7) as f32);
+            let (x, y) = (
+                (panel.x + if large { 6 } else { 7 }) as f32,
+                (panel.y + 7) as f32,
+            );
             batch.rect_uv(x, y, 18.0, 18.0, r, u32::MAX);
         }
     }

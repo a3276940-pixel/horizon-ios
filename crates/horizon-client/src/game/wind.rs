@@ -671,6 +671,7 @@ mod tests {
             no_gravity: false,
             power: 4.0,
             block_state: None,
+            used_portal: false,
             join: Default::default(),
         };
         assert!(Entity::ticks_after_projectiles(&tnt));

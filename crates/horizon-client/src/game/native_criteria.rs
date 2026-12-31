@@ -3,7 +3,7 @@
 //! pack names a trigger of the mod's (`mymod:pipe_connected`); the tree keeps
 //! it as it keeps vanilla's, and the mod fires it where its event happens, as
 //! a NeoForge mod calls its own `SimpleCriterionTrigger.trigger`.
-use super::{Game, advancements::item_view, commands::Target};
+use super::{Game, commands::Target};
 use horizon_client::{
     advancements::{self as adv, EntityView},
     items::ItemStack,
@@ -22,12 +22,18 @@ pub struct NativeCriterion<'a> {
 impl NativeCriterion<'_> {
     /// Whether `stack` passes the item predicate under `key` in the
     /// conditions, as the game's own triggers read an `ItemPredicate`:
-    /// `items` (an id, a list or a `#tag`), `count`, the `potion_contents`
-    /// and `damage` components, and the `enchantments` and `damage`
-    /// predicates; other components and predicates aren't checked. A missing
-    /// key passes, as an absent `Optional<ItemPredicate>` does.
+    /// `items`, `count`, exact `components` (potion contents, damage), and the
+    /// component predicates (`enchantments`, `damage`, `potion_contents`,
+    /// `attribute_modifiers`, `bundle_contents`, `container`, `fireworks`,
+    /// `firework_explosion`, `jukebox_playable`, `writable_book_content`,
+    /// `written_book_content`). A missing key passes, as an absent
+    /// `Optional<ItemPredicate>` does.
     pub fn item(&self, key: &str, stack: &ItemStack) -> bool {
-        adv::item(&self.conditions[key], &item_view(stack), self.world)
+        adv::item(
+            &self.conditions[key],
+            &adv::item_view(stack, self.world.items()),
+            self.world,
+        )
     }
 }
 

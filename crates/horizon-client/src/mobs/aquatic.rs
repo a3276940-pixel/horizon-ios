@@ -858,8 +858,18 @@ impl Goal for FollowFlockLeader {
             cx.w.others_near(area)
                 .filter(|s| s.species == species && s.alive && s.bounds.intersects(area))
                 .collect();
-        // `getEntitiesOfClass`: the sections by x, z, y; in each, as they entered it.
-        near.sort_by_key(|s| (s.section.0[0], s.section.0[2], s.section.0[1], s.section.1));
+        // `getEntitiesOfClass`: the sections by x, then the unsigned 22-bit /
+        // 20-bit z and y fields of `SectionPos.asLong` (a negative z or y
+        // sorts after the non-negative ones in its x column); in each section,
+        // as the entities entered it.
+        near.sort_by_key(|s| {
+            (
+                s.section.0[0],
+                (s.section.0[2] as u32) & 0x3f_ffff,
+                (s.section.0[1] as u32) & 0xf_ffff,
+                s.section.1,
+            )
+        });
         let candidates: Vec<(u32, Option<u32>, i32)> = near
             .into_iter()
             .map(|s| {

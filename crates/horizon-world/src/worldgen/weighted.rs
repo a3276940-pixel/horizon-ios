@@ -30,7 +30,7 @@ impl<T> WeightedList<T> {
                 .ok_or(DecodeError::Field("total weight"))?;
             cumulative.push(total);
         }
-        if total == 0 && !allow_empty {
+        if entries.is_empty() && !allow_empty {
             return Err(DecodeError::Field("empty weighted list"));
         }
         Ok(Self {

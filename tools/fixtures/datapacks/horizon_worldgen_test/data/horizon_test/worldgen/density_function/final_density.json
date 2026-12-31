@@ -1,5 +1,15 @@
 {
   "type": "minecraft:add",
-  "left": "minecraft:overworld/final_density",
-  "right": "horizon_test:hills"
+  "argument1": "minecraft:overworld/base_3d_noise",
+  "argument2": {
+    "type": "minecraft:add",
+    "argument1": "horizon_test:hills",
+    "argument2": {
+      "type": "minecraft:y_clamped_gradient",
+      "from_value": 1.0,
+      "from_y": 0,
+      "to_value": -1.0,
+      "to_y": 256
+    }
+  }
 }

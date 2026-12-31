@@ -13,10 +13,12 @@ use horizon_protocol::entity_data::{Value, serializer};
 use horizon_world::{nbt::Tag, registry::BlockStateId};
 
 /// Allocate once: a native summon may need its id before the tracking tick.
-pub(super) fn assign_entity_id(next: &mut u32, id: &mut u32) -> u32 {
+pub(super) fn assign_entity_id(
+    next: &mut horizon_client::entity_counter::EntityCounter,
+    id: &mut u32,
+) -> u32 {
     if *id == 0 {
-        *next += 1;
-        *id = *next;
+        *id = next.alloc_one();
     }
     *id
 }
@@ -25,7 +27,7 @@ impl Game<'_> {
     /// `Entity.nextEntityId`: the id a new entity takes from the one counter.
     pub(super) fn take_entity_id(&mut self) -> u32 {
         self.next_entity += 1;
-        self.next_entity
+        self.next_entity.get()
     }
 }
 
@@ -40,6 +42,7 @@ fn state(id: u32, kind: &str, position: [f64; 3], yaw: f32, on_ground: bool) -> 
         head_yaw: 0.0,
         on_ground,
         velocity: [0.0; 3],
+        living: false,
         minecart_steps: None,
         data: 0,
         meta: Vec::new(),
@@ -276,6 +279,7 @@ impl Game<'_> {
                 a.yaw,
                 a.on_ground,
             );
+            e.living = true;
             e.head_yaw = a.yaw;
             e.velocity = [a.velocity.x, a.velocity.y, a.velocity.z];
             let mut flags = 0i8;
@@ -539,7 +543,7 @@ impl Game<'_> {
         for p in knots {
             self.knot_ids.entry(p).or_insert_with(|| {
                 self.next_entity += 1;
-                self.next_entity
+                self.next_entity.get()
             });
         }
         let next = &mut self.next_entity;
@@ -904,7 +908,7 @@ mod tests {
 
     #[test]
     fn summoned_ids_are_unique_and_survive_the_tracking_pass() {
-        let mut next = 40;
+        let mut next = horizon_client::entity_counter::EntityCounter::from_last(40);
         let mut roots = [0; 3];
         let returned = roots.each_mut().map(|id| assign_entity_id(&mut next, id));
         assert_eq!(returned, [41, 42, 43]);
@@ -915,7 +919,7 @@ mod tests {
         let mut later = 0;
         assert_eq!(assign_entity_id(&mut next, &mut later), 44);
         assert_eq!(roots, returned);
-        assert_eq!(next, 44);
+        assert_eq!(next.get(), 44);
     }
 
     #[test]

@@ -27,13 +27,14 @@ def moving_piston_data(cmd, setup):
     def moving(x, progress, extending, source, z=0, carried=None):
         block(x, 'moving_piston[facing=east]', z)
         pos = f'{x} 100 {z}'
-        fields = (f'id:"minecraft:piston",x:{x},y:100,z:{z},components:{{}},'
+        fields = (f'id:"minecraft:piston",x:{x},y:100,z:{z},'
                   f'facing:5b,progress:{progress}f,extending:{extending}b,source:{source}b')
         check(f'/execute if data block {pos} {{{fields}}}')
         check(f'/data get block {pos}')
         for key, value in [('x', x), ('y', 100), ('z', z), ('facing', 5),
-                           ('extending', extending), ('source', source), ('components', 0)]:
+                           ('extending', extending), ('source', source)]:
             check(f'/data get block {pos} {key}', value)
+        check(f'/execute unless data block {pos} components')
         check(f'/data get block {pos} progress', int(progress))
         out.append(cmd(f'/data get block {pos} blockState'))
         if carried:
@@ -77,8 +78,8 @@ def moving_piston_data(cmd, setup):
         check(f'/setblock {x} 100 {z} {state}')
         block(x, state, z)
     check('/data get block 28 100 12')
-    check('/execute if data block 28 100 12 {id:"minecraft:chest",Items:[],components:{}}')
-    check('/data get block 28 100 12 components', 0)
+    check('/execute if data block 28 100 12 {id:"minecraft:chest",Items:[]}')
+    check('/execute unless data block 28 100 12 components')
     for x, z in [(0, 1), (10, 1), (20, 9)]:
         block(x, 'air', z)
 
@@ -87,12 +88,12 @@ def moving_piston_data(cmd, setup):
     block(0, 'piston[facing=east,extended=false]')
     block(1, 'oak_log[axis=z]')
     moving(10, 0.0, 0, 1)
-    moving(11, 0.0, 0, 0, carried='{id:"minecraft:oak_log",properties:{axis:"x"}}')
+    moving(11, 0.0, 0, 0, carried='{Name:"minecraft:oak_log",Properties:{axis:"x"}}')
     block(12, 'air')
     check('/setblock 0 100 1 redstone_block')
     block(0, 'redstone_block', 1)
     step()
-    moving(2, 0.0, 1, 0, carried='{id:"minecraft:oak_log",properties:{axis:"z"}}')
+    moving(2, 0.0, 1, 0, carried='{Name:"minecraft:oak_log",Properties:{axis:"z"}}')
     moving(1, 0.0, 1, 1)
     moving(10, 0.5, 0, 1)
     moving(11, 0.5, 0, 0)
@@ -139,10 +140,10 @@ def moving_piston_data(cmd, setup):
     block(20, 'air', 9)
     step()
     moving(20, 0.0, 0, 1, 8)
-    moving(21, 0.0, 0, 0, 8, carried='"minecraft:oak_log"')
+    moving(21, 0.0, 0, 0, 8, carried='{Name:"minecraft:oak_log",Properties:{axis:"y"}}')
     step()
     moving(20, 0.5, 0, 1, 8)
-    moving(21, 0.5, 0, 0, 8, carried='"minecraft:oak_log"')
+    moving(21, 0.5, 0, 0, 8, carried='{Name:"minecraft:oak_log",Properties:{axis:"y"}}')
     step()
     settled(20, 'sticky_piston[facing=east,extended=false]', 8)
     settled(21, 'oak_log[axis=y]', 8)
@@ -156,8 +157,8 @@ def moving_piston_data(cmd, setup):
 def moving_piston_presentation(cmd, setup):
     """The same tag value from live writers versus ordinary storage/entity data."""
     uid = '00000135-0000-0000-0000-000200000001'
-    fake = ('{id:"minecraft:piston",blockState:{id:"minecraft:piston_head",'
-            'properties:{facing:"east",short:"false",type:"normal"}},components:{},'
+    fake = ('{id:"minecraft:piston",blockState:{Name:"minecraft:piston_head",'
+            'Properties:{facing:"east",short:"false",type:"normal"}},'
             'x:5,y:100,z:4,facing:5b,progress:0.0f,source:1b,extending:1b}')
     out = []
 
@@ -177,19 +178,19 @@ def moving_piston_presentation(cmd, setup):
     check('/setblock 8 100 8 chest')
     check('/execute if block 8 100 8 chest')
     check('/data get block 8 100 8')
-    check('/data get block 8 100 8 components', 0)
+    check('/execute unless data block 8 100 8 components')
     out.extend(setup('/data remove storage command_piston:order id'))
     check('/data merge storage command_piston:order ' + fake)
     check('/data get storage command_piston:order')
     check('/data get storage command_piston:order blockState', 2)
-    check('/data get storage command_piston:order blockState.properties', 3)
+    check('/data get storage command_piston:order blockState.Properties', 3)
     check('/summon marker 10.5 100 10.5 {UUID:[I;309,0,2,1],'
           'Tags:["command_piston_order"],data:' + fake + '}')
     check(f'/execute as {uid} if entity @s[type=marker,tag=command_piston_order]')
     check(f'/data get entity {uid} UUID', 4)
     check(f'/execute if entity @e[type=marker,tag=command_piston_order,nbt={{Pos:[10.5d,100d,10.5d]}}]')
-    check(f'/data get entity {uid} data', 10)
-    check(f'/data get entity {uid} data.blockState.properties', 3)
+    check(f'/data get entity {uid} data', 9)
+    check(f'/data get entity {uid} data.blockState.Properties', 3)
     check('/scoreboard objectives add piston_order dummy')
     out.extend(setup('/execute store result score #start piston_order run time query gametime'))
     check('/setblock 4 100 4 piston[facing=east]')
@@ -203,17 +204,17 @@ def moving_piston_presentation(cmd, setup):
     out.extend(setup('/execute store result score #clock piston_order run time query gametime'))
     check('/scoreboard players operation #clock piston_order -= #start piston_order', 2)
     check('/execute if block 5 100 4 moving_piston[facing=east]')
-    check('/execute if data block 5 100 4 {source:1b,progress:0.0f,components:{}}')
+    check('/execute if data block 5 100 4 {source:1b,progress:0.0f}')
     check('/data get block 5 100 4')
-    for path, result in [('blockState', 2), ('blockState.properties', 3),
-                         ('"blockState"."properties"', 3),
-                         ('{source:1b}.blockState.properties', 3),
-                         ('blockState{id:"minecraft:piston_head"}.properties', 3),
-                         ('{source:1b}', 10), ('blockState.properties.short', 5)]:
+    for path, result in [('blockState', 2), ('blockState.Properties', 3),
+                         ('"blockState"."Properties"', 3),
+                         ('{source:1b}.blockState.Properties', 3),
+                         ('blockState{Name:"minecraft:piston_head"}.Properties', 3),
+                         ('{source:1b}', 9), ('blockState.Properties.short', 5)]:
         check(f'/data get block 5 100 4 {path}', result)
     # Query equal-valued ordinary data again after the live context was used.
     check('/data get storage command_piston:order')
-    check(f'/data get entity {uid} data.blockState.properties', 3)
+    check(f'/data get entity {uid} data.blockState.Properties', 3)
     check('/data get block 8 100 8')
     out.extend(setup(f'/kill {uid}', '/fill 0 100 0 15 104 15 air',
                      '/scoreboard objectives remove piston_order',

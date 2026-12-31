@@ -44,6 +44,7 @@ fn rule(name: &str) -> Option<SurvivalRule> {
         "BigDripleaf" => BigDripleaf,
         "BigDripleafStem" => BigDripleafStem,
         "Farmland" => Farmland,
+        "FarmlandBelow" => FarmlandBelow,
         "Cocoa" => Cocoa,
         "Crop" => Crop,
         "GrowingPlant" => GrowingPlant,

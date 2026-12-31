@@ -10,6 +10,7 @@ use horizon_client::{
     mobs::{
         Mob, MobWorld, Species,
         data::{self, MobData},
+        finalize::{Group, Reason},
         seen_grid::SeenGrid,
         spawn_rules::{Dimension, SpawnLevel},
         spawn_selection::{
@@ -665,21 +666,28 @@ impl<'a> Game<'a> {
         r: &SpawnRequest,
         pending: &mut Vec<Mob>,
         level_random: &mut LegacyRandom,
+        group: &mut Option<Group>,
     ) -> Option<Spawned> {
         let kind = self.res.mob_types().get(r.entity)?.clone();
         let [x, y, z] = r.position;
         let mut mob = Mob::new(0, kind, Vec3::new(x, y, z), r.yaw);
         let facts = self.biome_facts(x.floor() as i32, y.floor() as i32, z.floor() as i32);
         let difficulty = self.local_difficulty(r.position);
-        // `finalizeSpawn` rolls from `level.getRandom()` (the random the spawner draws from), so
-        // it advances the next attempts: lend it to the mob for the call.
-        std::mem::swap(&mut mob.random, level_random);
-        horizon_client::mobs::spawning::finalize(&mut mob, &facts, &difficulty);
-        horizon_client::mobs::raider::finalize(
+        // `finalizeSpawn` draws level rules from `level.getRandom()` (the
+        // spawner's random) and a few from the entity's own random.
+        *group = horizon_client::mobs::spawning::finalize_with_randoms(
+            &mut mob,
+            &facts,
+            &difficulty,
+            level_random,
+            Reason::Natural,
+            group.take(),
+        );
+        horizon_client::mobs::raider::finalize_with(
             &mut mob,
             horizon_client::mobs::raider::Reason::Natural,
+            level_random,
         );
-        std::mem::swap(&mut mob.random, level_random);
         let bounds = mob.bounds();
         // `TropicalFish.isSchool`: finalizeSpawn clears it for a loner, which ends the pack
         // (`isMaxGroupSizeReached`).
@@ -691,10 +699,24 @@ impl<'a> Game<'a> {
     fn add_spawned(&mut self, pending: Vec<Mob>, persistent: bool) {
         for mut mob in pending {
             self.next_entity += 1;
-            mob.id = self.next_entity;
+            mob.id = self.next_entity.get();
             mob.persistent = persistent;
             let id = mob.id;
+            let entity_type = mob.kind.id.clone();
+            let position = [mob.position.x, mob.position.y, mob.position.z];
+            let cannot_despawn = horizon_client::mobs::ai::requires_custom_persistence(&mob);
+            let custom_name = super::server_mods::lifetime::mob_spawn_name(&mob);
             self.mobs.push(mob);
+            super::server_mods::lifetime::on_mob_spawn(
+                id,
+                &entity_type,
+                self.dim.id(),
+                horizon_server_mods::tis_lifetime::SpawnReason::Natural,
+                Some(position),
+                persistent,
+                cannot_despawn,
+                custom_name.as_deref(),
+            );
             self.native_mobs_joined(self.mobs.len() - 1, true);
             self.enchant_spawn_equipment(id);
             self.halloween_spawn_head(id);
@@ -842,8 +864,16 @@ impl<'a> Game<'a> {
             if !NaturalLevel::can_spawn_in_chunk(&level, chunk.0, chunk.1) {
                 continue;
             }
+            let mut pack_group: Option<Group> = None;
             let mut spawn = |l: &GameLevel, r: &SpawnRequest, rng: &mut LegacyRandom| {
-                let spawned = l.game.finalize_spawned(r, &mut pending, rng);
+                // `NaturalSpawner.spawnCategoryForPosition` resets the pack's
+                // group data and shares it with the next accepted mob.
+                if r.group_index == 0 {
+                    pack_group = None;
+                }
+                let spawned = l
+                    .game
+                    .finalize_spawned(r, &mut pending, rng, &mut pack_group);
                 if let Some(s) = &spawned {
                     l.pending.borrow_mut().push(s.bounds);
                 }
@@ -861,7 +891,11 @@ impl<'a> Game<'a> {
         }
         self.world.random = random;
         // ServerChunkCache.lastSpawnState, for the debug overlay.
-        self.spawn_counts.insert(self.dim, last_state);
+        self.spawn_counts = Some(last_state);
+        self.levels
+            .set_current_spawn_counts(self.dim, Some(last_state));
+        // Carpet TIS Addition's lifetime tracker: one spawn stage per natural spawning pass.
+        super::server_mods::lifetime_spawn_stage(self.dim.id());
         self.add_spawned(pending, false);
         self.spawn_scratch = scratch;
     }

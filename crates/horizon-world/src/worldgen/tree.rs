@@ -112,10 +112,8 @@ impl TreeDecoder<'_, '_> {
         high: i32,
     ) -> Result<IntProvider, DecodeError> {
         let value = IntProvider::decode(raw, self.depth + 1, self.remaining)?;
-        let [min, max] = value.bounds();
-        if min < low || max > high {
-            return Err(DecodeError::Field("tree integer provider bounds"));
-        }
+        IntProvider::validate(low, high, &value)
+            .map_err(|_| DecodeError::Field("tree integer provider bounds"))?;
         Ok(value)
     }
     pub fn block_set(&self, raw: &RawValue) -> Result<Arc<BTreeSet<BlockStateId>>, DecodeError> {

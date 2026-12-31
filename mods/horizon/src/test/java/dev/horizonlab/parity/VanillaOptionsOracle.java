@@ -15,7 +15,9 @@ import net.minecraft.util.datafix.DataFixers;
  * supplies the data fixer.
  */
 public final class VanillaOptionsOracle {
+    static String categoryPath(String category) { return category.startsWith("key.categories.") ? category.substring("key.categories.".length()) : category; }
     public static void main(String[] args) throws Exception {
+        Locale.setDefault(Locale.ENGLISH);
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
         var u = Class.forName("sun.misc.Unsafe");
@@ -52,7 +54,7 @@ public final class VanillaOptionsOracle {
                     first = false;
                     out.print("== keys\n");
                     for (KeyMapping k : options.keyMappings) {
-                        out.print(k.getName() + " " + k.getDefaultKey().getName() + " " + k.getCategory().id().getPath() + " "
+                        out.print(k.getName() + " " + k.getDefaultKey().getName() + " " + categoryPath(k.getCategory()) + " "
                             + (k instanceof ToggleKeyMapping) + "\n");
                     }
                 }

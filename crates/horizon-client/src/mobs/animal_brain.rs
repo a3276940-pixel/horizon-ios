@@ -196,6 +196,8 @@ pub struct Memories {
     pub cant_reach_walk_target_since: Slot<i64>,
     pub tempting_player: Slot<Who>,
     pub temptation_cooldown_ticks: Slot<i32>,
+    /// `IS_TEMPTED`: true while `FollowTemptation` runs, false after it stops.
+    pub is_tempted: Slot<bool>,
     pub is_panicking: Slot<bool>,
     pub sniffer_digging: Slot<bool>,
     pub sniffer_sniffing_target: Slot<[i32; 3]>,
@@ -236,6 +238,7 @@ impl Memories {
         self.cant_reach_walk_target_since.tick();
         self.tempting_player.tick();
         self.temptation_cooldown_ticks.tick();
+        self.is_tempted.tick();
         self.is_panicking.tick();
         self.sniffer_digging.tick();
         self.sniffer_sniffing_target.tick();
@@ -581,9 +584,9 @@ fn update_activity(m: &mut Mob) {
 pub fn is_panicking(m: &Mob) -> bool {
     mem_ref(m).is_some_and(|mm| mm.is_panicking.present())
 }
-/// `Sniffer.isTempted`.
+/// `Sniffer.isTempted`: the `IS_TEMPTED` memory `FollowTemptation` sets.
 pub fn is_tempted(m: &Mob) -> bool {
-    mem_ref(m).is_some_and(|mm| mm.tempting_player.present())
+    mem_ref(m).is_some_and(|mm| mm.is_tempted.get() == Some(&true))
 }
 /// The explored positions are the sniffer's `SNIFFER_EXPLORED_POSITIONS`.
 const EXPLORED_MAX: usize = 20;
@@ -1089,7 +1092,6 @@ impl B {
                 let mm = mem(m);
                 mm.is_panicking.set(true);
                 mm.walk_target.clear();
-                m.nav_stop();
                 true
             }
             B::MoveToTargetSink {
@@ -1189,6 +1191,7 @@ impl B {
                     return false;
                 }
                 t.begin(cx.lr, cx.now);
+                mem(m).is_tempted.set(true);
                 if brain_mut(m).kind == Kind::Sniffer {
                     reset_sniffing(m, cx);
                 }
@@ -1353,7 +1356,7 @@ impl B {
                     return false;
                 }
                 let next = path.next_node();
-                if *last_node == Some(next) {
+                if last_node.as_ref().is_some_and(|last| last.same_node(&next)) {
                     *cooldown = 20;
                 } else {
                     *cooldown -= 1;
@@ -1513,10 +1516,11 @@ impl B {
             } => {
                 let still = path.is_some()
                     && last_target.is_some()
-                    && mem(m)
-                        .walk_target
-                        .value()
-                        .is_some_and(|walk| !m.ai.nav.is_done() && !reached(m, cx.w, &walk));
+                    && mem(m).walk_target.value().is_some_and(|walk| {
+                        !m.ai.nav.is_done()
+                            && !reached(m, cx.w, &walk)
+                            && !is_walk_target_spectator(cx.w, &walk)
+                    });
                 if t.timed_out(now) || !still {
                     self.do_stop(m, cx);
                     return;
@@ -1601,10 +1605,21 @@ impl B {
                     let Who::Mob(id) = partner else { return };
                     m.extra.in_love = 0;
                     m.extra.age = 6000;
+                    // Sniffer.spawnChildFromBreeding creates the egg's ItemEntity
+                    // before finalizeSpawnChildFromBreeding: its constructor draws
+                    // two doubles from the level random for the egg's velocity.
+                    let egg_velocity = (brain_mut(m).kind == Kind::Sniffer).then(|| {
+                        [
+                            cx.lr.next_double() * 0.2 - 0.1,
+                            0.2,
+                            cx.lr.next_double() * 0.2 - 0.1,
+                        ]
+                    });
                     cx.events.push(MobEvent::Breed {
                         parent: m.id,
                         partner: id,
                         llama: None,
+                        egg_velocity,
                     });
                     if brain_mut(m).kind == Kind::Sniffer {
                         // Sniffer.spawnChildFromBreeding: the experience
@@ -1780,6 +1795,7 @@ impl B {
                 t.running = false;
                 let mm = mem(m);
                 mm.temptation_cooldown_ticks.set(100);
+                mm.is_tempted.set(false);
                 mm.walk_target.clear();
                 mm.look_target.clear();
             }
@@ -1854,7 +1870,7 @@ impl B {
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
+        (Some(a), Some(b)) => a.same_as(Some(b)) && a.target == b.target,
         _ => false,
     }
 }
@@ -1883,6 +1899,14 @@ fn reached(m: &Mob, w: &MobWorld, walk: &WalkTarget) -> bool {
     walk.target
         .block(w)
         .is_some_and(|p| manhattan(p, block_of(m.position)) <= walk.close)
+}
+/// `MoveToTargetSink.isWalkTargetSpectator`: the walk target follows an
+/// entity that is a player in spectator mode.
+fn is_walk_target_spectator(w: &MobWorld, walk: &WalkTarget) -> bool {
+    match walk.target {
+        Tracker::Entity { who, .. } => w.target_info(who).is_some_and(|t| t.spectator),
+        Tracker::Block(_) => false,
+    }
 }
 /// `MoveToTargetSink.tryComputePath`.
 fn compute_path(
@@ -1929,10 +1953,20 @@ fn compute_path(
     }
     false
 }
-/// `AnimalPanic.getPanicPos`: on land 5 blocks out and 4 up or down, or
-/// for a flyer the air and water around it ahead (water first when burning
-/// is not reproduced: no fire reaches these scenarios).
+/// `AnimalPanic.getPanicPos`: nearby water first when burning (`lookForWater`
+/// from the mob's block position, requiring a 2x2 water square when its width
+/// rounds up to 2); otherwise on land 5 blocks out and 4 up or down, or for a
+/// flyer the air and water around it ahead.
 fn panic_pos(m: &mut Mob, w: &MobWorld, fly: bool) -> Option<[f64; 3]> {
+    if m.is_on_fire()
+        && let Some(p) = w.look_for_water(block_of(m.position), m.width().ceil() as i32 == 2)
+    {
+        return Some([
+            f64::from(p[0]) + 0.5,
+            f64::from(p[1]),
+            f64::from(p[2]) + 0.5,
+        ]);
+    }
     if fly {
         let view = m.view_vector();
         m.air_and_water_random_pos(w, 5, 4, 0, view[0], view[2])
@@ -2877,6 +2911,7 @@ pub fn describe(m: &Mob) -> Option<(String, String)> {
         mm.temptation_cooldown_ticks,
         |t: &i32| t.to_string()
     );
+    slot!("is_tempted", mm.is_tempted, |b: &bool| b.to_string());
     slot!("is_panicking", mm.is_panicking, |b: &bool| b.to_string());
     slot!("sniffer_digging", mm.sniffer_digging, |b: &bool| b
         .to_string());

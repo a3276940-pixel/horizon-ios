@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Saved InWaterTime uses cached eye immersion, without changing conversion.
+"""Saved InWaterTime uses cached isInWater (wasTouchingWater), without changing conversion.
 
 Real dedicated servers: dry, feet-only, submerged and water-removed zombie
 scenes, plus dry controls for the four other Zombie-derived entity types.
@@ -67,7 +67,7 @@ def run_side(command, out, label):
         server.wait_for(r'Done \(')
         reply('tick freeze')
         reply('tick rate 200')
-        assert any('false' in m for m in reply('gamerule minecraft:spawn_mobs false'))
+        assert any('set to: false' in m for m in reply('gamerule doMobSpawning false'))
         assert any('normal' in m.lower() for m in reply('difficulty'))
         reply('forceload add 0 0 31 31')
         deadline = time.monotonic() + 300
@@ -127,7 +127,8 @@ def validate_reference(records):
         else:
             values = [int(m.group(1)) for line in lines if (m := re.search(r'data: (-?\d+)$', line))]
             expected = 12 if field == 'DrownedConversionTime' else (
-                37 if tick > 0 and (scene == 'submerged' or scene == 'removed' and tick == 2) else -1)
+                37 if tick > 0 and (scene in ('feet', 'submerged')
+                                    or scene == 'removed' and tick == 2) else -1)
             valid = values == [expected]
         assert valid, row
 
@@ -166,7 +167,7 @@ def main():
     lab.write_json(out / 'records.json', results)
     lab.write_json(out / 'report.json', {'schema': 1, 'minecraft': lock['minecraft']['version'],
                                        'groups': groups, 'failures': failures,
-                                       'scope': 'Saved eye-water predicate; no conversion/defaults/packets/reload claim.'})
+                                       'scope': 'Saved isInWater (wasTouchingWater) predicate; no conversion/defaults/packets/reload claim.'})
     for failure in failures:
         print(json.dumps(failure), flush=True)
     assert not failures, f'{len(failures)} saved water observations differ; see {out}'

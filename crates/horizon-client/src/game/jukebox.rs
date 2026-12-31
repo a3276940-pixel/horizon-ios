@@ -282,12 +282,13 @@ impl Game<'_> {
         self.stop_song(pos);
         if let Some(record) = record {
             // atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5).offsetRandomXZ(random, 0.7);
-            // `new ItemEntity` moves it with its own random.
+            // `new ItemEntity` then draws its motion from the level random.
             let at = horizon_world::level::removal::jukebox_pop_position(
                 &mut self.world.random,
                 horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
             );
-            self.spawn_item(record, at, super::dispenser::new_item_motion(), 10);
+            let motion = super::dispenser::item_motion(&mut self.world.random);
+            self.spawn_item(record, at, motion, 10);
         }
         self.set_has_record(pos, false);
         self.jukebox_changed(pos);

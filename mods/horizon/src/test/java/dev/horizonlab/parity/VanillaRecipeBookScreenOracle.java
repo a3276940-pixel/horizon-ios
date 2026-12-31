@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no RecipeBookComponent.extractRenderState/GhostSlots.extractRenderState, GuiGraphicsExtractor, renderpearl RenderPipeline, TextInputManager or CursorType; the 1.21.5 recipe book renders with render(GuiGraphics,int,int,float) and old tooltip paths.
+ * 1.21.5 replacement plan: Retire; rebuild a smaller 1.21.5 recipe-book screen oracle around RecipeBookComponent.render(GuiGraphics,...) and a small GuiGraphics capture if recipe-book parity is retained.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

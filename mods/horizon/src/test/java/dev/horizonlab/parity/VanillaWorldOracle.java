@@ -14,7 +14,6 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.PalettedContainer;
-import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.chunk.storage.RegionFile;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
 import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
@@ -26,8 +25,8 @@ public final class VanillaWorldOracle {
     private static final IdMapper<String> IDS = new IdMapper<>();
     static { for (int i = 0; i < 8192; i++) IDS.add("state" + i); }
     private static final RegionStorageInfo INFO = new RegionStorageInfo("horizon-fixture", Level.OVERWORLD, "chunk");
-    private static final Strategy<BlockState> BLOCKS = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
-    private static final Codec<PalettedContainer<BlockState>> BLOCK_CODEC = PalettedContainer.codecRW(BlockState.CODEC, BLOCKS, Blocks.AIR.defaultBlockState());
+    private static final PalettedContainer.Strategy BLOCKS = PalettedContainer.Strategy.SECTION_STATES;
+    private static final Codec<PalettedContainer<BlockState>> BLOCK_CODEC = PalettedContainer.codecRW(Block.BLOCK_STATE_REGISTRY, BlockState.CODEC, BLOCKS, Blocks.AIR.defaultBlockState());
 
     private static void check(boolean value, String message) { if (!value) throw new AssertionError(message); }
     private static RegionFileVersion codec(int id) { return RegionFileVersion.fromId(id); }
@@ -80,10 +79,10 @@ public final class VanillaWorldOracle {
         // IdMapper keys use object identity. Decoding must return registry-owned
         // objects, just as the real BlockState codec does.
         Codec<String> stateCodec = Codec.STRING.xmap(value -> IDS.byId(Integer.parseInt(value.substring(5))), value -> value);
-        return PalettedContainer.codecRW(stateCodec, biome ? Strategy.createForBiomes(IDS) : Strategy.createForBlockStates(IDS), IDS.byId(0));
+        return PalettedContainer.codecRW(IDS, stateCodec, biome ? PalettedContainer.Strategy.SECTION_BIOMES : PalettedContainer.Strategy.SECTION_STATES, IDS.byId(0));
     }
     private static PalettedContainer<String> palette(boolean biome, int distinct) {
-        PalettedContainer<String> result = new PalettedContainer<>(IDS.byId(0), biome ? Strategy.createForBiomes(IDS) : Strategy.createForBlockStates(IDS));
+        PalettedContainer<String> result = new PalettedContainer<>(IDS, IDS.byId(0), biome ? PalettedContainer.Strategy.SECTION_BIOMES : PalettedContainer.Strategy.SECTION_STATES);
         int axis = biome ? 2 : 4, mask = (1 << axis) - 1, len = biome ? 64 : 4096;
         for (int i = 0; i < len; i++) result.set(i & mask, i >> (axis * 2), (i >> axis) & mask, IDS.byId(i % distinct));
         return result;
@@ -91,13 +90,13 @@ public final class VanillaWorldOracle {
     private static CompoundTag chunk(ChunkPos pos, boolean oversized) {
         CompoundTag root = new CompoundTag();
         root.putInt("DataVersion", SharedConstants.getCurrentVersion().getDataVersion().getVersion());
-        root.putInt("xPos", pos.x()); root.putInt("zPos", pos.z()); root.putInt("yPos", -4);
+        root.putInt("xPos", pos.x); root.putInt("zPos", pos.z); root.putInt("yPos", -4);
         root.putString("Status", "minecraft:full");
         root.putString("unknown-future-field", "preserve this exactly");
         root.putLong("LastUpdate", 123456789L);
         ListTag sections = new ListTag();
         CompoundTag section = new CompoundTag(); section.putByte("Y", (byte)-4);
-        PalettedContainer<BlockState> blocks = new PalettedContainer<>(Blocks.AIR.defaultBlockState(), BLOCKS);
+        PalettedContainer<BlockState> blocks = new PalettedContainer<>(Block.BLOCK_STATE_REGISTRY, Blocks.AIR.defaultBlockState(), BLOCKS);
         blocks.set(1, 0, 0, Blocks.OAK_LOG.defaultBlockState());
         section.put("block_states", BLOCK_CODEC.encodeStart(NbtOps.INSTANCE, blocks).getOrThrow());
         section.putString("unknown-section-field", "retain");
@@ -115,7 +114,7 @@ public final class VanillaWorldOracle {
             Path folder = base.resolve("regions/" + codec); Files.createDirectories(folder);
             try (RegionFile region = new RegionFile(INFO, folder.resolve("r.-1.0.mca"), folder, codec(codec), false)) {
                 for (ChunkPos pos : List.of(new ChunkPos(-32, 0), new ChunkPos(-1, 31))) {
-                    try (DataOutputStream out = region.getChunkDataOutputStream(pos)) { NbtIo.write(chunk(pos, pos.x() == -1), out); }
+                    try (DataOutputStream out = region.getChunkDataOutputStream(pos)) { NbtIo.write(chunk(pos, pos.x == -1), out); }
                 }
             }
         }
@@ -178,8 +177,8 @@ public final class VanillaWorldOracle {
                     try (DataInputStream in = region.getChunkDataInputStream(pos)) {
                         check(in != null, "chunk missing");
                         CompoundTag actual = NbtIo.read(in);
-                        CompoundTag expected = chunk(pos, pos.x() == -1);
-                        if (variant.equals("edited") && pos.x() == -32) {
+                        CompoundTag expected = chunk(pos, pos.x == -1);
+                        if (variant.equals("edited") && pos.x == -32) {
                             CompoundTag section = actual.getListOrEmpty("sections").getCompoundOrEmpty(0);
                             PalettedContainer<BlockState> states = BLOCK_CODEC.parse(NbtOps.INSTANCE, section.get("block_states")).getOrThrow();
                             check(states.get(0, 0, 0) == Blocks.STONE.defaultBlockState(), "edited block differs");

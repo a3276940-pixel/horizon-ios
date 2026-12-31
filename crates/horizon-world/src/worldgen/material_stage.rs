@@ -31,6 +31,9 @@ pub struct SurfaceInputs<'a, R: RandomSource, S: MaterialSurfaceQueries> {
     /// Inclusive generation write bounds, contained within the chunk.
     pub write_min_y: i32,
     pub write_max_y: i32,
+    /// 1.21.5 `NoiseGeneratorSettings.useLegacyRandomSource()`, which also
+    /// selects y=0 for the per-column biome lookup before the surface walk.
+    pub legacy: bool,
 }
 pub struct TopMaterialInputs<'a, R: RandomSource, S: MaterialSurfaceQueries> {
     pub generation: WorldGenerationContext,
@@ -193,14 +196,17 @@ impl<B: TerrainBlockStates> MaterialColumn for Column<'_, '_, B> {
     fn set_block(&mut self, y: i32, state: BlockStateId) -> Result<(), SurfaceError> {
         if y >= self.min && y <= self.max {
             let properties = self.chunk.block_properties(state);
-            // Most of the Nether's rule writes netherrack over netherrack.
-            if self.block(y)? != state {
-                self.chunk
-                    .set_block_worldgen_column(self.x, y, self.z, state, &mut self.bounds)?;
-                if let Some(index) = self.cache_index(y) {
-                    self.cache.states[index] = state;
-                    self.cache.kinds[index] = BlockKind::from_properties(properties);
-                }
+            // 1.21.5 ChunkBlockColumn.setBlock calls ChunkAccess.setBlockState
+            // even when the rule returns the block already there; ProtoChunk
+            // still primes missing stage heightmaps and updates present ones.
+            let previous = self
+                .chunk
+                .set_block_worldgen_column(self.x, y, self.z, state, &mut self.bounds)?;
+            if previous != state
+                && let Some(index) = self.cache_index(y)
+            {
+                self.cache.states[index] = state;
+                self.cache.kinds[index] = BlockKind::from_properties(properties);
             }
             if properties.has_fluid() {
                 self.chunk.mark_postprocessing(self.x, y, self.z);
@@ -378,6 +384,7 @@ where
         extensions,
         inputs.write_min_y,
         inputs.write_max_y,
+        inputs.legacy,
     );
     let (_, mut context) = worker.into_surface().into_parts();
     std::mem::swap(&mut context, inputs.density_context);
@@ -391,11 +398,13 @@ fn build_columns<R: RandomSource, S: MaterialSurfaceQueries, B: TerrainBlockStat
     extensions: &MaterialExtensions<R::Positional>,
     write_min_y: i32,
     write_max_y: i32,
+    legacy: bool,
 ) -> Result<(), SurfaceError>
 where
     R::Positional: Clone,
 {
     let min = chunk.min_y();
+    let default_block = extensions.default_block();
     let rule = worker.add_shared_rule(rule, shared)?;
     let mut variants = worker.surface_variants(rule)?;
     let cx = chunk.position().x.wrapping_shl(4);
@@ -408,7 +417,7 @@ where
             let z = cz.wrapping_add(lz);
             let original_top = first_available(chunk, lx, lz)?;
             let biome = worker
-                .biome_at(BlockPos::new(x, original_top, z))?
+                .biome_at(BlockPos::new(x, if legacy { 0 } else { original_top }, z))?
                 .ok_or(MaterialRuleError::MissingBiome)?;
             if biome.as_ref() == "minecraft:eroded_badlands" {
                 extensions.eroded_badlands(
@@ -476,7 +485,11 @@ where
                             }
                         }
                         above = above.wrapping_add(1);
-                        if y >= write_min_y && y <= write_max_y {
+                        // 1.21.5 SurfaceSystem.buildSurface applies the rule only
+                        // to the default block and evaluates it across the whole
+                        // chunk height (BlockColumn.setBlock clips writes to the
+                        // generation bounds).
+                        if column.block(y)? == default_block {
                             let surface = variants.surface
                                 && y >= match minimum {
                                     Some(level) => level,

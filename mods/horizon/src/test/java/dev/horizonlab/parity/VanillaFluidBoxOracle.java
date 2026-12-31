@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no net.minecraft.world.entity.vehicle.boat package, Entity.getFluidInteractionBox or AbstractBoat.modifyPassengerFluidInteractionBox, and Entity.setBoundingBox/boat status hooks differ; 1.21.5 boats use rideHeight, getPassengerAttachmentPoint, getSinglePassengerXOffset and isUnderWater.
+ * 1.21.5 replacement plan: Retire; if fluid-interaction boxes are still needed, replace with a 1.21.5 boat passenger attachment/riding geometry oracle driving the real AbstractBoat methods that exist in 1.21.5.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 import com.google.gson.*;import java.io.*;import java.lang.reflect.*;import java.nio.file.*;
 import net.minecraft.world.entity.*;import net.minecraft.world.entity.vehicle.boat.*;import net.minecraft.world.phys.AABB;

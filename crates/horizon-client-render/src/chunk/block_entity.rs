@@ -423,7 +423,7 @@ pub struct BrewingStand {
     pub last_bottles: Option<[bool; 3]>,
 }
 /// One sign side (`SignText`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct SignText {
     pub lines: [String; 4],
     /// `DyeColor` id.
@@ -431,6 +431,18 @@ pub struct SignText {
     pub glowing: bool,
     /// The `click_event` in each line's component style, as saved.
     pub click: [Option<Tag>; 4],
+    /// Stored message components whose selectors, scores or nbt contents
+    /// `SignBlockEntity.loadLine` resolves on load. Kept until resolution
+    /// (`SignData::resolve_with`), never saved, and ignored by equality.
+    pub raw_messages: [Option<Tag>; 4],
+}
+impl PartialEq for SignText {
+    fn eq(&self, other: &Self) -> bool {
+        self.lines == other.lines
+            && self.color == other.color
+            && self.glowing == other.glowing
+            && self.click == other.click
+    }
 }
 /// `SignBlockEntity` / `HangingSignBlockEntity` data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -460,6 +472,9 @@ pub struct Data {
     pub current: Option<Info>,
     pub travel: i32,
     pub selector: Selector,
+    /// `VibrationSystem.Data.reloadVibrationParticle`: a vibration decoded
+    /// from a save sends its particle again until a player receives it.
+    pub reload_vibration_particle: bool,
 }
 /// Which sculk block entity this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

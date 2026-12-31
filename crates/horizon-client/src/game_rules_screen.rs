@@ -61,7 +61,9 @@ fn category_key(category: &str) -> String {
     format!("gamerule.category.{category}")
 }
 /// GameRules.Category in its order (the list sorts the categories by it).
-const CATEGORIES: [&str; 7] = ["player", "mobs", "spawning", "drops", "updates", "chat", "misc"];
+const CATEGORIES: [&str; 7] = [
+    "player", "mobs", "spawning", "drops", "updates", "chat", "misc",
+];
 /// A rule's default value, as `editGamerule.default` shows it.
 fn default_of(r: &Rule) -> Value {
     GameRules::with_features(&[crate::gamerules::MINECART_IMPROVEMENTS.to_owned()])
@@ -191,8 +193,9 @@ impl RulesScreen {
     fn rows(&self) -> Vec<Row> {
         let mut out = Vec::new();
         for c in CATEGORIES {
-            let mut rules: Vec<&'static Rule> =
-                Self::rules_of(&self.values).filter(|r| r.category == c).collect();
+            let mut rules: Vec<&'static Rule> = Self::rules_of(&self.values)
+                .filter(|r| r.category == c)
+                .collect();
             if rules.is_empty() {
                 continue;
             }

@@ -19,6 +19,7 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import net.minecraft.SystemReport;
+import net.minecraft.Util;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -27,12 +28,11 @@ import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.gametest.framework.GameTestServer;
-import net.minecraft.gizmos.GizmoCollector;
-import net.minecraft.gizmos.Gizmos;
 import net.minecraft.nbt.*;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
@@ -42,24 +42,17 @@ import net.minecraft.server.WorldLoader;
 import net.minecraft.server.WorldStem;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.level.progress.LoggingLevelLoadListener;
+import net.minecraft.server.level.progress.LoggerChunkProgressListener;
 import net.minecraft.server.network.CommonListenerCookie;
-import net.minecraft.server.notifications.EmptyNotificationService;
-import net.minecraft.server.notifications.NotificationManager;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.repository.ServerPacksSource;
-import net.minecraft.server.permissions.LevelBasedPermissionSet;
-import net.minecraft.server.permissions.PermissionSet;
-import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.PlayerList;
-import net.minecraft.util.ProblemReporter;
-import net.minecraft.util.Util;
+import net.minecraft.util.RandomSource;
 import net.minecraft.util.datafix.DataFixers;
 import net.minecraft.util.debugchart.LocalSampleLogger;
 import net.minecraft.util.debugchart.SampleLogger;
+import net.minecraft.world.Difficulty;
 import net.minecraft.world.InteractionHand;
-import net.minecraft.world.RandomSequences;
-import net.minecraft.world.clock.WorldClocks;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
@@ -68,36 +61,32 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.ai.gossip.GossipType;
 import net.minecraft.world.entity.ai.village.ReputationEventType;
-import net.minecraft.world.entity.npc.villager.AbstractVillager;
-import net.minecraft.world.entity.npc.villager.Villager;
-import net.minecraft.world.entity.npc.villager.VillagerData;
-import net.minecraft.world.entity.npc.villager.VillagerProfession;
-import net.minecraft.world.entity.npc.villager.VillagerType;
-import net.minecraft.world.entity.npc.wanderingtrader.WanderingTrader;
+import net.minecraft.world.entity.npc.AbstractVillager;
+import net.minecraft.world.entity.npc.Villager;
+import net.minecraft.world.entity.npc.VillagerData;
+import net.minecraft.world.entity.npc.VillagerProfession;
+import net.minecraft.world.entity.npc.VillagerType;
+import net.minecraft.world.entity.npc.WanderingTrader;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.flag.FeatureFlags;
-import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
-import net.minecraft.world.item.trading.TradeSet;
 import net.minecraft.world.level.DataPackConfig;
+import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelSettings;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.dimension.LevelStem;
-import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.WorldDimensions;
-import net.minecraft.world.level.levelgen.WorldGenSettings;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
-import net.minecraft.world.level.storage.LevelDataAndDimensions;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
-import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.phys.AABB;
 
 /**
@@ -246,32 +235,29 @@ public final class VanillaTradingOracle {
                 packs.reload();
                 ArrayList<String> enabled = new ArrayList<>(List.of("vanilla"));
                 WorldDataConfiguration config = new WorldDataConfiguration(new DataPackConfig(enabled, List.of()), FEATURES);
-                LevelSettings settings = new LevelSettings("Trade Level", GameType.SURVIVAL, LevelSettings.DifficultySettings.DEFAULT, true, config);
+                GameRules rules = new GameRules(FEATURES);
+                rules.getRule(GameRules.RULE_DOMOBSPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DO_PATROL_SPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DOINSOMNIA).set(false, null);
+                rules.getRule(GameRules.RULE_DO_TRADER_SPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DO_WARDEN_SPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DAYLIGHT).set(false, null);
+                rules.getRule(GameRules.RULE_WEATHER_CYCLE).set(false, null);
+                rules.getRule(GameRules.RULE_DISABLE_RAIDS).set(false, null);
+                LevelSettings settings = new LevelSettings("Trade Level", GameType.SURVIVAL, false, Difficulty.NORMAL, true, rules, config);
                 WorldLoader.PackConfig packConfig = new WorldLoader.PackConfig(packs, config, false, true);
-                WorldLoader.InitConfig init = new WorldLoader.InitConfig(packConfig, Commands.CommandSelection.DEDICATED, LevelBasedPermissionSet.OWNER);
+                WorldLoader.InitConfig init = new WorldLoader.InitConfig(packConfig, Commands.CommandSelection.DEDICATED, 4);
                 WorldStem stem = Util.<WorldStem>blockUntilDone(executor -> WorldLoader.load(init, context -> {
                     Registry<LevelStem> none = new MappedRegistry<>(Registries.LEVEL_STEM, Lifecycle.stable()).freeze();
-                    WorldDimensions dims = context.datapackWorldRegistries().lookupOrThrow(Registries.WORLD_PRESET)
+                    WorldDimensions dims = context.datapackWorldgen().lookupOrThrow(Registries.WORLD_PRESET)
                         .getOrThrow(WorldPresets.FLAT).value().createWorldDimensions();
                     WorldDimensions.Complete complete = dims.bake(none);
-                    PrimaryLevelData data = new PrimaryLevelData(settings, complete.specialWorldProperty(), complete.lifecycle());
-                    return new WorldLoader.DataLoadOutput<>(
-                        new LevelDataAndDimensions.WorldDataAndGenSettings(data, new WorldGenSettings(new WorldOptions(0L, false, false), dims)),
-                        complete.dimensionsRegistryAccess());
+                    PrimaryLevelData data = new PrimaryLevelData(settings, new WorldOptions(0L, false, false), complete.specialWorldProperty(), complete.lifecycle());
+                    return new WorldLoader.DataLoadOutput<>(data, complete.dimensionsRegistryAccess());
                 }, WorldStem::new, Util.backgroundExecutor(), executor)).get();
-                GameRules rules = new GameRules(FEATURES);
-                rules.set(GameRules.SPAWN_MOBS, false, null);
-                rules.set(GameRules.SPAWN_MONSTERS, false, null);
-                rules.set(GameRules.SPAWN_PATROLS, false, null);
-                rules.set(GameRules.SPAWN_PHANTOMS, false, null);
-                rules.set(GameRules.SPAWN_WANDERING_TRADERS, false, null);
-                rules.set(GameRules.SPAWN_WARDENS, false, null);
-                rules.set(GameRules.ADVANCE_TIME, false, null);
-                rules.set(GameRules.ADVANCE_WEATHER, false, null);
-                rules.set(GameRules.RAIDS, false, null);
                 Field nf = GameTestServer.class.getDeclaredField("NO_SERVICES");
                 nf.setAccessible(true);
-                return new Server(thread, access, packs, stem, rules, (Services) nf.get(null));
+                return new Server(thread, access, packs, stem, (Services) nf.get(null));
             } catch (Exception e) {
                 e.printStackTrace();
                 System.exit(2);
@@ -279,25 +265,24 @@ public final class VanillaTradingOracle {
             }
         }
 
-        Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, GameRules rules, Services services) {
-            super(thread, access, packs, stem, Optional.of(rules), Proxy.NO_PROXY, DataFixers.getDataFixer(), services,
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+        Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, Services services) {
+            super(thread, access, packs, stem, Proxy.NO_PROXY, DataFixers.getDataFixer(), services,
+                LoggerChunkProgressListener::create);
         }
 
         @Override
         protected boolean initServer() {
-            this.setPlayerList(new PlayerList(this, this.registries(), this.playerDataStorage, new EmptyNotificationService()) {
+            this.setPlayerList(new PlayerList(this, this.registries(), this.playerDataStorage, 1) {
                 @Override
                 public void broadcast(Player except, double x, double y, double z, double range, ResourceKey<Level> dim, Packet<?> packet) {
                 }
             });
-            Gizmos.withCollector(GizmoCollector.NOOP);
             this.loadLevel();
             return true;
         }
 
         @Override
-        protected void tickServer(BooleanSupplier haveTime) {
+        public void tickServer(BooleanSupplier haveTime) {
             try {
                 step(haveTime);
             } catch (Throwable t) {
@@ -345,11 +330,11 @@ public final class VanillaTradingOracle {
             return m;
         }
 
+        RandomSource tradeRandom;
+
         void resetSequences(ServerLevel level, long seed) {
-            RandomSequences rs = this.getRandomSequences();
-            rs.clear();
-            level.registryAccess().lookupOrThrow(Registries.TRADE_SET).listElements()
-                .forEach(h -> h.value().randomSequence().ifPresent(id -> rs.reset(id, seed)));
+            tradeRandom = new net.minecraft.world.level.levelgen.LegacyRandomSource(seed);
+            level.getRandomSequences().clear();
         }
 
         ServerPlayer player(ServerLevel level) throws Exception {
@@ -359,7 +344,6 @@ public final class VanillaTradingOracle {
                 Connection connection = new Connection(PacketFlow.SERVERBOUND);
                 new EmbeddedChannel(connection);
                 this.getPlayerList().placeNewPlayer(connection, player, cookie);
-                method(player.connection.getClass(), "markClientLoaded").invoke(player.connection);
             }
             if (player.containerMenu != player.inventoryMenu) player.closeContainer();
             player.getInventory().clearContent();
@@ -373,10 +357,10 @@ public final class VanillaTradingOracle {
         AbstractVillager merchant(ServerLevel level, String spec, double[] at, Long randomSeed) throws Exception {
             AbstractVillager v;
             if (spec.equals("wt")) {
-                v = net.minecraft.world.entity.EntityTypes.WANDERING_TRADER.create(level, EntitySpawnReason.COMMAND);
+                v = net.minecraft.world.entity.EntityType.WANDERING_TRADER.create(level, EntitySpawnReason.COMMAND);
             } else {
                 String[] p = spec.split(":");
-                Villager villager = net.minecraft.world.entity.EntityTypes.VILLAGER.create(level, EntitySpawnReason.COMMAND);
+                Villager villager = net.minecraft.world.entity.EntityType.VILLAGER.create(level, EntitySpawnReason.COMMAND);
                 Holder<VillagerType> type = BuiltInRegistries.VILLAGER_TYPE.getOrThrow(
                     ResourceKey.create(Registries.VILLAGER_TYPE, ResourceLocation.withDefaultNamespace(p[1])));
                 Holder<VillagerProfession> prof = BuiltInRegistries.VILLAGER_PROFESSION.getOrThrow(
@@ -386,25 +370,26 @@ public final class VanillaTradingOracle {
             }
             v.snapTo(at[0], at[1], at[2], 0.0F, 0.0F);
             if (randomSeed != null) field(Entity.class, "random").set(v, new net.minecraft.world.level.levelgen.LegacyRandomSource(randomSeed));
+            else field(Entity.class, "random").set(v, tradeRandom);
             v.getOffers();
             if (v instanceof Villager villager) {
                 int max = Integer.parseInt(spec.split(":")[2]);
-                Method update = method(Villager.class, "updateTrades", ServerLevel.class);
+                Method update = method(Villager.class, "updateTrades");
                 for (int l = 2; l <= max; l++) {
                     villager.setVillagerData(villager.getVillagerData().withLevel(l));
-                    update.invoke(villager, level);
+                    update.invoke(villager);
                 }
             }
             return v;
         }
 
         String offersNbt(ServerLevel level, MerchantOffers offers) {
-            return canon(MerchantOffers.CODEC.encodeStart(level.registryAccess().createSerializationContext(NbtOps.INSTANCE), offers).getOrThrow());
+            return canon(MerchantOffers.CODEC.encodeStart(RegistryOps.create(NbtOps.INSTANCE, level.registryAccess()), offers).getOrThrow());
         }
 
         String stack(ServerLevel level, ItemStack s) {
             if (s.isEmpty()) return "-";
-            return canon(ItemStack.CODEC.encodeStart(level.registryAccess().createSerializationContext(NbtOps.INSTANCE), s).getOrThrow());
+            return canon(ItemStack.CODEC.encodeStart(RegistryOps.create(NbtOps.INSTANCE, level.registryAccess()), s).getOrThrow());
         }
 
         double[] origin(Map<String, String> kv) {
@@ -425,14 +410,7 @@ public final class VanillaTradingOracle {
                         AbstractVillager v = merchant(level, spec, at, null);
                         out.println(name + " v" + (k++) + " " + offersNbt(level, v.getOffers()));
                     }
-                    StringBuilder sb = new StringBuilder(name + " draws");
-                    level.registryAccess().lookupOrThrow(Registries.TRADE_SET).listElements()
-                        .map(h -> h.value().randomSequence())
-                        .flatMap(Optional::stream)
-                        .map(ResourceLocation::toString)
-                        .sorted()
-                        .forEach(id -> sb.append(' ').append(this.getRandomSequence(ResourceLocation.parse(id)).nextInt()));
-                    out.println(sb);
+                    out.println(name + " draws");
                 }
                 case "price" -> {
                     Villager v = (Villager) merchant(level, kv.get("v"), at, null);
@@ -447,7 +425,6 @@ public final class VanillaTradingOracle {
                 case "restock" -> {
                     Villager v = (Villager) merchant(level, kv.get("v"), at, null);
                     prepare(v, kv);
-                    var clock = level.registryAccess().lookupOrThrow(Registries.WORLD_CLOCK).getOrThrow(WorldClocks.OVERWORLD);
                     int k = 0;
                     for (String s : kv.getOrDefault("steps", "").split(",")) {
                         if (s.isEmpty()) continue;
@@ -461,8 +438,8 @@ public final class VanillaTradingOracle {
                             }
                             case "check" -> {
                                 this.getWorldData().overworldData().setGameTime(Long.parseLong(f[1]));
-                                this.clockManager().setTotalTicks(clock, Long.parseLong(f[2]) * 24000L + 1000L);
-                                boolean should = v.shouldRestock(level);
+                                level.setDayTime(Long.parseLong(f[2]) * 24000L + 1000L);
+                                boolean should = v.shouldRestock();
                                 if (should) v.restock();
                                 sb.append(' ').append(should);
                             }
@@ -470,7 +447,7 @@ public final class VanillaTradingOracle {
                         }
                         sb.append(" lr ").append(field(Villager.class, "lastRestockGameTime").getLong(v))
                             .append(" rt ").append(field(Villager.class, "numberOfRestocksToday").getInt(v))
-                            .append(" cd ").append(field(Villager.class, "lastRestockCheckDay").getLong(v));
+                            .append(" cd ").append(field(Villager.class, "lastRestockCheckDayTime").getLong(v));
                         for (MerchantOffer o : v.getOffers()) sb.append(' ').append(o.getUses()).append('/').append(o.getDemand());
                         out.println(sb);
                     }
@@ -478,9 +455,7 @@ public final class VanillaTradingOracle {
                 case "nbt" -> {
                     AbstractVillager v = merchant(level, kv.get("v"), at, null);
                     if (v instanceof Villager villager) prepare(villager, kv);
-                    TagValueOutput output = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, level.registryAccess());
-                    v.saveWithoutId(output);
-                    CompoundTag tag = output.buildResult();
+                    CompoundTag tag = v.saveWithoutId(new CompoundTag());
                     out.println(name + " snbt " + tag);
                     CompoundTag kept = new CompoundTag();
                     for (String key : List.of("Offers", "Xp", "LastRestock", "RestocksToday", "VillagerData")) {
@@ -537,7 +512,7 @@ public final class VanillaTradingOracle {
                 }
             }
             p.getInventory().setSelectedSlot(Integer.parseInt(kv.getOrDefault("hand", "8")));
-            var result = v.interact(p, InteractionHand.MAIN_HAND, p.position());
+            var result = v.interact(p, InteractionHand.MAIN_HAND);
             out.println(name + " open " + (p.containerMenu instanceof MerchantMenu) + " unhappy " + v.getUnhappyCounter());
             int k = 0;
             for (String s : kv.getOrDefault("steps", "").split(",")) {
@@ -551,7 +526,7 @@ public final class VanillaTradingOracle {
                         }
                     }
                     case "click" -> p.containerMenu.clicked(Integer.parseInt(f[1]), Integer.parseInt(f[2]),
-                        ContainerInput.valueOf(f[3].toUpperCase(java.util.Locale.ROOT)), p);
+                        ClickType.valueOf(f[3].toUpperCase(java.util.Locale.ROOT)), p);
                     case "tick" -> {
                         // Villager.customServerAiStep: the TRADE reputation event of the last trade.
                         if (v instanceof Villager villager) {
@@ -605,20 +580,20 @@ public final class VanillaTradingOracle {
         @Override public boolean isTickTimeLoggingEnabled() { return false; }
         @Override protected void waitUntilNextTick() { this.runAllTasks(); }
         @Override public SystemReport fillServerSystemReport(SystemReport report) { report.setDetail("Type", "Trading oracle"); return report; }
-        @Override protected void onServerExit() { super.onServerExit(); System.exit(0); }
-        @Override protected void onServerCrash(net.minecraft.CrashReport report) { super.onServerCrash(report); System.exit(1); }
+        @Override public void onServerExit() { super.onServerExit(); System.exit(0); }
+        @Override public void onServerCrash(net.minecraft.CrashReport report) { super.onServerCrash(report); System.exit(1); }
         @Override public boolean isHardcore() { return false; }
-        @Override public LevelBasedPermissionSet operatorUserPermissions() { return LevelBasedPermissionSet.ALL; }
-        @Override public PermissionSet getFunctionCompilationPermissions() { return LevelBasedPermissionSet.OWNER; }
+        @Override public int getOperatorUserPermissionLevel() { return 4; }
+        @Override public int getFunctionCompilationLevel() { return 4; }
         @Override public boolean shouldRconBroadcast() { return false; }
         @Override public boolean isDedicatedServer() { return false; }
         @Override public int getRateLimitPacketsPerSecond() { return 0; }
-        @Override public int getCommandSpamThresholdSeconds() { return 0; }
-        @Override public int getChatSpamThresholdSeconds() { return 0; }
-        @Override public boolean useNativeTransport() { return false; }
+        @Override public boolean isEpollEnabled() { return false; }
+        @Override public boolean isCommandBlockEnabled() { return true; }
         @Override public boolean isPublished() { return false; }
         @Override public boolean shouldInformAdmins() { return false; }
-        @Override public boolean isSingleplayerOwner(NameAndId nameAndId) { return false; }
+        @Override public boolean isSingleplayerOwner(GameProfile profile) { return false; }
+        @Override public int getProfilePermissions(GameProfile profile) { return 4; }
         @Override public int getMaxPlayers() { return 1; }
     }
 }

@@ -83,7 +83,7 @@ def run_side(label, command, client_command, out):
                                       stdout=log, stderr=subprocess.STDOUT)
             server.wait_for(rf'<{PLAYER}> summon the scene', timeout=180)
             reply('tick freeze')
-            reply('gamerule minecraft:spawn_mobs false')
+            reply('gamerule doMobSpawning false')
             reply('kill @e[type=!minecraft:player]')
             reply('forceload add 0 0 15 15')
             deadline = time.monotonic() + 180

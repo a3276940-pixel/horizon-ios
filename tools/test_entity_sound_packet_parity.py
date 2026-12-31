@@ -18,7 +18,8 @@ def fixtures():
     f = lambda v: struct.pack('>f', v).hex()
     d = lambda v: struct.pack('>d', v).hex()
     for bound, entity in [(False, 0), (True, 1), (True, 37), (True, 2147483647)]:
-        for source in range(11):
+        # 1.21.5 SoundSource has 10 values (26.3 adds UI at index 10).
+        for source in range(10):
             for volume in [f(0), f(.7), f(2.5), '7f7fffff', '7fc00000']:
                 for seed in [42, -1, 9223372036854775807]:
                     for sound_id in [None, 0, 37]:
@@ -30,7 +31,11 @@ def fixtures():
 
 def main():
     lock, directory = lab.config()
-    manifest, client = lab.import_client(lock, directory)
+    manifest, _client = lab.import_client(lock, directory)
+    named = lab.named_jars(directory)
+    if named is None:
+        raise FileNotFoundError('Missing Mojang-named 1.21.5 client jar; run horizon-prepare first')
+    client = named['client']
     natives = {v['downloads']['artifact']['path'] for v in manifest['libraries']
                if v['name'].split(':')[-1].startswith('natives-')}
     libraries = []
@@ -41,6 +46,9 @@ def main():
         if not cached.is_file() or lab.digest(cached, 'sha1') != artifact['sha1']:
             cached = lab.import_library(artifact, directory / 'libraries/client')
         libraries.append(cached)
+    jsr305 = directory / 'remap' / 'jsr305-3.0.2.jar'
+    if jsr305.is_file():
+        libraries.append(jsr305)
     build = lab.LOCAL / 'rust-entity-sound-packet'
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'

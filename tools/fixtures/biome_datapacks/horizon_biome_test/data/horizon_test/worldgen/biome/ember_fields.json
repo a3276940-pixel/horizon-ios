@@ -1,27 +1,28 @@
 {
-  "attributes": {
-    "minecraft:gameplay/natural_mob_spawns": {
-      "argument": {
-        "spawn_costs": {},
-        "spawns_by_category": {
-          "creature": [{ "type": "minecraft:rabbit", "count": 3, "weight": 4 }],
-          "monster": [{ "type": "minecraft:husk", "count": 4, "weight": 80 }]
-        }
-      },
-      "modifier": "overlay"
-    },
-    "minecraft:visual/ambient_particles": [
-      { "particle": { "type": "minecraft:ash" }, "probability": 0.1 }
-    ],
-    "minecraft:visual/fog_color": "#aa3311",
-    "minecraft:visual/sky_color": "#ff6633"
-  },
-  "carvers": ["minecraft:cave"],
+  "carvers": [
+    "minecraft:cave"
+  ],
   "downfall": 0.0,
   "effects": {
-    "foliage_color": "#ff7700",
-    "grass_color": "#d04010",
-    "water_color": "#ff5522"
+    "fog_color": 11154193,
+    "sky_color": 16737843,
+    "water_color": 16733474,
+    "water_fog_color": 329011,
+    "foliage_color": 16742144,
+    "grass_color": 13647888,
+    "mood_sound": {
+      "block_search_extent": 8,
+      "offset": 2.0,
+      "sound": "minecraft:ambient.cave",
+      "tick_delay": 6000
+    },
+    "music_volume": 1.0,
+    "particle": {
+      "options": {
+        "type": "minecraft:ash"
+      },
+      "probability": 0.1
+    }
   },
   "features": [
     [],
@@ -30,12 +31,41 @@
     [],
     [],
     [],
-    ["minecraft:ore_dirt"],
+    [
+      "minecraft:ore_dirt"
+    ],
     [],
     [],
-    ["minecraft:patch_grass_plain"],
+    [
+      "minecraft:patch_grass_plain"
+    ],
     []
   ],
   "has_precipitation": false,
+  "spawn_costs": {},
+  "spawners": {
+    "ambient": [],
+    "axolotls": [],
+    "creature": [
+      {
+        "type": "minecraft:rabbit",
+        "maxCount": 3,
+        "minCount": 3,
+        "weight": 4
+      }
+    ],
+    "misc": [],
+    "monster": [
+      {
+        "type": "minecraft:husk",
+        "maxCount": 4,
+        "minCount": 4,
+        "weight": 80
+      }
+    ],
+    "underground_water_creature": [],
+    "water_ambient": [],
+    "water_creature": []
+  },
   "temperature": 2.0
 }

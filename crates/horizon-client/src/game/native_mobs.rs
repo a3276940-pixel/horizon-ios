@@ -218,6 +218,7 @@ impl Game<'_> {
             if let Some(name) = &options.name {
                 m.custom_name = Some(name.clone());
                 m.name_visible = true;
+                horizon_client::mobs::illager::note_custom_name(m);
             }
             if let Some(health) = options.health.filter(|h| h.is_finite() && *h > 0.0) {
                 m.health = health.min(m.attrs.max_health);
@@ -278,6 +279,7 @@ impl Game<'_> {
         m.velocity.y = 0.0;
         m.extra.mount = None;
         m.extra.passenger = false;
+        m.extra.vehicle_body_yaw = None;
         m.position = to;
         m.previous = to;
         m.fall_distance = 0.0;

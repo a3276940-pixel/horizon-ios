@@ -1458,13 +1458,7 @@ fn world_list_names_every_game_mode_and_hardcore_in_red() {
                 Tag::compound([
                     ("LevelName", Tag::String(folder.into())),
                     ("GameType", Tag::Int(game_type)),
-                    (
-                        "difficulty_settings",
-                        Tag::compound([
-                            ("difficulty", Tag::String("hard".into())),
-                            ("hardcore", Tag::Byte(i8::from(hardcore))),
-                        ]),
-                    ),
+                    ("hardcore", Tag::Byte(i8::from(hardcore))),
                     (
                         "Version",
                         Tag::compound([("Name", Tag::String("26.3".into()))]),
@@ -1615,6 +1609,70 @@ fn world_with_nothing_to_recover_from_is_listed_but_never_opened() {
     assert_eq!(fs::read(dir.join("level.dat")).unwrap(), b"garbage");
     f.click("Back");
     assert!(matches!(f.title.mode, Mode::Select { .. }));
+}
+
+/// `DatapackLoadFailureScreen`: the selected data packs kept a new world from
+/// loading. Safe Mode retries it fresh with only the vanilla data pack (dropping
+/// the temporary pack folder); Back returns to the create screen and keeps it.
+#[test]
+fn datapack_failure_offers_safe_mode_and_back() {
+    let mut f = Fixture::new();
+    let dir = crate::datapack::temp_folder().unwrap();
+    fs::write(dir.join("pack.mcmeta"), "{}").unwrap();
+    let mut options = WorldOptions::default();
+    options.pack_dir = Some(dir.clone());
+    options.data_packs = vec!["vanilla".into(), "file/pack".into()];
+    f.title.mode = Mode::Create {
+        name: "World".into(),
+        seed: String::new(),
+        creative: false,
+        focus: 0,
+        options: options.clone(),
+    };
+    f.title.datapack_failure(
+        "World".into(),
+        "World".into(),
+        Some(7),
+        true,
+        options.clone(),
+    );
+    assert!(matches!(f.title.mode, Mode::DatapackFailure { .. }));
+    assert!(
+        f.title.buttons(480.0, 262.0)
+            .iter()
+            .any(|b| b.label == "Safe Mode" && b.enabled)
+    );
+    // Escape is inert on the failure screen.
+    f.title.escape();
+    assert!(matches!(f.title.mode, Mode::DatapackFailure { .. }));
+    let (action, _) = f.click_with_sound("Back");
+    assert_eq!(action, Action::None);
+    assert!(matches!(f.title.mode, Mode::Create { .. }));
+    assert!(dir.exists(), "Back keeps the pack folder for another try");
+
+    // Safe Mode returns Action::Create with the vanilla pack alone and drops
+    // the temporary pack folder.
+    f.title
+        .datapack_failure("World".into(), "World".into(), Some(7), true, options);
+    let (action, sound) = f.click_with_sound("Safe Mode");
+    assert!(sound);
+    let Action::Create {
+        folder,
+        name,
+        seed,
+        creative,
+        options,
+    } = action
+    else {
+        panic!("{action:?}");
+    };
+    assert_eq!(folder, "World");
+    assert_eq!(name, "World");
+    assert_eq!(seed, Some(7));
+    assert!(creative);
+    assert!(options.pack_dir.is_none());
+    assert_eq!(options.data_packs, ["vanilla"]);
+    assert!(!dir.exists());
 }
 
 #[test]
@@ -2036,15 +2094,40 @@ fn cancel_stops_the_optimization() {
 }
 
 #[test]
-fn a_world_that_needs_file_fixing_cannot_be_optimized() {
+fn a_last_played_that_cannot_be_a_time_lists_the_world_with_its_files_time() {
+    let f = Fixture::new();
+    // i64::MAX milliseconds overflows SystemTime on Windows.
+    for (folder, millis) in [("Huge", i64::MAX), ("Negative", -5_000)] {
+        f.world(folder, folder);
+        let path = f.title.saves.join(folder).join("level.dat");
+        let mut root = crate::save::read_dat(&path).unwrap();
+        if let Some(Tag::Compound(data)) = root.get_mut("Data") {
+            data.insert("LastPlayed".into(), Tag::Long(millis));
+        }
+        crate::save::write_dat(&path, root).unwrap();
+    }
+
+    let worlds = list_worlds(&f.title.saves);
+    assert_eq!(worlds.len(), 2);
+    for w in &worlds {
+        let changed = fs::metadata(f.title.saves.join(&w.folder).join("level.dat"))
+            .and_then(|m| m.modified())
+            .unwrap();
+        assert_eq!(w.modified, changed, "{}", w.folder);
+        assert!(!w.corrupted, "{}", w.folder);
+    }
+}
+
+#[test]
+fn an_older_world_is_optimized_without_file_fixes() {
     let mut f = Fixture::new();
     f.world("World", "World");
     let path = f.title.saves.join("World/level.dat");
     f.select();
     f.click("Edit");
-    // SelectWorldScreen only enables Edit for a world that needs no file
-    // fixing (`LevelSummary.canEdit`), so the data goes stale while the
-    // edit screen is open.
+    // 1.21.5 has no FileFixerUpper: an older world can be optimized straight
+    // away (`OptimizeWorldScreen.create` only fails when the world stem does
+    // not load), unlike 26.3's file-fixing check.
     let mut root = crate::save::read_dat(&path).unwrap();
     if let Some(Tag::Compound(data)) = root.get_mut("Data") {
         data.insert("DataVersion".into(), Tag::Int(3000));
@@ -2052,9 +2135,13 @@ fn a_world_that_needs_file_fixing_cannot_be_optimized() {
     crate::save::write_dat(&path, root).unwrap();
     f.click("Optimize World");
     f.click("I Know What I'm Doing!");
-    // `OptimizeWorldScreen.create` returns null: `setScreen(null)`.
-    assert!(matches!(f.title.mode, Mode::Main));
+    assert!(matches!(f.title.mode, Mode::Optimize { .. }));
+    wait_while_optimizing(&mut f);
+    assert!(matches!(f.title.mode, Mode::Select { .. }));
     assert!(f.title.optimize.is_none());
+    let root = crate::save::read_dat(&path).unwrap();
+    let version = root.get("Data").and_then(|d| d.get("DataVersion"));
+    assert!(matches!(version, Some(Tag::Int(v)) if *v == horizon_world::DATA_VERSION));
 }
 
 #[test]
@@ -2064,7 +2151,7 @@ fn a_finished_optimization_stamps_the_level_data() {
     let path = f.title.saves.join("World/level.dat");
     let mut root = crate::save::read_dat(&path).unwrap();
     if let Some(Tag::Compound(data)) = root.get_mut("Data") {
-        data.insert("DataVersion".into(), Tag::Int(4950));
+        data.insert("DataVersion".into(), Tag::Int(4000));
     }
     crate::save::write_dat(&path, root).unwrap();
     f.select();

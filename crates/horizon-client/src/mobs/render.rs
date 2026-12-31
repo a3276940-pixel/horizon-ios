@@ -961,8 +961,9 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
             } else {
                 "entity/zombie_villager"
             };
-            // VillagerProfessionLayer: a baby's type texture is in `baby/`.
-            let group = if m.is_baby() { "baby" } else { "type" };
+            // VillagerProfessionLayer: 1.21.5 uses the `type` texture for a
+            // baby too (the `baby` texture folder came in 26.3).
+            let group = "type";
             push(
                 &mut v,
                 model.clone(),
@@ -1112,7 +1113,7 @@ fn enderman_render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
 /// `base_transform` from a pose of the entity's origin (`EntityRenderDispatcher.submit`
 /// under a pose stack, as `SpawnerRenderer` draws the mob inside a spawner).
 pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 {
-    let mut body = m.previous_body_yaw + wrap(m.body_yaw - m.previous_body_yaw) * alpha;
+    let mut body = anim::body_yaw(m, alpha);
     if shaking(m) {
         // LivingEntityRenderer.setupRotations: a rapid wobble.
         let ticks = (m.age as f32 + alpha).floor();
@@ -1597,7 +1598,7 @@ pub fn cape(
         m.previous.y + (m.position.y - m.previous.y) * a,
         m.previous.z + (m.position.z - m.previous.z) * a,
     ];
-    let body = m.previous_body_yaw + wrap(m.body_yaw - m.previous_body_yaw) * alpha;
+    let body = anim::body_yaw(m, alpha);
     // LivingEntityRenderState.fallFlyingScale.
     let ticks = m.extra.fall_fly_ticks as f32 + alpha;
     let gliding = (ticks * ticks / 100.0).clamp(0.0, 1.0);
@@ -2918,9 +2919,9 @@ mod tests {
         assert_eq!(shoulder_parrot_texture(-1), "entity/parrot/parrot_red_blue");
     }
 
-    /// VillagerProfessionLayer's textures (type, or baby for a baby;
-    /// profession; level) of every villager and zombie villager are in the
-    /// prepared resources: a missing one draws nothing.
+    /// VillagerProfessionLayer's textures (type; profession; level) of every
+    /// villager and zombie villager are in the prepared resources: a missing
+    /// one draws nothing. In 1.21.5 a baby uses the same `type` texture.
     #[test]
     fn villager_layers_name_textures_that_exist() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2940,7 +2941,7 @@ mod tests {
                         (m.extra.variant, m.extra.variant2, m.extra.variant3) =
                             (t as u8, p as u8, 5);
                         let layers = layers(&m, m.age as f32);
-                        let group = if baby { "/baby/" } else { "/type/" };
+                        let group = "/type/";
                         assert!(
                             layers.iter().any(|l| l.texture.contains(group)),
                             "{kind:?} baby={baby}: no {group} layer"
@@ -2957,6 +2958,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "26.3-only: minecraft:sulfur_cube is not in the 1.21.5 prepared entity-models data"]
     fn sulfur_cube_opaque_core_is_submitted_before_its_translucent_shell() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client/1.21.5");
@@ -3050,6 +3052,7 @@ mod tests {
     /// prepared `copper_golem#eyes` model has no polygons, so the eyes
     /// showed the body texture's black sockets.
     #[test]
+    #[ignore = "26.3-only: minecraft:copper_golem is not in the 1.21.5 prepared entity-models data"]
     fn copper_golem_eyes_are_drawn_on_the_body_model() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client/1.21.5");

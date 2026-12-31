@@ -17,7 +17,6 @@ import org.joml.*;
 public final class VanillaTextDisplayOracle {
     static final class Level extends net.minecraft.server.level.ServerLevel {
         Level() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
-        @Override public int getNextEntityId() { return 7; }
         @Override public net.minecraft.core.RegistryAccess registryAccess() { return ParityData.access; }
     }
     static final String[] KEYS = {"interpolation_delay", "interpolation_duration", "teleport_duration",

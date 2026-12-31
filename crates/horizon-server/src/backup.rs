@@ -6,7 +6,7 @@
 use crate::config::Config;
 use std::{
     fs::File,
-    io::{BufWriter, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -56,7 +56,9 @@ pub fn file_name(time: SystemTime, name: Option<&str>) -> Result<String, String>
     Ok(format!("{}-{name}.zip", stamp(time)))
 }
 
-/// Adds a folder to the zip, under `prefix`, skipping the game's session lock.
+/// Adds a folder to the zip, under `prefix`, skipping the game's session lock, nested
+/// `backups` folders (the game's in-engine snapshots, restore staging and replaced worlds)
+/// and partial `.zip.part` archives.
 fn add_dir(zip: &mut ZipWriter<BufWriter<File>>, dir: &Path, prefix: &str) -> Result<(), String> {
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -68,11 +70,17 @@ fn add_dir(zip: &mut ZipWriter<BufWriter<File>>, dir: &Path, prefix: &str) -> Re
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "session.lock" || name.ends_with(".zip.part") {
+            continue;
+        }
         let path = entry.path();
         let inner = format!("{prefix}/{name}");
         if path.is_dir() {
+            if name == "backups" {
+                continue;
+            }
             add_dir(zip, &path, &inner)?;
-        } else if name != "session.lock" {
+        } else {
             zip.start_file(inner.as_str(), options)
                 .map_err(|e| e.to_string())?;
             let mut file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -191,17 +199,119 @@ pub fn find(dir: &Path, name: &str) -> Result<String, String> {
         })
 }
 
+/// Copies a file or folder tree to `dst`, rejecting symbolic links and unsupported entries.
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    let file_type = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("{}: {e}", src.display()))?
+        .file_type();
+    if file_type.is_symlink() {
+        return Err(format!("Cannot move symbolic link: {}", src.display()));
+    }
+    if file_type.is_dir() {
+        std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        let mut entries: Vec<_> = std::fs::read_dir(src)
+            .map_err(|e| format!("{}: {e}", src.display()))?
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|e| format!("{}: {e}", src.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if file_type.is_file() {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::copy(src, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        Ok(())
+    } else {
+        Err(format!("unsupported entry: {}", src.display()))
+    }
+}
+
+/// Removes a file or folder tree; a missing path is fine.
+fn remove_tree(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            std::fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        Ok(_) => std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Moves `src` to `dst`, trying `rename` first (atomic on one filesystem) and falling back to
+/// a recursive copy followed by removing the source. The destination must not exist.
+fn move_tree_with(
+    src: &Path,
+    dst: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let rename_err = if std::fs::symlink_metadata(dst).is_ok() {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", dst.display()),
+        )
+    } else {
+        match rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        }
+    };
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(format!(
+            "moving {} to {} failed: rename: {rename_err}; copy: {} already exists",
+            src.display(),
+            dst.display(),
+            dst.display()
+        ));
+    }
+    if let Err(copy_err) = copy_tree(src, dst) {
+        let _ = remove_tree(dst);
+        return Err(format!(
+            "moving {} to {} failed: rename: {rename_err}; copy: {copy_err}",
+            src.display(),
+            dst.display()
+        ));
+    }
+    if let Err(e) = remove_tree(src) {
+        let _ = remove_tree(dst);
+        return Err(format!(
+            "moving {} to {} failed: rename: {rename_err}; copy succeeded but removing the source failed: {e}",
+            src.display(),
+            dst.display()
+        ));
+    }
+    Ok(())
+}
+
+/// [`move_tree_with`] with the real filesystem rename.
+fn move_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    move_tree_with(src, dst, |src, dst| std::fs::rename(src, dst))
+}
+
 /// Puts the backup's world in place of the current one, which goes to `backups/replaced-<time>/`. The
 /// server must be stopped. Returns where the old world went.
 pub fn restore(dir: &Path, config: &Config, name: &str) -> Result<Option<PathBuf>, String> {
     let zip_path = dir.join(DIR).join(name);
     let scratch = dir.join(".horizon/restore");
     let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
-    let file = File::open(&zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
-    ZipArchive::new(file)
-        .and_then(|mut z| z.extract(&scratch))
-        .map_err(|e| format!("{name}: {e}"))?;
+    std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    let extract = (|| -> Result<(), String> {
+        let file = File::open(&zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
+        ZipArchive::new(file)
+            .and_then(|mut z| z.extract(&scratch))
+            .map_err(|e| format!("{name}: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = extract {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
     let world = &config.world.name;
     let restored = scratch.join(world);
     if !restored.join("level.dat").is_file() {
@@ -215,18 +325,50 @@ pub fn restore(dir: &Path, config: &Config, name: &str) -> Result<Option<PathBuf
         let aside = dir
             .join(DIR)
             .join(format!("replaced-{}", stamp(SystemTime::now())));
-        std::fs::create_dir_all(&aside).map_err(|e| e.to_string())?;
         let target = aside.join(world);
-        std::fs::rename(&current, &target)
-            .map_err(|e| format!("moving the current world aside: {e}"))?;
-        Some(target)
+        if let Err(e) = std::fs::create_dir_all(&aside) {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(format!("{}: {e}", aside.display()));
+        }
+        if let Err(e) = move_tree(&current, &target) {
+            let _ = std::fs::remove_dir(&aside);
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(format!("moving the current world aside: {e}"));
+        }
+        Some((target, aside))
     } else {
         None
     };
-    std::fs::rename(&restored, &current)
-        .map_err(|e| format!("putting the backup in place: {e}"))?;
+    if let Err(e) = move_tree(&restored, &current) {
+        // Put the old world back: the server must not be left without one.
+        let mut rollback = Vec::new();
+        if let Some((old, aside)) = &moved {
+            match move_tree(old, &current) {
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(aside);
+                }
+                Err(back) => rollback.push(format!(
+                    "could not move the previous world back from {}: {back}",
+                    old.display()
+                )),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        return if rollback.is_empty() {
+            Err(format!("putting the backup in place: {e}"))
+        } else {
+            let kept = moved
+                .as_ref()
+                .map(|(_, aside)| aside.display().to_string())
+                .unwrap_or_default();
+            Err(format!(
+                "putting the backup in place: {e}; rollback incomplete ({}); the replaced world is kept in {kept}",
+                rollback.join("; ")
+            ))
+        };
+    }
     let _ = std::fs::remove_dir_all(&scratch);
-    Ok(moved)
+    Ok(moved.map(|(target, _)| target))
 }
 
 /// A dimension id (`minecraft:the_nether`, or `the_nether` for `minecraft:`) as the id and its folder in the
@@ -324,25 +466,48 @@ pub fn restore_dimension(
                 target.display()
             ));
         }
-        std::fs::create_dir_all(target.parent().expect("the folder has a parent"))
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&current, &target)
-            .map_err(|e| format!("moving the current {id} aside: {e}"))?;
+        let parent = target.parent().expect("the folder has a parent");
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(format!("{}: {e}", parent.display()));
+        }
+        if let Err(e) = move_tree(&current, &target) {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(format!("moving the current {id} aside: {e}"));
+        }
         Some(target)
     } else {
         None
     };
-    let put = (|| {
-        std::fs::create_dir_all(current.parent().expect("the folder has a parent"))?;
-        std::fs::rename(&restored, &current)
+    let put = (|| -> Result<(), String> {
+        let parent = current.parent().expect("the folder has a parent");
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        move_tree(&restored, &current)
     })();
     if let Err(e) = put {
         // Put the old folder back: the world must not be left without the dimension.
+        let mut rollback = Vec::new();
         if let Some(old) = &moved {
-            let _ = std::fs::rename(old, &current);
+            if let Err(back) = move_tree(old, &current) {
+                rollback.push(format!(
+                    "could not move the previous {id} back from {}: {back}",
+                    old.display()
+                ));
+            }
         }
         let _ = std::fs::remove_dir_all(&scratch);
-        return Err(format!("putting the backup's {id} in place: {e}"));
+        return if rollback.is_empty() {
+            Err(format!("putting the backup's {id} in place: {e}"))
+        } else {
+            let kept = moved
+                .as_ref()
+                .map(|old| old.display().to_string())
+                .unwrap_or_default();
+            Err(format!(
+                "putting the backup's {id} in place: {e}; rollback incomplete ({}); the previous {id} is kept in {kept}",
+                rollback.join("; ")
+            ))
+        };
     }
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(moved)
@@ -498,6 +663,114 @@ mod tests {
                 .is_none()
         );
         assert_eq!(std::fs::read(&nether).unwrap(), b"nether-before");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn move_tree_falls_back_to_copy_and_rejects_bad_destinations() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-backup-move-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/region")).unwrap();
+        std::fs::write(dir.join("src/level.dat"), b"level").unwrap();
+        std::fs::write(dir.join("src/region/r.0.0.mca"), b"region").unwrap();
+        let dst = dir.join("nested/dst");
+        move_tree_with(&dir.join("src"), &dst, |_, _| {
+            Err(io::Error::other("simulated cross-device rename failure"))
+        })
+        .unwrap();
+        assert!(!dir.join("src").exists());
+        assert_eq!(std::fs::read(dst.join("level.dat")).unwrap(), b"level");
+        assert_eq!(
+            std::fs::read(dst.join("region/r.0.0.mca")).unwrap(),
+            b"region"
+        );
+        let real_dst = dir.join("real-dst");
+        move_tree_with(&dst, &real_dst, |src, dst| std::fs::rename(src, dst)).unwrap();
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read(real_dst.join("level.dat")).unwrap(), b"level");
+
+        let src = dir.join("src2");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("level.dat"), b"source").unwrap();
+        let existing = dir.join("existing");
+        std::fs::write(&existing, b"keep").unwrap();
+        let err =
+            move_tree_with(&src, &existing, |_, _| Err(io::Error::other("rename failed")))
+                .unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(err.contains("rename:"), "{err}");
+        assert!(err.contains("copy:"), "{err}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+        assert!(src.join("level.dat").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.join("link");
+            symlink("src2/level.dat", &link).unwrap();
+            let linked_dst = dir.join("linked-dst");
+            let err =
+                move_tree_with(&link, &linked_dst, |_, _| Err(io::Error::other("rename failed")))
+                    .unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert!(err.contains("copy:"), "{err}");
+            assert!(!linked_dst.exists());
+            assert!(std::fs::symlink_metadata(&link).is_ok());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backups_skip_nested_backups_and_partial_archives() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-backup-skip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config::default();
+        let world = dir.join("world");
+        std::fs::create_dir_all(world.join("backups/restores/old")).unwrap();
+        std::fs::create_dir_all(world.join("data/backups")).unwrap();
+        std::fs::create_dir_all(world.join("region")).unwrap();
+        std::fs::write(world.join("level.dat"), b"level").unwrap();
+        std::fs::write(world.join("region/r.0.0.mca"), b"region").unwrap();
+        std::fs::write(world.join("session.lock"), b"lock").unwrap();
+        std::fs::write(world.join("backups/old.zip"), b"nested snapshot").unwrap();
+        std::fs::write(world.join("backups/restores/old/level.dat"), b"staged").unwrap();
+        std::fs::write(world.join("data/backups/deep.zip"), b"deep snapshot").unwrap();
+        std::fs::write(world.join("temp.zip.part"), b"partial").unwrap();
+        std::fs::write(world.join("data/other.zip.part"), b"partial").unwrap();
+        std::fs::write(world.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(dir.join("server.toml"), crate::config::TEMPLATE).unwrap();
+        let name = file_name(SystemTime::now(), Some("skip-test")).unwrap();
+        let path = create(&dir, &config, &name).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        for index in 0..archive.len() {
+            names.push(archive.by_index(index).unwrap().name().unwrap().into_owned());
+        }
+        assert!(names.iter().any(|name| name == "world/level.dat"));
+        assert!(names.iter().any(|name| name == "world/region/r.0.0.mca"));
+        assert!(names.iter().any(|name| name == "world/keep.txt"));
+        assert!(names.iter().any(|name| name == "server.toml"));
+        assert!(
+            !names.iter().any(|name| name == "world/session.lock"),
+            "{names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains("/backups/") || name.starts_with("world/backups")),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.ends_with(".zip.part")),
+            "{names:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

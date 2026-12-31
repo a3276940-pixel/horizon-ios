@@ -10,7 +10,7 @@ PlayerList.deop	inline	crates/horizon-client/src/game/dedicated.rs::Game::consol
 PlayerList.saveAll	port	crates/horizon-client/src/game/dedicated.rs::Game::stop_dedicated	gap: minor: /save-all (save-all arm of console_command) writes the world only; players are saved on leave and when the server stops
 PlayerList.getPlayersWithAddress	inline	crates/horizon-client/src/game/dedicated.rs::Game::console_command	the ban-ip arm filters the guests by address
 PlayerList.getPlayerStats	inline	crates/horizon-client/src/game/lan.rs::Game::load_guest_records	statistics are read when the guest joins, not on first use
-PlayerList.locateStatsFile	missing		minor: a name-based stats or advancements file from old versions is not moved to the uuid file (player_json takes only the uuid)
+PlayerList.locateStatsFile	skip:java		26.3-only: 1.21.5 uses UUID-based stats and advancements files
 PlayerList.getPlayerAdvancements	inline	crates/horizon-client/src/game/lan.rs::Game::load_guest_records	advancements are read when the guest joins, not on first use
 PlayerList.getPlayer	port	crates/horizon-client/src/game/commands/players.rs::Game::target_by_uuid	gap: minor: the uuid lookup also returns entities (selector fallback); the name overload is Game::player_named
 PlayerList.reloadResources	port	crates/horizon-client/src/game/functions.rs::Game::reload_datapacks	gap: player: /reload re-reads the datapacks but sends no tags or recipes to connected players and does not reload advancements; the sync data is loaded once per process (game/lan.rs SYNC), so new tags and recipes wait for a restart
@@ -115,7 +115,7 @@ TagLoader.ElementLookup.fromGetters	skip:java		lookup adapter over the registry 
 TagLoader.SortingEntry.visitRequiredDependencies	inline	crates/horizon-world/src/worldgen/tags.rs::TagDefinitions::build	the edges of the sort in TagDefinitions::build
 TagLoader.SortingEntry.visitOptionalDependencies	inline	crates/horizon-world/src/worldgen/tags.rs::TagDefinitions::build	the edges of the sort in TagDefinitions::build
 TagNetworkSerialization.serializeToNetwork	port	crates/horizon-client/src/lan/data.rs::SyncData::load_tags	tag ids per registry, with # references expanded
-TagNetworkSerialization.deserializeTagsFromNetwork	missing		minor: the client never reads UpdateTags (only lan/conn.rs sends it), so tags from a server are not applied; Horizon loads its own tag files (items.rs load_tag_lists)
+TagNetworkSerialization.deserializeTagsFromNetwork	missing		kept missing: the client ignores configuration UpdateTags (net.rs::configure) and play UpdateTags (game/remote.rs::handle_packet); tags stay local (horizon-items items.rs::load_tags, Registries, WorldTables::pack_tags, Enchantments and damage tags); only the server-side serializeToNetwork is ported
 ARGB.linearChannelMean	port	crates/horizon-client-render/src/mipmap.rs::mean_linear	the linear-light mean of four samples for one channel
 ARGB.addRgb	skip:other		int overload has no caller in 26.3; ColorModifier uses the Vector3fc and Vector4fc overloads
 ARGB.subtractRgb	skip:other		int overload has no caller in 26.3; ColorModifier uses the Vector3fc and Vector4fc overloads

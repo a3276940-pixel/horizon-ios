@@ -69,10 +69,17 @@ fn usage_nodes(usage: &str) -> Result<Vec<(String, Value, bool)>, String> {
             if optional_seen {
                 return Err(format!("`{usage}`: `{word}` follows an optional argument"));
             }
+            // Command names are lower-case, like vanilla's; later words may be
+            // camelCase (Carpet's `removeDefault`, `updateOrder`).
+            let command_name = out.is_empty();
             let literal = !word.is_empty()
                 && word
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
+                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+                && (!command_name
+                    || word
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c)));
             if !literal {
                 return Err(format!("`{usage}`: `{word}` is not a command word"));
             }
@@ -537,10 +544,7 @@ impl Game<'_> {
 
 /// Resolve one tracked player ping. Kept independent of `Game` so missing,
 /// stale, local, and fake-player behavior can be tested without a connection.
-fn player_latency(
-    player: u128,
-    tracked: impl IntoIterator<Item = (u128, i32)>,
-) -> Option<i32> {
+fn player_latency(player: u128, tracked: impl IntoIterator<Item = (u128, i32)>) -> Option<i32> {
     tracked
         .into_iter()
         .find_map(|(uuid, latency)| (uuid == player).then_some(latency))
@@ -586,8 +590,14 @@ mod player_latency_tests {
         assert_eq!(resolve_player_latency(11, remote, guests, None), Some(86));
         assert_eq!(resolve_player_latency(20, remote, guests, None), Some(0));
         assert_eq!(resolve_player_latency(21, remote, guests, None), Some(143));
-        assert_eq!(resolve_player_latency(30, remote, guests, Some(30)), Some(0));
-        assert_eq!(resolve_player_latency(21, remote, guests, Some(21)), Some(143));
+        assert_eq!(
+            resolve_player_latency(30, remote, guests, Some(30)),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_player_latency(21, remote, guests, Some(21)),
+            Some(143)
+        );
         assert_eq!(resolve_player_latency(99, remote, guests, None), None);
     }
 }
@@ -1351,5 +1361,19 @@ mod tests {
         );
         let (none, levels, _) = tree(&[]);
         assert!(none.is_null() && levels.is_empty());
+    }
+
+    #[test]
+    fn root_command_names_are_lowercase_but_subcommands_keep_their_case() {
+        let (t, levels, problems) = tree(&[NativeCommand::new("warp setDefault <x:integer>")]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(levels.keys().collect::<Vec<_>>(), ["warp"]);
+        assert_eq!(
+            t["children"]["warp"]["children"]["setDefault"]["children"]["x"]["parser"],
+            "brigadier:integer"
+        );
+        let (t, levels, problems) = tree(&[NativeCommand::new("Bad sub")]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(t.is_null() && levels.is_empty());
     }
 }

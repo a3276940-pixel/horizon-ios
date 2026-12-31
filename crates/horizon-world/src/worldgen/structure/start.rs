@@ -1405,6 +1405,10 @@ fn generate(
     )))
 }
 impl StructureStart {
+    /// `StructureStart.isValid`: a start with at least one piece.
+    pub fn is_valid(&self) -> bool {
+        !self.pieces.is_empty()
+    }
     /// A start of `def` (registry index `structure`) from its pieces, at
     /// least one: their box, grown where the structure adapts the terrain.
     pub fn new(structure: usize, def: &StructureDef, chunk: ChunkPos, pieces: Vec<Piece>) -> Self {

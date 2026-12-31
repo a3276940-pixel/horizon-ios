@@ -33,10 +33,10 @@ public final class VanillaWeatherRenderOracle {
             field.set(renderer, name.endsWith("X") ? sizeX : sizeZ);
         }
         var rain = WeatherEffectRenderer.class.getDeclaredMethod("createRainColumnInstance",
-            RandomSource.class, long.class, int.class, int.class, int.class, int.class, int.class, float.class);
+            RandomSource.class, int.class, int.class, int.class, int.class, int.class, int.class, float.class);
         var snow = WeatherEffectRenderer.class.getDeclaredMethod("createSnowColumnInstance",
-            RandomSource.class, long.class, int.class, int.class, int.class, int.class, int.class, float.class);
-        var prepare = WeatherEffectRenderer.class.getDeclaredMethod("prepareInstances",
+            RandomSource.class, int.class, int.class, int.class, int.class, int.class, int.class, float.class);
+        var prepare = WeatherEffectRenderer.class.getDeclaredMethod("renderInstances",
             VertexConsumer.class, List.class, Vec3.class, float.class, int.class, float.class);
         rain.setAccessible(true);
         snow.setAccessible(true);
@@ -54,14 +54,13 @@ public final class VanillaWeatherRenderOracle {
             int radius = Integer.parseInt(p[11]);
             float intensity = Float.parseFloat(p[12]);
             // extractRenderState: the column random is reseeded per column.
-            RandomSource random = RandomSource.createThreadLocalInstance(0L);
+            RandomSource random = RandomSource.createNewThreadLocalInstance();
             random.setSeed(x * x * 3121 + x * 45238971 ^ z * z * 418711 + z * 13761);
-            Object column = (kind == 0 ? rain : snow).invoke(renderer, random, ticks, x, bottom, top, z, light, partial);
-            var record = (WeatherEffectRenderer.ColumnInstance) column;
-            output.append(index++).append(' ').append(record.x()).append(' ').append(record.z()).append(' ')
-                .append(record.bottomY()).append(' ').append(record.topY()).append(' ')
-                .append(bits(record.uOffset())).append(' ').append(bits(record.vOffset())).append(' ')
-                .append(record.lightCoords());
+            Object column = (kind == 0 ? rain : snow).invoke(renderer, random, (int) ticks, x, bottom, top, z, light, partial);
+            output.append(index++).append(' ').append(columnField(column, "x")).append(' ').append(columnField(column, "z")).append(' ')
+                .append(columnField(column, "bottomY")).append(' ').append(columnField(column, "topY")).append(' ')
+                .append(bits((Float) columnField(column, "uOffset"))).append(' ').append(bits((Float) columnField(column, "vOffset"))).append(' ')
+                .append(columnField(column, "lightCoords"));
             StringBuilder vertices = new StringBuilder();
             VertexConsumer consumer = (VertexConsumer) Proxy.newProxyInstance(
                 VertexConsumer.class.getClassLoader(), new Class<?>[]{VertexConsumer.class}, (proxy, method, a) -> {
@@ -79,6 +78,12 @@ public final class VanillaWeatherRenderOracle {
             output.append(vertices).append('\n');
         }
         Files.writeString(Path.of(args[1]), output);
+    }
+
+    private static Object columnField(Object column, String name) throws Exception {
+        var field = column.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(column);
     }
 
     private static String bits(float value) {

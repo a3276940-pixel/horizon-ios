@@ -451,7 +451,8 @@ impl Loading {
                 self.fullscreen.apply(
                     window,
                     self.settings.fullscreen,
-                    self.settings.file.bool("exclusiveFullscreen"),
+                    // 1.21.5 has no exclusiveFullscreen option.
+                    false,
                     preferred,
                     false,
                 );

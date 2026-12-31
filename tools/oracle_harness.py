@@ -37,12 +37,14 @@ def compile_oracle(build, oracle_name, jars, libraries, java_major):
 
 def build_probe(build, example):
     """Build the horizon-client probe binary; returns the command that runs probe `example`."""
-    run_logged(['cargo', 'build', '--locked', '-p', 'horizon-client-lib', '--example', 'client_probe'],
+    # Fast profile: optimized without thin LTO (the shared target keeps client deps
+    # built there; a debug build would recompile them and is never used).
+    run_logged(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'],
                build, 'compile-rust-' + example, env=dict(os.environ, CARGO_BUILD_JOBS='3'))
     import json
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
-    return [Path(metadata['target_directory']) / 'debug/examples/client_probe', example]
+    return [Path(metadata['target_directory']) / 'fast/examples/client_probe', example]
 
 
 def java_run(build, classes, dependencies, main_class, args, name, jvm=()):
@@ -76,8 +78,11 @@ def differential(name, oracle, probe, make_input, scope, sources=(), expected_li
     input_hash = lab.digest(input_path, 'sha256') if input_path.is_file() else None
     classes, dependencies, _ = compile_oracle(build, oracle, jars, libraries, lock['minecraft']['java_major'])
     command = build_probe(build, probe)
-    run_logged([*command, input_path, build / 'rust.txt'], build, 'rust')
-    java_run(build, classes, dependencies, oracle, [input_path, build / 'client.txt'], 'client')
+    base.run_logged_parallel(build, [
+        ('rust', [*command, input_path, build / 'rust.txt']),
+        ('client', ['java', '-Xmx2g', '-Djava.awt.headless=true', '-cp', str(classes) + os.pathsep + dependencies,
+                    'dev.horizonlab.parity.' + oracle, input_path, build / 'client.txt']),
+    ])
     try:
         matched = base.compare(build / 'client.txt', build / 'rust.txt')
     except AssertionError as error:

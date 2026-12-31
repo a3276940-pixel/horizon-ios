@@ -1,21 +1,23 @@
 //! Foxes (`net.minecraft.world.entity.animal.fox.Fox`): the goal list, the
 //! flags byte (sleeping, sitting, crouching, interested, pouncing,
-//! faceplanted), stalking and pouncing, napping in the shade by day, seeking
-//! shelter, perching, eating berries and the food held in the mouth (with the
-//! item's on-consumed effects: a chorus fruit teleports it).
-//! Strolling through villages and defending trusted players are not ported yet.
+//! faceplanted, defending), stalking and pouncing, napping in the shade by
+//! day, seeking shelter, perching, eating berries and the food held in the
+//! mouth (with the item's on-consumed effects: a chorus fruit teleports it).
 //! The goal that walks to a dropped item is here; the game side takes the
 //! items (`Fox.pickUpItem`, `game/foxes.rs`). A totem in the mouth is a
 //! `death_protection` item like any other held one (`Mob::damage`).
+//! Defending a trusted player (`Fox.DefendTrustedTargetGoal`) is here too.
 use super::{
-    Mob, MobEvent, MobWorld, Seen, Species,
+    Mob, MobEvent, MobWorld, Seen, Species, Who,
     goals::{
         Avoid, AvoidEntity, Breed, ClimbOnTopOfPowderSnow, Cx, Float, FollowParent, Goal, JUMP,
         LOOK, LeapAtTarget, LookAtPlayer, MOVE, MeleeAttack, MoveToBlock, NearestTarget, Panic,
-        Prey, Stroll, goal_clone, hide_pos, reduced,
+        Prey, Stroll, TARGET, TargetState, goal_clone, hide_pos, reduced, target_continue,
+        within_home,
     },
     living::wrap,
     riders,
+    villager_brain::{closer_to_center, sections_to_village, village_sections},
 };
 use horizon_core::{
     geometry::{Axis, Vec3},
@@ -76,6 +78,18 @@ fn set_flag(m: &mut Mob, f: i32, on: bool) {
 /// `Fox.clearStates`.
 fn clear_states(m: &mut Mob) {
     m.extra.ints[0] = 0;
+}
+/// `Fox.setDefending`.
+pub fn set_defending(m: &mut Mob, defending: bool) {
+    set_flag(m, DEFENDING, defending);
+}
+/// `Fox.setTarget`: clearing the target ends defending (`Mob::set_target`
+/// dispatches to this for foxes).
+pub fn set_target(m: &mut Mob, target: Option<Who>) {
+    if target.is_none() && flag(m, DEFENDING) {
+        set_defending(m, false);
+    }
+    m.ai.target = target;
 }
 /// `Fox.getTrustedEntities`: the UUIDs a fox trusts, `DATA_TRUSTED_ID_0`
 /// first.
@@ -155,21 +169,29 @@ pub fn register(m: &mut Mob) {
     g.add(0, Wrap::new(Float).on_start(clear_states));
     g.add(0, ClimbOnTopOfPowderSnow);
     g.add(1, Faceplant { countdown: 0 });
-    g.add(2, Panic::new(2.2));
+    // `Fox.FoxPanicGoal.shouldPanic`: a defending fox does not panic.
+    g.add(
+        2,
+        Wrap::new(Panic::new(2.2)).when(|m| !flag(m, DEFENDING), false),
+    );
     g.add(3, Wrap::new(Breed::new(1.0)).on_start(clear_states));
-    // AVOID_PLAYERS: not a sneaking player.
+    // AVOID_PLAYERS: not a sneaking player, and not while defending.
     g.add(
         4,
         AvoidEntity::new(Avoid::Player, 16.0, 1.6, 1.4)
-            .player_when(|m, p| !p.sneaking && !p.spectator && !trusts(m, p.uuid)),
+            .player_when(|m, p| !p.sneaking && !p.spectator && !trusts(m, p.uuid))
+            .when(|m| !flag(m, DEFENDING)),
     );
     g.add(
         4,
-        AvoidEntity::new(Avoid::Species(vec![Species::Wolf]), 8.0, 1.6, 1.4).seen_when(|s| !s.tame),
+        AvoidEntity::new(Avoid::Species(vec![Species::Wolf]), 8.0, 1.6, 1.4)
+            .seen_when(|s| !s.tame)
+            .when(|m| !flag(m, DEFENDING)),
     );
     g.add(
         4,
-        AvoidEntity::new(Avoid::Species(vec![Species::PolarBear]), 8.0, 1.6, 1.4),
+        AvoidEntity::new(Avoid::Species(vec![Species::PolarBear]), 8.0, 1.6, 1.4)
+            .when(|m| !flag(m, DEFENDING)),
     );
     g.add(5, StalkPrey);
     g.add(6, Pounce);
@@ -184,7 +206,14 @@ pub fn register(m: &mut Mob) {
             .on_start(|m| set_flag(m, INTERESTED, false)),
     );
     g.add(7, Sleep { countdown });
-    g.add(8, Wrap::new(FollowParent::new(1.25)).on_start(clear_states));
+    // `Fox.FoxFollowParentGoal`: not while defending.
+    g.add(
+        8,
+        Wrap::new(FollowParent::new(1.25))
+            .when(|m| !flag(m, DEFENDING), true)
+            .on_start(clear_states),
+    );
+    g.add(9, StrollVillage::new(200));
     g.add(10, EatBerries::new());
     g.add(10, LeapAtTarget::new(0.4));
     g.add(11, Stroll::avoiding_water(1.0));
@@ -201,6 +230,7 @@ pub fn register(m: &mut Mob) {
     let turtle = || NearestTarget::new(Prey::Filter(baby_turtle_on_land), false).interval(10);
     let fish = || NearestTarget::new(Prey::Filter(schooling_fish), false).interval(20);
     let t = &mut m.ai.targets;
+    t.add(3, DefendTrusted::new());
     t.add(4, land().gate(red));
     t.add(4, turtle().gate(red));
     t.add(6, fish().gate(red));
@@ -220,6 +250,139 @@ fn schooling_fish(s: &Seen) -> bool {
         s.species,
         Species::Cod | Species::Salmon | Species::TropicalFish
     )
+}
+
+/// `TargetGoal.canAttack`'s `Mob.isWithinHome(target.blockPosition())`.
+fn attacker_in_home(m: &Mob, pos: Vec3) -> bool {
+    let p = [
+        pos.x.floor() as i32,
+        pos.y.floor() as i32,
+        pos.z.floor() as i32,
+    ];
+    m.ai.home.is_none_or(|(c, r)| within_home(c, r, p))
+}
+
+/// `Fox.DefendTrustedTargetGoal`: when a player the fox trusts was just hurt,
+/// take whoever hurt them as its target and defend (`DEFENDING`) until the
+/// target is gone or out of reach. `mustSee` is false, the combat conditions
+/// are the fox's follow range and line of sight, and an attacker the fox
+/// trusts is never taken (`TRUSTED_TARGET_SELECTOR` and `!Fox.trusts`): the
+/// attacker came from the trusted player's `lastHurtByMob`, so it is a living
+/// entity that has just hurt someone.
+#[derive(Clone, Debug)]
+struct DefendTrusted {
+    /// `NearestAttackableTargetGoal.randomInterval = reducedTickDelay(10)`.
+    interval: i32,
+    /// `trustedLastHurt`: the trusted player the fox saw.
+    trusted_last_hurt: Option<[i32; 4]>,
+    /// `trustedLastHurtBy`: whom that player's `getLastHurtByMob` named.
+    trusted_last_hurt_by: Option<Who>,
+    /// `timestamp`: the hurt timestamp the goal last started defending for.
+    timestamp: Option<i64>,
+    st: TargetState,
+}
+fn defend_target_state() -> TargetState {
+    let mut st = TargetState::default();
+    st.unseen_memory = 60;
+    st
+}
+impl DefendTrusted {
+    fn new() -> Self {
+        Self {
+            interval: reduced(10),
+            trusted_last_hurt: None,
+            trusted_last_hurt_by: None,
+            timestamp: None,
+            st: defend_target_state(),
+        }
+    }
+    /// `TargetGoal.canAttack(trustedLastHurtBy, targetConditions)`:
+    /// `TargetingConditions.forCombat()` (line of sight, range scaled for a
+    /// player, not creative/spectator/ally/peaceful, not spared) with the
+    /// goal's selector (not trusted).
+    fn can_attack(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
+        let range = m.attrs.follow_range;
+        match who {
+            Who::Player => {
+                let Some(p) = w.player.as_ref() else {
+                    return false;
+                };
+                let pos = p.position;
+                if trusts(m, p.uuid) || !attacker_in_home(m, pos) {
+                    return false;
+                }
+                m.can_target_player(w, range, true)
+            }
+            Who::Mob(id) => {
+                if id == m.id {
+                    return false;
+                }
+                let Some(t) = w.target_info(who) else {
+                    return false;
+                };
+                t.alive
+                    && t.can_be_seen_as_enemy
+                    && !m.spares_target(w, who)
+                    && attacker_in_home(m, t.position)
+                    && m.distance_sqr(t.position) <= range * range
+                    && m.sees(w, who)
+            }
+        }
+    }
+}
+impl Goal for DefendTrusted {
+    goal_clone!();
+    fn name(&self) -> &'static str {
+        "DefendTrustedTargetGoal"
+    }
+    fn flags(&self) -> u8 {
+        TARGET
+    }
+    /// `Fox.DefendTrustedTargetGoal.canUse`.
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if self.interval > 0 && m.random.next_int_bound(self.interval).unwrap_or(1) != 0 {
+            return false;
+        }
+        // `Fox.getTrustedEntities` resolved in the level: the fox's player.
+        let Some(p) = cx.w.player.as_ref().filter(|p| trusts(m, p.uuid)) else {
+            return false;
+        };
+        let (uuid, hurt_by) = (p.uuid, p.hurt_by);
+        self.trusted_last_hurt = Some(uuid);
+        let Some((who, at)) = hurt_by else {
+            self.trusted_last_hurt_by = None;
+            return false;
+        };
+        self.trusted_last_hurt_by = Some(who);
+        Some(at) != self.timestamp && Self::can_attack(m, cx.w, who)
+    }
+    /// `TargetGoal.canContinueToUse` with `mustSee` false and `mustReach`
+    /// false.
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        target_continue(&mut self.st, false, m, cx)
+    }
+    /// `Fox.DefendTrustedTargetGoal.start`.
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        if let Some(p) = cx.w.player.as_ref()
+            && self.trusted_last_hurt == Some(p.uuid)
+            && let Some((_, at)) = p.hurt_by
+        {
+            self.timestamp = Some(at);
+        }
+        if !m.silent {
+            let at = [m.position.x, m.position.y, m.position.z];
+            cx.events
+                .push(MobEvent::Sound("entity.fox.aggro", at, 1.0, 1.0));
+        }
+        set_defending(m, true);
+        set_flag(m, SLEEPING, false);
+        m.set_target(self.trusted_last_hurt_by);
+        self.st = defend_target_state();
+    }
+    /// `TargetGoal.stop`: `Fox.setTarget(null)` clears defending.
+    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        m.set_target(None);
+    }
 }
 
 /// The part of `Fox.tick` a client runs too: the head tilt eases toward the
@@ -709,7 +872,7 @@ impl Goal for StalkPrey {
             m.nav_stop();
         } else {
             let at = [t.position.x, t.position.y, t.position.z];
-            m.nav_move_to_entity(cx.w, at, 0, 1.5);
+            m.nav_move_to_entity(cx.w, at, 1, 1.5);
         }
     }
 }
@@ -799,7 +962,7 @@ impl Goal for Pounce {
             ) == "minecraft:snow"
         {
             m.head_pitch = 60.0;
-            m.ai.target = None;
+            m.set_target(None);
             set_flag(m, FACEPLANTED, true);
         }
     }
@@ -860,6 +1023,128 @@ impl Goal for SeekShelter {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         clear_states(m);
         m.nav_move_to(cx.w, self.wanted, self.speed);
+    }
+}
+
+/// `StrollThroughVillageGoal`, with `Fox.FoxStrollThroughVillageGoal`'s
+/// conditions and start-up: at night, within six sections of a village, a
+/// fox now and then walks a step toward a village spot, clearing its flags
+/// when the goal starts.
+#[derive(Clone, Debug)]
+struct StrollVillage {
+    interval: i32,
+    wanted: Option<[i32; 3]>,
+}
+impl StrollVillage {
+    /// `StrollThroughVillageGoal(mob, interval)`'s reduced interval.
+    fn new(interval: i32) -> Self {
+        Self {
+            interval: reduced(interval),
+            wanted: None,
+        }
+    }
+    /// `Fox.FoxStrollThroughVillageGoal.canFoxMove`: awake, not sitting or
+    /// defending, and no target.
+    fn can_fox_move(m: &Mob) -> bool {
+        !flag(m, SLEEPING | SITTING | DEFENDING) && m.ai.target.is_none()
+    }
+    /// `StrollThroughVillageGoal.moveRandomly`: a heightmap spot within 8
+    /// blocks either way, walked to at speed 1.
+    fn move_randomly(&mut self, m: &mut Mob, cx: &mut Cx) {
+        let dx = -8 + m.random.next_int_bound(16).unwrap_or(0);
+        let dz = -8 + m.random.next_int_bound(16).unwrap_or(0);
+        let x = m.position.x.floor() as i32 + dx;
+        let z = m.position.z.floor() as i32 + dz;
+        let p = super::raider::heightmap_pos(cx.w, x, z);
+        m.nav_move_to(
+            cx.w,
+            [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])],
+            1.0,
+        );
+    }
+}
+impl Goal for StrollVillage {
+    goal_clone!();
+    fn name(&self) -> &'static str {
+        "FoxStrollThroughVillageGoal"
+    }
+    fn flags(&self) -> u8 {
+        MOVE
+    }
+    /// `StrollThroughVillageGoal.canUse` and `Fox.FoxStrollThroughVillageGoal.canUse`.
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if riders::mob_controlled(m, cx.w) {
+            return false;
+        }
+        // Level.isBrightOutside: the Nether and the End have a fixed time.
+        if cx.w.daylight && !cx.w.nether && !cx.w.end {
+            return false;
+        }
+        if m.random.next_int_bound(self.interval).unwrap_or(1) != 0 {
+            return false;
+        }
+        let villages = village_sections(m, cx.w);
+        let block = [
+            m.position.x.floor() as i32,
+            m.position.y.floor() as i32,
+            m.position.z.floor() as i32,
+        ];
+        let section = [block[0] >> 4, block[1] >> 4, block[2] >> 4];
+        // ServerLevel.isCloseToVillage(pos, 6).
+        if sections_to_village(&villages, section) > 6 {
+            return false;
+        }
+        let pos = m.land_random_pos_scored(cx.w, 15, 7, |p| {
+            let s = [p[0] >> 4, p[1] >> 4, p[2] >> 4];
+            -f64::from(sections_to_village(&villages, s))
+        });
+        self.wanted = pos.map(|p| {
+            [
+                p[0].floor() as i32,
+                p[1].floor() as i32,
+                p[2].floor() as i32,
+            ]
+        });
+        self.wanted.is_some() && Self::can_fox_move(m)
+    }
+    /// `StrollThroughVillageGoal.canContinueToUse` and `Fox.FoxStrollThroughVillageGoal.canContinueToUse`.
+    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
+        self.wanted.is_some()
+            && !m.ai.nav.is_done()
+            && m.ai.nav.target_pos == self.wanted
+            && Self::can_fox_move(m)
+    }
+    /// `Fox.FoxStrollThroughVillageGoal.start`: clear the fox's flags.
+    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
+        clear_states(m);
+    }
+    /// `StrollThroughVillageGoal.tick`: with the navigation done and the spot
+    /// more than 10 blocks away, walk 10 blocks from the fox toward a point
+    /// 40% of the way to the spot, on the heightmap; if no path is found, go
+    /// somewhere random instead.
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+        let Some(wanted) = self.wanted else { return };
+        if !m.ai.nav.is_done() || closer_to_center(wanted, m.position, 10.0) {
+            return;
+        }
+        let mut target = Vec3::new(
+            f64::from(wanted[0]) + 0.5,
+            f64::from(wanted[1]),
+            f64::from(wanted[2]) + 0.5,
+        );
+        let pos = m.position;
+        target = target.add_vector(pos.subtract(target).scale(0.4));
+        let far = target.subtract(pos).normalize().scale(10.0).add_vector(pos);
+        let x = far.x.floor() as i32;
+        let z = far.z.floor() as i32;
+        let p = super::raider::heightmap_pos(cx.w, x, z);
+        if !m.nav_move_to(
+            cx.w,
+            [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])],
+            1.0,
+        ) {
+            self.move_randomly(m, cx);
+        }
     }
 }
 
@@ -1185,14 +1470,14 @@ impl Goal for SearchForItems {
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(at) = m.extra.point {
-            m.nav_move_to_entity(cx.w, at, 0, f64::from(1.2_f32));
+            m.nav_move_to_entity(cx.w, at, 1, f64::from(1.2_f32));
         }
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if m.extra.main_hand.is_none()
             && let Some(at) = m.extra.point
         {
-            m.nav_move_to_entity(cx.w, at, 0, f64::from(1.2_f32));
+            m.nav_move_to_entity(cx.w, at, 1, f64::from(1.2_f32));
         }
     }
 }
@@ -1318,5 +1603,540 @@ mod consume_tests {
         // Without the vanilla data under .local/horizon-client (CI's unit
         // tests) there is no fox to feed: the test has nothing to check.
         let _ = ran;
+    }
+}
+
+#[cfg(test)]
+mod stroll_village_tests {
+    use super::*;
+    use crate::mobs::world::with_built_test_world;
+    use horizon_core::random::LegacyRandom;
+    use std::sync::Arc;
+
+    fn fox(id: u32, at: Vec3, types: &crate::mobs::MobTypes) -> Mob {
+        let kind = Arc::new(types.types["minecraft:fox"].clone());
+        let mut m = Mob::new(id, kind, at, 0.0);
+        m.on_ground = true;
+        m
+    }
+
+    fn flat_ground(
+        world: &mut crate::world::World,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) {
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+            }
+        }
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        for x in -32..=32 {
+            for z in -32..=32 {
+                for y in 60..=63 {
+                    world.set(x, y, z, stone).unwrap();
+                }
+            }
+        }
+    }
+
+    /// `StrollThroughVillageGoal.tick`: a fox 20 blocks from its village spot
+    /// walks 10 blocks toward a point 40% of the way there, at the heightmap;
+    /// within 10 blocks of the spot it does not walk.
+    #[test]
+    fn a_village_stroll_walks_ten_blocks_toward_the_spot_and_stops_within_ten() {
+        let ran = with_built_test_world(&[], flat_ground, |w, types| {
+            let mut far = fox(1, Vec3::new(20.5, 64.0, 0.5), types);
+            let mut goal = StrollVillage {
+                interval: 100,
+                wanted: Some([0, 64, 0]),
+            };
+            let mut events = Vec::new();
+            let mut lr = LegacyRandom::new(0);
+            let mut cx = Cx {
+                w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            goal.tick(&mut far, &mut cx);
+            assert!(!far.ai.nav.is_done(), "a path toward the village");
+            assert_eq!(far.ai.nav.target_pos, Some([10, 64, 0]));
+
+            let mut near = fox(2, Vec3::new(12.5, 64.0, 0.5), types);
+            let mut close = StrollVillage {
+                interval: 100,
+                wanted: Some([10, 64, 0]),
+            };
+            close.tick(&mut near, &mut cx);
+            assert!(near.ai.nav.is_done(), "within 10 of the spot: no path");
+        });
+        let _ = ran;
+    }
+
+    /// `StrollThroughVillageGoal.moveRandomly`: a heightmap spot within 8
+    /// blocks either way of the fox's block, walked to at speed 1.
+    #[test]
+    fn a_random_village_step_stays_within_eight_blocks_on_the_heightmap() {
+        let ran = with_built_test_world(&[], flat_ground, |w, types| {
+            let mut f = fox(3, Vec3::new(20.5, 64.0, 0.5), types);
+            let mut goal = StrollVillage {
+                interval: 100,
+                wanted: None,
+            };
+            let mut events = Vec::new();
+            let mut lr = LegacyRandom::new(0);
+            let mut cx = Cx {
+                w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            goal.move_randomly(&mut f, &mut cx);
+            let t = f.ai.nav.target_pos.expect("a path to the random spot");
+            assert!(
+                (12..=27).contains(&t[0]),
+                "x offset -8..7 from 20, got {t:?}"
+            );
+            assert!((-8..=7).contains(&t[2]), "z offset -8..7 from 0, got {t:?}");
+            assert_eq!(t[1], 64, "the heightmap top");
+            assert!(!f.ai.nav.is_done());
+        });
+        let _ = ran;
+    }
+
+    /// `StrollThroughVillageGoal.canUse` (as the fox's subclass): only at
+    /// night within six sections of a village, and only for a fox that is not
+    /// sleeping, sitting, defending or targeting something; when it starts it
+    /// clears the fox's flags (`Fox.FoxStrollThroughVillageGoal.start`).
+    #[test]
+    fn a_village_stroll_needs_night_a_village_and_a_movable_fox() {
+        let ran = with_built_test_world(
+            &[],
+            |world, registry| {
+                flat_ground(world, registry);
+                let bell = registry.default_state("minecraft:bell").unwrap();
+                world.set(0, 64, 0, bell).unwrap();
+            },
+            |w, types| {
+                let mut w = w.clone();
+                w.daylight = false;
+                let mut villager = fox(90, Vec3::new(0.5, 64.0, 0.5), types).seen(None);
+                villager.species = Species::Villager;
+                villager.job = None;
+                villager.bed = None;
+                villager.meeting = Some([0, 64, 0]);
+                let others = [villager];
+                w.others = &others;
+                let mut events = Vec::new();
+                let mut lr = LegacyRandom::new(0);
+                let mut cx = Cx {
+                    w: &w,
+                    lr: &mut lr,
+                    events: &mut events,
+                };
+                let mut found = false;
+                for id in 1..200 {
+                    let mut f = fox(id, Vec3::new(5.5, 64.0, 0.5), types);
+                    let mut goal = StrollVillage::new(1);
+                    if goal.can_use(&mut f, &mut cx) {
+                        let wanted = goal.wanted.expect("a wanted spot");
+                        let dx = f64::from(wanted[0]) - f.position.x;
+                        let dz = f64::from(wanted[2]) - f.position.z;
+                        assert!(
+                            (dx * dx + dz * dz).sqrt() <= 15.75,
+                            "within 15 horizontally: {wanted:?}"
+                        );
+                        assert!(
+                            (f64::from(wanted[1]) - f.position.y).abs() <= 7.0,
+                            "within 7 vertically: {wanted:?}"
+                        );
+                        assert_eq!(f.extra.ints[0], 0, "no flags yet");
+                        goal.start(&mut f, &mut cx);
+                        set_flag(&mut f, SLEEPING | INTERESTED, true);
+                        goal.start(&mut f, &mut cx);
+                        assert_eq!(f.extra.ints[0], 0, "start clears the flags");
+
+                        for bits in [SLEEPING, SITTING, DEFENDING] {
+                            let mut blocked = fox(id, Vec3::new(5.5, 64.0, 0.5), types);
+                            blocked.extra.ints[0] = bits;
+                            let mut g = StrollVillage::new(1);
+                            assert!(
+                                !g.can_use(&mut blocked, &mut cx),
+                                "a fox with flag {bits} does not stroll"
+                            );
+                        }
+                        let mut targeted = fox(id, Vec3::new(5.5, 64.0, 0.5), types);
+                        targeted.ai.target = Some(crate::mobs::Who::Player);
+                        let mut g = StrollVillage::new(1);
+                        assert!(
+                            !g.can_use(&mut targeted, &mut cx),
+                            "a fox with a target does not stroll"
+                        );
+
+                        let mut day = fox(id, Vec3::new(5.5, 64.0, 0.5), types);
+                        let mut g = StrollVillage::new(1);
+                        let mut day_world = w.clone();
+                        day_world.daylight = true;
+                        let mut day_lr = LegacyRandom::new(0);
+                        let mut day_events = Vec::new();
+                        let mut day_cx = Cx {
+                            w: &day_world,
+                            lr: &mut day_lr,
+                            events: &mut day_events,
+                        };
+                        assert!(
+                            !g.can_use(&mut day, &mut day_cx),
+                            "a fox does not stroll by day"
+                        );
+                        found = true;
+                        break;
+                    }
+                }
+                assert!(found, "a fox found a village spot");
+
+                let mut night_fox = fox(99, Vec3::new(5.5, 64.0, 0.5), types);
+                let mut g = StrollVillage::new(1);
+                let mut no_bell = w.clone();
+                let none: [Seen; 0] = [];
+                no_bell.others = &none;
+                let mut no_bell_lr = LegacyRandom::new(0);
+                let mut no_bell_events = Vec::new();
+                let mut no_bell_cx = Cx {
+                    w: &no_bell,
+                    lr: &mut no_bell_lr,
+                    events: &mut no_bell_events,
+                };
+                assert!(
+                    !g.can_use(&mut night_fox, &mut no_bell_cx),
+                    "no village within six sections: no stroll"
+                );
+            },
+        );
+        let _ = ran;
+    }
+}
+
+#[cfg(test)]
+mod defend_tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_built_test_world};
+    use horizon_core::random::LegacyRandom;
+    use std::sync::Arc;
+
+    const PLAYER: [i32; 4] = [1, 2, 3, 4];
+
+    fn fox(id: u32, at: Vec3, types: &crate::mobs::MobTypes) -> Mob {
+        let kind = Arc::new(types.types["minecraft:fox"].clone());
+        let mut m = Mob::new(id, kind, at, 0.0);
+        m.on_ground = true;
+        m
+    }
+    fn mob(kind: &str, id: u32, at: Vec3, types: &crate::mobs::MobTypes) -> Mob {
+        let kind = Arc::new(types.types[kind].clone());
+        Mob::new(id, kind, at, 0.0)
+    }
+    fn flat_ground(
+        world: &mut crate::world::World,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) {
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+            }
+        }
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        for x in -32..=32 {
+            for z in -32..=32 {
+                for y in 60..=63 {
+                    world.set(x, y, z, stone).unwrap();
+                }
+            }
+        }
+    }
+    /// The same goal without the 1-in-5 interval draw, for the condition tests.
+    fn instant() -> DefendTrusted {
+        let mut g = DefendTrusted::new();
+        g.interval = 1;
+        g
+    }
+
+    /// `Fox.DefendTrustedTargetGoal`: a trusted player's attacker becomes the
+    /// fox's target, the fox starts defending and growls, and clearing the
+    /// target ends defending (`Fox.setTarget(null)`).
+    #[test]
+    fn a_fox_defends_its_trusted_player_from_their_attacker() {
+        let ran = with_built_test_world(&[], flat_ground, |w, types| {
+            let mut w = w.clone();
+            let zombie = mob(
+                "minecraft:zombie",
+                7,
+                Vec3::new(2.5, 64.0, 0.5),
+                types,
+            );
+            let others = [zombie.seen(None)];
+            w.others = &others;
+            let mut p = test_player(Vec3::new(-1.5, 64.0, 0.5));
+            p.uuid = PLAYER;
+            p.hurt_by = Some((Who::Mob(7), 123));
+            w.player = Some(p);
+            let mut f = fox(1, Vec3::new(0.5, 64.0, 0.5), types);
+            add_trusted_entity(&mut f, PLAYER);
+            let mut goal = DefendTrusted::new();
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            let mut ready = false;
+            for _ in 0..100 {
+                if goal.can_use(&mut f, &mut cx) {
+                    ready = true;
+                    break;
+                }
+            }
+            assert!(
+                ready,
+                "the trusted player's attacker is taken once the interval rolls"
+            );
+            set_flag(&mut f, SLEEPING, true);
+            goal.start(&mut f, &mut cx);
+            assert_eq!(f.ai.target, Some(Who::Mob(7)));
+            assert!(flag(&f, DEFENDING), "it defends while it has the attacker");
+            assert!(!flag(&f, SLEEPING), "starting the defence wakes it");
+            assert!(
+                cx.events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::Sound("entity.fox.aggro", ..))),
+                "the fox growls when it starts defending"
+            );
+            assert!(goal.can_continue(&mut f, &mut cx));
+            goal.stop(&mut f, &mut cx);
+            assert_eq!(f.ai.target, None);
+            assert!(
+                !flag(&f, DEFENDING),
+                "clearing the target ends defending"
+            );
+        });
+        let _ = ran;
+    }
+
+    /// `TargetGoal.canContinueToUse` and its `stop`: a lost attacker ends the
+    /// goal and clears both the target and `DEFENDING`.
+    #[test]
+    fn a_defending_fox_stops_when_its_target_is_lost() {
+        let ran = with_built_test_world(&[], flat_ground, |w, types| {
+            let mut w = w.clone();
+            let zombie = mob(
+                "minecraft:zombie",
+                7,
+                Vec3::new(2.5, 64.0, 0.5),
+                types,
+            );
+            let others = [zombie.seen(None)];
+            w.others = &others;
+            let mut p = test_player(Vec3::new(-1.5, 64.0, 0.5));
+            p.uuid = PLAYER;
+            p.hurt_by = Some((Who::Mob(7), 123));
+            w.player = Some(p);
+            let mut f = fox(1, Vec3::new(0.5, 64.0, 0.5), types);
+            add_trusted_entity(&mut f, PLAYER);
+            let mut goal = instant();
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            assert!(goal.can_use(&mut f, &mut cx));
+            goal.start(&mut f, &mut cx);
+            assert!(goal.can_continue(&mut f, &mut cx), "the attacker is alive");
+            drop(cx);
+            let mut gone = w.clone();
+            let none: [Seen; 0] = [];
+            gone.others = &none;
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &gone,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            assert!(
+                !goal.can_continue(&mut f, &mut cx),
+                "a gone attacker ends defending"
+            );
+            goal.stop(&mut f, &mut cx);
+            assert_eq!(f.ai.target, None);
+            assert!(!flag(&f, DEFENDING));
+        });
+        let _ = ran;
+    }
+
+    /// Only a player the fox trusts, hurt since the last defence it started,
+    /// and an attacker within the fox's follow range: an untrusted player, a
+    /// trusted player as the attacker, no hurt, and a far attacker do not
+    /// start the goal.
+    #[test]
+    fn a_fox_defends_only_a_trusted_players_recent_attacker_in_range() {
+        let ran = with_built_test_world(&[], flat_ground, |w, types| {
+            let mut w = w.clone();
+            let near = mob(
+                "minecraft:zombie",
+                7,
+                Vec3::new(2.5, 64.0, 0.5),
+                types,
+            );
+            let far = mob(
+                "minecraft:zombie",
+                8,
+                Vec3::new(40.5, 64.0, 0.5),
+                types,
+            );
+            let others = [near.seen(None), far.seen(None)];
+            w.others = &others;
+            let mut p = test_player(Vec3::new(-1.5, 64.0, 0.5));
+            p.uuid = PLAYER;
+            p.hurt_by = Some((Who::Mob(7), 123));
+            w.player = Some(p);
+            let mut f = fox(1, Vec3::new(0.5, 64.0, 0.5), types);
+            let mut goal = instant();
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            assert!(
+                !goal.can_use(&mut f, &mut cx),
+                "a fox without trust ignores the player"
+            );
+            add_trusted_entity(&mut f, PLAYER);
+            drop(cx);
+            w.player.as_mut().unwrap().hurt_by = None;
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            assert!(
+                !goal.can_use(&mut f, &mut cx),
+                "an unhurt trusted player needs no defence"
+            );
+            drop(cx);
+            w.player.as_mut().unwrap().hurt_by = Some((Who::Player, 124));
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            assert!(
+                !goal.can_use(&mut f, &mut cx),
+                "a trusted entity is never the target"
+            );
+            drop(cx);
+            w.player.as_mut().unwrap().hurt_by = Some((Who::Mob(8), 125));
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            assert!(
+                !goal.can_use(&mut f, &mut cx),
+                "an attacker beyond the follow range is not taken"
+            );
+        });
+        let _ = ran;
+    }
+
+    /// `Fox.DefendTrustedTargetGoal.timestamp`: after the defence starts for
+    /// a hurt event, the same event does not start it again; a new hit does.
+    #[test]
+    fn a_stale_hit_does_not_start_the_defence_again() {
+        let ran = with_built_test_world(&[], flat_ground, |w, types| {
+            let mut w = w.clone();
+            let zombie = mob(
+                "minecraft:zombie",
+                7,
+                Vec3::new(2.5, 64.0, 0.5),
+                types,
+            );
+            let others = [zombie.seen(None)];
+            w.others = &others;
+            let mut p = test_player(Vec3::new(-1.5, 64.0, 0.5));
+            p.uuid = PLAYER;
+            p.hurt_by = Some((Who::Mob(7), 123));
+            w.player = Some(p);
+            let mut f = fox(1, Vec3::new(0.5, 64.0, 0.5), types);
+            add_trusted_entity(&mut f, PLAYER);
+            let mut goal = instant();
+            {
+                let mut lr = LegacyRandom::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &w,
+                    lr: &mut lr,
+                    events: &mut events,
+                };
+                assert!(goal.can_use(&mut f, &mut cx));
+                goal.start(&mut f, &mut cx);
+                goal.stop(&mut f, &mut cx);
+                assert!(
+                    !goal.can_use(&mut f, &mut cx),
+                    "the same hurt event does not start it again"
+                );
+            }
+            w.player.as_mut().unwrap().hurt_by = Some((Who::Mob(7), 124));
+            let mut lr = LegacyRandom::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &w,
+                lr: &mut lr,
+                events: &mut events,
+            };
+            assert!(goal.can_use(&mut f, &mut cx), "a new hit starts it again");
+        });
+        let _ = ran;
+    }
+
+    /// `Fox.setTarget` and `Fox.clearStates`: only a null target ends the
+    /// defending flag, and `clearStates` clears it with the other flags.
+    #[test]
+    fn clearing_a_fox_target_or_its_states_ends_defending() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = "minecraft:fox".into();
+        k.species = Species::Fox;
+        let mut f = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        assert!(
+            f.ai.targets.has("DefendTrustedTargetGoal"),
+            "the target goal is registered"
+        );
+        set_defending(&mut f, true);
+        f.set_target(Some(Who::Mob(2)));
+        assert!(
+            flag(&f, DEFENDING),
+            "a new non-null target leaves it defending"
+        );
+        f.set_target(None);
+        assert_eq!(f.ai.target, None);
+        assert!(
+            !flag(&f, DEFENDING),
+            "a null target clears defending (Fox.setTarget)"
+        );
+        f.extra.ints[0] = DEFENDING | SITTING;
+        clear_states(&mut f);
+        assert_eq!(f.extra.ints[0], 0, "clearStates resets defending too");
     }
 }

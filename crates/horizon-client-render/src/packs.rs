@@ -39,6 +39,9 @@ pub struct Pack {
     /// `filter.block` entries (namespace and path patterns) hiding resources
     /// of the packs below this one.
     pub filter: Vec<Filter>,
+    /// The `features.enabled` flag ids of `pack.mcmeta`
+    /// (`FeatureFlagsMetadataSection`): the flags this pack asks to turn on.
+    pub requested_features: Vec<String>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
@@ -432,6 +435,66 @@ fn overlays_of(meta: &serde_json::Value) -> Vec<String> {
         })
         .collect()
 }
+/// The four 1.21.5 feature-flag ids (`FeatureFlags.REGISTRY`).
+const FEATURE_FLAGS: [&str; 4] = [
+    "minecraft:vanilla",
+    "minecraft:trade_rebalance",
+    "minecraft:redstone_experiments",
+    "minecraft:minecart_improvements",
+];
+/// `ResourceLocation.parse` / `ResourceLocation.CODEC` for a feature flag id:
+/// `namespace:path`, a namespace-less name defaulting to `minecraft`.
+fn feature_flag_id(text: &str) -> Option<String> {
+    let (namespace, path) = text.split_once(':').unwrap_or(("minecraft", text));
+    let valid = |s: &str, extra: &[char]| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.' | '-') || extra.contains(&c))
+    };
+    (valid(namespace, &[]) && valid(path, &['/'])).then(|| format!("{namespace}:{path}"))
+}
+/// `FeatureFlagsMetadataSection.CODEC` read from `pack.mcmeta`: a features
+/// section that fails to parse is no section at all (no flags); an unknown
+/// flag name is logged and dropped, as `FeatureFlagRegistry.fromNames` does.
+fn feature_flags_of(meta: &serde_json::Value) -> Vec<String> {
+    let Some(section) = meta.get("features") else {
+        return Vec::new();
+    };
+    if !section.is_object() {
+        return Vec::new();
+    }
+    let Some(enabled) = section.get("enabled").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for value in enabled {
+        let Some(text) = value.as_str() else {
+            return Vec::new();
+        };
+        let Some(id) = feature_flag_id(text) else {
+            return Vec::new();
+        };
+        if !FEATURE_FLAGS.contains(&id.as_str()) {
+            log::warn!("Unknown feature flag: {id}");
+            continue;
+        }
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+/// `PackRepository.getRequestedFeatureFlags`: the flags of every selected
+/// pack joined into one list (the selection's `Pack.getRequestedFeatures`).
+pub fn requested_feature_flags(packs: &[Pack], selected: &[String]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for id in selected {
+        if let Some(pack) = packs.iter().find(|p| &p.id == id) {
+            out.extend(pack.requested_features.iter().cloned());
+        }
+    }
+    out.into_iter().collect()
+}
 fn filter_of(meta: &serde_json::Value) -> Vec<Filter> {
     meta["filter"]["block"]
         .as_array()
@@ -485,6 +548,7 @@ fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Opti
         compatibility: compatibility_for(&meta, format),
         overlays: overlays_of(&meta),
         filter: filter_of(&meta),
+        requested_features: feature_flags_of(&meta),
         source,
     })
 }
@@ -1252,6 +1316,59 @@ mod tests {
         assert!(read_meta(&Source::Dir(dir.clone())).is_none());
         fs::remove_dir_all(&dir).ok();
     }
+    /// `PackRepository.getRequestedFeatureFlags` joins the features of the
+    /// selected packs; `FeatureFlagsMetadataSection` reads `features.enabled`.
+    #[test]
+    fn requested_feature_flags_join_the_selected_packs_features() {
+        let dir = std::env::temp_dir().join(format!("horizon-features-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let write = |name: &str, meta: &str| {
+            let pack = dir.join(name);
+            fs::create_dir_all(&pack).unwrap();
+            fs::write(pack.join("pack.mcmeta"), meta).unwrap();
+        };
+        write(
+            "a",
+            r#"{"pack":{"description":"a","pack_format":55},"features":{"enabled":["minecraft:minecart_improvements","unknown:flag","minecraft:minecraft_improvements"]}}"#,
+        );
+        write(
+            "b",
+            r#"{"pack":{"description":"b","pack_format":55},"features":{"enabled":["minecraft:trade_rebalance","minecraft:minecart_improvements"]}}"#,
+        );
+        write("c", r#"{"pack":{"description":"c","pack_format":55}}"#);
+        // Invalid feature ids fail the whole section, leaving no flags.
+        write(
+            "d",
+            r#"{"pack":{"description":"d","pack_format":55},"features":{"enabled":["Not A Flag"]}}"#,
+        );
+        let (a, b, c, d) = (
+            pack("file/a".into(), Text::empty(), Source::Dir(dir.join("a"))).unwrap(),
+            pack("file/b".into(), Text::empty(), Source::Dir(dir.join("b"))).unwrap(),
+            pack("file/c".into(), Text::empty(), Source::Dir(dir.join("c"))).unwrap(),
+            pack("file/d".into(), Text::empty(), Source::Dir(dir.join("d"))).unwrap(),
+        );
+        assert_eq!(
+            a.requested_features,
+            vec!["minecraft:minecart_improvements".to_owned()]
+        );
+        assert!(c.requested_features.is_empty());
+        assert!(d.requested_features.is_empty());
+        let all = vec![a, b, c, d];
+        let selected = vec![
+            "file/a".to_owned(),
+            "file/missing".to_owned(),
+            "file/b".to_owned(),
+        ];
+        assert_eq!(
+            requested_feature_flags(&all, &selected),
+            vec![
+                "minecraft:minecart_improvements".to_owned(),
+                "minecraft:trade_rebalance".to_owned(),
+            ]
+        );
+        assert!(requested_feature_flags(&all, &[]).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
     /// `PackFormat.IntermediaryFormat.validate` and its three helpers, with
     /// the resource pack's last pre-minor version, 64.
     #[test]
@@ -1394,13 +1511,13 @@ mod tests {
     fn compatibility_ranges() {
         let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
         assert!(compatible(&v(
-            r#"{"pack":{"min_format":97,"max_format":98}}"#
+            r#"{"pack":{"min_format":55,"max_format":56,"supported_formats":[55,64],"pack_format":55}}"#
         )));
         assert!(compatible(&v(
-            r#"{"pack":{"min_format":[97,0],"max_format":[97,1]}}"#
+            r#"{"pack":{"min_format":[55,0],"max_format":[55,1],"supported_formats":[55,64],"pack_format":55}}"#
         )));
         assert!(!compatible(&v(
-            r#"{"pack":{"min_format":[97,2],"max_format":99}}"#
+            r#"{"pack":{"min_format":[55,2],"max_format":99}}"#
         )));
         assert!(!compatible(&v(r#"{"pack":{"pack_format":34}}"#)));
         assert_eq!(
@@ -1801,19 +1918,19 @@ mod tests {
     fn overlays_and_filters() {
         let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
         let meta = v(r#"{"overlays":{"entries":[
-            {"formats":[90,96],"directory":"old"},
-            {"formats":{"min_inclusive":97,"max_inclusive":97},"directory":"new"},
-            {"min_format":97,"max_format":[97,5],"directory":"also"},
+            {"formats":[50,54],"directory":"old"},
+            {"formats":{"min_inclusive":55,"max_inclusive":55},"directory":"new"},
+            {"min_format":55,"max_format":[55,5],"directory":"also"},
             {"formats":50,"directory":"no"}]}}"#);
         assert_eq!(overlays_of(&meta), ["new", "also"]);
         // Only one plain folder of the pack, as vanilla's DIR_VALIDATOR has it.
         let meta = v(r#"{"overlays":{"entries":[
-            {"formats":97,"directory":".."},
-            {"formats":97,"directory":"../outside"},
-            {"formats":97,"directory":"/etc"},
-            {"formats":97,"directory":"a/b"},
-            {"formats":97,"directory":"C:"},
-            {"formats":97,"directory":"ok_1.21-x"}]}}"#);
+            {"formats":55,"directory":".."},
+            {"formats":55,"directory":"../outside"},
+            {"formats":55,"directory":"/etc"},
+            {"formats":55,"directory":"a/b"},
+            {"formats":55,"directory":"C:"},
+            {"formats":55,"directory":"ok_1.21-x"}]}}"#);
         assert_eq!(overlays_of(&meta), ["ok_1.21-x"]);
         let base = std::env::temp_dir().join(format!("horizon-packs-ov-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -1834,8 +1951,8 @@ mod tests {
         fs::create_dir_all(dir.join("old/assets/minecraft/textures/block")).unwrap();
         fs::write(
             dir.join("pack.mcmeta"),
-            br#"{"pack":{"description":"p","pack_format":97},
-            "overlays":{"entries":[{"formats":97,"directory":"new"},{"formats":1,"directory":"old"}]},
+            br#"{"pack":{"description":"p","pack_format":55},
+            "overlays":{"entries":[{"formats":55,"directory":"new"},{"formats":1,"directory":"old"}]},
             "filter":{"block":[{"path":"textures/block/dirt\\.png"}]}}"#,
         )
         .unwrap();

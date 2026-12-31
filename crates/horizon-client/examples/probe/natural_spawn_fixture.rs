@@ -38,7 +38,7 @@ use horizon_client::{
         },
         spawner::{
             SpawnDataExt, Spawner, SpawnerAdded, SpawnerEvent, SpawnerExt, SpawnerLevel,
-            SpawnerSpawn,
+            SpawnerSpawn, loaded_dimensions,
         },
         species::{self, Baby},
         trial_spawner::{
@@ -737,11 +737,18 @@ pub fn main() -> horizon_client::Result<()> {
                 case_entities
                     .iter()
                     .filter_map(|(id, p, _)| {
-                        let t = types.types.get(id)?;
+                        // `BuiltInRegistries.ENTITY_TYPE.getValue`: an unknown id (a 26.x mob, say)
+                        // is the registry's default, the pig.
+                        let id = if types.types.contains_key(id) {
+                            id.clone()
+                        } else {
+                            "minecraft:pig".to_owned()
+                        };
+                        let t = types.types.get(&id)?;
                         // Entity.setPos (a shulker sits at its block's centre).
                         let p = horizon_client::mobs::spawner::entity_position(t.species, *p);
                         Some((
-                            id.clone(),
+                            id,
                             // A pufferfish (puff state 0) is half its type's size (`getDefaultDimensions`).
                             if t.species == Species::Pufferfish {
                                 spawn_box(p[0], p[1], p[2], t.width as f32 * 0.5, t.height as f32 * 0.5)
@@ -923,7 +930,14 @@ fn spawner_case(
         let mut spawn = |l: &World, r: &SpawnerSpawn| -> Option<SpawnerAdded> {
             let t = l.s.types.types.get(r.id)?;
             let [x, y, z] = r.position;
-            let bounds = spawn_box(x, y, z, t.width as f32, t.height as f32);
+            let (w, h) = loaded_dimensions(
+                r.id,
+                t.species,
+                t.width as f32,
+                t.height as f32,
+                r.entity,
+            );
+            let bounds = spawn_box(x, y, z, w, h);
             l.entities.borrow_mut().push((r.id.to_owned(), bounds));
             spawned.push_back(format!(
                 "{tick} spawn {} {} {} {} {}",
@@ -1043,22 +1057,12 @@ fn trial_case(
                 1
             };
             let [x, y, z] = r.position;
-            let scale = size as f32;
-            let bounds = spawn_box(x, y, z, t.width as f32 * scale, t.height as f32 * scale);
+            let (width, height) =
+                loaded_dimensions(r.id, t.species, t.width as f32, t.height as f32, r.entity);
+            let bounds = spawn_box(x, y, z, width, height);
             l.entities.borrow_mut().push((r.id.to_owned(), bounds));
             let uuid = [1, 0, 0, l.trial_count.get()];
             l.trial_count.set(l.trial_count.get() + 1);
-            // Zombie.readAdditionalSaveData: IsBaby halves the box
-            // (getAgeScale); finalizeSpawn's fixed random never makes one.
-            let baby = match r
-                .entity
-                .get(&horizon_world::nbt::JavaString::from("IsBaby"))
-            {
-                Some(Tag::Byte(v)) => *v != 0,
-                Some(Tag::Int(v)) => *v != 0,
-                _ => false,
-            };
-            let height = t.height as f32 * scale * if baby { 0.5 } else { 1.0 };
             l.trial_mobs
                 .borrow_mut()
                 .push((uuid, r.position, height, bounds));

@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no 26.3 SectionCompiler-style model/geometry pipeline (QuadInstance, ChunkSectionLayer, CardinalLighting, FluidStateModelSet, resources.model.geometry, StrictJsonParser); it also acts as a helper for VanillaBreakingModelOracle.
+ * 1.21.5 replacement plan: Retire the 354-line helper oracle; build a standalone 1.21.5 section-mesh oracle around 1.21.5 SectionCompiler/ModelBlockRenderer/FluidRenderer and a recording VertexConsumer, without shared helper classes with BreakingModel.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

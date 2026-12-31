@@ -40,7 +40,7 @@ GsonHelper.fromJson	port	crates/horizon-world/src/datafix/json.rs::parse_strict	
 GsonHelper.parseArray	port	crates/horizon-world/src/datafix/json.rs::parse_strict	gap: minor: does not require the top-level value to be an array
 GsonHelper.writeValue	port	crates/horizon-world/src/datafix/json.rs::to_stable_string	gap: minor: always sorts keys; vanilla sorts only when a comparator is given
 GsonHelper.sortByKeyIfNeeded	inline	crates/horizon-world/src/datafix/json.rs::to_stable_string	key sort folded into the stable writer
-GsonHelper.encodesLongerThan	missing		minor: no 32767-character book page or component length check exists in crates; the limit is not enforced
+GsonHelper.encodesLongerThan	port	crates/horizon-items/src/item_data.rs::WrittenBook::is_page_too_large	1.21.5's only callers are the 32767-unit written book page checks (WrittenBookContent.CONTENT_CODEC and isPageTooLarge); gap: minor: the page JSON length is only checked when resolving pages, not when written_book_content is decoded
 GsonHelper.CountedAppendable.accountChars	skip:java		character counter behind encodesLongerThan, which Horizon does not port
 GsonHelper.CountedAppendable.append	skip:java		character counter behind encodesLongerThan, which Horizon does not port
 HashOps.createNumeric	inline	crates/horizon-protocol/src/hash_ops.rs::HashOps::from_nbt	numeric component values hash through the create_byte/create_short/create_int/create_long/create_float/create_double call sites; from_nbt picks one by tag type
@@ -64,7 +64,7 @@ InclusiveRange.codec	port	crates/horizon-client/src/mobs/spawner.rs::light_limit
 InclusiveRange.create	inline	crates/horizon-client/src/mobs/spawner.rs::light_limit	the min <= max check
 InclusiveRange.map	skip:java		Java generic element mapper; Horizon ranges are concrete integers
 InclusiveRange.isValueInRange	inline	crates/horizon-client/src/mobs/spawner.rs::SpawnData::valid_position	the light test is written inline
-InclusiveRange.contains	missing		minor: no subrange check; Horizon reads only single light ranges (spawner.rs light_limit)
+InclusiveRange.contains	inline	crates/horizon-client/src/mobs/spawner.rs::light_limit	the subrange test of CustomSpawnRules.checkLightBoundaries (LIGHT_RANGE 0..=15) is the lo >= 0 && hi <= 15 guard in light_limit; 1.21.5's only caller
 Interval.sub	port	crates/horizon-core/src/density/interval.rs::Interval::subtract_range	
 Interval.mul	port	crates/horizon-core/src/density/interval.rs::Interval::multiply_range	
 Interval.abs	port	crates/horizon-core/src/density/interval.rs::Interval::abs	
@@ -79,8 +79,8 @@ Interval.equals	port	crates/horizon-core/src/density/interval.rs::Interval::eq	g
 Interval.toString	skip:debug		debug text of a range; Horizon has no Display for Interval
 net/minecraft/util/Keyframe#codec	port	crates/horizon-client/src/patrol.rs::GameplayAttributes::load	gap: minor: only boolean keyframe values are read
 KeyframeTrack.mapCodec	port	crates/horizon-client/src/patrol.rs::GameplayAttributes::load	gap: minor: the ease field is not read; boolean tracks are never eased
-KeyframeTrack.validateKeyframes	missing		minor: no check that keyframes are ordered or that more than two share a tick; load only skips an empty track
-KeyframeTrack.validatePeriod	missing		minor: no check that keyframe ticks lie in 0..period on load
+KeyframeTrack.validateKeyframes	skip:java		26.3-only: KeyframeTrack is absent from the 1.21.5 named client/server-game jars (only schedule.Keyframe and client animation Keyframe exist); 1.21.5 has no timeline keyframe tracks
+KeyframeTrack.validatePeriod	skip:java		26.3-only: KeyframeTrack is absent from the 1.21.5 named client/server-game jars (only schedule.Keyframe and client animation Keyframe exist); 1.21.5 has no timeline keyframe tracks
 KeyframeTrack.Builder.addKeyframe	skip:java		builder; Horizon builds keyframe lists from JSON
 KeyframeTrack.Builder.build	skip:java		builder; Horizon builds keyframe lists from JSON
 KeyframeTrackSampler.bakeSegments	inline	crates/horizon-client/src/patrol.rs::BoolTrack::sample	gap: minor: no periodic wrap segment; with a period and a first keyframe after tick 0, ticks before it read keyframes[0] instead of the last keyframe
@@ -121,7 +121,7 @@ PlaceholderLookupProvider.UniversalLookup.get	skip:data		datagen placeholder loo
 PlaceholderLookupProvider.UniversalLookup.getOrCreate	skip:data		datagen placeholder lookup for data-driven registries
 PngInfo.fromStream	inline	crates/horizon-client-render/src/hud.rs::png_size	the signature and IHDR type are checked and width/height read from the header, as the file-size probes do; bit depth and colour type are not read
 PngInfo.validateHeader	inline	crates/horizon-client-render/src/hud.rs::png_size	the eight signature bytes and the IHDR chunk type are checked; the IHDR length field is not
-PngInfo.validateBounds	missing		minor: no 16-bit buffer bound check in crates; the image decoder enforces its own limits
+PngInfo.validateBounds	skip:java		26.3-only: 1.21.5 PngInfo has only width/height with fromStream, fromBytes and validateHeader (no bitDepth/colorType fields or validateBounds); 26.3 adds the 16-bit buffer bound check
 ProblemReporter.Collector.hasFatalProblems	skip:other		log text for load problems; Horizon's loaders report errors through their own results
 ProblemReporter.Collector.forEach	skip:other		log text for load problems; Horizon's loaders report errors through their own results
 ProblemReporter.Collector.getReport	skip:other		log text for load problems; Horizon's loaders report errors through their own results

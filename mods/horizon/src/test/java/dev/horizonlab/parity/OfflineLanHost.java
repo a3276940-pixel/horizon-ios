@@ -2,7 +2,6 @@ package dev.horizonlab.parity;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.server.IntegratedServer;
-import net.minecraft.server.MinecraftServer;
 
 /**
  * The vanilla client as the reference LAN host for the multiplayer harness
@@ -26,7 +25,7 @@ public final class OfflineLanHost {
                     if (server == null || mc.player == null || !server.isReady()) continue;
                     server.setUsesAuthentication(false);
                     mc.execute(() -> {
-                        boolean ok = server.publishServer(MinecraftServer.MultiplayerScope.LAN, true, port);
+                        boolean ok = server.publishServer(server.getDefaultGameType(), true, port);
                         System.out.println("[OfflineLanHost] published=" + ok + " port=" + server.getPort());
                     });
                     published = true;

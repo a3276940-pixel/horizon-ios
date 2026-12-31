@@ -1090,8 +1090,10 @@ pub fn frame_inputs(
     // A celestial body's direction at `angle` degrees (SkyRenderer: Y -90°, then X by the
     // angle, of straight up): overhead at 0, rising in the east (+x).
     let body = |angle: f32| {
-        let a = angle.to_radians();
-        Vec3::new(-a.sin(), a.cos(), 0.0)
+        let a = angle * horizon_core::geometry::trig::DEG_TO_RAD;
+        let s = horizon_core::geometry::trig::sin(f64::from(a));
+        let c = horizon_core::geometry::trig::cos(f64::from(a));
+        Vec3::new(-s, c, 0.0)
     };
     let (fog_color, fog_start, fog_end) = match &frame.fog {
         Some(f) => (

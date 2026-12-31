@@ -231,9 +231,6 @@ impl Game<'_> {
                 }
             }
         }
-        if changed == 0 {
-            return Err(err("commands.fillbiome.no_changes", &[]));
-        }
         for key in &touched {
             self.world.modified.insert(*key);
             for sy in 0..self.world.layout().sections() as i32 {
@@ -514,7 +511,10 @@ impl Game<'_> {
                 if table.starts_with('{') {
                     let (tag, _) = horizon_world::nbt::parse_snbt(&table)
                         .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
-                    let json = horizon_client::scoreboard::tag_to_json(&tag);
+                    let mut json = horizon_client::scoreboard::tag_to_json(&tag);
+                    // 1.21.5 inline loot JSON: `functions`/`function` and
+                    // `condition` become the engine's `modifier`/`type`.
+                    horizon_world::loot::normalize_1215(&mut json);
                     let drops = match json["random_sequence"].as_str() {
                         Some(sequence) => {
                             let random = self.rand_sequences.get(sequence, self.level.seed);

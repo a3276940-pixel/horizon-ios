@@ -21,7 +21,7 @@ pub struct Cx<'a, 'w> {
     pub lr: &'a mut LegacyRandom,
     pub events: &'a mut Vec<MobEvent>,
 }
-pub trait Goal: std::fmt::Debug {
+pub trait Goal: std::fmt::Debug + Send {
     fn flags(&self) -> u8;
     /// A goal that draws its first start delay in its constructor (a schooling fish's
     /// `FollowFlockLeaderGoal`): the delay again, when the mob's random is seeded afterwards.
@@ -258,15 +258,18 @@ impl Mob {
         if let Some((c, _)) = self.ai.home
             && h > 1.0
         {
+            // RandomPos.generateRandomPosTowardDirection takes an int h and
+            // draws `nextInt(h / 2)` per axis.
+            let bound = (h as i32) / 2;
             if self.position.x > f64::from(c[0]) {
-                xt -= self.random.next_double() * h / 2.0;
+                xt -= f64::from(self.random.next_int_bound(bound).unwrap_or(0));
             } else {
-                xt += self.random.next_double() * h / 2.0;
+                xt += f64::from(self.random.next_int_bound(bound).unwrap_or(0));
             }
             if self.position.z > f64::from(c[2]) {
-                zt -= self.random.next_double() * h / 2.0;
+                zt -= f64::from(self.random.next_int_bound(bound).unwrap_or(0));
             } else {
-                zt += self.random.next_double() * h / 2.0;
+                zt += f64::from(self.random.next_int_bound(bound).unwrap_or(0));
             }
         }
         [
@@ -640,6 +643,9 @@ impl Mob {
     }
     /// Sensing.hasLineOfSight (cached per tick in vanilla).
     pub fn sees(&mut self, w: &MobWorld, who: Who) -> bool {
+        if self.species() == Species::Ravager && !super::ravager::has_line_of_sight(self) {
+            return false;
+        }
         if let Some(v) = self.ai.seen_cache.iter().find(|(k, _)| *k == who) {
             return v.1;
         }
@@ -768,6 +774,15 @@ impl Mob {
             return false;
         }
         !check_sight || self.sees(w, Who::Player)
+    }
+    /// `Mob.setTarget`, with `Fox.setTarget`'s override: clearing a fox's
+    /// target ends its defending flag.
+    pub fn set_target(&mut self, target: Option<Who>) {
+        if self.species() == Species::Fox {
+            super::fox::set_target(self, target);
+        } else {
+            self.ai.target = target;
+        }
     }
 }
 
@@ -1376,7 +1391,7 @@ impl Goal for MeleeAttack {
             && t.is_player
             && t.creative
         {
-            m.ai.target = None;
+            m.set_target(None);
         }
         m.ai.aggressive = false;
         m.nav_stop();
@@ -1410,7 +1425,7 @@ impl Goal for MeleeAttack {
             } else if d > 256.0 {
                 self.recalc += 5;
             }
-            if !m.nav_move_to_entity(cx.w, self.path_target, 0, self.speed) {
+            if !m.nav_move_to_entity(cx.w, self.path_target, 1, self.speed) {
                 self.recalc += 15;
             }
             self.recalc = adjusted(true, self.recalc);
@@ -1519,6 +1534,10 @@ pub struct NearestTarget {
     /// A condition checked before anything else, by subclasses overriding
     /// `canUse` (SpiderTargetGoal: only in the dark).
     pub gate: Option<fn(&Mob, &MobWorld) -> bool>,
+    /// A condition on each candidate for subclasses narrowing the target
+    /// search box (`ShulkerDefenseAttackGoal.getTargetSearchArea` and its
+    /// team rule).
+    pub target_when: Option<fn(&Mob, &MobWorld, &Seen) -> bool>,
     /// The vanilla class name of a subclass (`Goal::name`).
     pub label: Option<&'static str>,
     found: Option<Who>,
@@ -1550,6 +1569,7 @@ impl NearestTarget {
             when: None,
             beyond_sqr: None,
             gate: None,
+            target_when: None,
             label: None,
             found: None,
             target_goal: TargetState {
@@ -1587,6 +1607,10 @@ impl NearestTarget {
     }
     pub fn gate(mut self, f: fn(&Mob, &MobWorld) -> bool) -> Self {
         self.gate = Some(f);
+        self
+    }
+    pub fn target_when(mut self, f: fn(&Mob, &MobWorld, &Seen) -> bool) -> Self {
+        self.target_when = Some(f);
         self
     }
     /// A subclass's name, e.g. `NearestAttackableWitchTargetGoal`.
@@ -1677,6 +1701,9 @@ impl Goal for NearestTarget {
                 let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
                 let id = m.id;
                 let attacker = m.species();
+                let target_when = self.target_when;
+                let mob: &Mob = m;
+                let w = cx.w;
                 let candidates: Vec<(u32, Vec3)> =
                     cx.w.nearby(pos, range, move |s| {
                         s.id != id
@@ -1687,6 +1714,7 @@ impl Goal for NearestTarget {
                                 Prey::Filter(f) => f(s),
                                 Prey::Player => false,
                             }
+                            && target_when.is_none_or(|f| f(mob, w, s))
                     })
                     .map(|s| (s.id, s.position))
                     .collect();
@@ -1711,11 +1739,11 @@ impl Goal for NearestTarget {
         target_continue(&mut self.target_goal, self.must_see, m, cx)
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.target = self.found;
+        m.set_target(self.found);
         self.target_goal.unseen = 0;
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.target = None;
+        m.set_target(None);
     }
 }
 /// HurtByTargetGoal (optionally alerting others of the same species).
@@ -1825,7 +1853,8 @@ impl Goal for HurtByTarget {
         target_continue(&mut self.st, true, m, cx)
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.ai.target = m.ai.last_hurt_by;
+        let target = m.ai.last_hurt_by;
+        m.set_target(target);
         self.timestamp = m.ai.last_hurt_by_time;
         self.st.unseen_memory = 300;
         self.st.unseen = 0;
@@ -1886,11 +1915,11 @@ impl Goal for HurtByTarget {
             }
         }
         if cub {
-            m.ai.target = None;
+            m.set_target(None);
         }
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.target = None;
+        m.set_target(None);
     }
 }
 /// What an AvoidEntityGoal flees from.
@@ -2285,6 +2314,7 @@ impl Goal for Breed {
                 parent: m.id,
                 partner: p.id,
                 llama,
+                egg_velocity: None,
             });
         }
     }
@@ -2581,7 +2611,9 @@ impl Goal for EatBlock {
         MOVE | LOOK | JUMP
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let chance = reduced(if m.is_baby() { 50 } else { 1000 });
+        // EatBlockGoal.canUse: `nextInt(isBaby() ? 50 : 1000)`, not a
+        // reducedTickDelay interval.
+        let chance = if m.is_baby() { 50 } else { 1000 };
         if m.random.next_int_bound(chance).unwrap_or(1) != 0 {
             return false;
         }
@@ -3138,6 +3170,32 @@ mod avoid_entity_targeting_tests {
             assert!(in_range, "the player is inside the plain distance range");
             assert!(picked, "the rabbit ignored a player in the open");
         }
+    }
+}
+
+#[cfg(test)]
+mod ravager_sight_tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_test_world};
+
+    /// `Ravager.hasLineOfSight`: a stunned (stunnedTick) or roaring
+    /// (roarTick) ravager sees nobody; biting (attackTick) does not blind it.
+    #[test]
+    fn a_stunned_or_roaring_ravager_sees_no_target() {
+        with_test_world(&[], |w, types| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(5.5, 64.0, 0.5)));
+            let kind = Arc::new(types.types["minecraft:ravager"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            assert!(m.sees(&w, Who::Player), "unharmed");
+            m.extra.counter = 10;
+            assert!(m.sees(&w, Who::Player), "biting still sees");
+            m.extra.counter2 = 40;
+            assert!(!m.sees(&w, Who::Player), "stunned");
+            m.extra.counter2 = 0;
+            m.extra.anim_ticks = 20;
+            assert!(!m.sees(&w, Who::Player), "roaring");
+        });
     }
 }
 

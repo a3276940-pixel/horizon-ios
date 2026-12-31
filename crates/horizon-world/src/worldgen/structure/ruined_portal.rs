@@ -1,6 +1,6 @@
 //! Ruined portals (RuinedPortalStructure, RuinedPortalPiece).
 use super::{
-    Mirror, Rotation, StructureResources,
+    BoundingBox, Mirror, Rotation, StructureResources,
     legacy::{
         HORIZONTAL, PieceContext, Result, TemplateHandler, TemplatePiece, direction_name, offset,
         opposite,
@@ -276,25 +276,28 @@ fn replaceable(c: &PieceContext<'_>, props: PortalProps, state: BlockStateId) ->
             .is_some_and(|t| t.contains(name))
         && (props.placement == Vertical::InNether || name != "minecraft:lava")
 }
-fn netherrack_or_magma(c: &mut PieceContext<'_>, props: PortalProps, pos: [i32; 3]) -> Result<()> {
-    let state = c.world.block(pos)?;
-    if replaceable(c, props, state) {
-        let block = if !props.cold && c.random.float() < 0.07 {
-            "magma_block"
-        } else {
-            "netherrack"
-        };
-        c.world.set(pos, c.state(block), 3)?;
-    }
+fn place_netherrack_or_magma(
+    c: &mut PieceContext<'_>,
+    props: PortalProps,
+    pos: [i32; 3],
+) -> Result<()> {
+    // RuinedPortalPiece.placeNetherrackOrMagma: always consumes the magma
+    // chance and writes, with no replaceability check.
+    let block = if !props.cold && c.random.float() < 0.07 {
+        "magma_block"
+    } else {
+        "netherrack"
+    };
+    c.world.set(pos, c.state(block), 3)?;
     Ok(())
 }
 fn drip_column(c: &mut PieceContext<'_>, props: PortalProps, mut pos: [i32; 3]) -> Result<()> {
-    netherrack_or_magma(c, props, pos)?;
+    place_netherrack_or_magma(c, props, pos)?;
     let mut remaining = 8;
     while remaining > 0 && c.random.float() < 0.5 {
         pos[1] -= 1;
         remaining -= 1;
-        netherrack_or_magma(c, props, pos)?;
+        place_netherrack_or_magma(c, props, pos)?;
     }
     Ok(())
 }
@@ -326,18 +329,9 @@ fn vines(c: &mut PieceContext<'_>, pos: [i32; 3]) -> Result<()> {
 fn random_horizontal_dyn(c: &mut PieceContext<'_>) -> Direction {
     HORIZONTAL[c.random.int(4) as usize]
 }
-/// RuinedPortalPiece.postProcess.
-pub fn post_process(piece: &TemplatePiece, c: &mut PieceContext<'_>) -> Result<()> {
-    let TemplateHandler::RuinedPortal(props) = piece.handler else {
-        return Ok(());
-    };
-    let b = piece.bounding_box;
-    if !c.chunk_box.is_inside(b.center()) {
-        return Ok(());
-    }
-    c.chunk_box.encapsulate(&b);
-    piece.place_at(c, piece.position, &[])?;
-    // spreadNetherrack
+/// `RuinedPortalPiece.spreadNetherrack`: only the top block of each column is
+/// guarded by `canBlockBeReplacedByNetherrackOrMagma`; the drip below is not.
+fn spread_netherrack(c: &mut PieceContext<'_>, props: PortalProps, b: BoundingBox) -> Result<()> {
     let follow = matches!(
         props.placement,
         Vertical::OnLandSurface | Vertical::OnOceanFloor
@@ -363,7 +357,7 @@ pub fn post_process(piece: &TemplatePiece, c: &mut PieceContext<'_>) -> Result<(
                 let pos = [x, y, z];
                 let state = c.world.block(pos)?;
                 if (y - b.min[1]).abs() <= 3 && replaceable(c, props, state) {
-                    netherrack_or_magma(c, props, pos)?;
+                    place_netherrack_or_magma(c, props, pos)?;
                     if props.overgrown {
                         leaves_above(c, pos)?;
                     }
@@ -372,6 +366,20 @@ pub fn post_process(piece: &TemplatePiece, c: &mut PieceContext<'_>) -> Result<(
             }
         }
     }
+    Ok(())
+}
+/// RuinedPortalPiece.postProcess.
+pub fn post_process(piece: &TemplatePiece, c: &mut PieceContext<'_>) -> Result<()> {
+    let TemplateHandler::RuinedPortal(props) = piece.handler else {
+        return Ok(());
+    };
+    let b = piece.bounding_box;
+    if !c.chunk_box.is_inside(b.center()) {
+        return Ok(());
+    }
+    c.chunk_box.encapsulate(&b);
+    piece.place_at(c, piece.position, &[])?;
+    spread_netherrack(c, props, b)?;
     // addNetherrackDripColumnsBelowPortal
     for x in b.min[0] + 1..b.max[0] {
         for z in b.min[2] + 1..b.max[2] {
@@ -419,5 +427,353 @@ impl PortalProps {
                 ]),
             ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        fluid::FluidState,
+        nbt::Compound,
+        registry::BlockRegistry,
+        worldgen::{
+            placement::PlacementQueryError,
+            structure::{
+                StateTransforms, StructureTemplate,
+                legacy::{PieceWorld, SolidRender},
+                processor::{PlaceSettings, ProcessorRandom},
+            },
+        },
+    };
+    use horizon_core::random::LegacyRandom;
+    use std::{collections::BTreeMap, path::Path};
+
+    fn registry() -> &'static BlockRegistry {
+        let names = [
+            "minecraft:air",
+            "minecraft:chest",
+            "minecraft:obsidian",
+            "minecraft:bedrock",
+            "minecraft:dirt",
+            "minecraft:lava",
+            "minecraft:netherrack",
+            "minecraft:magma_block",
+        ];
+        let mut rows = Vec::new();
+        let mut defaults = BTreeMap::new();
+        for name in names {
+            defaults.insert(name.to_owned(), rows.len() as i64);
+            let properties = if name == "minecraft:lava" {
+                serde_json::json!({"level": "0"})
+            } else {
+                serde_json::json!({})
+            };
+            rows.push(serde_json::json!([name, name.ends_with("air"), false, "",
+                {"id": name, "properties": properties}]));
+        }
+        let facts = serde_json::json!({"states": rows, "defaults": defaults});
+        Box::leak(Box::new(
+            BlockRegistry::from_facts_json(facts.to_string().as_bytes()).unwrap(),
+        ))
+    }
+
+    fn resources(registry: &'static BlockRegistry) -> StructureResources {
+        let tags = BTreeMap::from([(
+            "minecraft:features_cannot_replace".to_owned(),
+            vec!["minecraft:chest".to_owned(), "minecraft:bedrock".to_owned()],
+        )]);
+        StructureResources::new(
+            registry,
+            StateTransforms::default(),
+            Path::new("/nonexistent"),
+            BTreeMap::new(),
+            &tags,
+        )
+    }
+
+    /// A world of one block everywhere plus listed overrides, recording writes.
+    struct World {
+        registry: &'static BlockRegistry,
+        fill: BlockStateId,
+        blocks: BTreeMap<[i32; 3], BlockStateId>,
+        height: i32,
+        sets: Vec<([i32; 3], BlockStateId, i32)>,
+    }
+    impl World {
+        fn new(registry: &'static BlockRegistry, fill: &str) -> Self {
+            Self {
+                registry,
+                fill: registry.default_state(fill).unwrap(),
+                blocks: BTreeMap::new(),
+                height: 10,
+                sets: Vec::new(),
+            }
+        }
+        fn put(&mut self, pos: [i32; 3], name: &str) {
+            self.blocks
+                .insert(pos, self.registry.default_state(name).unwrap());
+        }
+        fn name_of(&self, state: BlockStateId) -> &str {
+            self.registry.state(state).map(|s| s.name.as_str()).unwrap()
+        }
+    }
+    impl PieceWorld for World {
+        fn block(&mut self, pos: [i32; 3]) -> Result<BlockStateId> {
+            Ok(self.blocks.get(&pos).copied().unwrap_or(self.fill))
+        }
+        fn set(&mut self, pos: [i32; 3], state: BlockStateId, flags: i32) -> Result<bool> {
+            self.sets.push((pos, state, flags));
+            self.blocks.insert(pos, state);
+            Ok(true)
+        }
+        fn fluid(&mut self, _: [i32; 3]) -> Result<FluidState> {
+            Ok(FluidState::EMPTY)
+        }
+        fn height(&mut self, _: HeightmapType, _: i32, _: i32) -> Result<i32> {
+            Ok(self.height)
+        }
+        fn min_y(&mut self) -> Result<i32> {
+            Ok(-64)
+        }
+        fn max_y(&mut self) -> Result<i32> {
+            Ok(384)
+        }
+        fn block_entity(&mut self, _: [i32; 3], _: Compound) -> Result<()> {
+            Ok(())
+        }
+        fn entity(&mut self, _: Compound) -> Result<()> {
+            Ok(())
+        }
+        fn post_process(&mut self, _: [i32; 3]) -> Result<()> {
+            Ok(())
+        }
+        fn fluid_tick(&mut self, _: [i32; 3], _: crate::fluid::FluidKind, _: i32) -> Result<()> {
+            Ok(())
+        }
+        fn seed(&mut self) -> Result<i64> {
+            Ok(0)
+        }
+        fn level_boolean(&mut self) -> Result<bool> {
+            Ok(false)
+        }
+        fn level_float(&mut self) -> Result<f32> {
+            Ok(0.0)
+        }
+        fn level_int(&mut self, _: i32) -> Result<i32> {
+            Ok(0)
+        }
+        fn sea_level(&mut self) -> Result<i32> {
+            Ok(63)
+        }
+        fn face_full(&mut self, _: [i32; 3], _: Direction) -> Result<bool> {
+            Ok(false)
+        }
+        fn face_sturdy(&mut self, _: [i32; 3], _: Direction) -> Result<bool> {
+            Ok(false)
+        }
+        fn center_sturdy(&mut self, _: [i32; 3], _: Direction) -> Result<bool> {
+            Ok(false)
+        }
+        fn biome(&mut self, _: [i32; 3]) -> Result<crate::worldgen::biome::BiomeId> {
+            Err(PlacementQueryError::Unavailable)
+        }
+        fn place_template(
+            &mut self,
+            _: &StructureResources,
+            _: &StructureTemplate,
+            _: [i32; 3],
+            _: [i32; 3],
+            _: &mut PlaceSettings<'_>,
+            _: &mut dyn ProcessorRandom,
+            _: i32,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+    }
+    struct NoSolid;
+    impl SolidRender for NoSolid {
+        fn solid_render(&self, _: BlockStateId) -> bool {
+            false
+        }
+    }
+
+    fn props(placement: Vertical, cold: bool) -> PortalProps {
+        PortalProps {
+            placement,
+            mossiness: 0.0,
+            air_pocket: false,
+            blackstone: false,
+            cold,
+            overgrown: false,
+            vines: false,
+        }
+    }
+
+    /// A seed whose first six floats drive a warm drip through two steps:
+    /// magma, continue, netherrack, continue, magma, stop.
+    fn two_step_seed() -> i64 {
+        (0i64..1_000_000)
+            .find(|&seed| {
+                let mut r = LegacyRandom::new(seed);
+                let [a, b, c, d, e, f] = std::array::from_fn(|_| r.next_float());
+                a < 0.07 && b < 0.5 && c >= 0.07 && d < 0.5 && e < 0.07 && f >= 0.5
+            })
+            .expect("a seed with the two-step drip draws")
+    }
+
+    /// A seed whose eight loop-condition floats are all below 0.5.
+    fn eight_step_seed() -> i64 {
+        (0i64..1_000_000)
+            .find(|&seed| {
+                let mut r = LegacyRandom::new(seed);
+                let mut ok = true;
+                for i in 0..17 {
+                    let f = r.next_float();
+                    ok &= i % 2 == 0 || f < 0.5;
+                }
+                ok
+            })
+            .expect("a seed with eight drip steps")
+    }
+
+    /// `RuinedPortalPiece.addNetherrackDripColumn` overwrites protected blocks
+    /// (obsidian, a features_cannot_replace chest) and consumes the magma
+    /// chance at each step.
+    #[test]
+    fn a_drip_column_overwrites_protected_blocks_and_draws_magma_chances() {
+        let registry = registry();
+        let resources = resources(registry);
+        let seed = two_step_seed();
+        let mut world = World::new(registry, "minecraft:air");
+        world.put([0, 0, 0], "minecraft:obsidian");
+        world.put([0, -1, 0], "minecraft:chest");
+        let mut random = LegacyRandom::new(seed);
+        {
+            let blocks = NoSolid;
+            let mut c = PieceContext {
+                world: &mut world,
+                resources: &resources,
+                blocks: &blocks,
+                random: &mut random,
+                chunk_box: BoundingBox::new([-32, -64, -32], [32, 384, 32]),
+                chunk: ChunkPos::new(0, 0),
+                reference: [0, 0, 0],
+            };
+            drip_column(&mut c, props(Vertical::OnLandSurface, false), [0, 0, 0]).unwrap();
+        }
+        let mut writes = Vec::new();
+        for (pos, state, flags) in &world.sets {
+            writes.push((*pos, world.name_of(*state).to_owned(), *flags));
+        }
+        assert_eq!(
+            writes,
+            vec![
+                ([0, 0, 0], "minecraft:magma_block".to_owned(), 3),
+                ([0, -1, 0], "minecraft:netherrack".to_owned(), 3),
+                ([0, -2, 0], "minecraft:magma_block".to_owned(), 3),
+            ]
+        );
+        // One magma roll per placed block and one continuation roll per step,
+        // including the roll that stops the loop: six draws, no more.
+        let mut expected = LegacyRandom::new(seed);
+        for _ in 0..6 {
+            expected.next_float();
+        }
+        assert_eq!(random.state(), expected.state());
+    }
+
+    /// A cold portal writes netherrack unconditionally and never draws a magma
+    /// chance.
+    #[test]
+    fn a_cold_portal_places_netherrack_without_a_magma_draw() {
+        let registry = registry();
+        let resources = resources(registry);
+        let mut world = World::new(registry, "minecraft:air");
+        world.put([1, 2, 3], "minecraft:obsidian");
+        let mut random = LegacyRandom::new(0);
+        let before = random.state();
+        {
+            let blocks = NoSolid;
+            let mut c = PieceContext {
+                world: &mut world,
+                resources: &resources,
+                blocks: &blocks,
+                random: &mut random,
+                chunk_box: BoundingBox::new([-32, -64, -32], [32, 384, 32]),
+                chunk: ChunkPos::new(0, 0),
+                reference: [0, 0, 0],
+            };
+            let p = props(Vertical::OnLandSurface, true);
+            place_netherrack_or_magma(&mut c, p, [1, 2, 3]).unwrap();
+        }
+        assert_eq!(world.sets.len(), 1);
+        assert_eq!(world.name_of(world.sets[0].1), "minecraft:netherrack");
+        assert_eq!(random.state(), before);
+    }
+
+    /// The drip runs at most eight blocks and draws no ninth continuation roll
+    /// once the count reaches zero.
+    #[test]
+    fn a_drip_column_stops_after_eight_steps() {
+        let registry = registry();
+        let resources = resources(registry);
+        let seed = eight_step_seed();
+        let mut world = World::new(registry, "minecraft:air");
+        let mut random = LegacyRandom::new(seed);
+        {
+            let blocks = NoSolid;
+            let mut c = PieceContext {
+                world: &mut world,
+                resources: &resources,
+                blocks: &blocks,
+                random: &mut random,
+                chunk_box: BoundingBox::new([-32, -64, -32], [32, 384, 32]),
+                chunk: ChunkPos::new(0, 0),
+                reference: [0, 0, 0],
+            };
+            drip_column(&mut c, props(Vertical::OnLandSurface, false), [0, 11, 0]).unwrap();
+        }
+        let positions: Vec<[i32; 3]> = world.sets.iter().map(|(pos, _, _)| *pos).collect();
+        assert_eq!(
+            positions,
+            (0..=8i32).map(|d| [0, 11 - d, 0]).collect::<Vec<_>>()
+        );
+        let mut expected = LegacyRandom::new(seed);
+        for _ in 0..17 {
+            expected.next_float();
+        }
+        assert_eq!(random.state(), expected.state());
+    }
+
+    /// `spreadNetherrack` still guards only the top block: air, obsidian and a
+    /// features_cannot_replace block are left alone, dirt is replaced.
+    #[test]
+    fn spread_netherrack_skips_non_replaceable_top_blocks() {
+        let registry = registry();
+        let resources = resources(registry);
+        let b = BoundingBox::new([0, 9, 0], [0, 9, 0]);
+        let run = |fill: &str| {
+            let mut world = World::new(registry, fill);
+            let mut random = LegacyRandom::new(1);
+            {
+                let blocks = NoSolid;
+                let mut c = PieceContext {
+                    world: &mut world,
+                    resources: &resources,
+                    blocks: &blocks,
+                    random: &mut random,
+                    chunk_box: BoundingBox::new([-32, -64, -32], [32, 384, 32]),
+                    chunk: ChunkPos::new(0, 0),
+                    reference: [0, 0, 0],
+                };
+                spread_netherrack(&mut c, props(Vertical::OnLandSurface, false), b).unwrap();
+            }
+            world.sets
+        };
+        for fill in ["minecraft:air", "minecraft:obsidian", "minecraft:bedrock"] {
+            assert!(run(fill).is_empty(), "{fill} was replaced");
+        }
+        assert!(!run("minecraft:dirt").is_empty());
     }
 }

@@ -47,6 +47,12 @@ impl Game<'_> {
     ) -> bool {
         let (yaw, pitch) = rotation;
         let id = id as u32;
+        if kind == "minecraft:warden"
+            && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
+        {
+            // Warden.recreateFromPacket: data 1 is the emerging pose.
+            horizon_client::mobs::warden::recreate_from_packet(m, data);
+        }
         let at = Vec3::new(position[0], position[1], position[2]);
         let block = position.map(|v| v.floor() as i32);
         self.remove_remote_object(id);

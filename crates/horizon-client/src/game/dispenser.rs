@@ -138,27 +138,18 @@ enum Target {
 /// (`RandomSupport.generateUniqueSeed`). Draws of an entity's own random never
 /// touch the level's stream.
 pub(super) fn entity_random() -> LegacyRandom {
-    use std::sync::atomic::{AtomicI64, Ordering};
-    static UNIQUIFIER: AtomicI64 = AtomicI64::new(8_682_522_807_148_012);
-    const STEP: i64 = 1_181_783_497_276_652_981;
-    // seedUniquifier.updateAndGet(s -> s * STEP)
-    let mut current = UNIQUIFIER.load(Ordering::Relaxed);
-    let seed = loop {
-        let next = current.wrapping_mul(STEP);
-        match UNIQUIFIER.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            Ok(_) => break next,
-            Err(actual) => current = actual,
-        }
-    };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i64);
-    LegacyRandom::new(seed ^ nanos)
+    LegacyRandom::unseeded()
 }
 /// `new ItemEntity(level, x, y, z, stack)`'s motion, from the item's own random.
 pub(super) fn new_item_motion() -> [f64; 3] {
     let mut r = entity_random();
+    let x = r.next_double() * 0.2 - 0.1;
+    let z = r.next_double() * 0.2 - 0.1;
+    [x, 0.2, z]
+}
+/// `new ItemEntity(level, x, y, z, stack)`'s motion in 1.21.5: two draws
+/// from the level random (the 8-argument constructor takes the motion instead).
+pub(super) fn item_motion(r: &mut impl RandomSource) -> [f64; 3] {
     let x = r.next_double() * 0.2 - 0.1;
     let z = r.next_double() * 0.2 - 0.1;
     [x, 0.2, z]
@@ -248,11 +239,10 @@ fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
     let grown = m.alive() && !m.is_baby();
     match s {
         Species::Pig | Species::Strider if slot == Slot::Saddle => grown,
-        Species::Horse
-        | Species::SkeletonHorse
-        | Species::ZombieHorse
-        | Species::Llama
-        | Species::TraderLlama => true,
+        Species::Horse | Species::Llama | Species::TraderLlama => true,
+        Species::SkeletonHorse | Species::ZombieHorse => {
+            slot != Slot::Saddle || (grown && m.extra.tame)
+        }
         _ if equine(s) && slot == Slot::Saddle => grown && m.extra.tame,
         _ if horizon_client::mobs::nautilus::is_nautilus(s)
             && matches!(slot, Slot::Saddle | Slot::Body) =>
@@ -391,13 +381,13 @@ impl Game<'_> {
             // LevelEventHandler runs on the client: its pitch draws come from
             // the client level's random, never the server stream.
             1018 => {
-                let r = self.particles.random();
+                let r = self.particles.level_random();
                 let pitch = (r.next_float() - r.next_float()) * 0.2 + 1.0;
                 self.audio
                     .play("minecraft:entity.blaze.shoot", Some(c), 2.0, pitch);
             }
             1051 => {
-                let pitch = 0.4 / (self.particles.random().next_float() * 0.4 + 0.8);
+                let pitch = 0.4 / (self.particles.level_random().next_float() * 0.4 + 0.8);
                 self.audio
                     .play("minecraft:entity.wind_charge.throw", Some(c), 0.5, pitch);
             }
@@ -480,6 +470,10 @@ impl Game<'_> {
         let p = Self::dispense_position(pos, facing, 0.7, [0.0; 3]);
         let mut at = [p.x, p.y, p.z];
         at[1] -= if s[1] != 0 { 0.125 } else { 0.156_25 };
+        // `new ItemEntity(level, x, y, z, stack)` draws its initial (unused)
+        // motion from the level random before spawnItem sets the real one.
+        self.world.random.next_double();
+        self.world.random.next_double();
         let r = &mut self.world.random;
         let pow = r.next_double() * 0.1 + 0.2;
         let spread = 0.017_227_5 * f64::from(accuracy);
@@ -832,6 +826,12 @@ impl Game<'_> {
             f64::from(p.2) + 0.5,
         ];
         let id = self.spawn_mob(&name, at, true)?;
+        super::server_mods::lifetime::on_spawned_mob(
+            self,
+            id,
+            horizon_server_mods::tis_lifetime::SpawnReason::Dispensed,
+            None,
+        );
         // finalizeSpawn's riders (chicken jockeys, spider jockeys...) come
         // with a dispensed mob as with any spawn that is not natural.
         self.spawn_jockeys(id, false);
@@ -1153,7 +1153,7 @@ impl Game<'_> {
         let _ = self.world.random.next_float();
         self.next_entity += 1;
         let mut stand =
-            horizon_client::entities::ArmorStand::new(self.next_entity, foot, y_rot(facing));
+            horizon_client::entities::ArmorStand::new(self.next_entity.get(), foot, y_rot(facing));
         // Entity.applyImplicitComponents: a name from an anvil names the stand.
         if let Some(name) = stack.custom_name() {
             stand.custom_name = Some(horizon_client::text::Text::literal(name));
@@ -1215,7 +1215,7 @@ impl Game<'_> {
         }
         self.next_entity += 1;
         let mut boat = super::boats::Boat::new(
-            self.next_entity,
+            self.next_entity.get(),
             wood.as_str().into(),
             Vec3::new(x, y + y_offset, z),
             y_rot(facing),
@@ -1265,7 +1265,7 @@ impl Game<'_> {
         };
         self.next_entity += 1;
         let cart = super::minecarts::Minecart::new(
-            self.next_entity,
+            self.next_entity.get(),
             kind,
             Vec3::new(x, base_y + y_offset, z),
         );
@@ -1433,6 +1433,8 @@ impl Game<'_> {
             } else {
                 success = false;
             }
+        } else {
+            success = false;
         }
         let event = if success { CLICK } else { FAIL };
         if success {
@@ -1813,7 +1815,9 @@ impl Game<'_> {
         y_offset: f64,
         stack: ItemStack,
     ) -> [f64; 3] {
-        let v = new_item_motion();
+        // 1.21.5's ItemEntity(level, x, y, z, stack) draws its initial
+        // motion from the level random.
+        let v = item_motion(&mut self.world.random);
         self.spawn_item(stack, [at.x, at.y + y_offset, at.z], v, 10);
         v
     }
@@ -1827,6 +1831,11 @@ impl Game<'_> {
             self.mobs[index].id,
             super::native_hooks::mob_kind(&self.mobs[index]),
         );
+        let old_kind_id = self.mobs[index].kind.id.clone();
+        let old_pos = {
+            let p = self.mobs[index].position;
+            [p.x, p.y, p.z]
+        };
         // LivingConversionEvent.Pre: a canceled conversion leaves the mob.
         let mut cancel = false;
         self.native_living_conversion_pre(old_id, &old_kind, kind, &mut cancel);
@@ -1835,7 +1844,7 @@ impl Game<'_> {
         }
         let old = &self.mobs[index];
         self.next_entity += 1;
-        let mut mob = Mob::new(self.next_entity, t, old.position, old.yaw);
+        let mut mob = Mob::new(self.next_entity.get(), t, old.position, old.yaw);
         mob.previous = old.previous;
         mob.head_yaw = old.head_yaw;
         mob.body_yaw = old.body_yaw;
@@ -1862,11 +1871,25 @@ impl Game<'_> {
             *slot = None;
         }
         let id = mob.id;
+        let new_kind = mob.kind.id.clone();
         self.mobs[index].removed = true;
         self.mobs.push(mob);
         self.native_mobs_joined(self.mobs.len() - 1, false);
         self.native_entity_transform(old_id, &old_kind, id, kind);
         self.native_living_conversion_post(old_id, &old_kind, id, kind);
+        super::server_mods::lifetime::on_remove(
+            old_id,
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::RemovalReason::MobConversion(new_kind.clone()),
+            Some(old_pos),
+        );
+        super::server_mods::lifetime::on_spawn(
+            id,
+            &new_kind,
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::SpawnReason::MobConversion(old_kind_id),
+            Some(old_pos),
+        );
         Some(id)
     }
     /// `ShearsDispenseItemBehavior.tryShearEntity`: the first live, ready
@@ -2132,12 +2155,6 @@ impl Game<'_> {
                 data: 0,
             });
         self.process_level_events()?;
-        self.audio.play(
-            "minecraft:item.honeycomb.wax_on",
-            Some(Self::center(target)),
-            1.0,
-            1.0,
-        );
         Ok((shrink(stack), CLICK))
     }
     fn dispense_potion(
@@ -2149,7 +2166,9 @@ impl Game<'_> {
         let target = offset(pos, facing);
         let water = stack.potion() == Some("minecraft:water");
         let name = self.dispenser_block_name(target);
-        if !water || !self.in_block_tag("minecraft:convertible_to_mud", &name) {
+        let convertible = self.in_block_tag("minecraft:convertible_to_mud", &name)
+            || self.in_block_tag("minecraft:convertable_to_mud", &name);
+        if !water || !convertible {
             // The inner default behaviour dispenses, then the potion's own
             // events play on top.
             return Ok((self.dispense_default(pos, facing, stack), CLICK));
@@ -2182,28 +2201,35 @@ impl Game<'_> {
         ))
     }
 }
-/// A tipped arrow's lasting effect at an eighth of the potion's duration
-/// (`Arrow.doPostHurtEffects`).
+/// A tipped arrow's (or a potion-content arrow's) lasting effect: the first
+/// non-instant effect of its `minecraft:potion_contents`, scaled by the
+/// stack's `potion_duration_scale` (1/8 for a tipped arrow, 1 for a plain
+/// arrow, or the stack's `minecraft:potion_duration_scale` component).
 pub(super) fn tipped_effect(stack: &ItemStack) -> Option<(&'static str, i32)> {
-    stack
-        .potion()
-        .and_then(horizon_client::brewing::potion)
-        .and_then(|def| {
-            def.effects
-                .iter()
-                .find(|(id, _, _)| !horizon_client::brewing::effect(id).is_some_and(|e| e.instant))
-                .map(|(id, duration, _)| {
-                    (
-                        horizon_client::brewing::namespaced(id),
-                        (duration / 8).max(1),
-                    )
-                })
-        })
+    horizon_client::entity_nbt::item_arrow_effect(stack)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_core::random::{LegacyRandom, RandomSource};
+
+    #[test]
+    fn item_motion_draws_two_level_random_doubles() {
+        let mut r = LegacyRandom::new(123_456_789);
+        let motion = item_motion(&mut r);
+        // java.util.Random(123456789): nextDouble() = 0.664038103272266,
+        // 0.45695178590520646; nextLong() = 7203573180470058788.
+        assert_eq!(
+            motion.map(f64::to_bits),
+            [
+                0x3fa0_cc29_138a_7880,
+                0x3fc9_9999_9999_999a,
+                0xbf81_a1ee_b2b3_8bc0
+            ]
+        );
+        assert_eq!(r.next_long(), 7_203_573_180_470_058_788);
+    }
 
     #[test]
     fn mod_dispenser_answers_preserve_fallback_and_own_consumption() {

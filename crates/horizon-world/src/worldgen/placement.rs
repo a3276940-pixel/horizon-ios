@@ -117,12 +117,10 @@ impl PlacementModifier {
         let kind = identifier(&serde_json::from_str::<String>(
             required(&object, "type")?.get(),
         )?)?;
-        let provider = |name, min, max| {
+        let provider = |name, min, max| -> Result<IntProvider, DecodeError> {
             let value = IntProvider::from_json(required(&object, name)?.get())?;
-            let bounds = value.bounds();
-            if bounds[0] < min || bounds[1] > max {
-                return Err(DecodeError::Field("placement provider bounds"));
-            }
+            IntProvider::validate(min, max, &value)
+                .map_err(|_| DecodeError::Field("placement provider bounds"))?;
             Ok(value)
         };
         let heightmap = || {
@@ -203,7 +201,7 @@ impl PlacementModifier {
             "minecraft:count_on_every_layer" => {
                 Ok(Self::CountOnEveryLayer(provider("count", 0, 256)?))
             }
-            "minecraft:count" => Ok(Self::Count(provider("count", 0, 4096)?)),
+            "minecraft:count" => Ok(Self::Count(provider("count", 0, 256)?)),
             "minecraft:in_square" => Ok(Self::InSquare),
             "minecraft:cuboid" => Ok(Self::Cuboid {
                 xz_size: provider("xz_size", 1, 16)?,
@@ -222,6 +220,12 @@ impl PlacementModifier {
                 provider("y", -16, 16)?,
                 provider("z", -16, 16)?,
             ])),
+            // 1.21.5's random_offset draws x and z from one provider, in x, y, z order.
+            "minecraft:random_offset" => {
+                let xz = provider("xz_spread", -16, 16)?;
+                let y = provider("y_spread", -16, 16)?;
+                Ok(Self::Offset([xz.clone(), y, xz]))
+            }
             "minecraft:height_range" => Ok(Self::HeightRange(HeightProvider::from_json(
                 required(&object, "height")?.get(),
             )?)),
@@ -291,10 +295,7 @@ impl PlacementModifier {
                 factor,
                 offset,
             } => {
-                let noise = f64::from(biome_info_noise(
-                    f64::from(x) / factor,
-                    f64::from(z) / factor,
-                ));
+                let noise = biome_info_noise(f64::from(x) / factor, f64::from(z) / factor);
                 Some(((noise + offset) * f64::from(*ratio)).ceil() as i32)
             }
             Self::NoiseThresholdCount {
@@ -302,7 +303,7 @@ impl PlacementModifier {
                 below,
                 above,
             } => {
-                let noise = f64::from(biome_info_noise(f64::from(x) / 200., f64::from(z) / 200.));
+                let noise = biome_info_noise(f64::from(x) / 200., f64::from(z) / 200.);
                 Some(if noise < *level { *below } else { *above })
             }
             _ => None,
@@ -501,5 +502,34 @@ impl PlacementModifier {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_placement_codec_bounds_are_0_to_256() {
+        assert!(PlacementModifier::from_json(r#"{"type":"minecraft:count","count":0}"#).is_ok());
+        assert!(PlacementModifier::from_json(r#"{"type":"minecraft:count","count":256}"#).is_ok());
+        assert!(PlacementModifier::from_json(r#"{"type":"minecraft:count","count":257}"#).is_err());
+        assert!(PlacementModifier::from_json(r#"{"type":"minecraft:count","count":-1}"#).is_err());
+        let range = r#"{"type":"minecraft:count","count":{"type":"minecraft:uniform","min_inclusive":0,"max_inclusive":256}}"#;
+        assert!(PlacementModifier::from_json(range).is_ok());
+        let out = r#"{"type":"minecraft:count","count":{"type":"minecraft:uniform","min_inclusive":0,"max_inclusive":257}}"#;
+        assert!(PlacementModifier::from_json(out).is_err());
+    }
+
+    #[test]
+    fn count_on_every_layer_and_offset_bounds() {
+        let layer = |n| format!(r#"{{"type":"minecraft:count_on_every_layer","count":{n}}}"#);
+        assert!(PlacementModifier::from_json(&layer(256)).is_ok());
+        assert!(PlacementModifier::from_json(&layer(257)).is_err());
+        let offset = |n| format!(r#"{{"type":"minecraft:offset","x":{n},"y":0,"z":0}}"#);
+        assert!(PlacementModifier::from_json(&offset(-16)).is_ok());
+        assert!(PlacementModifier::from_json(&offset(16)).is_ok());
+        assert!(PlacementModifier::from_json(&offset(-17)).is_err());
+        assert!(PlacementModifier::from_json(&offset(17)).is_err());
     }
 }

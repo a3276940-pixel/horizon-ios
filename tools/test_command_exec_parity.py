@@ -11,7 +11,8 @@ italic, underlined, strikethrough, obfuscated) together with the results the
 command reported to the player's CommandResultCallback. World, entity and item
 changes are observed through probe commands whose feedback reports them
 (execute if, clear with a zero count, data get, scoreboard queries...).
-Messages that depend on time or a random UUID are compared after masking.
+Messages that depend on time, a random UUID or 1.21.5 HashMap NBT compound key
+order are compared after masking.
 Direct falling-block probes also compare the physical entities in each level,
 independently of the command selector's support for those entity types.
 """
@@ -44,12 +45,14 @@ def install_datapack_fixtures(world, predicates, functions, jar, advancements=No
         return
     with zipfile.ZipFile(jar) as archive:
         version = json.loads(archive.read('version.json'))['pack_version']
-    # 1.21.5: one integer pack format (26.x has data_major/data_minor and min/max_format).
+    # 1.21.5 uses one integer data pack format (26.x splits data major/minor).
     fmt = [version['data'], 0]
     pack = world / 'datapacks' / 'command-selector-fixture'
     pack.mkdir(parents=True, exist_ok=True)
     (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
         'description': 'Command execution fixtures', 'pack_format': fmt[0]}}), encoding='utf-8')
+    # 1.21.5 loot conditions use the "condition" discriminator (entity predicate
+    # type is plain "type"); the corpus emits 1.21.5 keys directly.
     for identifier, predicate in predicates.items():
         namespace, path = identifier.split(':', 1)
         target = pack / 'data' / namespace / 'predicate' / (path + '.json')
@@ -88,17 +91,17 @@ def main():
     parser.add_argument('--advancement-loot-named-diagnostic', action='store_true',
                         help='retain the separate named world-loot registry-admission diagnostic')
     parser.add_argument('--pot-string-sherd-diagnostic', action='store_true',
-                        help='use string sherd input in the pot data group (known separate codec gap)')
+                        help='use the historical single-string sherd diagnostic (1.21.5 reads four item ids)')
     parser.add_argument('--limit', type=int, default=40, help='print at most this many mismatches')
     parser.add_argument('--allow-gaps', action='store_true', help='report mismatches without failing')
     parser.add_argument('--only', help='run only corpus groups whose name contains this')
     parser.add_argument('--array-storage-diagnostic', action='store_true',
                         help='run all numeric-array edit cases, including the known wildcard/string storage side effects')
     parser.add_argument('--sulfur-power-load-diagnostic', action='store_true',
-                        help='retain the immediate-load powered sulfur cube H249 diagnostic')
+                        help='26.3-only: retain the immediate-load powered sulfur cube H249 diagnostic')
     parser.add_argument('--binary', type=Path, help='use an already built Horizon game instead of building it')
     parser.add_argument('--slot-codec-diagnostic', action='store_true',
-                        help='retain the separate invalid inline slot-range codec diagnostic')
+                        help='26.3-only: retain the structured inline slot-range codec diagnostic')
     parser.add_argument('--work-dir', type=Path, help='isolated scratch output directory')
     parser.add_argument('--loaded-fixture', action='store_true', help='pin actual view/simulation2 and use real player tickets')
     parser.add_argument('--loaded-block-diagnostic', action='store_true', help='retain separate FULL block-access observations')
@@ -190,6 +193,7 @@ def main():
                   ('numeric array edits with storage side effects',
                    corpus_module.numeric_array_edits(include_storage_side_effects=True))]
     if args.sulfur_power_load_diagnostic:
+        # 26.3-only diagnostic: 1.21.5 has no sulfur_cube entity.
         groups = [('setup', corpus_module.group_setup()),
                   ('sulfur powered-load diagnostic', corpus_module.sulfur_cube_fuse_ticks(True))]
     if args.mob_quad_fixture:
@@ -244,6 +248,7 @@ def main():
     if args.only:
         groups = [g for g in groups if args.only in g[0] or g[0] == 'setup']
     if args.slot_codec_diagnostic:
+        # 26.3-only diagnostic: 1.21.5 has no structured slot source syntax.
         groups.append(('slot source codec diagnostic', [corpus_module.cmd(
             '/item fill block 4 200 4 {type:"minecraft:slot_range",slots:"container.99"} with diamond')]))
     if any(name in isolated_reinforcements for name, _ in groups) and sum(name != 'setup' for name, _ in groups) != 1:
@@ -311,8 +316,8 @@ def main():
     rust_dir.mkdir()
     install_datapack_fixtures(rust_dir / 'saves/harness', predicates, functions, jars['server'], advancements, loot_tables, recipes=recipes)
     if any(op['op'] == 'crafter_max_map_fixture' for op in script):
-        source = vanilla_dir / 'universe/harness/data/minecraft/maps/31.dat'
-        target = rust_dir / 'saves/harness/data/minecraft/maps/31.dat'
+        source = vanilla_dir / 'universe/harness/data/map_31.dat'
+        target = rust_dir / 'saves/harness/data/map_31.dat'
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     # The oracle's Services resolve no profile (/fetchprofile fails on the next tick): the game gets no services
@@ -422,8 +427,217 @@ MASKS = [
 GAMERULES = re.compile(r'/gamerule \(([^)]*)\)')
 
 
+def _parse_snbt_string(pairs, pos):
+    quote = pairs[pos][0]
+    start = pos
+    pos += 1
+    chars = []
+    while pos < len(pairs):
+        ch = pairs[pos][0]
+        if ch == '\\':
+            if pos + 1 >= len(pairs):
+                raise ValueError('unterminated escape')
+            escape = pairs[pos + 1][0]
+            if escape == 'u' and pos + 5 < len(pairs):
+                digits = ''.join(pairs[pos + offset][0] for offset in range(2, 6))
+                chars.append(chr(int(digits, 16)))
+                pos += 6
+            else:
+                chars.append({'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}.get(escape, escape))
+                pos += 2
+            continue
+        if ch == quote:
+            pos += 1
+            return pairs[start:pos], pos, ''.join(chars)
+        chars.append(ch)
+        pos += 1
+    raise ValueError('unterminated string')
+
+
+def _parse_snbt_primitive(pairs, pos):
+    start = pos
+    while pos < len(pairs) and pairs[pos][0] not in ',]}:{[ \t\r\n':
+        pos += 1
+    if pos == start:
+        raise ValueError('missing primitive')
+    return pairs[start:pos], pos
+
+
+def _parse_snbt_value(pairs, pos):
+    if pos >= len(pairs):
+        raise ValueError('missing value')
+    ch = pairs[pos][0]
+    if ch == '{':
+        return _parse_snbt_compound(pairs, pos)
+    if ch == '[':
+        return _parse_snbt_list(pairs, pos)
+    if ch in ('"', "'"):
+        start = pos
+        _, pos, _ = _parse_snbt_string(pairs, pos)
+        return pairs[start:pos], pos
+    return _parse_snbt_primitive(pairs, pos)
+
+
+def _parse_snbt_compound(pairs, pos):
+    n = len(pairs)
+    result = [pairs[pos]]
+    pos += 1
+    while pos < n and pairs[pos][0] in ' \t\r\n':
+        result.append(pairs[pos])
+        pos += 1
+    if pos < n and pairs[pos][0] == '}':
+        result.append(pairs[pos])
+        return result, pos + 1
+    entries = []
+    separators = []
+    trailing = []
+    while True:
+        if pos >= n:
+            raise ValueError('unterminated compound')
+        if pairs[pos][0] in ('"', "'"):
+            key_start = pos
+            _, pos, key = _parse_snbt_string(pairs, pos)
+            key_pairs = pairs[key_start:pos]
+        else:
+            key_start = pos
+            while pos < n and pairs[pos][0] not in ': \t\r\n':
+                pos += 1
+            if pos == key_start:
+                raise ValueError('empty key')
+            key_pairs = pairs[key_start:pos]
+            key = ''.join(pair[0] for pair in key_pairs)
+        colon = []
+        while pos < n and pairs[pos][0] in ' \t\r\n':
+            colon.append(pairs[pos])
+            pos += 1
+        if pos >= n or pairs[pos][0] != ':':
+            raise ValueError('missing colon')
+        colon.append(pairs[pos])
+        pos += 1
+        while pos < n and pairs[pos][0] in ' \t\r\n':
+            colon.append(pairs[pos])
+            pos += 1
+        value, pos = _parse_snbt_value(pairs, pos)
+        entries.append((key, key_pairs + colon + value))
+        after = []
+        while pos < n and pairs[pos][0] in ' \t\r\n':
+            after.append(pairs[pos])
+            pos += 1
+        if pos >= n:
+            raise ValueError('unterminated compound')
+        if pairs[pos][0] == ',':
+            separator = after + [pairs[pos]]
+            pos += 1
+            while pos < n and pairs[pos][0] in ' \t\r\n':
+                separator.append(pairs[pos])
+                pos += 1
+            separators.append(separator)
+            continue
+        if pairs[pos][0] == '}':
+            trailing = after
+            close = pairs[pos]
+            pos += 1
+            break
+        raise ValueError('bad compound separator')
+    order = sorted(range(len(entries)), key=lambda index: entries[index][0])
+    separator = separators[0] if separators else []
+    for index, original in enumerate(order):
+        if index:
+            result.extend(separator)
+        result.extend(entries[original][1])
+    result.extend(trailing)
+    result.append(close)
+    return result, pos
+
+
+def _parse_snbt_list(pairs, pos):
+    n = len(pairs)
+    result = [pairs[pos]]
+    pos += 1
+    while pos < n and pairs[pos][0] in ' \t\r\n':
+        result.append(pairs[pos])
+        pos += 1
+    if pos + 1 < n and pairs[pos][0] in 'BIL' and pairs[pos + 1][0] == ';':
+        result.append(pairs[pos])
+        result.append(pairs[pos + 1])
+        pos += 2
+        while True:
+            while pos < n and pairs[pos][0] in ' \t\r\n':
+                result.append(pairs[pos])
+                pos += 1
+            if pos >= n:
+                raise ValueError('unterminated typed array')
+            if pairs[pos][0] == ']':
+                result.append(pairs[pos])
+                return result, pos + 1
+            if pairs[pos][0] == ',':
+                result.append(pairs[pos])
+                pos += 1
+                continue
+            element, pos = _parse_snbt_primitive(pairs, pos)
+            result.extend(element)
+    if pos < n and pairs[pos][0] == ']':
+        result.append(pairs[pos])
+        return result, pos + 1
+    while True:
+        if pos >= n:
+            raise ValueError('unterminated list')
+        element, pos = _parse_snbt_value(pairs, pos)
+        result.extend(element)
+        while pos < n and pairs[pos][0] in ' \t\r\n':
+            result.append(pairs[pos])
+            pos += 1
+        if pos >= n:
+            raise ValueError('unterminated list')
+        if pairs[pos][0] == ',':
+            result.append(pairs[pos])
+            pos += 1
+            while pos < n and pairs[pos][0] in ' \t\r\n':
+                result.append(pairs[pos])
+                pos += 1
+            continue
+        if pairs[pos][0] == ']':
+            result.append(pairs[pos])
+            return result, pos + 1
+        raise ValueError('bad list separator')
+
+
+def canonical_data_get_line(spans):
+    """Sort compound keys recursively in a data get SNBT response.
+
+    1.21.5 CompoundTag iterates a HashMap, so its printed key order is JVM hash
+    order; Horizon prints a deterministic order. Values, list/array order and
+    every character's style stay intact (span runs only merge equal styles).
+    """
+    text = ''.join(span[0] for span in spans)
+    start = None
+    for marker in (' has the following entity data: ',
+                   ' has the following block data: ',
+                   ' has the following contents: '):
+        index = text.find(marker)
+        if index >= 0:
+            start = index + len(marker)
+            break
+    if start is None:
+        return spans
+    pairs = [(ch, style) for chunk, style in spans for ch in chunk]
+    try:
+        canonical, end = _parse_snbt_value(pairs, start)
+    except (IndexError, ValueError):
+        return spans
+    result = []
+    for ch, style in pairs[:start] + canonical + pairs[end:]:
+        if result and result[-1][1] == style:
+            result[-1][0] += ch
+        else:
+            result.append([ch, style])
+    return result
+
+
 def masked(record):
-    text = json.dumps(record['messages'], ensure_ascii=False)
+    # Canonicalize data get SNBT compound key order before comparing messages.
+    messages = [canonical_data_get_line(line) for line in record['messages']]
+    text = json.dumps(messages, ensure_ascii=False)
     # GameRuleCommand registers the rules in identity-hash order, different
     # in every JVM: compare /help's gamerule alternatives as a set.
     text = GAMERULES.sub(lambda m: '/gamerule (' + '|'.join(sorted(m.group(1).split('|'))) + ')', text)

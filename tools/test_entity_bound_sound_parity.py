@@ -22,7 +22,11 @@ except ImportError:
 
 def main():
     lock, directory = lab.config()
-    manifest, client = lab.import_client(lock, directory)
+    manifest, _client = lab.import_client(lock, directory)
+    named = lab.named_jars(directory)
+    if named is None:
+        raise FileNotFoundError('Missing Mojang-named 1.21.5 client jar; run horizon-prepare first')
+    client = named['client']
     native_paths = {v['downloads']['artifact']['path'] for v in manifest['libraries']
                     if v['name'].split(':')[-1].startswith('natives-')}
     audio_natives = {v['downloads']['artifact']['path'] for v in manifest['libraries']
@@ -35,6 +39,9 @@ def main():
         if not cached.is_file() or lab.digest(cached, 'sha1') != artifact['sha1']:
             cached = lab.import_library(artifact, directory / 'libraries/client')
         libraries.append(cached)
+    jsr305 = directory / 'remap' / 'jsr305-3.0.2.jar'
+    if jsr305.is_file():
+        libraries.append(jsr305)
 
     build = lab.LOCAL / 'rust-entity-bound-sound'
     build.mkdir(parents=True, exist_ok=True)

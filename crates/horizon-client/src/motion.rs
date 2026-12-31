@@ -123,7 +123,6 @@ impl MotionResources {
             assets.registry,
             &tag("minecraft:trapdoors")?,
             &tag("minecraft:climbable")?,
-            &tag("minecraft:can_glide_through")?,
         )?;
         Ok(Self {
             landing: crate::landing::load(root, &properties)?,
@@ -349,6 +348,9 @@ pub struct PlayerMotion {
     /// spin. The damage stays until the game has dealt the hit.
     pub auto_spin_attack_ticks: i32,
     pub auto_spin_attack_dmg: f32,
+    /// `LivingEntity.autoSpinAttackItemStack`: the stack the spin started
+    /// with, answered by `Player.getWeaponItem` while the spin is active.
+    pub auto_spin_attack_item: Option<crate::items::ItemStack>,
     /// The living entities the game put near a spinning player (id, box).
     pub spin_targets: Vec<(u32, Aabb)>,
     /// The entity the spin touched this tick (`doAutoAttackOnTouch`).
@@ -583,6 +585,7 @@ impl PlayerMotion {
             location_effects: LocationEffects::default(),
             auto_spin_attack_ticks: 0,
             auto_spin_attack_dmg: 0.0,
+            auto_spin_attack_item: None,
             spin_targets: Vec::new(),
             spin_hit: None,
             sprinting: false,
@@ -1072,7 +1075,8 @@ impl MotionWorld<'_, '_, '_> {
     }
     /// `Player.onClimbable` (never while flying) over `LivingEntity.onClimbable`
     /// at the player's feet: the climbable tag or an open trapdoor above a
-    /// matching ladder. It remembers the block.
+    /// matching ladder. It remembers the block. 1.21.5 has no exception for a
+    /// gliding player.
     pub fn climbable(&mut self) -> Result<bool> {
         if self.player.flying {
             return Ok(false);
@@ -1434,6 +1438,10 @@ impl MotionWorld<'_, '_, '_> {
         let (position, ground, collision) = (p.position, p.ground, p.collision);
         let (history, fall_distance, steps) = (p.history.clone(), p.fall_distance, p.steps);
         let events = p.events.len();
+        // The copy's landing must not end the wind charge impulse context:
+        // a burst at jump touchdown launches the real player, whose landing
+        // still measures from the impact point (#25258).
+        let impulse = p.impulse;
         p.drop_tiny_velocity();
         p.server_copy = true;
         let travelled = self.player_travel(Vec3::ZERO);
@@ -1441,6 +1449,7 @@ impl MotionWorld<'_, '_, '_> {
         p.server_copy = false;
         (p.position, p.ground, p.collision) = (position, ground, collision);
         (p.history, p.fall_distance, p.steps) = (history, fall_distance, steps);
+        p.impulse = impulse;
         // The wall hit is the server's own: its sound and damage events stay.
         let kept: Vec<_> = p
             .wall_hit_events
@@ -1463,6 +1472,11 @@ impl MotionWorld<'_, '_, '_> {
             p.velocity = p.velocity.scale(-0.2);
         } else if p.collision.horizontal {
             p.auto_spin_attack_ticks = 0;
+        }
+        if p.auto_spin_attack_ticks <= 0 {
+            // `LivingEntity.checkAutoSpinAttack`'s end of a spin.
+            p.auto_spin_attack_dmg = 0.0;
+            p.auto_spin_attack_item = None;
         }
     }
     /// `hurtServer(damageSources().freeze(), 1)` for a fully frozen player.
@@ -2202,9 +2216,6 @@ impl ClimbingWorld for MotionWorld<'_, '_, '_> {
     }
     fn in_block_state(&mut self) -> std::result::Result<BlockStateId, Self::Error> {
         Ok(self.block(BlockPos::containing(self.player.position)))
-    }
-    fn is_fall_flying(&mut self) -> std::result::Result<bool, Self::Error> {
-        Ok(self.player.fall_flying)
     }
     fn block_state(
         &mut self,
@@ -3791,6 +3802,49 @@ mod tests {
         assert!(player.events.is_empty());
     }
 
+    /// Jump, then burst a wind charge at touchdown: the server copy's travel
+    /// landing must not end the impulse context before the real landing, which
+    /// measures from the burst height and takes no fall damage (#25258).
+    #[test]
+    fn a_wind_charge_burst_at_jump_touchdown_spares_the_landing() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("movement-properties.nbt").exists() {
+            return;
+        }
+        let assets = Assets::load(&root).unwrap();
+        let render = assets.reload(&root).unwrap();
+        let binding = crate::collisions::load(&root, assets.registry).unwrap();
+        let resources = MotionResources::load(&root, &assets).unwrap();
+        let mut scene = World::test_scene(&assets, &render, 2).unwrap();
+        let mut player = PlayerMotion::new(&resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+        player.velocity = Vec3::new(0.0, -1.0, 0.0);
+        player.fall_distance = 6.5;
+        player.impulse.set_ignore_fall_damage(true);
+        player
+            .impulse
+            .set_impact_position(Vec3::new(20.5, 4.0, 20.5));
+        let mut w = MotionWorld {
+            entities: &[],
+            player: &mut player,
+            scene: &mut scene,
+            assets: &assets,
+            collision_binding: &binding,
+            resources: &resources,
+            health: &resources.health,
+        };
+        w.server_travel().unwrap();
+        assert!(
+            w.player.impulse.ignores_fall_damage(),
+            "the server copy's landing keeps the impulse context"
+        );
+        let pos = BlockPos::new(20, 3, 20);
+        let state = w.block(pos);
+        w.check_fall_damage(-6.5, true, state, pos).unwrap();
+        assert_eq!(w.player.health.health(), 20.0);
+    }
+
     /// `LivingEntity.handleFallFlyingCollisions`: a glide that meets a wall loses
     /// the horizontal speed it had, and the server's copy hurts by that loss,
     /// `(moveHorLength - newMoveHorLength) * 10 - 3`, as `minecraft:fly_into_wall`.
@@ -3951,6 +4005,41 @@ mod tests {
         let ladder = run("minecraft:ladder", false);
         assert!(air.last().unwrap().1.y < 0.0);
         assert!(ladder.last().unwrap().1.y > 0.0);
+    }
+
+    /// `LivingEntity.onClimbable` in 1.21.5 has no gliding exception: a
+    /// gliding player inside vines or a ladder is still on a climbable block.
+    #[test]
+    fn a_gliding_player_still_climbs_vines_and_a_ladder() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("movement-properties.nbt").exists() {
+            return;
+        }
+        let assets = Assets::load(&root).unwrap();
+        let render = assets.reload(&root).unwrap();
+        let binding = crate::collisions::load(&root, assets.registry).unwrap();
+        let resources = MotionResources::load(&root, &assets).unwrap();
+        for (x, name) in [(20, "minecraft:vine"), (22, "minecraft:ladder")] {
+            let mut scene = World::test_scene(&assets, &render, 2).unwrap();
+            let block = assets.registry.default_state(name).unwrap();
+            scene.set(x, 4, 20, block).unwrap();
+            let mut player =
+                PlayerMotion::new(&resources, Vec3::new(f64::from(x) + 0.5, 4.0, 20.5)).unwrap();
+            let mut w = MotionWorld {
+                entities: &[],
+                player: &mut player,
+                scene: &mut scene,
+                assets: &assets,
+                collision_binding: &binding,
+                resources: &resources,
+                health: &resources.health,
+            };
+            assert!(w.climbable().unwrap(), "{name}: climbable when not gliding");
+            w.player.fall_flying = true;
+            assert!(w.climbable().unwrap(), "{name}: climbable while gliding");
+        }
     }
 
     #[test]
@@ -4515,6 +4604,7 @@ mod tests {
         let mut player = PlayerMotion::new(&resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
         player.auto_spin_attack_ticks = 2;
         player.auto_spin_attack_dmg = 8.0;
+        player.auto_spin_attack_item = Some(crate::items::ItemStack::new("minecraft:trident", 1));
         let mut w = MotionWorld {
             entities: &[],
             player: &mut player,
@@ -4530,9 +4620,11 @@ mod tests {
         w.update_player_pose().unwrap();
         assert_eq!(w.player.pose, crate::pose::Pose::SpinAttack);
         assert_eq!(w.player.auto_spin_attack_dmg, 8.0);
+        assert!(w.player.auto_spin_attack_item.is_some());
         w.player.count_down_server_spin();
         assert_eq!(w.player.auto_spin_attack_ticks, 0);
         assert_eq!(w.player.auto_spin_attack_dmg, 0.0);
+        assert!(w.player.auto_spin_attack_item.is_none());
         w.update_player_pose().unwrap();
         assert_eq!(w.player.pose, crate::pose::Pose::Standing);
         assert_eq!(w.player.dimensions.eye_height, 1.62);
@@ -4768,6 +4860,8 @@ mod tests {
             let mut player = PlayerMotion::new(&resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
             player.auto_spin_attack_ticks = 20;
             player.auto_spin_attack_dmg = 8.0;
+            player.auto_spin_attack_item =
+                Some(crate::items::ItemStack::new("minecraft:trident", 1));
             player.velocity = Vec3::new(0.0, 0.0, 1.0);
             player.spin_targets = target.map(|b| (7, b)).into_iter().collect();
             let mut w = MotionWorld {
@@ -4784,11 +4878,14 @@ mod tests {
                 // Touched: the hit, no more spin, bounced back at a fifth.
                 assert_eq!(w.player.spin_hit, Some(7));
                 assert_eq!(w.player.auto_spin_attack_ticks, 0);
+                assert_eq!(w.player.auto_spin_attack_dmg, 0.0);
+                assert!(w.player.auto_spin_attack_item.is_none());
                 assert!(w.player.velocity.z < 0.0, "{:?}", w.player.velocity);
                 assert_eq!(w.player.pose, crate::pose::Pose::Standing);
             } else {
                 assert_eq!(w.player.spin_hit, None);
                 assert_eq!(w.player.auto_spin_attack_ticks, 19);
+                assert!(w.player.auto_spin_attack_item.is_some());
                 assert_eq!(w.player.pose, crate::pose::Pose::SpinAttack);
                 assert_eq!(w.player.dimensions.height, 0.6);
             }

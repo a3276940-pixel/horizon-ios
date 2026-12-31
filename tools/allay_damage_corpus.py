@@ -24,7 +24,7 @@ def allay_player_damage(cmd, setup):
 
     check('/tick freeze')
     check('/execute if dimension minecraft:overworld')
-    check('/gamerule minecraft:spawn_mobs', 0)
+    check('/gamerule doMobSpawning', 0)
     out.extend(setup('/forceload remove 16 16 31 31'))
     check('/forceload add 16 16 31 31')
     out.append({'op': 'settle'})

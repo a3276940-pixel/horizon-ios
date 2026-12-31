@@ -642,6 +642,21 @@ impl Game<'_> {
         self.sync_raiders(&centers);
         let infos = self.raider_infos();
         self.sync_villager_raids(&infos);
+        if horizon_client::lan::debug_relay_active() {
+            let centers: Vec<[i32; 3]> = self
+                .raiding
+                .raids
+                .ids()
+                .into_iter()
+                .filter_map(|id| self.raiding.raids.get(id).map(|raid| raid.center))
+                .collect();
+            let data = horizon_server_mods::servux::debug::raids_payload(&centers);
+            horizon_client::lan::push_debug_relay_event(
+                self.dim.id(),
+                horizon_server_mods::servux::debug::VANILLA_DEBUG_RAIDS,
+                data,
+            );
+        }
     }
     fn apply_raid_action(&mut self, id: i32, action: Action) {
         match action {
@@ -795,7 +810,12 @@ impl Game<'_> {
     ) -> Option<u32> {
         let t = self.res.mob_types().get(kind).cloned()?;
         self.next_entity += 1;
-        let mut mob = Mob::new(self.next_entity, t, Vec3::new(at[0], at[1], at[2]), 0.0);
+        let mut mob = Mob::new(
+            self.next_entity.get(),
+            t,
+            Vec3::new(at[0], at[1], at[2]),
+            0.0,
+        );
         if leader {
             raider::set_patrol_leader(&mut mob, true);
             if reason == raider::Reason::Patrol {
@@ -810,8 +830,20 @@ impl Game<'_> {
             at[2].floor() as i32,
         );
         let difficulty = self.local_difficulty(at);
-        spawning::finalize(&mut mob, &facts, &difficulty);
-        raider::finalize(&mut mob, reason);
+        let spawn_reason = match reason {
+            raider::Reason::Patrol => horizon_client::mobs::finalize::Reason::Patrol,
+            raider::Reason::Event => horizon_client::mobs::finalize::Reason::Event,
+            _ => horizon_client::mobs::finalize::Reason::Natural,
+        };
+        let _ = spawning::finalize_with_randoms(
+            &mut mob,
+            &facts,
+            &difficulty,
+            &mut self.world.random,
+            spawn_reason,
+            None,
+        );
+        raider::finalize_with(&mut mob, reason, &mut self.world.random);
         let id = mob.id;
         self.mobs.push(mob);
         self.native_mobs_joined(self.mobs.len() - 1, false);
@@ -860,7 +892,7 @@ impl Game<'_> {
             .map(|(i, e)| (i, e.id, e.position))
             .collect();
         let mut taken: Vec<usize> = Vec::new();
-        let mut collectors: Vec<(usize, u32)> = Vec::new();
+        let mut collectors: Vec<(usize, u32, String)> = Vec::new();
         let mut recruit: Vec<(i32, Vec3)> = Vec::new();
         let mut joins: Vec<(u32, i32, f32)> = Vec::new();
         let mut new_leaders: Vec<(i32, i32, u32)> = Vec::new();
@@ -907,6 +939,7 @@ impl Game<'_> {
             if !alive {
                 continue;
             }
+            let mob_kind = m.kind.id.clone();
             // Raider.aiStep: a raider fighting a player or golem in a raid is
             // never idle. The per-tick growth (+1 serverAiStep, +2
             // Raider.updateNoActionTime) is added by the mob's own step.
@@ -969,7 +1002,7 @@ impl Game<'_> {
                     if p.distance_squared(position) < 1.414 * 1.414 {
                         // pickUpItem: the banner becomes the wave's leader.
                         taken.push(*i);
-                        collectors.push((*i, m.id));
+                        collectors.push((*i, m.id, mob_kind.clone()));
                         leaders.insert((id, s.wave));
                         new_leaders.push((id, s.wave, m.id));
                         s.banner_at = None;
@@ -981,16 +1014,30 @@ impl Game<'_> {
                 }
             }
         }
-        for (i, mob) in collectors {
-            let item = self.dropped[i].clone();
+        for (i, mob, _) in &collectors {
+            let item = self.dropped[*i].clone();
             self.add_pickup(
                 super::pickups::Taken::Item(Box::new(item)),
-                super::pickups::Collector::Mob(mob),
+                super::pickups::Collector::Mob(*mob),
             );
         }
         taken.sort_unstable();
         for i in taken.into_iter().rev() {
-            self.remove_dropped(i);
+            let kind = collectors
+                .iter()
+                .find(|(index, _, _)| *index == i)
+                .map(|(_, _, kind)| kind.clone());
+            match kind {
+                Some(kind) => {
+                    self.remove_dropped_reason(
+                        i,
+                        horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(kind),
+                    );
+                }
+                None => {
+                    self.remove_dropped(i);
+                }
+            }
         }
         for (id, wave, mob) in new_leaders {
             if let Some(r) = self.raiding.raids.get_mut(id) {

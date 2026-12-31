@@ -24,11 +24,14 @@ def predicates():
     for name in ADVANCEMENTS:
         data = json.loads((folder / f'{name}.json').read_text())
         for criterion in data['criteria'].values():
-            predicate = criterion['conditions']['entity']['predicate']
-            out.append(predicate)
-            components = {'minecraft:components': predicate['minecraft:components']}
-            out.append(components)
-            out.append(dict(components, **{'minecraft:entity_type': 'minecraft:pig'}))
+            for condition in criterion['conditions']['entity']:
+                if condition.get('condition') != 'minecraft:entity_properties':
+                    continue
+                predicate = condition['predicate']
+                out.append(predicate)
+                components = {'components': predicate.get('components', {})}
+                out.append(components)
+                out.append(dict(components, type='minecraft:pig'))
     return out
 
 

@@ -1485,6 +1485,7 @@ dependencies = [
  "chrono",
  "cpal",
  "flate2",
+ "fs4",
  "glam",
  "half",
  "horizon-assets",
@@ -1622,8 +1623,10 @@ dependencies = [
 name = "horizon-java-host"
 version = "0.1.0"
 dependencies = [
+ "horizon-server-mods",
  "jni 0.21.1",
  "libloading",
+ "serde_json",
 ]
 
 [[package]]

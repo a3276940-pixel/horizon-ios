@@ -81,6 +81,14 @@ impl Game<'_> {
         if let (Some(name), Tag::Compound(map)) = (self.world.block_names.get(&key), &mut tag) {
             map.insert("CustomName".into(), Tag::String(name.as_str().into()));
         }
+        if &**block == "minecraft:hopper"
+            && let Tag::Compound(map) = &mut tag
+        {
+            map.insert(
+                "TransferCooldown".into(),
+                Tag::Int(self.hopper_cooldown(key)),
+            );
+        }
         block_entity_nbt::canonical(&tag)
     }
 
@@ -219,12 +227,8 @@ impl Game<'_> {
         let mut stack = ItemStack::new(&self.res.facts().get(state).item, 1);
         let patch = block_entity_item::collected_components(&saved);
         (stack.damage, stack.extra) = item_data::decode_components(Some(&Tag::Compound(patch)));
-        self.spawn_item(
-            stack,
-            pos.map(|v| f64::from(v) + 0.5),
-            super::dispenser::new_item_motion(),
-            10,
-        );
+        let motion = super::dispenser::item_motion(&mut self.world.random);
+        self.spawn_item(stack, pos.map(|v| f64::from(v) + 0.5), motion, 10);
     }
 
     /// `BlockItem.updateBlockStateFromTag`: the properties of the item's
@@ -295,7 +299,7 @@ impl Game<'_> {
         if placed == saved {
             return;
         }
-        let Some((_, mut entity)) = save::decode_block_entity(&placed) else {
+        let Some((_, mut entity)) = self.decode_block_entity_at(pos, &placed) else {
             return;
         };
         // The new crafter's state flag (CrafterBlock.newBlockEntity), which
@@ -307,6 +311,16 @@ impl Game<'_> {
         }
         self.load_block_name(key, &entity, &placed);
         self.world.block_entities.insert(key, entity);
+        if &*self
+            .res
+            .facts()
+            .get(self.world.block(pos[0], pos[1], pos[2]))
+            .name
+            == "minecraft:hopper"
+        {
+            let cooldown = block_entity_nbt::int_or(&placed, "TransferCooldown", 0);
+            self.set_hopper_cooldown(key, cooldown);
+        }
         self.update_spawner_display(key);
     }
 }

@@ -114,7 +114,7 @@ impl Stats {
             loaded: true,
             ..Self::default()
         };
-        let Some(json) = std::fs::read_to_string(path)
+        let Some(json) = horizon_world::ram_files::read_string(path)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         else {
@@ -153,16 +153,22 @@ impl Stats {
             "DataVersion": horizon_world::DATA_VERSION,
         })
     }
-    /// `ServerStatsCounter.save`.
+    /// `ServerStatsCounter.save`: written whole through a temporary file and
+    /// a rename, so a crash or a full disk leaves the old file; a failure is
+    /// logged.
     pub(super) fn write(&self, path: &Path) {
-        let json = self.to_json();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(&json) {
-            let _ = std::fs::write(path, text);
+        if let Err(e) = write_player_json(path, &self.to_json()) {
+            log::warn!("{e}");
         }
     }
+}
+/// A player's advancements or statistics file written whole
+/// (`save::write_durable`): a crash during the write leaves the old file,
+/// and a failure names the file.
+pub(super) fn write_player_json(path: &Path, json: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(json).map_err(|e| e.to_string())?;
+    crate::save::write_durable(path, text.as_bytes())
+        .map_err(|e| format!("{} is not saved: {e}", path.display()))
 }
 /// `<dir>/<uuid>.json` of a world (`advancements`, `stats`).
 pub(super) fn player_json(world: &Path, dir: &str, uuid: [i32; 4]) -> PathBuf {
@@ -500,6 +506,57 @@ mod tests {
             let got: Vec<i32> = (0..6).map(|_| phantom_group_size(&mut r, id)).collect();
             assert_eq!(got, sizes, "difficulty {id}");
         }
+    }
+
+    /// An advancements file is replaced whole: when the new one cannot be
+    /// written, the old one is still there as it was, and the failure names
+    /// the file.
+    #[test]
+    fn a_failed_player_file_write_keeps_the_old_file_and_is_reported() {
+        let world = std::env::temp_dir().join(format!(
+            "horizon-player-json-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&world);
+        let path = player_json(&world, "advancements", [1, 2, 3, 4]);
+        let good = serde_json::json!({"minecraft:story/root": {"done": true}});
+        write_player_json(&path, &good).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        // A folder where the new file goes: it cannot be created.
+        let file = path.file_name().unwrap().to_str().unwrap();
+        std::fs::create_dir(path.with_file_name(format!("{file}_new"))).unwrap();
+        let error = write_player_json(&path, &serde_json::json!({})).unwrap_err();
+        assert!(error.contains(file), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&world);
+    }
+
+    /// `ServerStatsCounter.save` replaces the file whole through a `_new`
+    /// sibling rename, leaving no temporary behind and keeping the old file
+    /// when the temporary cannot be made.
+    #[test]
+    fn stats_write_replaces_whole_and_keeps_the_old_file_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-stats-write-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.json");
+        let mut s = Stats::default();
+        s.custom("deaths", 3);
+        s.write(&path);
+        assert!(!dir.join("p.json_new").exists());
+        let before = std::fs::read_to_string(&path).unwrap();
+        // The temporary file cannot be made (its name is a directory): the
+        // old file stays whole.
+        std::fs::create_dir(dir.join("p.json_new")).unwrap();
+        let error = write_player_json(&path, &Stats::default().to_json()).unwrap_err();
+        assert!(error.contains("p.json"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

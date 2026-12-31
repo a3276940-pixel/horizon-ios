@@ -19,6 +19,7 @@ public final class VanillaSheepDyeOracle {
     static java.lang.reflect.Method allocate;
     static World world;
     static List<String> heard = new ArrayList<>();
+    static final DataComponentType<DyeColor> DYE = DataComponentType.<DyeColor>builder().persistent(DyeColor.CODEC).networkSynchronized(DyeColor.STREAM_CODEC).build();
 
     static <T> T make(Class<T> type) throws Exception { return type.cast(allocate.invoke(unsafe, type)); }
     static void set(Object o, Class<?> c, String name, Object value) throws Exception {
@@ -32,7 +33,7 @@ public final class VanillaSheepDyeOracle {
         }
     }
     static class Actor extends LocalPlayer {
-        Actor() { super(null, null, null, null, null, null, false, null, null); }
+        Actor() { super(null, null, null, null, null, false, false); }
         @Override public Level level() { return world; }
     }
     static class Subject extends Sheep {
@@ -48,11 +49,12 @@ public final class VanillaSheepDyeOracle {
         net.minecraft.SharedConstants.tryDetectVersion(); net.minecraft.server.Bootstrap.bootStrap();
         var u = Class.forName("sun.misc.Unsafe"); var f = u.getDeclaredField("theUnsafe");
         f.setAccessible(true); unsafe = f.get(null); allocate = u.getMethod("allocateInstance", Class.class);
-        Item[] items = {Items.DYE.white(), Items.DYE.red(), Items.DYE.black()};
+        Item[] items = {DyeItem.byColor(DyeColor.WHITE), DyeItem.byColor(DyeColor.RED), DyeItem.byColor(DyeColor.BLACK)};
         DyeColor[] defaults = {DyeColor.WHITE, DyeColor.RED, DyeColor.BLACK};
         for (int i = 0; i < items.length; i++) {
-            items[i].builtInRegistryHolder().bindComponents(DataComponentMap.builder().set(DataComponents.DYE, defaults[i]).build());
+            Compat1215.setItemComponents(items[i], DataComponentMap.builder().set(DYE, defaults[i]).build());
         }
+        var dyeField = DyeItem.class.getDeclaredField("dyeColor"); dyeField.setAccessible(true);
         world = make(World.class); var actor = make(Actor.class);
         try (var out = new java.io.PrintWriter(java.nio.file.Files.newBufferedWriter(java.nio.file.Path.of(args[0])))) {
             for (var initial : new DyeColor[]{DyeColor.WHITE, DyeColor.GRAY, DyeColor.RED, DyeColor.BLACK})
@@ -60,14 +62,24 @@ public final class VanillaSheepDyeOracle {
             for (boolean sheared : new boolean[]{false, true}) for (boolean alive : new boolean[]{false, true})
             for (boolean client : new boolean[]{false, true}) {
                 set(world, Level.class, "isClientSide", client);
-                set(world, Level.class, "soundSeedGenerator", RandomSource.create(42));
+                set(world, Level.class, "threadSafeRandom", RandomSource.create(42));
                 var sheep = make(Subject.class); sheep.color = initial; sheep.sheared = sheared; sheep.alive = alive;
                 var stack = new ItemStack(item, 2);
-                if (patch == 1) stack.set(DataComponents.DYE, DyeColor.BLUE);
-                if (patch == 2) stack.remove(DataComponents.DYE);
+                if (patch == 1) stack.set(DYE, DyeColor.BLUE);
+                if (patch == 2) stack.remove(DYE);
                 for (int step = 0; step < 2; step++) {
                     heard.clear();
-                    boolean result = ((DyeItem)item).interactLivingEntity(stack, actor, sheep, hand) == InteractionResult.SUCCESS;
+                    Object original = dyeField.get(item);
+                    DyeColor dye = stack.get(DYE);
+                    // 1.21.5 stores a dye item's color in DyeItem.dyeColor instead of a
+                    // per-stack component; bind the 26.x component onto it for this call.
+                    dyeField.set(item, dye == null ? sheep.color : dye);
+                    boolean result;
+                    try {
+                        result = ((DyeItem)item).interactLivingEntity(stack, actor, sheep, hand) == InteractionResult.SUCCESS;
+                    } finally {
+                        dyeField.set(item, original);
+                    }
                     out.println(initial.getId()+" "+hand+" "+item+" "+patch+" "+sheared+" "+alive+" "+client+" "+step+
                         " => result="+result+" color="+sheep.color.getId()+" count="+stack.getCount()+" sounds="+heard);
                 }

@@ -367,7 +367,12 @@ mod tests {
                 horizon_client::scoreboard::tag_to_json(&reply.tag()),
                 component
             );
-            assert_eq!(ban.reason, reason);
+            assert_eq!(
+                ban.reason
+                    .as_deref()
+                    .unwrap_or(dedicated::DEFAULT_BAN_REASON),
+                reason.as_deref().unwrap_or(dedicated::DEFAULT_BAN_REASON)
+            );
             assert_eq!(ban.expires, Some(now + millis));
         }
     }
@@ -509,8 +514,9 @@ mod tests {
             [
                 "There are 2 temporary ban(s):".to_owned(),
                 format!(
-                    "Hour was banned by Server for another 60 minutes (until {})",
-                    format_date(now + hour)
+                    "Hour was banned by Server for another 60 minutes (until {}): {}",
+                    format_date(now + hour),
+                    dedicated::DEFAULT_BAN_REASON
                 ),
                 format!(
                     "Week was banned by luzW for another 7 days (until {}): griefing",

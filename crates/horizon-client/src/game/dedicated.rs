@@ -147,6 +147,7 @@ pub(super) fn java_double(v: f64) -> String {
 }
 
 /// What the startup read before the game's resources were loaded.
+#[derive(Clone)]
 struct Setup {
     props: ServerProperties,
     universe: PathBuf,
@@ -155,6 +156,14 @@ struct Setup {
     started: Instant,
 }
 static SETUP: OnceLock<Mutex<Option<Setup>>> = OnceLock::new();
+/// The current world's console input channel. `/backup restore` reloads the world in-process,
+/// so the one stdin reader thread sends each line to whichever world's receiver is current.
+static CONSOLE_TX: Mutex<Option<mpsc::Sender<String>>> = Mutex::new(None);
+/// Whether the stdin reader thread has been spawned (once per process).
+static CONSOLE_STARTED: AtomicBool = AtomicBool::new(false);
+/// Whether `run_dedicated` has started its first world: only that start clears a stale restore
+/// lock; an in-process reload keeps the lock until the new world is ready.
+static DEDICATED_STARTED: AtomicBool = AtomicBool::new(false);
 /// usercache.json (Services.nameToIdCache): used by the server thread only.
 static USER_CACHE: Mutex<Option<UserCache>> = Mutex::new(None);
 
@@ -396,6 +405,9 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
         );
         return Ok(false);
     }
+    // DedicatedServer's RegionFileVersion.configure: the property's codec is
+    // what chunk saves use; an unknown value logs and keeps deflate.
+    options.region_compression = props.region_compression();
     let level_name = world.unwrap_or_else(|| props.level_name.clone());
     SETUP
         .get_or_init(|| Mutex::new(None))
@@ -829,24 +841,116 @@ const BROADCAST: &[&str] = &[
 ];
 
 impl Game<'_> {
+    /// Returns the live world's tick and scheduling state to a fresh start before a
+    /// Fastback live restore reloads the world in place (`run_dedicated`'s reload
+    /// cleanup). `load_world` replaces the world, save and entities; these are the
+    /// server-loop fields it does not reset, which would otherwise carry the old
+    /// world's clock, autosave countdown, chunk tickets, random-tick caches, pending
+    /// level events and mod chunk tickets into the restored world.
+    ///
+    /// The reloaded world starts like a fresh server process: the default tick rate
+    /// (20 TPS), unfrozen, with empty TPS/MSPT sample history (`FixedStep::default()`);
+    /// the autosave countdown computed for that default clock; no chunk tickets,
+    /// random-tick section state, pending level events, mod chunk tickets or container
+    /// viewers; and a default multi-level pass. The visual tick counters also restart
+    /// at zero, as they would after a process restart.
+    fn reset_state_for_restore_reload(&mut self) {
+        self.clock = horizon_client::clock::FixedStep::default();
+        // Computed after the clock reset: 6000 ticks (300 s) at the default 20 TPS.
+        self.ticks_until_autosave = self.next_autosave_interval();
+        self.ticks = 0;
+        self.texture_ticks = 0;
+        self.tickets = Default::default();
+        self.random_tick_sections = Default::default();
+        self.level_events.clear();
+        self.mod_chunk_tickets.clear();
+        self.mod_container_viewers.clear();
+        self.level_pass = Default::default();
+    }
+
     /// DedicatedServer.initServer and MinecraftServer.runServer.
     // The epoch starts at world open; failures before that send no lifecycle event.
     pub(super) fn run_dedicated(&mut self) -> Result<()> {
-        let result = self.run_dedicated_inner();
-        // The server mods' config is saved and their rules end with the world.
-        super::server_mods::stop();
-        if let Err(error) = &result {
-            self.native_players_leaving();
-            self.native_lifecycle_world_failed(&error.to_string());
-            self.native_lifecycle_close_failed(&error.to_string());
+        if !DEDICATED_STARTED.swap(true, Ordering::SeqCst) {
+            super::server_mods::backups::clear_stale_restore_lock();
         }
-        result
+        loop {
+            let result = self.run_dedicated_inner();
+            // The server mods' config is saved and their rules end with the world,
+            // and the in-engine RCON and query listeners stop answering.
+            super::server_mods::stop();
+            super::server_mods::stop_network();
+            if let Err(error) = &result {
+                super::server_mods::backups::release_restore_lock();
+                self.native_players_leaving();
+                self.native_lifecycle_world_failed(&error.to_string());
+                self.native_lifecycle_close_failed(&error.to_string());
+                return result;
+            }
+            let Some(request) = super::server_mods::backups::take_restore_request() else {
+                super::server_mods::backups::release_restore_lock();
+                return result;
+            };
+            log("INFO", &format!("Restoring backup '{}'...", request.id));
+            // The world was saved and the hub closed by `stop_dedicated`; stop the old
+            // world's terrain work, wait for its writes to drain and release the remaining
+            // storage handles before swapping the files.
+            self.streaming.abort_generation();
+            if let Err(e) = self.save.flush() {
+                log(
+                    "ERROR",
+                    &format!(
+                        "Saving the world before restoring backup '{}' failed: {e}",
+                        request.id
+                    ),
+                );
+            }
+            self.session_lock = None;
+            self.levels.clear();
+            self.clear_entities();
+            self.server_trips.clear();
+            self.level_teleports.clear();
+            self.teleport_notes.clear();
+            // The reloaded world starts with fresh server-loop state: the default tick
+            // rate and unfrozen, fresh TPS/MSPT history, and the autosave countdown and
+            // other per-world caches reset, as a fresh server start does.
+            self.reset_state_for_restore_reload();
+            match super::server_mods::backups::apply_restore(&request) {
+                Ok(replaced) => {
+                    log(
+                        "INFO",
+                        &format!(
+                            "Restored backup '{}'; previous world moved to {}",
+                            request.id,
+                            replaced.display()
+                        ),
+                    );
+                    // The reloaded world logs its own `Done` duration from this point.
+                    if let Some(setup) = SETUP.get() {
+                        let mut slot = setup.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(setup) = slot.as_mut() {
+                            setup.started = Instant::now();
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    super::server_mods::backups::release_restore_lock();
+                    log(
+                        "ERROR",
+                        &format!("Restoring backup '{}' failed: {e}", request.id),
+                    );
+                    return Err(e.into());
+                }
+            }
+        }
     }
 
     fn run_dedicated_inner(&mut self) -> Result<()> {
         // This thread ticks the server (MinecraftServer.spin's priority).
         horizon_threads::favour_current();
         self.join_world_rest()?;
+        // Cloned, not taken: a live restore reloads the world from the same setup.
         let Setup {
             props,
             universe,
@@ -855,7 +959,7 @@ impl Game<'_> {
             started,
         } = SETUP
             .get()
-            .and_then(|m| m.lock().unwrap().take())
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
             .ok_or("dedicated server not prepared")?;
         // Main's WorldLoader: a new world's dimensions come from
         // server.properties before the server starts.
@@ -875,23 +979,35 @@ impl Game<'_> {
         if new_world {
             self.write_world_gen(&world_dir, &props)?;
         }
-        // The console thread starts first, as in initServer.
+        // The console thread starts first, as in initServer. One reader per process feeds
+        // whichever world is open; a live restore replaces the receiver.
         let (tx, console) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("Server console handler".into())
-            .spawn(move || {
-                let stdin = std::io::stdin();
-                let mut line = String::new();
-                while stdin.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    if tx
-                        .send(line.trim_end_matches(['\r', '\n']).to_owned())
-                        .is_err()
-                    {
-                        break;
+        *CONSOLE_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        if !CONSOLE_STARTED.swap(true, Ordering::SeqCst) {
+            let spawned = std::thread::Builder::new()
+                .name("Server console handler".into())
+                .spawn(|| {
+                    let stdin = std::io::stdin();
+                    let mut line = String::new();
+                    while stdin.read_line(&mut line).is_ok_and(|n| n > 0) {
+                        let text = line.trim_end_matches(['\r', '\n']).to_owned();
+                        let sender = CONSOLE_TX
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .cloned();
+                        if let Some(tx) = sender {
+                            // A line typed between worlds has no receiver: drop it.
+                            let _ = tx.send(text);
+                        }
+                        line.clear();
                     }
-                    line.clear();
-                }
-            })?;
+                });
+            if let Err(e) = spawned {
+                CONSOLE_STARTED.store(false, Ordering::SeqCst);
+                return Err(e.into());
+            }
+        }
         // Main: Services.create loads the universe's usercache.json.
         let (mut cache, warnings) = UserCache::load(universe.join("usercache.json"));
         for warning in warnings {
@@ -899,7 +1015,6 @@ impl Game<'_> {
         }
         // DedicatedServer.initServer: names nobody has resolve offline only without authentication.
         cache.resolve_offline_users = !props.online_mode;
-        *USER_CACHE.lock().unwrap() = Some(cache);
         // Services.create: the services' public keys, fetched in the
         // background (they check players' chat keys).
         let secure_chat = Arc::new(horizon_client::lan::SecureChat::new(
@@ -964,6 +1079,39 @@ impl Game<'_> {
                 "To change this, set \"online-mode\" to \"true\" in the server.properties file.",
             );
         }
+        // DedicatedServer.initServer: convert the pre-1.7 text lists and the
+        // old `world/players` folder before the JSON lists and playerdata are
+        // read; refuse to start while a converted file is still in the way.
+        {
+            let discovery = profiles::discovery_url();
+            let mut find_by_name = |name: &str| -> std::result::Result<Option<NameAndId>, String> {
+                Ok(props
+                    .online_mode
+                    .then(|| profiles::find_by_name(&discovery, &name.to_ascii_lowercase()))
+                    .flatten())
+            };
+            let mut log_old = |level: &str, message: &str| log(level, message);
+            let cwd = std::path::Path::new(".");
+            if horizon_client::server::old_users::convert_old_users(
+                cwd,
+                &world_dir,
+                props.online_mode,
+                props.op_permission_level,
+                &mut cache,
+                &mut find_by_name,
+                &mut log_old,
+            ) {
+                cache.save();
+            }
+            if !horizon_client::server::old_users::server_ready_after_user_conversion(
+                cwd,
+                &world_dir,
+                &mut log_old,
+            ) {
+                return Ok(());
+            }
+        }
+        *USER_CACHE.lock().unwrap() = Some(cache);
         let mut lists = Lists::load();
         lists.use_whitelist = props.white_list;
         lists.enforce_whitelist = props.enforce_whitelist;
@@ -1194,6 +1342,9 @@ impl Game<'_> {
                 .get(ADMIN_FEEDBACK_PROPERTY)
                 .is_none_or(|v| v.trim() != "false");
         }
+        // A live restore reload holds the backup lock until the reloaded world is ready; the
+        // supervisor watches the `Done` line to know the game is back.
+        super::server_mods::backups::restore_reload_ready();
         log(
             "INFO",
             &format!(
@@ -1208,6 +1359,9 @@ impl Game<'_> {
         }
         // The dedicated server's open is complete before its first tick.
         self.native_lifecycle_world_ready();
+        // A bare dedicated server opens RCON and query itself when server.properties asks;
+        // under `horizon-server` the supervisor serves both (`HORIZON_SUPERVISOR`).
+        super::server_mods::start_network(&props);
         let mut state = ServerState {
             lists,
             console,
@@ -1228,125 +1382,184 @@ impl Game<'_> {
             max_players: props.max_players.max(0) as usize,
         };
         let mut next = Instant::now();
+        // When the previous server loop iteration ended (after the wait for the next
+        // tick), for the `full_tick` MSPT sample: the whole loop period, including the
+        // wait, as vanilla's `logFullTickTime` measures it.
+        let mut last_tick_end = Instant::now();
         // The panic that ended the tick loop, when one did.
         let mut crashed: Option<String> = None;
         self.fns.permission = Some(props.function_permission_level.clamp(0, 4) as u8);
         let watchdog = Watchdog::start(props.max_tick_time);
         let mut braked = Instant::now();
         let mut overload_warned: Option<Instant> = None;
-        // `/stop`, or a stop signal (the shutdown hook's `halt`): either way the players and levels are
-        // saved below.
-        while !state.lists.lock().unwrap().stop && horizon_threads::stop_requests() == 0 {
-            let tick_start = Instant::now();
-            if let Some(watchdog) = &watchdog {
-                watchdog.tick_due(next, self.clock.tick_duration());
-            }
-            // The console's lines and the control socket run in the tick too
-            // (`handleConsoleInputs`): a panic there is the same crash.
-            let prelude = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                while let Ok(line) = state.console.try_recv() {
-                    self.console_line(&mut state, &line);
-                }
-                self.poll_server_control(&mut state);
-            }));
-            if let Err(payload) = prelude {
-                crashed = Some(panic_message(payload.as_ref()));
-                break;
-            }
-            let players = self.lan.as_ref().map_or(0, |h| h.hub.guests.len());
-            // Vanilla reads pauseWhenEmptySeconds on every tick, so management changes take effect
-            // without restarting the server.
-            let pause_after = state.pause_when_empty_seconds.wrapping_mul(20);
-            if pause_after > 0 {
-                // A `/pregen` task keeps the server busy as a player would:
-                // paused, nothing would post-process its chunks.
-                if players == 0 && self.pregen_level().is_none() {
-                    state.empty_ticks += 1;
-                } else {
-                    state.empty_ticks = 0;
-                }
-            }
-            let paused = pause_after > 0 && state.empty_ticks >= pause_after;
-            state.paused = paused;
-            if paused && state.empty_ticks == pause_after {
-                log(
-                    "INFO",
-                    &format!(
-                        "Server empty for {} seconds, pausing",
-                        state.pause_when_empty_seconds
-                    ),
-                );
-                self.save_game()?;
-            }
-            if !paused && !auto_save(&state) {
-                // `MinecraftServer.autoSave` keeps its schedule while every level's
-                // `noSave` flag is set, but writes nothing. The tick below counts down
-                // once, so reset one tick early when this save would have been due.
-                if self.ticks_until_autosave <= 1 {
-                    self.ticks_until_autosave = self.next_autosave_interval() + 1;
-                }
-            }
-            // MinecraftServer.tickServer: while paused only the connections run.
-            // `MinecraftServer.runServer` catches what the tick throws, writes the crash
-            // report and still stops the server (saves). A panic here does the same.
-            let ticked =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match &mut state.report {
-                        Some(recording) => self.tick_server_spans(paused, |wall, cpu, spans| {
-                            recording.add(wall, cpu, spans)
-                        }),
-                        None => self.tick_server_timed(paused),
+        let (res, pack, options, settings) = (
+            self.res.clone(),
+            self.pack.clone(),
+            self.options.clone(),
+            self.settings.clone(),
+        );
+        std::thread::scope(|scope| -> Result<()> {
+            self.level_workers = Some(super::level_threads::LevelWorkers::spawn(
+                scope,
+                &res,
+                pack,
+                options,
+                settings,
+                &mut self.next_entity,
+            ));
+            let result = (|| -> Result<()> {
+                // `/stop`, or a stop signal (the shutdown hook's `halt`): either way the players and levels are
+                // saved below.
+                while !state.lists.lock().unwrap().stop && horizon_threads::stop_requests() == 0 {
+                    let tick_start = Instant::now();
+                    if let Some(watchdog) = &watchdog {
+                        watchdog.tick_due(next, self.clock.tick_duration());
                     }
-                }));
-            match ticked {
-                Ok(result) => result?,
-                Err(payload) => {
-                    crashed = Some(panic_message(payload.as_ref()));
-                    break;
+                    // The console's lines and the control socket run in the tick too
+                    // (`handleConsoleInputs`): a panic there is the same crash.
+                    let prelude = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        while let Ok(line) = state.console.try_recv() {
+                            self.console_line(&mut state, &line);
+                        }
+                        self.poll_server_control(&mut state);
+                        self.poll_in_engine_network(&mut state);
+                    }));
+                    if let Err(payload) = prelude {
+                        crashed = Some(panic_message(payload.as_ref()));
+                        break;
+                    }
+                    let players = self.lan.as_ref().map_or(0, |h| h.hub.guests.len());
+                    // Vanilla reads pauseWhenEmptySeconds on every tick, so management changes take effect
+                    // without restarting the server.
+                    let pause_after = state.pause_when_empty_seconds.wrapping_mul(20);
+                    if pause_after > 0 {
+                        // A `/pregen` task keeps the server busy as a player would:
+                        // paused, nothing would post-process its chunks.
+                        if players == 0 && self.pregen_level().is_none() {
+                            state.empty_ticks += 1;
+                        } else {
+                            state.empty_ticks = 0;
+                        }
+                    }
+                    let paused = pause_after > 0 && state.empty_ticks >= pause_after;
+                    state.paused = paused;
+                    if paused && state.empty_ticks == pause_after {
+                        log(
+                            "INFO",
+                            &format!(
+                                "Server empty for {} seconds, pausing",
+                                state.pause_when_empty_seconds
+                            ),
+                        );
+                        self.save_game()?;
+                    }
+                    if !paused && !auto_save(&state) {
+                        // `MinecraftServer.autoSave` keeps its schedule while every level's
+                        // `noSave` flag is set, but writes nothing. The tick below counts down
+                        // once, so reset one tick early when this save would have been due.
+                        if self.ticks_until_autosave <= 1 {
+                            self.ticks_until_autosave = self.next_autosave_interval() + 1;
+                        }
+                    }
+                    // MinecraftServer.tickServer: while paused only the connections run.
+                    // `MinecraftServer.runServer` catches what the tick throws, writes the crash
+                    // report and still stops the server (saves). A panic here does the same.
+                    // The wall time around this call (not the wait for the next tick, and
+                    // not the console/control prelude) is the `tick_server_method` MSPT
+                    // sample; TISCM sends the latest completed value on the next tick.
+                    let tick_method_started = Instant::now();
+                    let ticked =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &mut state
+                            .report
+                        {
+                            Some(recording) => self
+                                .tick_server_spans(paused, |wall, cpu, spans| {
+                                    recording.add(wall, cpu, spans)
+                                }),
+                            None => self.tick_server_timed(paused),
+                        }));
+                    let tick_method_elapsed = tick_method_started.elapsed();
+                    match ticked {
+                        Ok(result) => {
+                            super::server_mods::tiscm_record_tick_server_method(
+                                u64::try_from(tick_method_elapsed.as_nanos()).unwrap_or(u64::MAX),
+                            );
+                            result?
+                        }
+                        Err(payload) => {
+                            crashed = Some(panic_message(payload.as_ref()));
+                            break;
+                        }
+                    }
+                    // Post-tick work between the tick method and the wait for the next tick is
+                    // the `scheduled_tasks` MSPT sample; the wait itself is `idle`.
+                    let after_tick = Instant::now();
+                    if state.report.as_ref().is_some_and(report::Recording::done)
+                        && let Some(recording) = state.report.take()
+                    {
+                        self.finish_report(recording, state.view, state.max_players);
+                    }
+                    // DedicatedServer.sendLowDiskSpaceWarning: the operators hear of it
+                    // (no window drains the toasts here).
+                    if horizon_client::chunk_io::take().low_disk_space
+                        && let Some(host) = self.lan.as_ref()
+                    {
+                        host.hub.send_low_disk_space_warning();
+                    }
+                    // `PlayerList.tick` reads `MinecraftServer.playerIdleTimeout`
+                    // every tick, so `/setidletimeout` changes it while the server runs.
+                    let idle_timeout = state.lists.lock().unwrap().player_idle_timeout;
+                    if idle_timeout > 0 {
+                        self.kick_idle(idle_timeout);
+                    }
+                    // MinecraftServer.tickServer records each tick's time, for /tick query (and the status).
+                    self.clock.record(tick_start.elapsed());
+                    // The far ring's brake, once a second on the average tick.
+                    if braked.elapsed() >= Duration::from_secs(1)
+                        && let Some(host) = self.lan.as_mut()
+                        && let Some(far) = host.hub.far.as_mut()
+                    {
+                        braked = Instant::now();
+                        let mspt = self.clock.average_nanos() as f64 / 1e6;
+                        far.brake(mspt, host.hub.config.view_distance);
+                    }
+                    state.ticked(Instant::now());
+                    // MinecraftServer.runServer: a server more than a second's ticks
+                    // behind skips them and says so, at most every 15 seconds.
+                    let wait_started = Instant::now();
+                    let scheduled = wait_started.saturating_duration_since(after_tick);
+                    super::server_mods::tiscm_record_scheduled_tasks(
+                        u64::try_from(scheduled.as_nanos()).unwrap_or(u64::MAX),
+                    );
+                    let behind = self.wait_for_next_server_tick(&mut next, paused);
+                    let idle = wait_started.elapsed();
+                    super::server_mods::tiscm_record_idle(
+                        u64::try_from(idle.as_nanos()).unwrap_or(u64::MAX),
+                    );
+                    if let Some(behind) = behind
+                        && overload_warned
+                            .is_none_or(|at| at.elapsed() >= OVERLOAD_WARNING_INTERVAL)
+                    {
+                        overload_warned = Some(Instant::now());
+                        log(
+                            "WARN",
+                            &overload_warning(behind, self.clock.tick_duration()),
+                        );
+                    }
+                    // The whole loop period, including the wait above, is the
+                    // `full_tick` MSPT sample (vanilla's `logFullTickTime` period).
+                    let loop_end = Instant::now();
+                    super::server_mods::tiscm_record_full_tick(
+                        u64::try_from(loop_end.saturating_duration_since(last_tick_end).as_nanos())
+                            .unwrap_or(u64::MAX),
+                    );
+                    last_tick_end = loop_end;
                 }
-            }
-            if state.report.as_ref().is_some_and(report::Recording::done)
-                && let Some(recording) = state.report.take()
-            {
-                self.finish_report(recording, state.view, state.max_players);
-            }
-            // DedicatedServer.sendLowDiskSpaceWarning: the operators hear of it
-            // (no window drains the toasts here).
-            if horizon_client::chunk_io::take().low_disk_space
-                && let Some(host) = self.lan.as_ref()
-            {
-                host.hub.send_low_disk_space_warning();
-            }
-            // `PlayerList.tick` reads `MinecraftServer.playerIdleTimeout`
-            // every tick, so `/setidletimeout` changes it while the server runs.
-            let idle_timeout = state.lists.lock().unwrap().player_idle_timeout;
-            if idle_timeout > 0 {
-                self.kick_idle(idle_timeout);
-            }
-            // MinecraftServer.tickServer records each tick's time, for /tick query (and the status).
-            self.clock.record(tick_start.elapsed());
-            // The far ring's brake, once a second on the average tick.
-            if braked.elapsed() >= Duration::from_secs(1)
-                && let Some(host) = self.lan.as_mut()
-                && let Some(far) = host.hub.far.as_mut()
-            {
-                braked = Instant::now();
-                let mspt = self.clock.average_nanos() as f64 / 1e6;
-                far.brake(mspt, host.hub.config.view_distance);
-            }
-            state.ticked(Instant::now());
-            // MinecraftServer.runServer: a server more than a second's ticks
-            // behind skips them and says so, at most every 15 seconds.
-            if let Some(behind) = self.wait_for_next_server_tick(&mut next, paused)
-                && overload_warned.is_none_or(|at| at.elapsed() >= OVERLOAD_WARNING_INTERVAL)
-            {
-                overload_warned = Some(Instant::now());
-                log(
-                    "WARN",
-                    &overload_warning(behind, self.clock.tick_duration()),
-                );
-            }
-        }
+                Ok(())
+            })();
+            self.level_workers = None;
+            result
+        })?;
         if let Some(watchdog) = &watchdog {
             watchdog.running.store(false, Ordering::Relaxed);
         }
@@ -1528,6 +1741,25 @@ impl Game<'_> {
         self.rcon_source = true;
         self.console_line_telling(state, line, state.broadcast_rcon);
         self.rcon_source = false;
+    }
+
+    /// The waiting requests of the in-engine RCON and query listeners (`game/server_mods/network.rs`):
+    /// the server thread runs them as it runs the console's lines.
+    fn poll_in_engine_network(&mut self, state: &mut ServerState) {
+        while let Some(request) = super::server_mods::next_rcon_request() {
+            let output = capture_log(|| self.rcon_line(state, &request.line));
+            request.answer(output);
+        }
+        while let Some(request) = super::server_mods::next_query_request() {
+            let (players, max_players) = match self.lan.as_ref() {
+                Some(h) => (
+                    h.hub.guests.iter().map(|g| g.name.clone()).collect(),
+                    h.hub.lan.shared.max_players() as i32,
+                ),
+                None => (Vec::new(), state.max_players as i32),
+            };
+            request.answer(players, max_players);
+        }
     }
 
     /// `console_line` with `inform` as `CommandSource.shouldInformAdmins`.
@@ -2339,6 +2571,70 @@ mod tests {
         assert_eq!(super::console_level(Dim::Nether), Some(Dim::Overworld));
         assert_eq!(super::console_level(Dim::End), Some(Dim::Overworld));
         assert_eq!(super::console_level(Dim::Overworld), None);
+    }
+
+    /// A Fastback live restore reload returns the server loop's per-world state to a
+    /// fresh start: default clock and empty sample history, fresh autosave countdown,
+    /// no chunk tickets / random-tick caches / pending events / mod chunk tickets, and
+    /// the default multi-level pass.
+    #[test]
+    #[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+    fn restore_reload_resets_the_server_state_to_a_fresh_start() {
+        use super::super::Dim;
+        use super::super::native_machines::tests::server_game;
+        use horizon_core::position::BlockPos;
+        use std::time::Duration;
+
+        let mut game = server_game();
+        game.clock.set_rate(40.0);
+        game.clock.set_frozen(true);
+        game.clock.record(Duration::from_millis(40));
+        assert_eq!(game.clock.rate(), 40.0);
+        game.ticks = 321;
+        game.texture_ticks = 123;
+        game.ticks_until_autosave = 7;
+        game.tickets.place_pearl_ticket((3, 4));
+        assert!(game.tickets.pearl_chunks().next().is_some());
+        game.level_events
+            .push(horizon_world::level::LevelEvent::LevelEvent {
+                id: 2000,
+                pos: BlockPos::new(1, 2, 3),
+                data: 0,
+            });
+        game.mod_chunk_tickets
+            .entry(Dim::Overworld)
+            .or_default()
+            .entry((1, 2))
+            .or_default()
+            .insert("test".to_owned());
+        game.mod_container_viewers.insert(("test", (1, 2, 3)), 1);
+        game.level_pass = super::super::levels::Pass {
+            first: false,
+            last: false,
+            running: Some(false),
+            packets_drained: true,
+        };
+
+        game.reset_state_for_restore_reload();
+
+        assert_eq!(game.clock.rate(), 20.0);
+        if !game.clock.still() {
+            assert!(!game.clock.frozen());
+        }
+        assert_eq!(game.clock.average_nanos(), 0, "fresh TPS/MSPT history");
+        assert_eq!(game.clock.sorted_samples(), vec![0; 100]);
+        assert_eq!(game.ticks, 0);
+        assert_eq!(game.texture_ticks, 0);
+        assert_eq!(game.ticks_until_autosave, game.next_autosave_interval());
+        assert!(game.ticks_until_autosave >= 100);
+        assert!(game.tickets.pearl_chunks().next().is_none());
+        assert!(game.level_events.is_empty());
+        assert!(game.mod_chunk_tickets.is_empty());
+        assert!(game.mod_container_viewers.is_empty());
+        assert!(game.level_pass.first);
+        assert!(game.level_pass.last);
+        assert!(game.level_pass.running.is_none());
+        assert!(!game.level_pass.packets_drained);
     }
 
     /// `BanIpCommands.banIp`: the info line names the affected players, one or several, and is

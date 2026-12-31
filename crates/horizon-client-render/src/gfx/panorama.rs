@@ -170,15 +170,20 @@ fn load_face(
 }
 
 fn projection(width: u32, height: u32, yaw: f32, pitch: f32) -> Mat4 {
-    // CubeMap.render: 85-degree FOV, near/far 0.05/10, rotationX(PI), rotateX, rotateY.
-    Mat4::perspective_rh(
-        85.0f32.to_radians(),
-        width as f32 / height.max(1) as f32,
+    // CubeMap.render: 85-degree FOV, near/far 0.05/10, rotationX(PI), rotateX, rotateY, with
+    // JOML's exact `setPerspective` / rotation rounding.
+    let mut m = crate::camera::joml::Mat4::IDENTITY;
+    m.rotate_x(std::f32::consts::PI);
+    m.rotate_x(pitch * horizon_core::geometry::trig::DEG_TO_RAD);
+    m.rotate_y(yaw * horizon_core::geometry::trig::DEG_TO_RAD);
+    Mat4::from_cols_array(&crate::camera::perspective(
+        85.0,
+        width as f32,
+        height.max(1) as f32,
         0.05,
         10.0,
-    ) * Mat4::from_rotation_x(std::f32::consts::PI)
-        * Mat4::from_rotation_x(pitch.to_radians())
-        * Mat4::from_rotation_y(yaw.to_radians())
+        true,
+    )) * m.to_glam()
 }
 
 pub(super) struct Panorama {
@@ -554,7 +559,11 @@ mod tests {
         assert!((straight.y / straight.w).abs() < 1e-6);
         assert!(straight.w > 0.0);
         let pitched = projection(1920, 1080, 0.0, 10.0) * glam::Vec4::new(0.0, 0.0, 1.0, 1.0);
-        let expected_y = 10.0f32.to_radians().tan() / 42.5f32.to_radians().tan();
+        let expected_y = (horizon_core::jmath::tan(f64::from(
+            10.0f32 * horizon_core::geometry::trig::DEG_TO_RAD,
+        )) / horizon_core::jmath::tan(f64::from(
+            42.5f32 * horizon_core::geometry::trig::DEG_TO_RAD,
+        ))) as f32;
         assert!((pitched.y / pitched.w - expected_y).abs() < 1e-6);
     }
 }

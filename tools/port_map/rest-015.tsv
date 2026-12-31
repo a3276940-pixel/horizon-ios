@@ -136,20 +136,20 @@ ScoreboardCommand.setRenderType	port	crates/horizon-client/src/scoreboard_cmd.rs
 ScoreboardCommand.removeObjective	port	crates/horizon-client/src/scoreboard_cmd.rs::scoreboard	objectives remove branch
 ScoreboardCommand.addObjective	port	crates/horizon-client/src/scoreboard_cmd.rs::scoreboard	objectives add branch
 SeedCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	seed literal; the seed text is the seed arm of execute_command
-ServerPackCommand.register	missing		minor: no /serverpack literal
-ServerPackCommand.sendToAllConnections	missing		minor: no pack packets are sent to connected clients by any command
-ServerPackCommand.pushPack	missing		minor: no push; ResourcePackPush exists only in horizon-protocol
-ServerPackCommand.popPack	missing		minor: no pop; ResourcePackPop exists only in horizon-protocol
+ServerPackCommand.register	skip:debug		IDE-only: 1.21.5 Commands registers it only inside if (SharedConstants.IS_RUNNING_IN_IDE); absent from the generated commands.json
+ServerPackCommand.sendToAllConnections	skip:debug		IDE-only /serverpack helper (inside SharedConstants.IS_RUNNING_IN_IDE): broadcasts the packet to every connection
+ServerPackCommand.pushPack	skip:debug		IDE-only /serverpack push branch (inside SharedConstants.IS_RUNNING_IN_IDE): builds ResourcePackPush
+ServerPackCommand.popPack	skip:debug		IDE-only /serverpack pop branch (inside SharedConstants.IS_RUNNING_IN_IDE): builds ResourcePackPop
 SetBlockCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	setblock literal with destroy, keep, replace and strict
 SetBlockCommand.setBlock	port	crates/horizon-client/src/game/commands.rs::Game::cmd_setblock	destroy, keep, replace, strict and block entity NBT
 SetPlayerIdleTimeoutCommand.register	port	crates/horizon-client/src/game/commands.rs::Game::execute_command	the node (the literal, its permission level and the `minutes` argument from 0) comes from the data generator's commands.json through lan/commands.rs, which lists `setidletimeout` as dedicated-only; this branch is its execute
 SetPlayerIdleTimeoutCommand.setIdleTimeout	port	crates/horizon-client/src/game/commands/profiles.rs::Game::cmd_setidle_timeout	the minutes go to the live sweep and to server.properties; the reply names them, or says the timeout is off, and the result is the minute count
 SetSpawnCommand.setSpawn	port	crates/horizon-client/src/game/commands.rs::Game::cmd_spawnpoint	forced spawn per target, overworld spawn or respawn anchor by dimension
 SetWorldSpawnCommand.setSpawn	port	crates/horizon-client/src/game/commands.rs::Game::cmd_setworldspawn	world spawn with angle and the fallback respawn update
-SpawnArmorTrimsCommand.register	missing		minor: no /spawn_armor_trims literal (test command for trim patterns)
-SpawnArmorTrimsCommand.spawnArmorTrim	missing		minor: no armor stands are spawned for trim patterns
-SpawnArmorTrimsCommand.spawnArmorTrims	missing		minor: no armor stands are spawned for trim patterns
-SpawnArmorTrimsCommand.findEquippableItemsWithAssets	missing		minor: no scan of equippable armor items for trims
+SpawnArmorTrimsCommand.register	skip:debug		IDE-only: 1.21.5 Commands registers it only inside if (SharedConstants.IS_RUNNING_IN_IDE); absent from the generated commands.json
+SpawnArmorTrimsCommand.spawnArmorTrim	skip:debug		IDE-only test command branch (inside SharedConstants.IS_RUNNING_IN_IDE): spawns the pattern's armor stands
+SpawnArmorTrimsCommand.spawnArmorTrims	skip:debug		IDE-only test command body (inside SharedConstants.IS_RUNNING_IN_IDE): lays out armor stands for every material and equippable piece
+SpawnArmorTrimsCommand.findEquippableItemsWithAssets	skip:debug		IDE-only test helper (inside SharedConstants.IS_RUNNING_IN_IDE): lists humanoid armor equippables with an asset id
 SpreadPlayersCommand.spreadPlayers	port	crates/horizon-client/src/game/commands/world_cmds.rs::Game::cmd_spreadplayers	spreads targets around the centre with spread distance, max range and max height
 SpreadPlayersCommand.getNumberOfTeams	inline	crates/horizon-client/src/game/commands/world_cmds.rs::Game::cmd_spreadplayers	team count via team_of in respectTeams mode
 SpreadPlayersCommand.spreadPositions	inline	crates/horizon-client/src/game/commands/world_cmds.rs::Game::cmd_spreadplayers	collision loop with the 10000-iteration cap, clamp and safe-spot check

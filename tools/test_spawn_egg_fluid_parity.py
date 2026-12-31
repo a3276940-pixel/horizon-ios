@@ -4,7 +4,9 @@
 Fluid cases send UseItem into a deep pool; a UseItemOn control has a mob
 under the last look direction. Compare spawn, egg count and used stat. Covers
 lava/water sources, flowing lava, a solid obstruction, waterlogged blocks,
-creative, adventure (with/without can_place_on) and peaceful monster eggs.
+creative, adventure (with/without can_place_on) and peaceful monster eggs:
+a peaceful egg is consumed and its used stat awarded, then the monster
+despawns before the check.
 """
 import json
 try:
@@ -13,22 +15,26 @@ except ImportError:
     import test_locator_bar_parity as net
 
 CASES = [
-    ('block-use', 'stone', 'cow', 'survival', '', True),
-    ('lava', 'lava', 'strider', 'survival', '', True),
-    ('water', 'water', 'cow', 'survival', '', True),
-    ('flowing', 'lava[level=1]', 'strider', 'survival', '', False),
-    ('solid', 'stone', 'strider', 'survival', '', False),
-    ('waterlogged', 'oak_slab[type=top,waterlogged=true]', 'strider', 'survival', '', False),
-    ('creative', 'lava', 'strider', 'creative', '', True),
-    ('adventure', 'lava', 'strider', 'adventure', '', False),
+    # (name, block, mob, mode, component, spawned, used): `spawned` is whether
+    # the mob is there at the check; `used` is whether the use succeeded (egg
+    # consumed and used stat awarded). In peaceful, SpawnEggItem.use consumes
+    # the egg and awards the used stat, then Mob.checkDespawn discards the mob.
+    ('block-use', 'stone', 'cow', 'survival', '', True, True),
+    ('lava', 'lava', 'strider', 'survival', '', True, True),
+    ('water', 'water', 'cow', 'survival', '', True, True),
+    ('flowing', 'lava[level=1]', 'strider', 'survival', '', False, False),
+    ('solid', 'stone', 'strider', 'survival', '', False, False),
+    ('waterlogged', 'oak_slab[type=top,waterlogged=true]', 'strider', 'survival', '', False, False),
+    ('creative', 'lava', 'strider', 'creative', '', True, True),
+    ('adventure', 'lava', 'strider', 'adventure', '', False, False),
     ('adventure-allowed', 'lava', 'strider', 'adventure',
-     '[minecraft:can_place_on={blocks:"minecraft:lava"}]', True),
-    ('peaceful', 'lava', 'zombie', 'survival', '', False),
+     '[minecraft:can_place_on={blocks:"minecraft:lava"}]', True, True),
+    ('peaceful', 'lava', 'zombie', 'survival', '', False, True),
 ]
 SCRIPT = [("setup", ["chat on", "cmd Alice gamerule doMobSpawning false"])]
 previous_mode = "creative"
 EXPECTED = []
-for name, block, mob, mode, component, spawn in CASES:
+for name, block, mob, mode, component, spawned, used in CASES:
     egg = f'minecraft:{mob}_spawn_egg'
     setup = [
         *(['cmd Alice gamemode creative'] if previous_mode != 'creative' else []),
@@ -47,12 +53,18 @@ for name, block, mob, mode, component, spawn in CASES:
     previous_mode = mode
     SCRIPT += [(name + '-setup', setup), (name + '-use', ['use-on Alice 4 80 -1' if name == 'block-use' else 'use Alice 50']),
                (name + '-check', [
-                   f'cmd Alice execute {"if" if spawn else "unless"} entity @e[type=minecraft:{mob}]',
+                   f'cmd Alice execute {"if" if spawned else "unless"} entity @e[type=minecraft:{mob}]',
                    f'cmd Alice clear @s {egg} 0',
-                   f'cmd Alice execute {"if" if spawn else "unless"} score @s eggs matches 1..',
+                   f'cmd Alice execute {"if" if spawned else "unless"} score @s eggs matches 1..',
                ])]
-    EXPECTED += [f'{name}-check pass', f'{name}-check eggs {7 if spawn and mode != "creative" else 8}',
-                 f'{name}-check pass']
+    # The third conditional follows `spawned`: it is `if score ... matches 1..`
+    # when a mob is expected (`used` true) and `unless score ... matches 1..`
+    # otherwise (`used` false), so it passes iff spawned == used. Peaceful uses
+    # the egg and awards its stat, so its `unless` check fails (the real 1.21.5
+    # transcript: pass, eggs 7, fail).
+    third = 'pass' if spawned == used else 'fail'
+    EXPECTED += [f'{name}-check pass', f'{name}-check eggs {7 if used and mode != "creative" else 8}',
+                 f'{name}-check {third}']
 
 
 def shown(lines):
@@ -63,6 +75,14 @@ def shown(lines):
             continue
         label = parts[1].removeprefix('step=')
         value = json.loads(parts[3])
+        # A failed command's error is wrapped in a text component:
+        # {"text":"","extra":[{"translate":"commands.execute.conditional.fail"}],"color":"red"}.
+        while isinstance(value, dict) and not value.get('translate'):
+            extra = value.get('extra')
+            inner = next((v for v in extra if isinstance(v, dict)), None) if isinstance(extra, list) else None
+            if inner is None:
+                break
+            value = inner
         key = value.get('translate', '') if isinstance(value, dict) else ''
         if key.startswith('commands.execute.conditional.'):
             out.append(f'{label} {"pass" if ".pass" in key else "fail"}')

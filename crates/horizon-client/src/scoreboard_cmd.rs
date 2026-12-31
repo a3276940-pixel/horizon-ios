@@ -531,7 +531,7 @@ fn players(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
             if verb == "set" {
                 tracker.send(
                     env,
-                    false,
+                    true,
                     None,
                     |h, _| {
                         tr(
@@ -941,12 +941,12 @@ fn team(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
             let members = holders(ctx, "members", env, true)?;
             let mut tracker = Tracker::default();
             for m in &members {
-                let left = env.sb_mut().remove_from_team(&m.name);
-                tracker.track(&env.named(&m.name), i32::from(left));
+                env.sb_mut().remove_from_team(&m.name);
+                tracker.mark(&env.named(&m.name));
             }
             tracker.send(
                 env,
-                false,
+                true,
                 None,
                 |h, _| {
                     tr(
@@ -1139,3 +1139,22 @@ fn trigger(id: &str, ctx: &Context, env: &mut dyn Env) -> CmdResult<i32> {
 #[cfg(test)]
 #[path = "scoreboard_cmd_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tracker_feedback_tests {
+    use super::*;
+
+    /// `scoreboard players set` reports the tracked holders even when the
+    /// assigned value, and so the total, is zero.
+    #[test]
+    fn set_uses_tracked_holders_for_zero() {
+        let mut tracker = Tracker::default();
+        tracker.track(&Holder::named("Steve"), 0);
+        let single = |h: &Holder, _: i32| Text::literal(format!("single {}", h.name));
+        let multiple = |n: usize, _: i32| Text::literal(format!("multiple {n}"));
+        let (message, total) = tracker.message(true, None, single, multiple).unwrap();
+        assert_eq!((message.plain(), total), ("single Steve".to_owned(), 0));
+        let (message, _) = tracker.message(false, None, single, multiple).unwrap();
+        assert_eq!(message.plain(), "multiple 0");
+    }
+}

@@ -70,7 +70,7 @@ impl Plan {
 
 /// An entity on its way to a dimension that isn't loaded.
 #[derive(Clone, Debug)]
-struct Arrival {
+pub(super) struct Arrival {
     plan: Plan,
     tag: Tag,
 }
@@ -90,7 +90,7 @@ pub(super) struct Portals {
     /// The vehicles server players ride that went through a portal this
     /// tick, in their level, with their entry: they carry their riders
     /// (`tick_server_travel`).
-    carrying: Vec<(Dim, u32, BlockPos)>,
+    pub(super) carrying: Vec<(Dim, u32, BlockPos)>,
     /// What a carrying minecart moved by when its portal was handled, at the
     /// start of its tick: its motion is what crosses (`arrive_vehicle`).
     pub(super) carried_motion: HashMap<u32, Vec3>,
@@ -106,10 +106,10 @@ pub(super) struct Portals {
 
 fn rotate_y(v: Vec3, degrees: f32) -> Vec3 {
     // Vec3.yRot((float)Math.toRadians(degrees))
-    let angle = f64::from(degrees.to_radians());
+    let angle = (f64::from(degrees).to_radians()) as f32;
     let (cos, sin) = (
-        f64::from(horizon_core::geometry::trig::cos(angle)),
-        f64::from(horizon_core::geometry::trig::sin(angle)),
+        f64::from(horizon_core::geometry::trig::cos(f64::from(angle))),
+        f64::from(horizon_core::geometry::trig::sin(f64::from(angle))),
     );
     Vec3::new(v.x * cos + v.z * sin, v.y, v.z * cos - v.x * sin)
 }
@@ -931,6 +931,7 @@ impl Game<'_> {
     /// entity is saved and removed, and waits for its dimension to load.
     fn send_through_portal(&mut self, id: u32, entry: BlockPos) {
         let arrivals = self.portals.arrivals.len();
+        let source_dim = self.dim.id();
         if let Some(i) = self.dropped.iter().position(|e| e.id == id) {
             let e = &self.dropped[i];
             let plan = self.entity_plan(entry, e.position, 0.25, 0.25, false);
@@ -943,7 +944,12 @@ impl Game<'_> {
                 uuid,
                 self.persist_raw(id),
             );
-            self.remove_dropped(i);
+            self.remove_dropped_reason(
+                i,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+            );
             self.detach_entity(id);
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
@@ -955,7 +961,8 @@ impl Game<'_> {
             }
             let uuid = self.uuid_for(id);
             let t = &self.tnts[i];
-            let tag = horizon_client::entity_nbt::tnt_to_nbt(
+            let pos = [t.position.x, t.position.y, t.position.z];
+            let mut tag = horizon_client::entity_nbt::tnt_to_nbt(
                 t.position,
                 t.velocity,
                 t.on_ground,
@@ -966,8 +973,21 @@ impl Game<'_> {
                 uuid,
                 self.persist_raw(id),
             );
+            super::tnt::tnt_after_teleport(&mut tag, t.owner, t.guest);
+            self.put_mob_passengers_moving(&mut tag, id);
             self.tnts.remove(i);
             self.forget_entity(id);
+            for rider in self.remove_mob_riders(id, source_dim, plan.dim.id()) {
+                self.detach_entity(rider);
+            }
+            super::server_mods::lifetime::on_remove(
+                id,
+                source_dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some(pos),
+            );
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
         } else if let Some(i) = self.tridents.iter().position(|t| t.id == id) {
@@ -976,9 +996,19 @@ impl Game<'_> {
                 return;
             }
             let uuid = self.uuid_for(id);
+            let pos = self.tridents[i].position;
             let tag = self.tridents[i].to_nbt(uuid, self.persist_raw(id));
             self.tridents.remove(i);
+            super::server_mods::loggers::projectile_finish(id);
             self.forget_entity(id);
+            super::server_mods::lifetime::on_remove(
+                id,
+                source_dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some([pos.x, pos.y, pos.z]),
+            );
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
         } else if let Some(i) = self.rockets.iter().position(|r| r.id == id) {
@@ -987,9 +1017,18 @@ impl Game<'_> {
                 return;
             }
             let uuid = self.uuid_for(id);
+            let pos = self.rockets[i].position;
             let tag = self.rockets[i].to_nbt(uuid, self.level.player_uuid, self.persist_raw(id));
             self.rockets.remove(i);
             self.forget_entity(id);
+            super::server_mods::lifetime::on_remove(
+                id,
+                source_dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some([pos.x, pos.y, pos.z]),
+            );
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
         } else if let Some(i) = self.orbs.iter().position(|o| o.id == id) {
@@ -998,9 +1037,21 @@ impl Game<'_> {
                 return;
             }
             let uuid = self.uuid_for(id);
-            let tag = horizon_client::entity_nbt::orb_to_nbt(&self.orbs[i], uuid);
+            let pos = self.orbs[i].position;
+            let tag = crate::game::persist::with_raw(
+                horizon_client::entity_nbt::orb_to_nbt(&self.orbs[i], uuid),
+                self.persist_raw(id),
+            );
             self.orbs.remove(i);
             self.forget_entity(id);
+            super::server_mods::lifetime::on_remove(
+                id,
+                source_dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some([pos.x, pos.y, pos.z]),
+            );
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
         } else if let Some(i) = self.mobs.iter().position(|m| m.id == id) {
@@ -1009,17 +1060,26 @@ impl Game<'_> {
             if !self.may_enter(plan.dim) {
                 return;
             }
-            let mut tag = self.mob_tree_nbt(i);
+            let pos = [m.position.x, m.position.y, m.position.z];
+            let mut tag = self.mob_tree_nbt_moving(i);
             // Entity.removeAfterChangingDimensions drops the leash.
             if let Tag::Compound(c) = &mut tag {
                 c.remove(&"leash".into());
             }
             let mut gone = vec![id];
-            gone.extend(self.remove_mob_riders(id));
+            gone.extend(self.remove_mob_riders(id, source_dim, plan.dim.id()));
             self.mobs.retain(|m| m.id != id);
             for g in gone {
                 self.detach_entity(g);
             }
+            super::server_mods::lifetime::on_remove(
+                id,
+                source_dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some(pos),
+            );
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
         } else if let Some(i) = self.boats.iter().position(|b| b.id == id) {
@@ -1029,25 +1089,26 @@ impl Game<'_> {
             if !self.may_enter(plan.dim) {
                 return;
             }
+            let pos = [b.position.x, b.position.y, b.position.z];
             self.release_vehicle_container(id);
             let uuid = self.uuid_for(id);
             let b = &self.boats[i];
-            let mut tag = horizon_client::entity_nbt::boat_to_nbt(
-                &b.entity_type(),
-                b.position,
-                b.velocity,
-                [b.yaw, b.pitch],
-                uuid,
-                self.persist_raw(id),
-                b.chest.then_some(&b.items[..]),
-            );
+            let mut tag = self.boat_save_tag(b, uuid);
             // The mobs riding it cross with it and mount it again.
-            self.put_mob_passengers(&mut tag, id);
-            for rider in self.remove_mob_riders(id) {
+            self.put_mob_passengers_moving(&mut tag, id);
+            for rider in self.remove_mob_riders(id, source_dim, plan.dim.id()) {
                 self.detach_entity(rider);
             }
             self.boats.remove(i);
             self.detach_entity(id);
+            super::server_mods::lifetime::on_remove(
+                id,
+                source_dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some(pos),
+            );
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
         } else if let Some(i) = self.carts.iter().position(|c| c.id == id) {
@@ -1060,9 +1121,12 @@ impl Game<'_> {
             if !self.may_enter(plan.dim) {
                 return;
             }
+            let pos = [c.position.x, c.position.y, c.position.z];
             self.release_vehicle_container(id);
             let uuid = self.uuid_for(id);
+            let no_gravity = self.carts[i].no_gravity;
             let mut tag = self.carts[i].to_nbt(uuid, self.persist_raw(id));
+            super::persist::stamp_no_gravity(&mut tag, no_gravity);
             // `PositionMoveRotation.of(this)` takes the cart's `getKnownMovement`:
             // `OldMinecartBehavior` clamps it to 0.4 either way along x and z.
             let m = horizon_client::entity_nbt::motion(&tag);
@@ -1073,12 +1137,20 @@ impl Game<'_> {
                 );
             }
             // The mobs riding it cross with it and mount it again.
-            self.put_mob_passengers(&mut tag, id);
-            for rider in self.remove_mob_riders(id) {
+            self.put_mob_passengers_moving(&mut tag, id);
+            for rider in self.remove_mob_riders(id, source_dim, plan.dim.id()) {
                 self.detach_entity(rider);
             }
             self.carts.remove(i);
             self.detach_entity(id);
+            super::server_mods::lifetime::on_remove(
+                id,
+                source_dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some(pos),
+            );
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
         } else if let Some(i) = self
@@ -1088,22 +1160,33 @@ impl Game<'_> {
             .position(|p| p.id == id && (is_arrow(p) || is_portal_projectile(p)))
         {
             let p = &self.creatures.projectiles[i];
+            let pos = [p.position.x, p.position.y, p.position.z];
             let (width, height) = projectile_box(p);
             let plan = self.entity_plan(entry, p.position, width, height, false);
             if !self.may_enter(plan.dim) {
                 return;
             }
-            if matches!(p.kind, horizon_client::projectiles::ProjectileKind::EnderPearl)
-                && !horizon_client::projectiles::pearl_may_cross(
-                    self.dim == Dim::End,
-                    plan.dim == Dim::Overworld,
-                    self.pearl_owner_seen_credits(p.owner_uuid),
-                )
-            {
+            if matches!(
+                p.kind,
+                horizon_client::projectiles::ProjectileKind::EnderPearl
+            ) && !horizon_client::projectiles::pearl_may_cross(
+                self.dim == Dim::End,
+                plan.dim == Dim::Overworld,
+                self.pearl_owner_seen_credits(p.owner_uuid),
+            ) {
                 // ThrownEnderpearl.canTeleport: it stays in the End.
                 return;
             }
             let uuid = self.uuid_for(id);
+            let bullet_target = match &self.creatures.projectiles[i].kind {
+                horizon_client::projectiles::ProjectileKind::ShulkerBullet { target, .. } => {
+                    *target
+                }
+                _ => None,
+            };
+            let player_uuid = (bullet_target == Some(horizon_client::mobs::Who::Player))
+                .then(|| self.level.ensure_player_uuid());
+            let target_uuid = self.shulker_target_uuid(bullet_target, player_uuid);
             let p = &self.creatures.projectiles[i];
             let in_block = p
                 .arrow
@@ -1119,13 +1202,34 @@ impl Game<'_> {
                     .or_else(|| {
                         horizon_client::entity_nbt::throwable_to_nbt(p, uuid, p.owner_uuid, raw)
                     })
+                    .or_else(|| {
+                        horizon_client::entity_nbt::spit_or_bullet_to_nbt(
+                            p,
+                            uuid,
+                            p.owner_uuid,
+                            target_uuid,
+                            raw,
+                        )
+                    })
             else {
                 return;
             };
             self.creatures.projectiles.remove(i);
+            super::server_mods::loggers::projectile_finish(id);
             self.forget_entity(id);
+            super::server_mods::lifetime::on_remove(
+                id,
+                source_dim,
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some(pos),
+            );
             self.portals.arrivals.push(Arrival { plan, tag });
             self.portals.dirty = true;
+        }
+        for a in &mut self.portals.arrivals[arrivals..] {
+            super::server_mods::lifetime::mark_portal_spawn(&mut a.tag, source_dim);
         }
         if self.portals.arrivals.len() > arrivals {
             self.native_entity_portal(self.dim.id(), id, [entry.x, entry.y, entry.z]);
@@ -1147,8 +1251,9 @@ impl Game<'_> {
     }
     /// Removes the mobs riding `vehicle`, and those riding them, from the
     /// level: `Entity.teleportCrossDimension` takes the whole tree with its
-    /// root. Their ids.
-    fn remove_mob_riders(&mut self, vehicle: u32) -> Vec<u32> {
+    /// root. Their ids. Each rider's removal is recorded as
+    /// trans-dimension to `destination`.
+    fn remove_mob_riders(&mut self, vehicle: u32, source_dim: &str, destination: &str) -> Vec<u32> {
         let mut tree = vec![vehicle];
         let mut k = 0;
         while k < tree.len() {
@@ -1162,6 +1267,18 @@ impl Game<'_> {
             k += 1;
         }
         tree.remove(0);
+        for &id in &tree {
+            if let Some(m) = self.mobs.iter().find(|m| m.id == id) {
+                super::server_mods::lifetime::on_remove(
+                    id,
+                    source_dim,
+                    horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                        destination.to_owned(),
+                    )),
+                    Some([m.position.x, m.position.y, m.position.z]),
+                );
+            }
+        }
         self.mobs.retain(|m| !tree.contains(&m.id));
         tree
     }
@@ -1177,6 +1294,30 @@ impl Game<'_> {
             .map(|a| (a.plan.approximate.x >> 4, a.plan.approximate.z >> 4))
             .collect()
     }
+    /// The arrivals a level worker's game collected during its tick
+    /// (`game/level_threads.rs`), taken to append to the server's queue.
+    pub(super) fn take_portal_arrivals(&mut self) -> Vec<Arrival> {
+        std::mem::take(&mut self.portals.arrivals)
+    }
+    /// Append arrivals (a worker's, or ones set aside) to the server's queue.
+    pub(super) fn push_portal_arrivals(&mut self, mut arrivals: Vec<Arrival>) {
+        self.portals.arrivals.append(&mut arrivals);
+    }
+    /// The worker game starts with the server's arrival loading state and no
+    /// dirty flag of its own; its arrivals are its own (`portals.arrivals`).
+    pub(super) fn prepare_worker_portals(&mut self, loaded: bool) {
+        self.portals.loaded = loaded;
+        self.portals.dirty = false;
+    }
+    /// Whether a worker game queued or resolved portal arrivals.
+    pub(super) fn worker_portals_dirty(&self) -> bool {
+        self.portals.dirty
+    }
+    /// Take `dirty` from a worker's portal changes.
+    pub(super) fn merge_worker_portals(&mut self, dirty: bool) {
+        self.portals.dirty |= dirty;
+    }
+
     /// `ServerLevel.addDuringTeleport`: the entities that arrive in the level in
     /// place join it now, before its entities tick, so a vehicle that crossed
     /// from an earlier level this server tick moves in its new level the same
@@ -1285,29 +1426,24 @@ impl Game<'_> {
             },
             |saved| saved.0,
         );
-        let modelled = horizon_client::entity_nbt::falling_block_to_nbt(
-            self.state_to_nbt(f.state),
-            f.position,
-            f.velocity,
-            f.age,
-            f.drop_item,
-            f.damage,
-            f.fall_distance,
-            f.rotation,
-            uuid,
-        );
-        let mut tag = super::persist::with_raw(modelled, f.saved.as_ref().map(|s| &s.1));
+        let raw = f.saved.as_ref().map(|s| s.1.clone());
+        let mut tag = self.falling_to_nbt(&*f, uuid, raw.as_ref());
         if let Tag::Compound(fields) = &mut tag {
             fields.insert("PortalCooldown".into(), Tag::Int(ENTITY_DELAY));
-            if f.no_gravity {
-                fields.insert("NoGravity".into(), Tag::Byte(1));
-            } else {
-                fields.remove(&"NoGravity".into());
-            }
         }
+        super::server_mods::lifetime::mark_portal_spawn(&mut tag, self.dim.id());
         if f.id != 0 {
+            super::server_mods::lifetime::on_remove(
+                f.id,
+                self.dim.id(),
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    plan.dim.id().to_owned(),
+                )),
+                Some([f.position.x, f.position.y, f.position.z]),
+            );
             self.forget_entity(f.id);
         }
+        super::server_mods::loggers::falling_finish(f.id);
         self.portals.arrivals.push(Arrival { plan, tag });
         self.portals.dirty = true;
         Some(plan.dim)
@@ -1382,7 +1518,10 @@ mod tests {
             assert!(is_portal_projectile(&of(kind.clone())), "{kind:?}");
         }
         assert!(!is_portal_projectile(&of(ProjectileKind::WindCharge)));
-        assert_eq!(projectile_box(&of(ProjectileKind::EnderPearl)), (0.25, 0.25));
+        assert_eq!(
+            projectile_box(&of(ProjectileKind::EnderPearl)),
+            (0.25, 0.25)
+        );
     }
 
     #[test]

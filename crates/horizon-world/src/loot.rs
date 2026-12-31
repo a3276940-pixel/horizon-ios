@@ -10,7 +10,7 @@
 //! they do for containers.
 use crate::{lazy_json::LazyJson, nbt::Tag};
 use horizon_core::random::{LegacyRandom, RandomSource};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -148,8 +148,13 @@ pub struct NativeLootPlace {
     pub level: Option<NativeLootLevel>,
 }
 
+/// Resolves a `StorageValue` number from the roll's level: `(storage id, NBT
+/// path, level) -> (floatValue, intValue)`, None when missing or not one
+/// numeric tag.
+pub type LootStorageLookup = fn(&str, &str, &NativeLootLevel) -> Option<(f32, i32)>;
+
 /// The level a loot roll is in, as a mod's own loot kinds see it.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct NativeLootLevel {
     /// The dimension's id (`minecraft:overworld`).
     pub dimension: String,
@@ -162,6 +167,28 @@ pub struct NativeLootLevel {
     pub raining: bool,
     /// `Level.isThundering`.
     pub thundering: bool,
+    /// `Scoreboard.getObjectiveNames`: every objective name on the board.
+    pub objectives: Vec<String>,
+    /// `Scoreboard.playerScores`: `(holder, objective, value)` entries present.
+    pub scores: Vec<(String, String, i32)>,
+    /// `MinecraftServer.getCommandStorage`: `(storage id, data)` contents.
+    pub command_storage: Vec<(String, Tag)>,
+    /// Reads a `StorageValue` path; the client sets it because NBT path
+    /// parsing lives above this crate (`data_cmd::loot_storage_number`).
+    pub storage_lookup: Option<LootStorageLookup>,
+}
+impl PartialEq for NativeLootLevel {
+    fn eq(&self, other: &Self) -> bool {
+        self.dimension == other.dimension
+            && self.game_time == other.game_time
+            && self.day_time == other.day_time
+            && self.raining == other.raining
+            && self.thundering == other.thundering
+            && self.objectives == other.objectives
+            && self.scores == other.scores
+            && self.command_storage == other.command_storage
+            && self.storage_lookup.is_some() == other.storage_lookup.is_some()
+    }
 }
 
 thread_local! {
@@ -311,6 +338,8 @@ pub struct LootData {
     tags: HashMap<(String, String), Vec<Value>>,
     /// Smelting recipes in recipe id order: (ingredient, result, result count).
     smelting: Vec<(Value, String, i32)>,
+    /// Each item's prototype `minecraft:attribute_modifiers` list.
+    item_attribute_modifiers: HashMap<String, Value>,
 }
 
 /// An entity a loot context names (`this`, `attacker`, `direct_attacker`,
@@ -341,6 +370,16 @@ pub struct LootEntity {
     /// Worn and held items by `EquipmentSlot` name (mainhand, offhand,
     /// feet, legs, chest, head, body, saddle).
     pub equipment: Vec<(String, LootStack)>,
+    /// `Nameable.getCustomName` as a text component JSON (copy_name).
+    pub custom_name: Option<Value>,
+    /// A player's `GameProfile` as a `minecraft:profile` component JSON
+    /// (fill_player_head).
+    pub profile: Option<Value>,
+    /// `NbtPredicate.getEntityTagToCompare` as JSON (copy_custom_data).
+    pub nbt: Option<Value>,
+    /// `Entity.getScoreboardName` (a player's name or its UUID string), for
+    /// `EntityHasScoreCondition` and `ScoreboardValue`.
+    pub score_holder: Option<String>,
 }
 impl LootEntity {
     pub fn new(kind: &str) -> Self {
@@ -459,6 +498,107 @@ fn int_value(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
 }
 
+/// `ListOperation.apply`: a list operation object (`mode`, `offset`, `size`)
+/// over `old`, given the replacement `new` list. `replace_all` is the
+/// fallback when the mode is absent. A result over `max` leaves `old` as it
+/// was, as `ListOperation`'s bounded codecs do.
+fn apply_list_operation_bounded<T: Clone>(f: &Value, old: &[T], new: Vec<T>, max: usize) -> Vec<T> {
+    let offset = f.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    match f
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("replace_all")
+    {
+        "append" => {
+            if old.len().saturating_add(new.len()) > max {
+                return old.to_vec();
+            }
+            let mut out = old.to_vec();
+            out.extend(new);
+            out
+        }
+        "insert" => {
+            if offset > old.len() || old.len().saturating_add(new.len()) > max {
+                return old.to_vec();
+            }
+            let mut out = old[..offset].to_vec();
+            out.extend(new);
+            out.extend_from_slice(&old[offset..]);
+            out
+        }
+        "replace_section" => {
+            if offset > old.len() {
+                return old.to_vec();
+            }
+            let size = f.get("size").and_then(Value::as_u64).map(|s| s as usize);
+            let end = offset.saturating_add(size.unwrap_or(new.len()));
+            let mut out = old[..offset].to_vec();
+            out.extend(new);
+            if end < old.len() {
+                out.extend_from_slice(&old[end..]);
+            }
+            if out.len() > max { old.to_vec() } else { out }
+        }
+        _ => new,
+    }
+}
+/// [`apply_list_operation_bounded`] without a page limit (`UNLIMITED_CODEC`).
+pub fn apply_list_operation<T: Clone>(f: &Value, old: &[T], new: Vec<T>) -> Vec<T> {
+    apply_list_operation_bounded(f, old, new, usize::MAX)
+}
+
+/// A stack's `written_book_content` component as JSON, or `WrittenBookContent.EMPTY`.
+fn written_book_component(stack: &LootStack) -> Value {
+    stack
+        .components
+        .iter()
+        .rev()
+        .find(|(id, _)| id == "minecraft:written_book_content")
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "title": {"raw": ""},
+                "author": "",
+                "generation": 0,
+                "pages": [],
+                "resolved": true
+            })
+        })
+}
+
+fn set_written_book_component(stack: &mut LootStack, value: Value) {
+    stack
+        .components
+        .retain(|(id, _)| id != "minecraft:written_book_content");
+    stack
+        .components
+        .push(("minecraft:written_book_content".to_owned(), value));
+}
+
+/// A stack's `writable_book_content` component as JSON, or `WritableBookContent.EMPTY`.
+fn writable_book_component(stack: &LootStack) -> Value {
+    stack
+        .components
+        .iter()
+        .rev()
+        .find(|(id, _)| id == "minecraft:writable_book_content")
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({"pages": []}))
+}
+
+fn set_writable_book_component(stack: &mut LootStack, value: Value) {
+    stack
+        .components
+        .retain(|(id, _)| id != "minecraft:writable_book_content");
+    stack
+        .components
+        .push(("minecraft:writable_book_content".to_owned(), value));
+}
+
 /// 1.21.5's loot JSON as the engine reads it: a function is `{"function": id}`
 /// in `"functions"` and a condition `{"condition": id}` (26.x writes both as
 /// `"type"`, a list as `"modifier"`). Idempotent, so 26.x-shaped pack files still read.
@@ -493,15 +633,18 @@ pub fn normalize_1215(v: &mut Value) {
                 }
                 _ => {}
             }
-            if !o.contains_key("type") {
-                for key in ["function", "condition"] {
-                    if o.get(key).is_some_and(Value::is_string)
-                        && let Some(id) = o.remove(key)
-                    {
-                        o.insert("type".into(), id);
-                        break;
-                    }
-                }
+            // 1.21.5 names a function's kind `function` and a condition's
+            // `condition`; a function's payload may itself have a `type`
+            // field (SetContainerLootTable's block entity type), so the kind
+            // key wins over a payload `type`.
+            if let Some(id) = o.get("function").filter(|v| v.is_string()).cloned() {
+                o.remove("function");
+                o.insert("type".into(), id);
+            } else if !o.contains_key("type")
+                && o.get("condition").is_some_and(Value::is_string)
+                && let Some(id) = o.remove("condition")
+            {
+                o.insert("type".into(), id);
             }
             if !o.contains_key("modifier")
                 && let Some(list) = o.remove("functions")
@@ -521,11 +664,23 @@ fn entity_predicate_1215(p: &mut Value) {
     let Value::Object(o) = p else { return };
     for (old, new) in [
         ("type", "minecraft:entity_type"),
+        ("distance", "minecraft:distance"),
+        ("location", "minecraft:location"),
+        ("stepping_on", "minecraft:stepping_on"),
+        ("movement_affected_by", "minecraft:movement_affected_by"),
+        ("movement", "minecraft:movement"),
+        ("effects", "minecraft:effects"),
+        ("nbt", "minecraft:nbt"),
         ("flags", "minecraft:flags"),
         ("equipment", "minecraft:equipment"),
-        ("components", "minecraft:components"),
-        ("movement", "minecraft:movement"),
+        ("periodic_tick", "minecraft:periodic_tick"),
         ("vehicle", "minecraft:vehicle"),
+        ("passenger", "minecraft:passenger"),
+        ("targeted_entity", "minecraft:targeted_entity"),
+        ("team", "minecraft:team"),
+        ("slots", "minecraft:slots"),
+        ("components", "minecraft:components"),
+        ("predicates", "minecraft:predicates"),
     ] {
         if !o.contains_key(new)
             && let Some(v) = o.remove(old)
@@ -533,10 +688,16 @@ fn entity_predicate_1215(p: &mut Value) {
             o.insert(new.into(), v);
         }
     }
-    if let Some(Value::Object(inner)) = o.get_mut("minecraft:vehicle") {
-        let mut vehicle = Value::Object(std::mem::take(inner));
-        entity_predicate_1215(&mut vehicle);
-        o.insert("minecraft:vehicle".into(), vehicle);
+    for key in [
+        "minecraft:vehicle",
+        "passenger",
+        "minecraft:passenger",
+        "targeted_entity",
+        "minecraft:targeted_entity",
+    ] {
+        if let Some(inner) = o.get_mut(key) {
+            entity_predicate_1215(inner);
+        }
     }
     if let Some(Value::Object(mut specific)) = o.remove("type_specific") {
         let kind = specific
@@ -546,6 +707,9 @@ fn entity_predicate_1215(p: &mut Value) {
                     .map(|t| t.trim_start_matches("minecraft:").to_owned())
             })
             .unwrap_or_default();
+        if let Some(looking_at) = specific.get_mut("looking_at") {
+            entity_predicate_1215(looking_at);
+        }
         // 1.21.5's slime predicate is 26.x's cube mob.
         let kind = if kind == "slime" { "cube_mob" } else { &kind };
         o.insert(
@@ -810,6 +974,15 @@ impl LootData {
         overlay_map(overlay, "predicate", &mut predicates);
         predicates.values_mut().for_each(normalize_1215);
         let raw = crate::item_defaults::shared(root)?;
+        let item_attribute_modifiers = raw
+            .iter()
+            .filter_map(|(name, c)| {
+                Some((
+                    name.clone(),
+                    c.get("minecraft:attribute_modifiers")?.clone(),
+                ))
+            })
+            .collect();
         let items = raw
             .iter()
             .map(|(name, c)| {
@@ -916,6 +1089,7 @@ impl LootData {
             enchantments,
             tags,
             smelting,
+            item_attribute_modifiers,
         })
     }
     pub fn has_table(&self, table: &str) -> bool {
@@ -1250,6 +1424,497 @@ fn shuffle_and_split(result: &mut Vec<LootStack>, slots: usize, random: &mut imp
     shuffle(result, random);
 }
 
+/// The current value of a component patch entry (`set_components` / a
+/// component-setting loot function), or None when absent or removed.
+fn stack_component<'a>(stack: &'a LootStack, id: &str) -> Option<&'a Value> {
+    stack
+        .components
+        .iter()
+        .rev()
+        .find(|(k, v)| k == id && !v.is_null())
+        .map(|(_, v)| v)
+}
+
+/// Replace one component in the stack's patch.
+fn set_stack_component(stack: &mut LootStack, id: &str, value: Value) {
+    stack.components.retain(|(k, _)| k != id);
+    stack.components.push((id.to_owned(), value));
+}
+
+/// Remove one component from the stack's patch.
+fn remove_stack_component(stack: &mut LootStack, id: &str) {
+    stack.components.retain(|(k, _)| k != id);
+    if id == "minecraft:custom_name" || id == "minecraft:item_name" {
+        stack.names.retain(|(k, _)| k != id);
+    }
+}
+
+/// A `LootStack` as an `ItemStack` component JSON object (`{id, count,
+/// components?}`), for stacks stored inside container components.
+fn loot_stack_item_json(stack: &LootStack) -> Value {
+    let mut comps = Map::new();
+    for (id, value) in &stack.components {
+        if matches!(
+            id.as_str(),
+            "minecraft:damage"
+                | "minecraft:enchantments"
+                | "minecraft:stored_enchantments"
+                | "minecraft:custom_name"
+                | "minecraft:item_name"
+                | "minecraft:potion_contents"
+                | "minecraft:suspicious_stew_effects"
+                | "minecraft:ominous_bottle_amplifier"
+        ) {
+            continue;
+        }
+        if value.is_null() {
+            comps.remove(id);
+        } else {
+            comps.insert(id.clone(), value.clone());
+        }
+    }
+    for (id, value) in &stack.names {
+        if value.is_null() {
+            comps.remove(id);
+        } else {
+            comps.insert(id.clone(), value.clone());
+        }
+    }
+    let damage = if stack.damage != 0 {
+        stack.damage
+    } else {
+        stack
+            .components
+            .iter()
+            .rev()
+            .find(|(id, _)| id == "minecraft:damage")
+            .and_then(|(_, v)| int_value(v))
+            .unwrap_or(0) as i32
+    };
+    if damage != 0 {
+        comps.insert("minecraft:damage".into(), Value::from(damage));
+    }
+    if !stack.enchantments.is_empty() {
+        let key = if stack.item == "minecraft:enchanted_book" {
+            "minecraft:stored_enchantments"
+        } else {
+            "minecraft:enchantments"
+        };
+        let mut levels = Map::new();
+        for (id, level) in &stack.enchantments {
+            if *level > 0 {
+                levels.insert(id.clone(), Value::from(*level));
+            }
+        }
+        if !levels.is_empty() {
+            comps.insert(key.into(), Value::Object(levels));
+        }
+    }
+    if let Some(potion) = &stack.potion {
+        comps.insert(
+            "minecraft:potion_contents".into(),
+            json!({"potion": potion}),
+        );
+    }
+    if let Some(amplifier) = stack.ominous_amplifier {
+        comps.insert(
+            "minecraft:ominous_bottle_amplifier".into(),
+            Value::from(amplifier),
+        );
+    }
+    if !stack.stew_effects.is_empty() {
+        comps.insert(
+            "minecraft:suspicious_stew_effects".into(),
+            Value::Array(
+                stack
+                    .stew_effects
+                    .iter()
+                    .map(|(id, duration)| json!({"id": id, "duration": duration}))
+                    .collect(),
+            ),
+        );
+    }
+    let count = stack.get_count();
+    let mut item = Map::new();
+    item.insert("id".into(), Value::String(stack.item.clone()));
+    item.insert("count".into(), Value::from(count));
+    if !comps.is_empty() {
+        item.insert("components".into(), Value::Object(comps));
+    }
+    Value::Object(item)
+}
+
+/// Parse an `ItemStack` component JSON object back into a `LootStack` for a
+/// container modifier.
+fn loot_stack_from_item_json(value: &Value) -> Option<LootStack> {
+    let id = value.get("id").and_then(Value::as_str)?;
+    let mut stack = LootStack::new(id);
+    stack.count = int_value(&value["count"]).unwrap_or(1) as i32;
+    if let Some(comps) = value.get("components").and_then(Value::as_object) {
+        for (key, val) in comps {
+            match key.as_str() {
+                "minecraft:damage" => {
+                    stack.damage = int_value(val).unwrap_or(0) as i32;
+                }
+                "minecraft:enchantments" | "minecraft:stored_enchantments" => {
+                    if let Some(levels) = val.as_object() {
+                        for (id, level) in levels {
+                            let level = int_value(level).unwrap_or(0) as i32;
+                            if level > 0 {
+                                enchant(&mut stack, id, level);
+                            }
+                        }
+                    }
+                }
+                "minecraft:custom_name" | "minecraft:item_name" => {
+                    stack.names.retain(|(k, _)| k != key);
+                    stack.names.push((key.clone(), val.clone()));
+                }
+                "minecraft:potion_contents" => {
+                    stack.potion = val
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| val.get("potion").and_then(Value::as_str).map(str::to_owned));
+                }
+                "minecraft:suspicious_stew_effects" => {
+                    if let Some(list) = val.as_array() {
+                        for entry in list {
+                            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                                stack.stew_effects.push((
+                                    id.to_owned(),
+                                    int_value(&entry["duration"]).unwrap_or(160) as i32,
+                                ));
+                            }
+                        }
+                    }
+                }
+                "minecraft:ominous_bottle_amplifier" => {
+                    stack.ominous_amplifier = int_value(val).map(|v| v as i32);
+                }
+                _ => stack.components.push((key.clone(), val.clone())),
+            }
+        }
+    }
+    Some(stack)
+}
+
+/// The items of one container component on a stack, as a sparse slot list
+/// (`minecraft:container`) or an ordered list (`minecraft:bundle_contents`,
+/// `minecraft:charged_projectiles`).
+fn container_items(stack: &LootStack, component: &str) -> Option<Vec<Option<LootStack>>> {
+    let value = stack_component(stack, component)?;
+    match component {
+        "minecraft:container" => {
+            let list = value.as_array()?;
+            let last = list
+                .iter()
+                .filter_map(|entry| int_value(&entry["slot"]))
+                .max()
+                .unwrap_or(-1);
+            if last < 0 {
+                return Some(Vec::new());
+            }
+            let mut slots: Vec<Option<LootStack>> = vec![None; last as usize + 1];
+            for entry in list {
+                let Some(slot) = int_value(&entry["slot"]) else {
+                    continue;
+                };
+                if slot < 0 {
+                    continue;
+                }
+                let index = slot as usize;
+                if index >= slots.len() {
+                    slots.resize(index + 1, None);
+                }
+                if let Some(item) = entry.get("item").and_then(loot_stack_from_item_json)
+                    && !item.is_empty()
+                {
+                    slots[index] = Some(item);
+                }
+            }
+            Some(slots)
+        }
+        "minecraft:bundle_contents" | "minecraft:charged_projectiles" => Some(
+            value
+                .as_array()?
+                .iter()
+                .map(|item| loot_stack_from_item_json(item).filter(|s| !s.is_empty()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// An `NbtPathArgument.NbtPath` parsed to the step subset the loot engine
+/// reads: compound fields, indices and `[]`.
+#[derive(Clone, Debug)]
+enum PathStep {
+    Child(String),
+    Index(i32),
+    All,
+}
+
+fn parse_nbt_path(text: &str) -> Result<Vec<PathStep>, ()> {
+    let b = text.as_bytes();
+    let mut steps = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'.' => {
+                i += 1;
+                if i >= b.len() || matches!(b[i], b'.' | b'[' | b']' | b'{' | b'}') {
+                    return Err(());
+                }
+            }
+            b'[' => {
+                i += 1;
+                if i < b.len() && b[i] == b']' {
+                    steps.push(PathStep::All);
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                if i < b.len() && b[i] == b'-' {
+                    i += 1;
+                }
+                let digits = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == digits || i >= b.len() || b[i] != b']' {
+                    return Err(());
+                }
+                let index: i32 = text[start..i].parse().map_err(|_| ())?;
+                steps.push(PathStep::Index(index));
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let quote = b[i];
+                i += 1;
+                let mut name = String::new();
+                let mut closed = false;
+                while i < b.len() {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        name.push(b[i + 1] as char);
+                        i += 2;
+                    } else if b[i] == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        name.push(b[i] as char);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(());
+                }
+                steps.push(PathStep::Child(name));
+            }
+            b'{' | b'}' | b']' => return Err(()),
+            _ => {
+                let start = i;
+                while i < b.len() && !matches!(b[i], b'.' | b'[' | b']' | b'{' | b'}') {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(());
+                }
+                steps.push(PathStep::Child(text[start..i].to_owned()));
+            }
+        }
+    }
+    if steps.is_empty() {
+        return Err(());
+    }
+    Ok(steps)
+}
+
+fn preferred_parent(step: &PathStep) -> Value {
+    match step {
+        PathStep::Index(_) | PathStep::All => json!([]),
+        PathStep::Child(_) => json!({}),
+    }
+}
+
+/// `NbtPath.get` over JSON NBT.
+fn nbt_path_get(root: &Value, steps: &[PathStep]) -> Vec<Value> {
+    let mut current = vec![root.clone()];
+    for step in steps {
+        let mut next = Vec::new();
+        for value in &current {
+            match step {
+                PathStep::Child(name) => {
+                    if let Some(child) = value.as_object().and_then(|o| o.get(name)) {
+                        next.push(child.clone());
+                    }
+                }
+                PathStep::Index(index) => {
+                    if let Some(list) = value.as_array() {
+                        let n = list.len() as i64;
+                        let idx = if *index < 0 {
+                            n + i64::from(*index)
+                        } else {
+                            i64::from(*index)
+                        };
+                        if (0..n).contains(&idx) {
+                            next.push(list[idx as usize].clone());
+                        }
+                    }
+                }
+                PathStep::All => {
+                    if let Some(list) = value.as_array() {
+                        next.extend(list.iter().cloned());
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            return Vec::new();
+        }
+        current = next;
+    }
+    current
+}
+
+/// `NbtPath.set` over JSON NBT.
+fn nbt_path_set(root: &mut Value, steps: &[PathStep], value: &Value) {
+    let Some((node, rest)) = steps.split_first() else {
+        *root = value.clone();
+        return;
+    };
+    match node {
+        PathStep::Child(name) => {
+            let Some(obj) = root.as_object_mut() else {
+                return;
+            };
+            if rest.is_empty() {
+                obj.insert(name.clone(), value.clone());
+            } else {
+                let child = obj
+                    .entry(name.clone())
+                    .or_insert_with(|| preferred_parent(&rest[0]));
+                nbt_path_set(child, rest, value);
+            }
+        }
+        PathStep::Index(index) => {
+            let Some(list) = root.as_array_mut() else {
+                return;
+            };
+            let n = list.len() as i64;
+            let idx = if *index < 0 {
+                n + i64::from(*index)
+            } else {
+                i64::from(*index)
+            };
+            if !(0..n).contains(&idx) {
+                return;
+            }
+            if rest.is_empty() {
+                list[idx as usize] = value.clone();
+            } else {
+                nbt_path_set(&mut list[idx as usize], rest, value);
+            }
+        }
+        PathStep::All => {
+            let Some(list) = root.as_array_mut() else {
+                return;
+            };
+            if rest.is_empty() {
+                if list.is_empty() {
+                    list.push(value.clone());
+                } else {
+                    for entry in list.iter_mut() {
+                        *entry = value.clone();
+                    }
+                }
+            } else if list.is_empty() {
+                let mut child = preferred_parent(&rest[0]);
+                nbt_path_set(&mut child, rest, value);
+                list.push(child);
+            } else {
+                for entry in list.iter_mut() {
+                    nbt_path_set(entry, rest, value);
+                }
+            }
+        }
+    }
+}
+
+/// Walk an NBT path, creating missing nodes with `default` at the path end.
+fn with_path_mut(
+    root: &mut Value,
+    steps: &[PathStep],
+    default: &Value,
+    f: &mut dyn FnMut(&mut Value),
+) {
+    let Some((node, rest)) = steps.split_first() else {
+        f(root);
+        return;
+    };
+    match node {
+        PathStep::Child(name) => {
+            let Some(obj) = root.as_object_mut() else {
+                return;
+            };
+            let child_default = if rest.is_empty() {
+                default.clone()
+            } else {
+                preferred_parent(&rest[0])
+            };
+            let child = obj.entry(name.clone()).or_insert(child_default);
+            with_path_mut(child, rest, default, f);
+        }
+        PathStep::Index(index) => {
+            let Some(list) = root.as_array_mut() else {
+                return;
+            };
+            let n = list.len() as i64;
+            let idx = if *index < 0 {
+                n + i64::from(*index)
+            } else {
+                i64::from(*index)
+            };
+            if (0..n).contains(&idx) {
+                with_path_mut(&mut list[idx as usize], rest, default, f);
+            }
+        }
+        PathStep::All => {
+            let Some(list) = root.as_array_mut() else {
+                return;
+            };
+            if list.is_empty() {
+                let child_default = if rest.is_empty() {
+                    default.clone()
+                } else {
+                    preferred_parent(&rest[0])
+                };
+                list.push(child_default);
+                if let Some(last) = list.last_mut() {
+                    with_path_mut(last, rest, default, f);
+                }
+            } else {
+                let mut i = 0;
+                while i < list.len() {
+                    with_path_mut(&mut list[i], rest, default, f);
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+fn merge_json_objects(target: &mut Map<String, Value>, source: &Map<String, Value>) {
+    for (key, value) in source {
+        match (target.get_mut(key), value) {
+            (Some(Value::Object(t)), Value::Object(s)) => merge_json_objects(t, s),
+            _ => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 struct Context<'a, R> {
     data: &'a LootData,
     random: R,
@@ -1385,6 +2050,96 @@ impl<R: RandomSource> Context<'_, R> {
             _ => false,
         })
     }
+    /// `StorageValue.getFloat`/`getInt`: `(storage, path)` read from the
+    /// level's command storage through the client's NBT path lookup.
+    fn storage_number(&self, v: &Value) -> Option<(f32, i32)> {
+        let storage = v["storage"].as_str()?;
+        let path = v["path"].as_str()?;
+        let place = current_native_loot_place()?;
+        let level = place.level.as_ref()?;
+        (level.storage_lookup?)(storage, path, level)
+    }
+    /// `ScoreboardValue.getFloat`: the `target` holder's score in the `score`
+    /// objective, scaled by `scale`; 0 when the holder, objective or score is
+    /// absent. `target` is an inline `EntityTarget` or a typed `fixed`/`context`
+    /// name provider.
+    fn score_number(&self, v: &Value) -> Option<f32> {
+        let place = current_native_loot_place()?;
+        let level = place.level.as_ref()?;
+        let holder = match &v["target"] {
+            Value::String(target) => self.target(target)?.score_holder.clone()?,
+            Value::Object(o) => match o.get("type").and_then(Value::as_str).unwrap_or("") {
+                "minecraft:fixed" | "fixed" => o.get("name")?.as_str()?.to_owned(),
+                "minecraft:context" | "context" => {
+                    let target = o.get("target").and_then(Value::as_str)?;
+                    self.target(target)?.score_holder.clone()?
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let objective = v["score"].as_str()?;
+        if !level.objectives.iter().any(|o| o == objective) {
+            return Some(0.0);
+        }
+        let Some(value) = level
+            .scores
+            .iter()
+            .find(|(h, o, _)| h == &holder && o == objective)
+            .map(|(_, _, value)| *value)
+        else {
+            return Some(0.0);
+        };
+        let scale = v["scale"].as_f64().unwrap_or(1.0) as f32;
+        Some(value as f32 * scale)
+    }
+    /// `IntRange.test`: `value` within the range's min and max number
+    /// providers (inclusive), drawn in vanilla's `min` then `max` order.
+    fn int_range_test(&mut self, range: &Value, value: i32) -> bool {
+        match range {
+            Value::Number(_) => int_value(range).is_some_and(|n| i64::from(value) == n),
+            Value::Object(o) => {
+                let min = o.get("min").filter(|v| !v.is_null());
+                let max = o.get("max").filter(|v| !v.is_null());
+                match (min, max) {
+                    (Some(min), Some(max)) => {
+                        let min = self.int(min);
+                        if value < min {
+                            false
+                        } else {
+                            value <= self.int(max)
+                        }
+                    }
+                    (Some(min), None) => value >= self.int(min),
+                    (None, Some(max)) => value <= self.int(max),
+                    (None, None) => true,
+                }
+            }
+            _ => false,
+        }
+    }
+    /// `EntityHasScoreCondition.hasScore`: the holder has a score in an
+    /// objective that exists, and its value is inside `range`.
+    fn entity_has_score(
+        &mut self,
+        level: &NativeLootLevel,
+        holder: &str,
+        objective: &str,
+        range: &Value,
+    ) -> bool {
+        if !level.objectives.iter().any(|o| o == objective) {
+            return false;
+        }
+        let Some(value) = level
+            .scores
+            .iter()
+            .find(|(h, o, _)| h == holder && o == objective)
+            .map(|(_, _, value)| *value)
+        else {
+            return false;
+        };
+        self.int_range_test(range, value)
+    }
     /// A number provider. An unknown type gives 0, as in items.rs `number`
     /// (a data pack's typo yields nothing rather than a full roll).
     fn int(&mut self, v: &Value) -> i32 {
@@ -1402,6 +2157,16 @@ impl<R: RandomSource> Context<'_, R> {
                     let p = self.float(&v["p"]);
                     (0..n).filter(|_| self.random.next_float() < p).count() as i32
                 }
+                // NumberProvider.getInt's default: Math.round(getFloat).
+                "minecraft:score" => {
+                    let x = self.score_number(v).unwrap_or(0.0);
+                    if x.is_nan() {
+                        0
+                    } else {
+                        (f64::from(x) + 0.5).floor() as i32
+                    }
+                }
+                "minecraft:storage" => self.storage_number(v).map_or(0, |(_, int)| int),
                 _ => 0,
             },
             _ => 0,
@@ -1421,6 +2186,8 @@ impl<R: RandomSource> Context<'_, R> {
                         self.random.next_float() * (max - min) + min
                     }
                 }
+                "minecraft:score" => self.score_number(v).unwrap_or(0.0),
+                "minecraft:storage" => self.storage_number(v).map_or(0.0, |(float, _)| float),
                 _ => 0.,
             },
             _ => 0.,
@@ -1475,6 +2242,42 @@ impl<R: RandomSource> Context<'_, R> {
                     }
                 }
                 "minecraft:killed_by_player" => self.entity.is_some_and(|p| p.player.is_some()),
+                // EntityHasScoreCondition.test: every score entry of the target
+                // entity holds against its IntRange.
+                "minecraft:entity_scores" => {
+                    let Some(holder) = self
+                        .target(c["entity"].as_str().unwrap_or("this"))
+                        .and_then(|e| e.score_holder.clone())
+                    else {
+                        return false;
+                    };
+                    let Some(scores) = c["scores"].as_object() else {
+                        return false;
+                    };
+                    let place = current_native_loot_place();
+                    let Some(level) = place.as_ref().and_then(|p| p.level.as_ref()) else {
+                        return false;
+                    };
+                    scores.iter().all(|(objective, range)| {
+                        self.entity_has_score(level, &holder, objective, range)
+                    })
+                }
+                // TimeCheck.test: Level.getDayTime modulo `period` when present,
+                // cast to int, tested against the value range.
+                "minecraft:time_check" => {
+                    let place = current_native_loot_place();
+                    let Some(level) = place.as_ref().and_then(|p| p.level.as_ref()) else {
+                        return false;
+                    };
+                    let mut time = level.day_time;
+                    if let Some(period) = int_value(&c["period"]) {
+                        if period == 0 {
+                            return false;
+                        }
+                        time %= period;
+                    }
+                    self.int_range_test(&c["value"], time as i32)
+                }
                 "minecraft:random_chance_with_enchanted_bonus" => {
                     let level = self.living_attacker().map_or(0, |a| {
                         data.enchantment_level(c["enchantment"].as_str().unwrap_or(""), a)
@@ -1580,6 +2383,352 @@ impl<R: RandomSource> Context<'_, R> {
             seed,
             place: current_native_loot_place(),
         }
+    }
+    /// The NBT source named by an `NbtProvider` codec (`ContextNbtProvider`
+    /// from an entity target's saved data, or the inline target string).
+    /// Command storage and block-entity NBT are not in this engine's context.
+    fn nbt_provider(&self, provider: &Value) -> Option<Value> {
+        let target = |name: &str| -> Option<Value> {
+            if name == "block_entity" {
+                return None;
+            }
+            self.target(name).and_then(|entity| entity.nbt.clone())
+        };
+        match provider {
+            Value::String(name) => target(name),
+            Value::Object(obj) => match obj.get("type").and_then(Value::as_str).unwrap_or("") {
+                "minecraft:context" | "context" => {
+                    target(obj.get("target").and_then(Value::as_str).unwrap_or(""))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// `CopyCustomDataFunction.run` and `CopyOperation.apply`: copy paths from
+    /// the source NBT into the stack's `minecraft:custom_data` component.
+    fn copy_custom_data(&self, stack: &mut LootStack, f: &Value) {
+        let Some(source) = self.nbt_provider(&f["source"]) else {
+            return;
+        };
+        let mut target = stack_component(stack, "minecraft:custom_data")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if !target.is_object() {
+            return;
+        }
+        let mut changed = false;
+        for op in f["ops"].as_array().into_iter().flatten() {
+            let Ok(source_path) = parse_nbt_path(op["source"].as_str().unwrap_or("")) else {
+                continue;
+            };
+            let Ok(target_path) = parse_nbt_path(op["target"].as_str().unwrap_or("")) else {
+                continue;
+            };
+            let values = nbt_path_get(&source, &source_path);
+            if values.is_empty() {
+                continue;
+            }
+            match op["op"].as_str().unwrap_or("replace") {
+                "replace" => {
+                    if let Some(value) = values.last() {
+                        nbt_path_set(&mut target, &target_path, value);
+                        changed = true;
+                    }
+                }
+                "append" => {
+                    with_path_mut(&mut target, &target_path, &json!([]), &mut |node| {
+                        if let Some(list) = node.as_array_mut() {
+                            for value in &values {
+                                if let Some(source) = value.as_array() {
+                                    list.extend(source.iter().cloned());
+                                }
+                            }
+                        }
+                    });
+                    changed = true;
+                }
+                "merge" => {
+                    with_path_mut(&mut target, &target_path, &json!({}), &mut |node| {
+                        if let Some(obj) = node.as_object_mut() {
+                            for value in &values {
+                                if let Some(source) = value.as_object() {
+                                    merge_json_objects(obj, source);
+                                }
+                            }
+                        }
+                    });
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            if target.as_object().is_some_and(|obj| obj.is_empty()) {
+                remove_stack_component(stack, "minecraft:custom_data");
+            } else {
+                set_stack_component(stack, "minecraft:custom_data", target);
+            }
+        }
+    }
+    /// `ItemStack.getMaxStackSize` for a `LootStack`: its own
+    /// `max_stack_size` component, else the item's default.
+    fn max_stack_for(&self, stack: &LootStack) -> i32 {
+        stack_component(stack, "minecraft:max_stack_size")
+            .and_then(int_value)
+            .map(|v| v.clamp(1, 99) as i32)
+            .unwrap_or_else(|| self.data.facts(&stack.item).max_stack.max(1))
+    }
+    /// `BundleContents.getWeight` for one stack.
+    fn bundle_item_weight(&self, stack: &LootStack) -> Option<crate::bundle_weight::Fraction> {
+        if let Some(bundle) = stack_component(stack, "minecraft:bundle_contents") {
+            let mut total = crate::bundle_weight::Fraction::ZERO;
+            for item in bundle.as_array().into_iter().flatten() {
+                let Some(inner) = loot_stack_from_item_json(item) else {
+                    continue;
+                };
+                let weight = self.bundle_item_weight(&inner)?;
+                let count =
+                    crate::bundle_weight::Fraction::new(inner.get_count().max(1), 1).ok()?;
+                let scaled = weight.checked_multiply(count).ok()?;
+                total = total.checked_add(scaled).ok()?;
+            }
+            return crate::bundle_weight::Fraction::new(1, 16)
+                .ok()?
+                .checked_add(total)
+                .ok();
+        }
+        if stack_component(stack, "minecraft:bees")
+            .and_then(Value::as_array)
+            .is_some_and(|bees| !bees.is_empty())
+        {
+            return Some(crate::bundle_weight::Fraction::ONE);
+        }
+        crate::bundle_weight::Fraction::new(1, self.max_stack_for(stack).max(1)).ok()
+    }
+    /// `BundleContents.Mutable.tryInsert` over a list of generated stacks:
+    /// each inserted stack joins an equal stack and moves to the front, or
+    /// splits off as much as fits under the bundle's weight limit of one.
+    fn bundle_pack(&self, items: &[LootStack]) -> Vec<LootStack> {
+        use crate::bundle_weight::Fraction;
+        let mut out: Vec<LootStack> = Vec::new();
+        let mut weight = Fraction::ZERO;
+        let same = |a: &LootStack, b: &LootStack| {
+            if a.item != b.item {
+                return false;
+            }
+            let mut x = loot_stack_item_json(a);
+            let mut y = loot_stack_item_json(b);
+            if let (Some(xo), Some(yo)) = (x.as_object_mut(), y.as_object_mut()) {
+                xo.remove("count");
+                yo.remove("count");
+            }
+            x == y
+        };
+        for item in items {
+            if item.is_empty() || item.item.ends_with("_shulker_box") {
+                continue;
+            }
+            let Some(item_weight) = self.bundle_item_weight(item) else {
+                continue;
+            };
+            let negative = Fraction::new(-weight.numerator(), weight.denominator());
+            let Ok(negative) = negative else { break };
+            let Ok(remaining) = Fraction::ONE.checked_add(negative) else {
+                break;
+            };
+            if remaining.numerator() <= 0 {
+                break;
+            }
+            let numerator = i64::from(remaining.numerator()) * i64::from(item_weight.denominator());
+            let denominator =
+                i64::from(remaining.denominator()) * i64::from(item_weight.numerator());
+            if denominator == 0 {
+                continue;
+            }
+            let max_add = numerator / denominator;
+            let add = i64::from(item.count).min(max_add);
+            if add <= 0 {
+                continue;
+            }
+            let Ok(count) = Fraction::new(add as i32, 1) else {
+                continue;
+            };
+            let Ok(added) = item_weight.checked_multiply(count) else {
+                continue;
+            };
+            let Ok(next_weight) = weight.checked_add(added) else {
+                break;
+            };
+            weight = next_weight;
+            if let Some(pos) = out.iter().position(|existing| same(existing, item)) {
+                let mut existing = out.remove(pos);
+                existing.count += add as i32;
+                out.insert(0, existing);
+            } else {
+                let mut part = item.clone();
+                part.count = add as i32;
+                out.insert(0, part);
+            }
+        }
+        out
+    }
+    /// `ContainerComponentManipulator.setContents` for the three 1.21.5
+    /// manipulators (`container`, `bundle_contents`, `charged_projectiles`).
+    fn set_container_contents(
+        &self,
+        stack: &mut LootStack,
+        component: &str,
+        items: Vec<LootStack>,
+    ) {
+        match component {
+            "minecraft:container" => {
+                let last = items.iter().rposition(|item| !item.is_empty());
+                let list = match last {
+                    Some(last) => items[..=last]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, item)| {
+                            (!item.is_empty())
+                                .then(|| json!({"slot": slot, "item": loot_stack_item_json(item)}))
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                set_stack_component(stack, component, Value::Array(list));
+            }
+            "minecraft:bundle_contents" => {
+                let list: Vec<Value> = self
+                    .bundle_pack(&items)
+                    .iter()
+                    .map(loot_stack_item_json)
+                    .collect();
+                set_stack_component(stack, component, Value::Array(list));
+            }
+            "minecraft:charged_projectiles" => {
+                let list: Vec<Value> = items
+                    .iter()
+                    .filter(|item| !item.is_empty())
+                    .map(loot_stack_item_json)
+                    .collect();
+                set_stack_component(stack, component, Value::Array(list));
+            }
+            _ => {}
+        }
+    }
+    /// `ContainerComponentManipulator.modifyItems`: apply `modifier` to each
+    /// non-empty item in a container component and clamp the result to its
+    /// max stack size.
+    fn modify_container_contents(
+        &mut self,
+        stack: &mut LootStack,
+        component: &str,
+        modifier: &Value,
+    ) {
+        let Some(slots) = container_items(stack, component) else {
+            return;
+        };
+        let modify_one = |this: &mut Self, mut item: LootStack| -> Option<LootStack> {
+            if item.is_empty() {
+                return None;
+            }
+            item = this.modify(modifier, item);
+            if item.is_empty() {
+                return None;
+            }
+            let max = this.max_stack_for(&item).max(1);
+            if item.count > max {
+                item.count = max;
+            }
+            Some(item)
+        };
+        if component == "minecraft:container" {
+            let mut slots = slots;
+            for slot in slots.iter_mut() {
+                if let Some(item) = slot.take() {
+                    *slot = modify_one(self, item);
+                }
+            }
+            let list = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(index, slot)| {
+                    slot.as_ref()
+                        .filter(|item| !item.is_empty())
+                        .map(|item| json!({"slot": index, "item": loot_stack_item_json(item)}))
+                })
+                .collect();
+            set_stack_component(stack, component, Value::Array(list));
+        } else {
+            let items: Vec<LootStack> = slots
+                .into_iter()
+                .flatten()
+                .filter_map(|item| modify_one(self, item))
+                .collect();
+            self.set_container_contents(stack, component, items);
+        }
+    }
+    /// `SetAttributesFunction.updateModifiers`: pick one slot group per
+    /// modifier (in random order as vanilla), evaluate its amount and add the
+    /// modifier entry to `minecraft:attribute_modifiers`.
+    fn add_attribute_modifiers(&mut self, stack: &mut LootStack, f: &Value) {
+        let replace = f["replace"].as_bool().unwrap_or(true);
+        let mut entries: Vec<Value> = if replace {
+            Vec::new()
+        } else {
+            let existing = stack_component(stack, "minecraft:attribute_modifiers")
+                .and_then(Value::as_array)
+                .cloned()
+                .or_else(|| {
+                    self.data
+                        .item_attribute_modifiers
+                        .get(&stack.item)
+                        .and_then(Value::as_array)
+                        .cloned()
+                })
+                .unwrap_or_default();
+            existing
+        };
+        for modifier in f["modifiers"].as_array().into_iter().flatten() {
+            let Some(attribute) = modifier
+                .get("attribute")
+                .or_else(|| modifier.get("type"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let id = modifier.get("id").and_then(Value::as_str).unwrap_or("");
+            let operation = modifier
+                .get("operation")
+                .and_then(Value::as_str)
+                .unwrap_or("add_value");
+            let slots: Vec<&str> = match &modifier["slot"] {
+                Value::String(slot) => vec![slot.as_str()],
+                Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
+                _ => vec!["any"],
+            };
+            if slots.is_empty() {
+                continue;
+            }
+            let picked = self.random.next_int_bound(slots.len() as i32).unwrap_or(0) as usize;
+            let slot = slots[picked.min(slots.len() - 1)];
+            let amount = self.float(&modifier["amount"]);
+            entries.retain(|entry| {
+                !(entry["type"].as_str() == Some(attribute) && entry["id"].as_str() == Some(id))
+            });
+            entries.push(json!({
+                "type": attribute,
+                "id": id,
+                "amount": amount,
+                "operation": operation,
+                "slot": slot,
+            }));
+        }
+        set_stack_component(
+            stack,
+            "minecraft:attribute_modifiers",
+            Value::Array(entries),
+        );
     }
     fn run(&mut self, f: &Value, mut stack: LootStack) -> LootStack {
         let data = self.data;
@@ -1787,6 +2936,349 @@ impl<R: RandomSource> Context<'_, R> {
                     stack.components.retain(|(k, _)| k != id);
                     stack.components.push((id.clone(), value.clone()));
                 }
+            }
+            // SetWrittenBookPagesFunction: pages through the list operation,
+            // resolved reset to false (WrittenBookContent.withReplacedPages).
+            "minecraft:set_written_book_pages" => {
+                let mut book = written_book_component(&stack);
+                let old = book
+                    .get("pages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let new = f
+                    .get("pages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let pages = apply_list_operation(f, &old, new);
+                if let Value::Object(o) = &mut book {
+                    o.insert("pages".into(), Value::Array(pages));
+                    o.insert("resolved".into(), Value::Bool(false));
+                }
+                set_written_book_component(&mut stack, book);
+            }
+            // SetWritableBookPagesFunction: pages through the list operation,
+            // with the 100-page limit (`ListOperation.codec(100)` and
+            // `WritableBookContent.withReplacedPages`).
+            "minecraft:set_writable_book_pages" => {
+                let mut book = writable_book_component(&stack);
+                let old = book
+                    .get("pages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let new = f
+                    .get("pages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let pages = apply_list_operation_bounded(f, &old, new, 100);
+                if let Value::Object(o) = &mut book {
+                    o.insert("pages".into(), Value::Array(pages));
+                }
+                set_writable_book_component(&mut stack, book);
+            }
+            // SetBookCoverFunction: the named title, author or generation.
+            "minecraft:set_book_cover" => {
+                let mut book = written_book_component(&stack);
+                if let Value::Object(o) = &mut book {
+                    if let Some(title) = f.get("title") {
+                        o.insert("title".into(), title.clone());
+                    }
+                    if let Some(author) = f.get("author") {
+                        o.insert("author".into(), author.clone());
+                    }
+                    if let Some(generation) = f.get("generation") {
+                        o.insert("generation".into(), generation.clone());
+                    }
+                }
+                set_written_book_component(&mut stack, book);
+            }
+            // CopyNameFunction: copy the named source entity's CUSTOM_NAME.
+            "minecraft:copy_name" => {
+                let source = f["source"].as_str().unwrap_or("this");
+                let target = match source {
+                    "this" => self.target("this"),
+                    "attacking_entity" => self.target("attacker"),
+                    "last_damage_player" => self.target("attacking_player"),
+                    _ => None,
+                };
+                if let Some(entity) = target {
+                    remove_stack_component(&mut stack, "minecraft:custom_name");
+                    if let Some(name) = &entity.custom_name {
+                        stack
+                            .names
+                            .push(("minecraft:custom_name".into(), name.clone()));
+                    }
+                }
+            }
+            // FillPlayerHead: a player head takes the Player's profile.
+            "minecraft:fill_player_head" => {
+                if stack.item == "minecraft:player_head"
+                    && let Some(entity) = self.target(f["entity"].as_str().unwrap_or("this"))
+                    && entity.kind == "minecraft:player"
+                    && let Some(profile) = &entity.profile
+                {
+                    set_stack_component(&mut stack, "minecraft:profile", profile.clone());
+                }
+            }
+            // CopyCustomDataFunction: copy NBT paths into CUSTOM_DATA.
+            "minecraft:copy_custom_data" => self.copy_custom_data(&mut stack, f),
+            // ModifyContainerContents: a loot function over each non-empty
+            // item of a container component.
+            "minecraft:modify_contents" => {
+                if !stack.is_empty() {
+                    let raw = f["component"].as_str().unwrap_or("");
+                    let component = if raw.contains(':') {
+                        raw.to_owned()
+                    } else {
+                        format!("minecraft:{raw}")
+                    };
+                    self.modify_container_contents(&mut stack, &component, &f["modifier"]);
+                }
+            }
+            // SetAttributesFunction: pick slot groups, evaluate amounts and
+            // replace or extend ATTRIBUTE_MODIFIERS.
+            "minecraft:set_attributes" => self.add_attribute_modifiers(&mut stack, f),
+            // SetBannerPatternFunction: set or append BANNER_PATTERNS layers.
+            "minecraft:set_banner_pattern" => {
+                let mut list = if f["append"].as_bool().unwrap_or(false) {
+                    stack_component(&stack, "minecraft:banner_patterns")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                list.extend(f["patterns"].as_array().into_iter().flatten().cloned());
+                set_stack_component(&mut stack, "minecraft:banner_patterns", Value::Array(list));
+            }
+            // SetContainerContents: expand the entries with the pools'
+            // expansion and stack splitter, then write the component.
+            "minecraft:set_contents" => {
+                if !stack.is_empty() {
+                    let raw = f["component"].as_str().unwrap_or("");
+                    let component = if raw.contains(':') {
+                        raw.to_owned()
+                    } else {
+                        format!("minecraft:{raw}")
+                    };
+                    let mut generated = Vec::new();
+                    for entry in f["entries"].as_array().into_iter().flatten() {
+                        let mut choices = Vec::new();
+                        self.expand(entry, &mut choices);
+                        for choice in choices {
+                            let mut produced = Vec::new();
+                            self.create(&choice, &mut |_, stack| produced.push(stack));
+                            for item in produced {
+                                self.data.split(item, &mut generated);
+                            }
+                        }
+                    }
+                    self.set_container_contents(&mut stack, &component, generated);
+                }
+            }
+            // SetContainerLootTable: the item carries a seeded container loot
+            // table reference (CONTAINER_LOOT).
+            "minecraft:set_loot_table" => {
+                if !stack.is_empty() {
+                    let name = f["name"].as_str().unwrap_or("");
+                    let seed = int_value(&f["seed"]).unwrap_or(0);
+                    let mut value = Map::new();
+                    value.insert("loot_table".into(), Value::String(name.to_owned()));
+                    if seed != 0 {
+                        value.insert("seed".into(), Value::from(seed));
+                    }
+                    set_stack_component(
+                        &mut stack,
+                        "minecraft:container_loot",
+                        Value::Object(value),
+                    );
+                }
+            }
+            // SetCustomModelDataFunction: each list operation updates one of
+            // the four CUSTOM_MODEL_DATA lists.
+            "minecraft:set_custom_model_data" => {
+                let old = stack_component(&stack, "minecraft:custom_model_data")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let mut floats: Vec<Value> = old
+                    .get("floats")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut flags: Vec<Value> = old
+                    .get("flags")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut strings: Vec<Value> = old
+                    .get("strings")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut colors: Vec<Value> = old
+                    .get("colors")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(standalone) = f.get("floats").filter(|v| !v.is_null()) {
+                    let values: Vec<Value> = standalone["values"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|value| Value::from(self.float(value)))
+                        .collect();
+                    floats = apply_list_operation(standalone, &floats, values);
+                }
+                if let Some(standalone) = f.get("flags").filter(|v| !v.is_null()) {
+                    let values: Vec<Value> = standalone["values"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|value| Value::Bool(value.as_bool().unwrap_or(false)))
+                        .collect();
+                    flags = apply_list_operation(standalone, &flags, values);
+                }
+                if let Some(standalone) = f.get("strings").filter(|v| !v.is_null()) {
+                    let values: Vec<Value> = standalone["values"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|value| Value::String(value.as_str().unwrap_or("").to_owned()))
+                        .collect();
+                    strings = apply_list_operation(standalone, &strings, values);
+                }
+                if let Some(standalone) = f.get("colors").filter(|v| !v.is_null()) {
+                    let values: Vec<Value> = standalone["values"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|value| Value::from(self.int(value)))
+                        .collect();
+                    colors = apply_list_operation(standalone, &colors, values);
+                }
+                let mut value = Map::new();
+                if !floats.is_empty() {
+                    value.insert("floats".into(), Value::Array(floats));
+                }
+                if !flags.is_empty() {
+                    value.insert("flags".into(), Value::Array(flags));
+                }
+                if !strings.is_empty() {
+                    value.insert("strings".into(), Value::Array(strings));
+                }
+                if !colors.is_empty() {
+                    value.insert("colors".into(), Value::Array(colors));
+                }
+                set_stack_component(
+                    &mut stack,
+                    "minecraft:custom_model_data",
+                    Value::Object(value),
+                );
+            }
+            // SetFireworkExplosionFunction: update the FIREWORK_EXPLOSION
+            // component, keeping fields the function does not name.
+            "minecraft:set_firework_explosion" => {
+                let old = stack_component(&stack, "minecraft:firework_explosion")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"shape": "small_ball"}));
+                let mut shape = old["shape"].as_str().unwrap_or("small_ball").to_owned();
+                let mut colors: Vec<Value> = old
+                    .get("colors")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut fade: Vec<Value> = old
+                    .get("fade_colors")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut trail = old
+                    .get("has_trail")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut twinkle = old
+                    .get("has_twinkle")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(value) = f.get("shape").and_then(Value::as_str) {
+                    shape = value.to_owned();
+                }
+                if let Some(list) = f.get("colors").and_then(Value::as_array) {
+                    colors = list
+                        .iter()
+                        .map(|value| Value::from(int_value(value).unwrap_or(0) as i32))
+                        .collect();
+                }
+                if let Some(list) = f.get("fade_colors").and_then(Value::as_array) {
+                    fade = list
+                        .iter()
+                        .map(|value| Value::from(int_value(value).unwrap_or(0) as i32))
+                        .collect();
+                }
+                if let Some(value) = f.get("trail").and_then(Value::as_bool) {
+                    trail = value;
+                }
+                if let Some(value) = f.get("twinkle").and_then(Value::as_bool) {
+                    twinkle = value;
+                }
+                let mut value = Map::new();
+                value.insert("shape".into(), Value::String(shape));
+                if !colors.is_empty() {
+                    value.insert("colors".into(), Value::Array(colors));
+                }
+                if !fade.is_empty() {
+                    value.insert("fade_colors".into(), Value::Array(fade));
+                }
+                if trail {
+                    value.insert("has_trail".into(), Value::Bool(true));
+                }
+                if twinkle {
+                    value.insert("has_twinkle".into(), Value::Bool(true));
+                }
+                set_stack_component(
+                    &mut stack,
+                    "minecraft:firework_explosion",
+                    Value::Object(value),
+                );
+            }
+            // SetFireworksFunction: update FIREWORKS flight duration and the
+            // explosions list operation, keeping un-named fields.
+            "minecraft:set_fireworks" => {
+                let old = stack_component(&stack, "minecraft:fireworks")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let mut flight = old
+                    .get("flight_duration")
+                    .and_then(int_value)
+                    .unwrap_or(0)
+                    .clamp(0, 255);
+                let mut explosions: Vec<Value> = old
+                    .get("explosions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(value) = f.get("flight_duration").filter(|v| !v.is_null()) {
+                    flight = int_value(value).unwrap_or(0).clamp(0, 255);
+                }
+                if let Some(standalone) = f.get("explosions").filter(|v| !v.is_null()) {
+                    let values: Vec<Value> =
+                        standalone["values"].as_array().cloned().unwrap_or_default();
+                    explosions = apply_list_operation(standalone, &explosions, values);
+                    if explosions.len() > 256 {
+                        explosions.truncate(256);
+                    }
+                }
+                let mut value = Map::new();
+                if flight != 0 {
+                    value.insert("flight_duration".into(), Value::from(flight));
+                }
+                if !explosions.is_empty() {
+                    value.insert("explosions".into(), Value::Array(explosions));
+                }
+                set_stack_component(&mut stack, "minecraft:fireworks", Value::Object(value));
             }
             // A mod's own kind: the hook changes the stack.
             k if k.contains(':') && !k.starts_with("minecraft:") => {
@@ -2650,5 +4142,608 @@ mod loot_1215_tests {
         let items: Vec<_> = cow.iter().map(|s| s.item.as_str()).collect();
         assert!(items.iter().any(|i| i.ends_with("beef")), "{items:?}");
         assert!(items.contains(&"minecraft:leather"), "{items:?}");
+    }
+}
+
+#[cfg(test)]
+mod loot_function_1215_tests {
+    use super::*;
+
+    fn table_with(name: &str, json: &str, items: &str) -> LootData {
+        let root = std::env::temp_dir().join(format!("loot-fn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data/minecraft/loot_table");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test.json"), json).unwrap();
+        std::fs::write(root.join("items.json"), items).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        data
+    }
+
+    fn table(name: &str, json: &str) -> LootData {
+        table_with(name, json, "{}")
+    }
+
+    fn roll_one(data: &LootData, seed: i64) -> LootStack {
+        data.roll(
+            "minecraft:test",
+            &mut LegacyRandom::new(seed),
+            0.0,
+            None,
+            None,
+        )
+        .into_iter()
+        .next()
+        .expect("one drop")
+    }
+
+    fn roll_entity_one(data: &LootData, params: &EntityLootParams) -> LootStack {
+        let items = data.roll_entity("minecraft:test", &mut LegacyRandom::new(1), params);
+        assert_eq!(items.len(), 1);
+        items.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn copy_name_and_fill_player_head_use_the_context_entity() {
+        let data = table(
+            "copy_name",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+                "functions":[{"function":"minecraft:copy_name","source":"this"}]}]}]}"#,
+        );
+        let named = json!({"text": "Captain", "color": "red"});
+        let params = EntityLootParams {
+            this: LootEntity {
+                custom_name: Some(named.clone()),
+                ..LootEntity::new("minecraft:zombie")
+            },
+            ..Default::default()
+        };
+        let drop = roll_entity_one(&data, &params);
+        assert_eq!(
+            drop.names
+                .iter()
+                .find(|(id, _)| id == "minecraft:custom_name")
+                .map(|(_, value)| value),
+            Some(&named)
+        );
+
+        let data = table(
+            "fill_head",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:player_head",
+                "functions":[{"function":"minecraft:fill_player_head","entity":"attacking_player"}]}]}]}"#,
+        );
+        let profile = json!({"name": "Alex"});
+        let params = EntityLootParams {
+            this: LootEntity::new("minecraft:skeleton"),
+            player: Some(LootEntity {
+                profile: Some(profile.clone()),
+                ..LootEntity::new("minecraft:player")
+            }),
+            ..Default::default()
+        };
+        let drop = roll_entity_one(&data, &params);
+        assert_eq!(stack_component(&drop, "minecraft:profile"), Some(&profile));
+    }
+
+    #[test]
+    fn set_contents_and_modify_contents_fill_each_component() {
+        let data = table(
+            "set_contents_container",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:white_shulker_box",
+                "functions":[
+                  {"function":"minecraft:set_contents","component":"minecraft:container","entries":[
+                    {"type":"minecraft:item","name":"minecraft:diamond",
+                     "functions":[{"function":"minecraft:set_count","count":2}]},
+                    {"type":"minecraft:item","name":"minecraft:stick"}
+                  ]},
+                  {"function":"minecraft:modify_contents","component":"minecraft:container",
+                   "modifier":{"function":"minecraft:set_count","count":3,"add":true}}
+                ]}]}]}"#,
+        );
+        let drop = roll_one(&data, 1);
+        assert_eq!(
+            stack_component(&drop, "minecraft:container"),
+            Some(&json!([
+                {"slot": 0, "item": {"id": "minecraft:diamond", "count": 5}},
+                {"slot": 1, "item": {"id": "minecraft:stick", "count": 4}}
+            ]))
+        );
+
+        let data = table(
+            "set_contents_bundle",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:bundle",
+                "functions":[{"function":"minecraft:set_contents","component":"minecraft:bundle_contents","entries":[
+                  {"type":"minecraft:item","name":"minecraft:diamond",
+                   "functions":[{"function":"minecraft:set_count","count":40}]},
+                  {"type":"minecraft:item","name":"minecraft:stick",
+                   "functions":[{"function":"minecraft:set_count","count":40}]}
+                ]}]}]}]}"#,
+        );
+        let drop = roll_one(&data, 1);
+        assert_eq!(
+            stack_component(&drop, "minecraft:bundle_contents"),
+            Some(&json!([
+                {"id": "minecraft:stick", "count": 24},
+                {"id": "minecraft:diamond", "count": 40}
+            ]))
+        );
+
+        let data = table(
+            "set_contents_charged",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:crossbow",
+                "functions":[{"function":"minecraft:set_contents","component":"minecraft:charged_projectiles","entries":[
+                  {"type":"minecraft:item","name":"minecraft:arrow",
+                   "functions":[{"function":"minecraft:set_count","count":2}]},
+                  {"type":"minecraft:item","name":"minecraft:stick"}
+                ]}]}]}]}"#,
+        );
+        let drop = roll_one(&data, 1);
+        assert_eq!(
+            stack_component(&drop, "minecraft:charged_projectiles"),
+            Some(&json!([
+                {"id": "minecraft:arrow", "count": 2},
+                {"id": "minecraft:stick", "count": 1}
+            ]))
+        );
+    }
+
+    #[test]
+    fn banner_patterns_append_or_replace_layers() {
+        let data = table(
+            "banner_patterns",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:white_banner",
+                "functions":[
+                  {"function":"minecraft:set_banner_pattern","append":false,
+                   "patterns":[{"pattern":"minecraft:bricks","color":"red"}]},
+                  {"function":"minecraft:set_banner_pattern","append":true,
+                   "patterns":[{"pattern":"minecraft:skull","color":"blue"}]}
+                ]}]}]}"#,
+        );
+        let drop = roll_one(&data, 1);
+        assert_eq!(
+            stack_component(&drop, "minecraft:banner_patterns"),
+            Some(&json!([
+                {"pattern": "minecraft:bricks", "color": "red"},
+                {"pattern": "minecraft:skull", "color": "blue"}
+            ]))
+        );
+    }
+
+    #[test]
+    fn custom_model_data_applies_each_list_operation() {
+        let data = table(
+            "custom_model_data",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+                "functions":[
+                  {"function":"minecraft:set_custom_model_data",
+                   "floats":{"values":[{"type":"minecraft:constant","value":1.5}],"mode":"replace_all"},
+                   "flags":{"values":[true,false],"mode":"replace_all"},
+                   "strings":{"values":["a"],"mode":"append"},
+                   "colors":{"values":[16711680],"mode":"replace_all"}},
+                  {"function":"minecraft:set_custom_model_data",
+                   "floats":{"values":[{"type":"minecraft:constant","value":2.0}],"mode":"append"},
+                   "strings":{"values":["b"],"mode":"insert","offset":0}}
+                ]}]}]}"#,
+        );
+        let drop = roll_one(&data, 1);
+        assert_eq!(
+            stack_component(&drop, "minecraft:custom_model_data"),
+            Some(&json!({
+                "floats": [1.5, 2.0],
+                "flags": [true, false],
+                "strings": ["b", "a"],
+                "colors": [16711680]
+            }))
+        );
+    }
+
+    #[test]
+    fn firework_functions_update_explosion_and_rocket_components() {
+        let data_star = table(
+            "firework_explosion",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:firework_star",
+                "functions":[
+                  {"function":"minecraft:set_firework_explosion","shape":"star","colors":[16711680],"trail":true},
+                  {"function":"minecraft:set_firework_explosion","twinkle":true}
+                ]}]}]}"#,
+        );
+        let star = roll_one(&data_star, 1);
+        assert_eq!(
+            stack_component(&star, "minecraft:firework_explosion"),
+            Some(&json!({
+                "shape": "star",
+                "colors": [16711680],
+                "has_trail": true,
+                "has_twinkle": true
+            }))
+        );
+        let data_rocket = table(
+            "firework_rocket",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:firework_rocket",
+                "functions":[
+                  {"function":"minecraft:set_fireworks","flight_duration":2,
+                   "explosions":{"values":[{"shape":"burst","colors":[255],"has_twinkle":true}],"mode":"replace_all"}},
+                  {"function":"minecraft:set_fireworks",
+                   "explosions":{"values":[{"shape":"star"}],"mode":"append"}}
+                ]}]}]}"#,
+        );
+        let rocket = roll_one(&data_rocket, 1);
+        assert_eq!(
+            stack_component(&rocket, "minecraft:fireworks"),
+            Some(&json!({
+                "flight_duration": 2,
+                "explosions": [
+                    {"shape": "burst", "colors": [255], "has_twinkle": true},
+                    {"shape": "star"}
+                ]
+            }))
+        );
+    }
+
+    #[test]
+    fn set_attributes_replaces_or_extends_modifier_list() {
+        let items = r#"{"minecraft:diamond_sword":{"minecraft:attribute_modifiers":[
+            {"type":"minecraft:attack_damage","amount":6.0,"id":"minecraft:base_attack_damage",
+             "operation":"add_value","slot":"mainhand"}]}}"#;
+        let data = table_with(
+            "attributes",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword",
+                "functions":[
+                  {"function":"minecraft:set_attributes","replace":false,"modifiers":[
+                    {"id":"test:bonus","attribute":"minecraft:attack_damage","operation":"add_value",
+                     "amount":{"type":"minecraft:constant","value":2.5},"slot":["mainhand","offhand"]},
+                    {"id":"minecraft:base_attack_damage","attribute":"minecraft:attack_damage",
+                     "operation":"add_multiplied_base","amount":1.0,"slot":"mainhand"}
+                  ]}
+                ]}]}]}"#,
+            items,
+        );
+        let drop = roll_one(&data, 1);
+        let list = stack_component(&drop, "minecraft:attribute_modifiers")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1]["type"], "minecraft:attack_damage");
+        assert_eq!(list[1]["id"], "minecraft:base_attack_damage");
+        assert_eq!(list[1]["amount"], 1.0);
+        assert_eq!(list[1]["operation"], "add_multiplied_base");
+        assert_eq!(list[0]["id"], "test:bonus");
+        assert_eq!(list[0]["amount"], 2.5);
+        assert!(matches!(
+            list[0]["slot"].as_str(),
+            Some("mainhand" | "offhand")
+        ));
+    }
+
+    #[test]
+    fn set_loot_table_sets_the_container_loot_component() {
+        let data = table(
+            "set_loot_table",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:chest",
+                "functions":[{"function":"minecraft:set_loot_table",
+                  "name":"minecraft:chests/simple_dungeon","seed":42,"type":"minecraft:chest"}]}]}]}"#,
+        );
+        let drop = roll_one(&data, 1);
+        assert_eq!(
+            stack_component(&drop, "minecraft:container_loot"),
+            Some(&json!({"loot_table": "minecraft:chests/simple_dungeon", "seed": 42}))
+        );
+    }
+
+    #[test]
+    fn copy_custom_data_replaces_appends_and_merges_paths() {
+        let data = table(
+            "copy_custom_data",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+                "functions":[
+                  {"function":"minecraft:set_components","components":{
+                    "minecraft:custom_data":{"list":[0],"target":{"a":1}}}},
+                  {"function":"minecraft:copy_custom_data","source":"this","ops":[
+                    {"source":"list","target":"list","op":"append"},
+                    {"source":"add","target":"target","op":"merge"},
+                    {"source":"replace","target":"replaced","op":"replace"},
+                    {"source":"deep.value","target":"nested.value","op":"replace"}
+                  ]}
+                ]}]}]}"#,
+        );
+        let params = EntityLootParams {
+            this: LootEntity {
+                nbt: Some(json!({
+                    "list": [1, 2],
+                    "add": {"y": 2},
+                    "replace": "new",
+                    "deep": {"value": "ok"}
+                })),
+                ..LootEntity::new("minecraft:zombie")
+            },
+            ..Default::default()
+        };
+        let drop = roll_entity_one(&data, &params);
+        assert_eq!(
+            stack_component(&drop, "minecraft:custom_data"),
+            Some(&json!({
+                "list": [0, 1, 2],
+                "target": {"a": 1, "y": 2},
+                "replaced": "new",
+                "nested": {"value": "ok"}
+            }))
+        );
+    }
+}
+
+#[cfg(test)]
+mod classes09_loot_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn table(name: &str, json: &str, items: &str) -> LootData {
+        let root = std::env::temp_dir().join(format!("loot-c09-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data/minecraft/loot_table");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test.json"), json).unwrap();
+        std::fs::write(root.join("items.json"), items).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        data
+    }
+
+    fn level_place(level: NativeLootLevel) -> NativeLootPlace {
+        NativeLootPlace {
+            level: Some(level),
+            ..NativeLootPlace::default()
+        }
+    }
+
+    #[test]
+    fn writable_and_written_book_pages_apply_the_list_operation() {
+        let data = table(
+            "books",
+            r#"{"pools":[
+              {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:writable_book",
+                "functions":[
+                  {"function":"minecraft:set_writable_book_pages","mode":"replace_all",
+                   "pages":["a",{"raw":"b","filtered":"bb"}]},
+                  {"function":"minecraft:set_writable_book_pages","mode":"append","pages":["c"]}
+                ]}]},
+              {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:written_book",
+                "functions":[
+                  {"function":"minecraft:set_written_book_pages","mode":"replace_all","pages":["p1"]},
+                  {"function":"minecraft:set_written_book_pages","mode":"insert","offset":1,"pages":["p2"]}
+                ]}]}
+            ]}"#,
+            "{}",
+        );
+        let drops = data.roll("minecraft:test", &mut LegacyRandom::new(1), 0.0, None, None);
+        assert_eq!(drops.len(), 2);
+        let writable = drops
+            .iter()
+            .find(|s| s.item == "minecraft:writable_book")
+            .unwrap();
+        let pages = &stack_component(writable, "minecraft:writable_book_content").unwrap()["pages"];
+        assert_eq!(pages, &json!(["a", {"raw": "b", "filtered": "bb"}, "c"]));
+        let written = drops
+            .iter()
+            .find(|s| s.item == "minecraft:written_book")
+            .unwrap();
+        let content = stack_component(written, "minecraft:written_book_content").unwrap();
+        assert_eq!(content["pages"], json!(["p1", "p2"]));
+        assert_eq!(content["resolved"], json!(false));
+    }
+
+    #[test]
+    fn the_writable_pages_list_operation_is_bounded_at_100() {
+        let old: Vec<i32> = (0..100).collect();
+        assert_eq!(
+            apply_list_operation_bounded(&json!({"mode":"append"}), &old, vec![1], 100),
+            old
+        );
+        assert_eq!(
+            apply_list_operation_bounded(&json!({"mode":"insert","offset":0}), &old, vec![1], 100),
+            old
+        );
+        assert_eq!(
+            apply_list_operation_bounded(
+                &json!({"mode":"replace_section","offset":0,"size":1}),
+                &old,
+                vec![1, 2],
+                100
+            ),
+            old
+        );
+        assert_eq!(
+            apply_list_operation_bounded(&json!({"mode":"append"}), &old[..99], vec![1], 100).len(),
+            100
+        );
+    }
+
+    #[test]
+    fn time_check_reads_the_level_day_time_and_period() {
+        let data = table(
+            "time_check",
+            r#"{"pools":[{"conditions":[{"condition":"minecraft:time_check",
+              "period":24000,"value":{"min":{"type":"minecraft:constant","value":1000},
+              "max":2000}}],
+              "rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}"#,
+            "{}",
+        );
+        let roll_at = |day_time| {
+            let place = level_place(NativeLootLevel {
+                day_time,
+                ..NativeLootLevel::default()
+            });
+            with_native_loot_place(place, || {
+                data.roll("minecraft:test", &mut LegacyRandom::new(1), 0.0, None, None)
+            })
+            .len()
+        };
+        // 25000 % 24000 = 1000, the lower bound (inclusive).
+        assert_eq!(roll_at(25000), 1);
+        assert_eq!(roll_at(1500), 1);
+        assert_eq!(roll_at(2000), 1);
+        assert_eq!(roll_at(2001), 0);
+        assert_eq!(roll_at(999), 0);
+        // No place/level fails, as TimeCheck cannot read getLevel there.
+        let no_place = data.roll("minecraft:test", &mut LegacyRandom::new(1), 0.0, None, None);
+        assert!(no_place.is_empty());
+    }
+
+    #[test]
+    fn entity_scores_reads_the_target_holders_scores() {
+        let data = table(
+            "entity_scores",
+            r#"{"pools":[{"conditions":[{"condition":"minecraft:entity_scores",
+              "entity":"this","scores":{"kills":{"min":1,"max":5}}}],
+              "rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}"#,
+            "{}",
+        );
+        let roll = |holder: Option<&str>,
+                    objectives: &[&str],
+                    scores: &[(&str, &str, i32)],
+                    has_level: bool| {
+            let params = EntityLootParams {
+                this: LootEntity {
+                    score_holder: holder.map(str::to_owned),
+                    ..LootEntity::new("minecraft:player")
+                },
+                ..EntityLootParams::default()
+            };
+            let place = NativeLootPlace {
+                level: has_level.then(|| NativeLootLevel {
+                    objectives: objectives.iter().map(|s| (*s).to_owned()).collect(),
+                    scores: scores
+                        .iter()
+                        .map(|(h, o, v)| ((*h).to_owned(), (*o).to_owned(), *v))
+                        .collect(),
+                    ..NativeLootLevel::default()
+                }),
+                ..NativeLootPlace::default()
+            };
+            with_native_loot_place(place, || {
+                data.roll_entity("minecraft:test", &mut LegacyRandom::new(1), &params)
+                    .len()
+            })
+        };
+        assert_eq!(
+            roll(Some("Steve"), &["kills"], &[("Steve", "kills", 1)], true),
+            1
+        );
+        assert_eq!(
+            roll(Some("Steve"), &["kills"], &[("Steve", "kills", 5)], true),
+            1
+        );
+        assert_eq!(
+            roll(Some("Steve"), &["kills"], &[("Steve", "kills", 0)], true),
+            0
+        );
+        assert_eq!(
+            roll(Some("Steve"), &["kills"], &[("Steve", "kills", 6)], true),
+            0
+        );
+        // Objective absent, holder absent, holder mismatch, level absent.
+        assert_eq!(roll(Some("Steve"), &[], &[("Steve", "kills", 3)], true), 0);
+        assert_eq!(
+            roll(Some("Steve"), &["kills"], &[("Alex", "kills", 3)], true),
+            0
+        );
+        assert_eq!(roll(None, &["kills"], &[("Steve", "kills", 3)], true), 0);
+        assert_eq!(
+            roll(Some("Steve"), &["kills"], &[("Steve", "kills", 3)], false),
+            0
+        );
+    }
+
+    fn test_storage_lookup(
+        storage: &str,
+        path: &str,
+        level: &NativeLootLevel,
+    ) -> Option<(f32, i32)> {
+        if storage != "minecraft:test" {
+            return None;
+        }
+        let tag = &level
+            .command_storage
+            .iter()
+            .find(|(id, _)| id == storage)?
+            .1;
+        match (path, tag.get(path)?) {
+            (_, Tag::Int(v)) => Some((*v as f32, *v)),
+            (_, Tag::Double(bits)) => {
+                let value = f64::from_bits(*bits);
+                Some((value as f32, value as i32))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn score_and_storage_number_providers_evaluate() {
+        let data = table(
+            "providers",
+            r#"{"pools":[
+              {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+                "functions":[{"function":"minecraft:set_count",
+                  "count":{"type":"minecraft:score","target":"this","score":"kills","scale":0.5}}]}]},
+              {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+                "functions":[{"function":"minecraft:set_count",
+                  "count":{"type":"minecraft:score","target":{"type":"minecraft:fixed","name":"Alex"},"score":"kills"}}]}]},
+              {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+                "functions":[{"function":"minecraft:set_count",
+                  "count":{"type":"minecraft:score","target":{"type":"minecraft:context","target":"this"},"score":"missing"}}]}]},
+              {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+                "functions":[{"function":"minecraft:set_count",
+                  "count":{"type":"minecraft:storage","storage":"minecraft:test","path":"n"}}]}]},
+              {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword",
+                "functions":[{"function":"minecraft:set_damage",
+                  "damage":{"type":"minecraft:storage","storage":"minecraft:test","path":"f"}}]}]},
+              {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_sword",
+                "functions":[{"function":"minecraft:set_damage",
+                  "damage":{"type":"minecraft:score","target":"this","score":"kills","scale":0.25}}]}]}
+            ]}"#,
+            r#"{"minecraft:diamond_sword":{"minecraft:max_damage":100}}"#,
+        );
+        let params = EntityLootParams {
+            this: LootEntity {
+                score_holder: Some("Steve".into()),
+                ..LootEntity::new("minecraft:player")
+            },
+            ..EntityLootParams::default()
+        };
+        let place = level_place(NativeLootLevel {
+            objectives: vec!["kills".into()],
+            scores: vec![
+                ("Steve".into(), "kills".into(), 3),
+                ("Alex".into(), "kills".into(), 4),
+            ],
+            command_storage: vec![(
+                "minecraft:test".into(),
+                Tag::compound([("n", Tag::Int(7)), ("f", Tag::Double(0.25f64.to_bits()))]),
+            )],
+            storage_lookup: Some(test_storage_lookup),
+            ..NativeLootLevel::default()
+        });
+        let drops = with_native_loot_place(place, || {
+            data.roll_entity("minecraft:test", &mut LegacyRandom::new(1), &params)
+        });
+        assert_eq!(drops.len(), 6);
+        // Math.round(3 * 0.5f) = 2; fixed target; missing objective 0; storage int 7.
+        assert_eq!(drops[0].count, 2);
+        assert_eq!(drops[1].count, 4);
+        assert_eq!(drops[2].count, 0);
+        assert_eq!(drops[3].count, 7);
+        // set_damage: storage float 0.25 -> 75 damage remaining; score 3*0.25=0.75 -> 25.
+        assert_eq!(drops[4].damage, 75);
+        assert_eq!(drops[5].damage, 25);
+        // Without the place, score/storage providers read as 0.
+        let no_place = table(
+            "providers_no_place",
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+              "functions":[{"function":"minecraft:set_count",
+                "count":{"type":"minecraft:storage","storage":"minecraft:test","path":"n"}}]}]}]}"#,
+            "{}",
+        );
+        let drops = no_place.roll_entity("minecraft:test", &mut LegacyRandom::new(1), &params);
+        assert_eq!(drops[0].count, 0);
     }
 }

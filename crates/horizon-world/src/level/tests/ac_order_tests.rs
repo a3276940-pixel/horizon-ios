@@ -35,7 +35,8 @@ fn rotate_facing(facing: &str, k: usize) -> &'static str {
 /// which AC updated the two pistons. The expected winners were recorded on a live Fabric
 /// 1.21.5 server with the user's mods (Carpet `fastRedstoneDust` on, Alternate Current 1.9.0
 /// `horizontal_first_outward`), for every quarter turn of the build and five trigger spots:
-/// `(trigger, [winner for turns 0..4])`, `W` the piston at x=0 and `E` the one at x=2.
+/// `(trigger, [winner for turns 0..4])`, `W` the piston at x=0 and `E` the one at x=2. The
+/// race runs with the turbo on (the recorded setup) and off.
 #[test]
 fn ac_piston_fight_matches_the_fabric_server() {
     const EXPECTED: [((i32, i32), [char; 4]); 5] = [
@@ -47,35 +48,38 @@ fn ac_piston_fight_matches_the_fabric_server() {
     ];
     for ((tx, tz), winners) in EXPECTED {
         for (k, expected) in winners.into_iter().enumerate() {
-            let mut w = world!();
-            w.level.ac = Some(AcUpdateOrder::HorizontalFirstOutward);
-            w.floor(0, 20, "stone");
-            let at = |x: i32, z: i32| {
-                let (rx, rz) = rotate(x, z, k);
-                p(rx, 1, rz)
-            };
-            let west = w.id("piston", &[("facing", rotate_facing("east", k))]);
-            let east = w.id("piston", &[("facing", rotate_facing("west", k))]);
-            let dust = w.id("redstone_wire", &[]);
-            let block = w.id("redstone_block", &[]);
-            w.set(at(0, 0), west);
-            w.set(at(2, 0), east);
-            for z in 1..5 {
-                w.set(at(0, z), dust);
-                w.set(at(2, z), dust);
+            for fast in [false, true] {
+                let mut w = world!();
+                w.level.ac = Some(AcUpdateOrder::HorizontalFirstOutward);
+                w.level.fast_redstone_dust = fast;
+                w.floor(0, 20, "stone");
+                let at = |x: i32, z: i32| {
+                    let (rx, rz) = rotate(x, z, k);
+                    p(rx, 1, rz)
+                };
+                let west = w.id("piston", &[("facing", rotate_facing("east", k))]);
+                let east = w.id("piston", &[("facing", rotate_facing("west", k))]);
+                let dust = w.id("redstone_wire", &[]);
+                let block = w.id("redstone_block", &[]);
+                w.set(at(0, 0), west);
+                w.set(at(2, 0), east);
+                for z in 1..5 {
+                    w.set(at(0, z), dust);
+                    w.set(at(2, z), dust);
+                }
+                w.set(at(1, 4), dust);
+                w.set(at(tx, tz), block);
+                for _ in 0..6 {
+                    w.full_tick();
+                }
+                let extended = |w: &World, x: i32| w.prop(at(x, 0), "extended") == "true";
+                let winner = match (extended(&w, 0), extended(&w, 2)) {
+                    (true, false) => 'W',
+                    (false, true) => 'E',
+                    other => panic!("trigger {tx},{tz} turn {k} fast {fast}: {other:?}"),
+                };
+                assert_eq!(winner, expected, "trigger ({tx},{tz}) turn {k} fast {fast}");
             }
-            w.set(at(1, 4), dust);
-            w.set(at(tx, tz), block);
-            for _ in 0..6 {
-                w.full_tick();
-            }
-            let extended = |w: &World, x: i32| w.prop(at(x, 0), "extended") == "true";
-            let winner = match (extended(&w, 0), extended(&w, 2)) {
-                (true, false) => 'W',
-                (false, true) => 'E',
-                other => panic!("trigger {tx},{tz} turn {k}: {other:?}"),
-            };
-            assert_eq!(winner, expected, "trigger ({tx},{tz}) turn {k}");
         }
     }
 }
@@ -297,7 +301,7 @@ fn ac_grid_is_much_faster_than_vanilla() {
 /// The same fight with the two arms joined over a stone step: the join is a wire one block up
 /// that both arms climb to, so the update order reaches the pistons through vertical
 /// connections. Recorded on the same Fabric server (turns 0..4; the trigger is the redstone
-/// block at (1,1,5), or on top of the join at (1,2,4)).
+/// block at (1,1,5), or on top of the join at (1,2,4)), again with the turbo on and off.
 #[test]
 fn ac_piston_fight_over_a_step_matches_the_fabric_server() {
     const EXPECTED: [((i32, i32, i32), [char; 4]); 2] = [
@@ -306,37 +310,43 @@ fn ac_piston_fight_over_a_step_matches_the_fabric_server() {
     ];
     for ((tx, ty, tz), winners) in EXPECTED {
         for (k, expected) in winners.into_iter().enumerate() {
-            let mut w = world!();
-            w.level.ac = Some(AcUpdateOrder::HorizontalFirstOutward);
-            w.floor(0, 20, "stone");
-            let at = |x: i32, y: i32, z: i32| {
-                let (rx, rz) = rotate(x, z, k);
-                p(rx, 1 + y, rz)
-            };
-            let west = w.id("piston", &[("facing", rotate_facing("east", k))]);
-            let east = w.id("piston", &[("facing", rotate_facing("west", k))]);
-            let dust = w.id("redstone_wire", &[]);
-            let stone = w.id("stone", &[]);
-            let block = w.id("redstone_block", &[]);
-            w.set(at(0, 0, 0), west);
-            w.set(at(2, 0, 0), east);
-            for z in 1..5 {
-                w.set(at(0, 0, z), dust);
-                w.set(at(2, 0, z), dust);
+            for fast in [false, true] {
+                let mut w = world!();
+                w.level.ac = Some(AcUpdateOrder::HorizontalFirstOutward);
+                w.level.fast_redstone_dust = fast;
+                w.floor(0, 20, "stone");
+                let at = |x: i32, y: i32, z: i32| {
+                    let (rx, rz) = rotate(x, z, k);
+                    p(rx, 1 + y, rz)
+                };
+                let west = w.id("piston", &[("facing", rotate_facing("east", k))]);
+                let east = w.id("piston", &[("facing", rotate_facing("west", k))]);
+                let dust = w.id("redstone_wire", &[]);
+                let stone = w.id("stone", &[]);
+                let block = w.id("redstone_block", &[]);
+                w.set(at(0, 0, 0), west);
+                w.set(at(2, 0, 0), east);
+                for z in 1..5 {
+                    w.set(at(0, 0, z), dust);
+                    w.set(at(2, 0, z), dust);
+                }
+                w.set(at(1, 0, 4), stone);
+                w.set(at(1, 1, 4), dust);
+                w.set(at(tx, ty, tz), block);
+                for _ in 0..6 {
+                    w.full_tick();
+                }
+                let extended = |w: &World, x: i32| w.prop(at(x, 0, 0), "extended") == "true";
+                let winner = match (extended(&w, 0), extended(&w, 2)) {
+                    (true, false) => 'W',
+                    (false, true) => 'E',
+                    other => panic!("trigger {tx},{ty},{tz} turn {k} fast {fast}: {other:?}"),
+                };
+                assert_eq!(
+                    winner, expected,
+                    "trigger ({tx},{ty},{tz}) turn {k} fast {fast}"
+                );
             }
-            w.set(at(1, 0, 4), stone);
-            w.set(at(1, 1, 4), dust);
-            w.set(at(tx, ty, tz), block);
-            for _ in 0..6 {
-                w.full_tick();
-            }
-            let extended = |w: &World, x: i32| w.prop(at(x, 0, 0), "extended") == "true";
-            let winner = match (extended(&w, 0), extended(&w, 2)) {
-                (true, false) => 'W',
-                (false, true) => 'E',
-                other => panic!("trigger {tx},{ty},{tz} turn {k}: {other:?}"),
-            };
-            assert_eq!(winner, expected, "trigger ({tx},{ty},{tz}) turn {k}");
         }
     }
 }

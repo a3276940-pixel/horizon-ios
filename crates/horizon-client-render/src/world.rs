@@ -5,7 +5,7 @@ use crate::{
     fast_hash::{FxHashMap, FxHashSet},
     section_mask::SectionMask,
 };
-use horizon_core::random::LegacyRandom;
+use horizon_core::random::{LegacyRandom, unique_seed};
 use horizon_world::registry::BlockStateId;
 use std::sync::Arc;
 
@@ -210,11 +210,21 @@ impl Weather {
     }
 }
 impl World {
+    /// A level with an explicit `Level.random` seed (fixtures and tests).
     pub fn new(air: BlockStateId, seed: i64) -> Self {
+        Self::from_random(air, LegacyRandom::new(seed))
+    }
+    /// `Level.<init>`: `random = RandomSource.create()`, independent of the
+    /// world seed.
+    pub fn unseeded(air: BlockStateId) -> Self {
+        Self::from_random(air, LegacyRandom::new(unique_seed()))
+    }
+    /// A level whose `Level.random` is the given stream.
+    pub fn from_random(air: BlockStateId, random: LegacyRandom) -> Self {
         Self {
             shape: LevelShape::OVERWORLD,
             chunks: Default::default(),
-            random: LegacyRandom::new(seed),
+            random,
             revision: 0,
             health_rules: HealthRules::default(),
             air,
@@ -426,12 +436,20 @@ impl World {
     pub fn end_player_edit(&mut self) {
         self.player_edit_depth = self.player_edit_depth.saturating_sub(1);
     }
+    /// `Level.getChunk` / `LevelReader.getChunk`: the resident chunk column at
+    /// chunk coordinates `(x, z)`, or None while it is not loaded. Vanilla's
+    /// `getChunk(x, z)` asks the chunk source for a `FULL` chunk with
+    /// `load = true`; streaming in Horizon loads columns before they enter
+    /// `chunks`, so a missing column is not loaded synchronously here.
+    pub fn chunk(&self, x: i32, z: i32) -> Option<&Chunk> {
+        self.chunks.get(&(x, z)).map(|chunk| &**chunk)
+    }
     /// `getHeight(Heightmap.Types.WORLD_SURFACE, x, z)`: one above the highest
     /// block that isn't `air`, or the column's minimum Y (also where the chunk
     /// isn't loaded).
     pub fn world_surface(&self, x: i32, z: i32, air: impl Fn(BlockStateId) -> bool) -> i32 {
         let bottom = self.layout().min_y();
-        self.chunks.get(&(x >> 4, z >> 4)).map_or(bottom, |chunk| {
+        self.chunk(x >> 4, z >> 4).map_or(bottom, |chunk| {
             chunk.world_surface(x, z, |v| air(BlockStateId(v)))
         })
     }
@@ -440,14 +458,13 @@ impl World {
     /// or the column's minimum Y (also where the chunk isn't loaded).
     pub fn motion_blocking(&self, x: i32, z: i32, blocks: impl Fn(BlockStateId) -> bool) -> i32 {
         let bottom = self.layout().min_y();
-        self.chunks.get(&(x >> 4, z >> 4)).map_or(bottom, |chunk| {
+        self.chunk(x >> 4, z >> 4).map_or(bottom, |chunk| {
             chunk.motion_blocking(x & 15, z & 15, |v| blocks(BlockStateId(v)))
         })
     }
     #[inline]
     pub fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
-        self.chunks
-            .get(&(x >> 4, z >> 4))
+        self.chunk(x >> 4, z >> 4)
             .map_or(self.air, |chunk| chunk.block(x & 15, y, z & 15))
     }
     /// Whether a block of the box `lo..=hi` may match, from the palettes of
@@ -506,7 +523,7 @@ impl World {
         state == self.air
     }
     pub fn loaded(&self, x: i32, z: i32) -> bool {
-        self.chunks.contains_key(&(x >> 4, z >> 4))
+        self.chunk(x >> 4, z >> 4).is_some()
     }
     /// `LockCode`: the `lock` a container block entity refuses to open
     /// without, as the tag it was loaded or set with carries it (Horizon's
@@ -618,8 +635,20 @@ impl Default for HealthRules {
 mod tests {
     use super::{DirtySections, World};
     use crate::chunk::{Chunk, MIN_Y, SECTIONS};
+    use horizon_core::random::{LegacyRandom, RandomSource};
     use horizon_world::registry::BlockStateId;
     use std::sync::Arc;
+
+    /// `World::from_random` wires the given stream in as `Level.random`, and
+    /// `World::unseeded` gives each level a fresh, independent stream.
+    #[test]
+    fn from_random_and_unseeded_level_randoms() {
+        let mut world = World::from_random(BlockStateId(0), LegacyRandom::new(0));
+        assert_eq!(world.random.next_int(), -1_155_484_576);
+        let a = World::unseeded(BlockStateId(0));
+        let b = World::unseeded(BlockStateId(0));
+        assert_ne!(a.random.state(), b.random.state());
+    }
 
     /// Every block write marks the same section set the 27-cell loop did, but
     /// only the distinct keys: one in the interior, a neighbour section on a
@@ -667,6 +696,26 @@ mod tests {
                 assert_eq!(world.dirty_sections.len(), 8);
             }
         }
+    }
+
+    /// `Level.getChunk` / `LevelReader.getChunk`: the resident column is found
+    /// by its chunk coordinates; an unloaded chunk is None, not loaded here.
+    #[test]
+    fn chunk_lookup_is_the_resident_column_by_chunk_coordinates() {
+        let mut world = World::new(BlockStateId(0), 0);
+        let mut chunk = Chunk::empty(2, -1);
+        chunk.set(1, 64, 2, 9);
+        world.chunks.insert((2, -1), Arc::new(chunk));
+        assert_eq!(world.chunk(2, -1).map(|c| (c.x, c.z)), Some((2, -1)));
+        assert_eq!(
+            world.chunk(2, -1).map(|c| c.block(1, 64, 2)),
+            Some(BlockStateId(9))
+        );
+        // Block reads reach the same column, including negative Z coordinates.
+        assert_eq!(world.block(33, 64, -14), BlockStateId(9));
+        assert!(world.loaded(33, -14));
+        assert!(world.chunk(0, 0).is_none());
+        assert!(!world.loaded(0, 0));
     }
 
     /// A box misses a state only where no section it reaches lists it, and

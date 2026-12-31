@@ -111,6 +111,7 @@ impl Game<'_> {
         );
         for pos in removed {
             self.jukebox_removed(pos);
+            self.hoppers.remove(&(pos[0], pos[1], pos[2]));
         }
         Ok(out.changed)
     }

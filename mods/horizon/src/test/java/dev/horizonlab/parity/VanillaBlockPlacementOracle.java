@@ -126,7 +126,7 @@ public final class VanillaBlockPlacementOracle {
                 position.set(player, Vec3.ZERO);
                 var item = (BlockItem) BuiltInRegistries.ITEM.getValue(ResourceLocation.parse(f.get("item").getAsString()));
                 if (bound.add(item)) {
-                    item.builtInRegistryHolder().bindComponents(net.minecraft.core.component.DataComponentMap.EMPTY);
+                    Compat1215.setItemComponents(item, net.minecraft.core.component.DataComponentMap.EMPTY);
                 }
                 var h = f.getAsJsonArray("hit");
                 var p = f.getAsJsonArray("pos");

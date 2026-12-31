@@ -14,19 +14,30 @@ const MAX_RADIUS: f32 = 2048.0;
 /// One `spawn_target` entry: climate intervals over named density functions.
 #[derive(Clone, Debug)]
 pub struct SpawnTargetPoint {
-    pub parameters: Vec<(Arc<dyn DensitySampler>, Parameter)>,
+    /// Each (sampler, interval): `Some(sampler)` samples the position and
+    /// quantizes f64 -> f32 -> climate long; `None` is the fixed target value
+    /// 0 (1.21.5 forces `depth` to 0 in the spawn TargetPoint).
+    pub parameters: Vec<(Option<Arc<dyn DensitySampler>>, Parameter)>,
+    /// Quantized Climate.ParameterPoint.offset (Climate.quantizeCoord of the
+    /// JSON float in [0,1]).
+    pub offset: i64,
 }
 impl SpawnTargetPoint {
-    /// SpawnTargetPoint.sampleFitness: the summed squared distances of the
-    /// quantized samples to their intervals.
+    /// SpawnTargetPoint.sampleFitness / Climate.ParameterPoint.fitness: the
+    /// squared offset plus the summed squared distances of the quantized
+    /// samples (or fixed 0 targets) to their intervals.
     pub fn sample_fitness(
         &self,
         context: &mut SamplerContext,
         position: [i32; 3],
     ) -> Result<i64, SampleError> {
-        let mut fitness = 0i64;
+        let mut fitness = self.offset.wrapping_mul(self.offset);
         for (function, parameter) in &self.parameters {
-            let distance = parameter.distance(quantize(function.sample_value(context, position)?));
+            let value = match function {
+                Some(function) => quantize(function.sample_value(context, position)? as f32),
+                None => 0,
+            };
+            let distance = parameter.distance(value);
             fitness = fitness.wrapping_add(distance.wrapping_mul(distance));
         }
         Ok(fitness)
@@ -109,8 +120,24 @@ mod tests {
     #[derive(Debug)]
     struct Gradient;
     impl DensitySampler for Gradient {
-        fn sample_value(&self, _: &mut SamplerContext, p: [i32; 3]) -> Result<f32, SampleError> {
-            Ok(p[0] as f32 / 1000.0)
+        fn sample_value(&self, _: &mut SamplerContext, p: [i32; 3]) -> Result<f64, SampleError> {
+            Ok(f64::from(p[0]) / 1000.0)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Zero;
+    impl DensitySampler for Zero {
+        fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f64, SampleError> {
+            Ok(0.0)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Half;
+    impl DensitySampler for Half {
+        fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f64, SampleError> {
+            Ok(0.5)
         }
     }
 
@@ -119,10 +146,70 @@ mod tests {
         // x / 1000 must reach 0.1: every column from x = 100 on fits equally,
         // so the distance bias picks the fitting column nearest to 0 0.
         let targets = [SpawnTargetPoint {
-            parameters: vec![(Arc::new(Gradient), Parameter::new(1000, 10_000))],
+            parameters: vec![(Some(Arc::new(Gradient)), Parameter::new(1000, 10_000))],
+            offset: 0,
         }];
         let [x, z] = find_spawn_position(&targets, &mut SamplerContext::default()).unwrap();
         assert!(x >= 100, "{x} {z}");
         assert!(x * x + z * z < 160 * 160, "{x} {z}");
+    }
+
+    #[test]
+    fn fitness_starts_with_the_wrapping_squared_offset() {
+        let point = |offset: i64| SpawnTargetPoint {
+            parameters: vec![(Some(Arc::new(Zero)), Parameter::new(0, 0))],
+            offset,
+        };
+        let mut context = SamplerContext::default();
+        assert_eq!(point(0).sample_fitness(&mut context, [0; 3]), Ok(0));
+        assert_eq!(point(1).sample_fitness(&mut context, [0; 3]), Ok(1));
+        assert_eq!(point(-1).sample_fitness(&mut context, [0; 3]), Ok(1));
+        assert_eq!(
+            point(100_000).sample_fitness(&mut context, [0; 3]),
+            Ok(10_000_000_000)
+        );
+        // Java Mth.square(long) wraps: (2^63 - 1)^2 mod 2^64 is 1.
+        assert_eq!(point(i64::MAX).sample_fitness(&mut context, [0; 3]), Ok(1));
+    }
+
+    #[test]
+    fn fixed_zero_targets_and_sampled_targets_contribute_parameter_distances() {
+        let mut context = SamplerContext::default();
+        // None is the fixed target value 0, so [1000, 2000] is 1000 away.
+        let fixed = SpawnTargetPoint {
+            parameters: vec![(None, Parameter::new(1000, 2000))],
+            offset: 0,
+        };
+        assert_eq!(
+            fixed.sample_fitness(&mut context, [0; 3]),
+            Ok(1_000 * 1_000)
+        );
+        // An interval containing 0 contributes no distance.
+        let containing = SpawnTargetPoint {
+            parameters: vec![(None, Parameter::new(-1000, 1000))],
+            offset: 0,
+        };
+        assert_eq!(containing.sample_fitness(&mut context, [0; 3]), Ok(0));
+        // 0.5 quantizes to 5000, which is 3000 above [1000, 2000].
+        let sampled = SpawnTargetPoint {
+            parameters: vec![(Some(Arc::new(Half)), Parameter::new(1000, 2000))],
+            offset: 0,
+        };
+        assert_eq!(
+            sampled.sample_fitness(&mut context, [0; 3]),
+            Ok(3000 * 3000)
+        );
+        // Offset, fixed target and sampled target all add their squares.
+        let combined = SpawnTargetPoint {
+            parameters: vec![
+                (None, Parameter::new(1000, 2000)),
+                (Some(Arc::new(Half)), Parameter::new(0, 0)),
+            ],
+            offset: 2,
+        };
+        assert_eq!(
+            combined.sample_fitness(&mut context, [0; 3]),
+            Ok(4 + 1_000 * 1_000 + 5000 * 5000)
+        );
     }
 }

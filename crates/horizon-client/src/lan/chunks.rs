@@ -702,6 +702,24 @@ impl ChunkEncoder {
         self.cached(section, |e| e.wire = Some(wire.clone()));
         wire
     }
+    /// A copy for one level's worker thread (`game/level_threads.rs`): the
+    /// same coder and tables, caches of its own. `Hub::worker_replica` sets
+    /// its dimension through [`Self::set_dimension`].
+    pub fn replica(&self) -> Self {
+        Self {
+            coder: self.coder.clone(),
+            entity_types: self.entity_types.clone(),
+            mod_entities: self.mod_entities.clone(),
+            mod_update_tag: self.mod_update_tag,
+            block_ids: self.block_ids.clone(),
+            tables: self.tables.clone(),
+            cache: Default::default(),
+            heights: Default::default(),
+            sections: self.sections.clone(),
+            column: self.column,
+            sky: self.sky,
+        }
+    }
     /// Encode for a level of `shape`: its chunks hold `shape.column()`, of
     /// which the level's own sections go on the wire.
     pub fn set_dimension(&mut self, shape: LevelShape) {

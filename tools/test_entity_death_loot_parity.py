@@ -147,12 +147,14 @@ def main():
             base.run(list(map(str, command)), stdout=log, stderr=subprocess.STDOUT)
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath', str(lab.ROOT / 'mods/horizon/src/test/java'),
          '-cp', str(jars['server']) + os.pathsep + deps, '-d', classes, oracle], 'compile-java')
-    run(['java', '-Xmx2G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
-         'dev.horizonlab.parity.VanillaEntityDeathLootOracle', inputs, build / 'server.txt'], 'server')
     run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast/examples/client_probe'
-    run([binary, 'entity_death_loot_fixture', resources, inputs, build / 'rust.txt'], 'rust')
+    base.run_logged_parallel(build, [
+        ('server', ['java', '-Xmx2G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
+                    'dev.horizonlab.parity.VanillaEntityDeathLootOracle', inputs, build / 'server.txt']),
+        ('rust', [binary, 'entity_death_loot_fixture', resources, inputs, build / 'rust.txt']),
+    ])
     errors = [l for l in (build / 'server.txt').read_text().splitlines() if l.startswith('error ')]
     if errors:
         raise SystemExit(f'oracle errors ({len(errors)}): {errors[:5]}')

@@ -5,7 +5,7 @@
 use super::{Dim, Game};
 use horizon_client::nether_portal::ENTITY_DELAY;
 use horizon_client::{
-    Result,
+    Result, advancements as adv,
     containers::BlockEntity,
     environment::Environment,
     items::ItemStack,
@@ -16,6 +16,7 @@ use horizon_client::{
     vanillagen::VanillaTerrain,
     world_spawn::PlayerSpawnFinder,
 };
+use horizon_core::geometry::trig::{self, Mth};
 use horizon_core::{
     geometry::Vec3,
     position::BlockPos,
@@ -32,6 +33,22 @@ fn doubles(values: [f64; 3]) -> Tag {
 
 /// `TicketType.PORTAL`'s timeout, in ticks.
 const PORTAL_TICKET: u32 = 300;
+
+/// `MinMaxBounds.Doubles.matchesSqr`: the bounds are squared and compared with the squared distance.
+fn distance_matches_sqr(v: &serde_json::Value, distance_sq: f64) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .is_some_and(|n| (n * n - distance_sq).abs() < 1e-9),
+        serde_json::Value::Object(o) => {
+            let bound = |k: &str| o.get(k).and_then(serde_json::Value::as_f64).map(|n| n * n);
+            bound("min").is_none_or(|m| distance_sq >= m)
+                && bound("max").is_none_or(|m| distance_sq <= m)
+        }
+        _ => false,
+    }
+}
 
 /// ServerLevel.END_SPAWN_POINT.
 pub(super) const END_SPAWN: [i32; 3] = [100, 50, 0];
@@ -138,7 +155,7 @@ pub(super) struct EndState {
     /// The Overworld generator, for stronghold positions (ServerLevel.findNearestMapStructure).
     locator: std::sync::Mutex<Option<Arc<VanillaTerrain>>>,
     /// Thrown eyes of ender in flight.
-    eyes: Vec<EyeOfEnder>,
+    pub(super) eyes: Vec<EyeOfEnder>,
     flash: EndFlash,
 }
 
@@ -178,7 +195,7 @@ impl EndFlash {
         self.old_intensity = self.intensity;
         let t = clock.rem_euclid(600) as i32;
         self.intensity = if t >= self.offset && t <= self.offset + self.duration {
-            ((t - self.offset) as f32 * std::f32::consts::PI / self.duration as f32).sin()
+            ((t - self.offset) as f32 * std::f32::consts::PI / self.duration as f32).msin()
         } else {
             0.0
         };
@@ -196,8 +213,10 @@ impl EndFlash {
 }
 
 fn flash_pose(x_angle: f32, y_angle: f32) -> glam::Mat4 {
-    glam::Mat4::from_rotation_y((180.0 - y_angle).to_radians())
-        * glam::Mat4::from_rotation_x((-90.0 - x_angle).to_radians())
+    let mut m = horizon_client::camera::joml::Mat4::IDENTITY;
+    m.rotate_y((180.0 - y_angle) * trig::DEG_TO_RAD);
+    m.rotate_x((-90.0 - x_angle) * trig::DEG_TO_RAD);
+    m.to_glam()
 }
 impl EndState {
     pub(super) fn locator(&self) -> Option<Arc<VanillaTerrain>> {
@@ -278,17 +297,32 @@ impl EndState {
 }
 
 /// The EyeOfEnder entity.
-struct EyeOfEnder {
+pub(super) struct EyeOfEnder {
     /// Its entity id once a server's clients track it (0 until then).
-    id: u32,
-    position: glam::DVec3,
-    previous: glam::DVec3,
-    velocity: glam::DVec3,
-    target: glam::DVec3,
-    life: u32,
-    survive: bool,
+    pub(super) id: u32,
+    pub(super) position: glam::DVec3,
+    pub(super) previous: glam::DVec3,
+    pub(super) velocity: glam::DVec3,
+    pub(super) target: glam::DVec3,
+    pub(super) life: u32,
+    pub(super) survive: bool,
 }
 impl EyeOfEnder {
+    /// An eye restored from a chunk save. 1.21.5's `EyeOfEnder.readAdditionalSaveData`
+    /// only restores the display item; `tx`/`ty`/`tz`, `life` and `surviveAfterDeath`
+    /// keep their field defaults.
+    pub(super) fn loaded(id: u32, position: Vec3, motion: Vec3) -> Self {
+        let position = glam::DVec3::new(position.x, position.y, position.z);
+        Self {
+            id,
+            position,
+            previous: position,
+            velocity: glam::DVec3::new(motion.x, motion.y, motion.z),
+            target: glam::DVec3::ZERO,
+            life: 0,
+            survive: false,
+        }
+    }
     /// EyeOfEnder.updateDeltaMovement.
     fn update_delta(old: glam::DVec3, position: glam::DVec3, target: glam::DVec3) -> glam::DVec3 {
         let horizontal = glam::DVec3::new(target.x - position.x, 0.0, target.z - position.z);
@@ -1190,7 +1224,8 @@ impl Game<'_> {
         }) else {
             return;
         };
-        let target = glam::DVec3::new(f64::from(nearest.x * 16), 0.0, f64::from(nearest.z * 16));
+        let stronghold = [nearest.x * 16, nearest.z * 16];
+        let target = glam::DVec3::new(f64::from(stronghold[0]), 0.0, f64::from(stronghold[1]));
         let start = glam::DVec3::new(
             p.position.x,
             p.position.y + f64::from(p.dimensions.height) * 0.5,
@@ -1221,12 +1256,33 @@ impl Game<'_> {
             life: 0,
             survive,
         });
+        self.trigger_used_ender_eye(stronghold);
         let r = self.world.random.next_float();
         let pitch = 0.33 + r * (0.5 - 0.33);
         self.audio
             .play("minecraft:entity.ender_eye.launch", Some(at), 1.0, pitch);
         self.consume_held();
         self.swing_arm();
+    }
+
+    /// `UsedEnderEyeTrigger.trigger`: an eye of ender was loosed toward the
+    /// stronghold at `target`, so the player's squared horizontal distance to
+    /// that block matches the criterion's distance.
+    fn trigger_used_ender_eye(&mut self, target: [i32; 2]) {
+        let me = self.player_entity_for("minecraft:used_ender_eye");
+        let dx = me.position[0] - f64::from(target[0]);
+        let dz = me.position[2] - f64::from(target[1]);
+        let distance_sq = dx * dx + dz * dz;
+        self.trigger("minecraft:used_ender_eye", move |c, w| {
+            let pctx = adv::Entities {
+                this: Some(&me),
+                origin: me.position,
+                tool: None,
+                block_pos: None,
+            };
+            adv::conditions(&c["player"], &pctx, w)
+                && distance_matches_sqr(&c["distance"], distance_sq)
+        });
     }
 
     /// EyeOfEnder.tick: fly, then drop (4 in 5) or shatter after 80 ticks.
@@ -1331,13 +1387,9 @@ impl Game<'_> {
             return;
         };
         let alpha = self.clock.fraction();
-        let (yaw, pitch) = (self.yaw.to_radians(), self.pitch.to_radians());
-        let right = glam::Vec3::new(-yaw.cos(), 0.0, -yaw.sin()) * 0.25;
-        let up = glam::Vec3::new(
-            -yaw.sin() * pitch.sin(),
-            pitch.cos(),
-            yaw.cos() * pitch.sin(),
-        ) * 0.25;
+        let q = self.camera_orientation_joml();
+        let right = glam::Vec3::from_array(q.transform([1.0, 0.0, 0.0])) * 0.25;
+        let up = glam::Vec3::from_array(q.transform([0.0, 1.0, 0.0])) * 0.25;
         for eye in &self.end.eyes {
             let p = eye.previous + (eye.position - eye.previous) * alpha - camera;
             out.extend(eye_quad(p.as_vec3(), right, up, r));
@@ -1528,6 +1580,11 @@ impl Game<'_> {
         }
         let tag = if let Some(i) = self.dropped.iter().position(|e| e.id == id) {
             let uuid = self.uuid_for(id);
+            let pos = [
+                self.dropped[i].position.x,
+                self.dropped[i].position.y,
+                self.dropped[i].position.z,
+            ];
             let tag = horizon_client::entity_nbt::item_entity_to_nbt(
                 &self.dropped[i],
                 uuid,
@@ -1536,6 +1593,17 @@ impl Game<'_> {
             // A gateway keeps the item in its level (teleportSameDimension
             // moves it): it doesn't leave, so no native_entity_leave_level.
             self.dropped.remove(i);
+            // The saved entity is loaded afresh with a new id on arrival: the
+            // tracker records the move as trans-dimension within this level, with
+            // the matching spawn at the exit (`mark_fresh`/`mark_portal_spawn`).
+            super::server_mods::lifetime::on_remove(
+                id,
+                self.dim.id(),
+                horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                    self.dim.id().to_owned(),
+                )),
+                Some(pos),
+            );
             self.native_leave_skip(id);
             self.detach_entity(id);
             tag
@@ -1620,8 +1688,12 @@ impl Game<'_> {
                     c.insert("PortalCooldown".into(), Tag::Int(ENTITY_DELAY));
                 }
                 // A gateway keeps the entity in its level (teleportSameDimension
-                // moves it, no addDuringTeleport): it doesn't join again.
+                // moves it, no addDuringTeleport): it doesn't join again. The
+                // fresh mark only lets the lifetime tracker record the arrival's
+                // new entity id as the matching trans-dimension spawn.
                 super::persist::mark_moved(&mut tag);
+                super::persist::mark_fresh(&mut tag);
+                super::server_mods::lifetime::mark_portal_spawn(&mut tag, self.dim.id());
                 match self
                     .world
                     .loaded_entities
@@ -1845,6 +1917,20 @@ mod tests {
         let corners = quad.map(|v| glam::Vec3::from_array(v.pos));
         let centre = corners.iter().copied().sum::<glam::Vec3>() / 4.0;
         assert!((centre - at).abs_diff_eq(up_dir * 0.125, 1e-5), "{centre}");
+    }
+
+    #[test]
+    fn used_ender_eye_distance_bounds_are_squared() {
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert!(distance_matches_sqr(&json("null"), 25.0));
+        assert!(distance_matches_sqr(&json("5.0"), 25.0));
+        assert!(!distance_matches_sqr(&json("4.0"), 25.0));
+        // min/max are block distances, squared before the comparison.
+        let range = json(r#"{"min":3.0,"max":5.0}"#);
+        assert!(distance_matches_sqr(&range, 9.0));
+        assert!(distance_matches_sqr(&range, 25.0));
+        assert!(!distance_matches_sqr(&range, 8.99));
+        assert!(!distance_matches_sqr(&range, 25.01));
     }
 
     /// `endFlashPosition`'s direction: the flash sprite's centre, 100 blocks away.

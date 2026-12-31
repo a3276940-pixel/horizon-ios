@@ -298,7 +298,13 @@ impl LegacyFeature {
                 },
                 "minecraft:kelp" => Feature1215::Kelp,
                 "minecraft:sea_pickle" => Feature1215::SeaPickle {
-                    count: IntProvider::decode(required(&object, "count")?, depth + 1, remaining)?,
+                    count: IntProvider::decode_bounded(
+                        required(&object, "count")?,
+                        depth + 1,
+                        remaining,
+                        0,
+                        256,
+                    )?,
                 },
                 "minecraft:coral_tree" => Feature1215::Coral(CoralShape::Tree),
                 "minecraft:coral_claw" => Feature1215::Coral(CoralShape::Claw),
@@ -352,11 +358,19 @@ impl LegacyFeature {
                 }
                 "minecraft:glowstone_blob" => Feature1215::Glowstone,
                 "minecraft:basalt_columns" => Feature1215::BasaltColumns {
-                    reach: IntProvider::decode(required(&object, "reach")?, depth + 1, remaining)?,
-                    height: IntProvider::decode(
+                    reach: IntProvider::decode_bounded(
+                        required(&object, "reach")?,
+                        depth + 1,
+                        remaining,
+                        0,
+                        3,
+                    )?,
+                    height: IntProvider::decode_bounded(
                         required(&object, "height")?,
                         depth + 1,
                         remaining,
+                        1,
+                        10,
                     )?,
                 },
                 "minecraft:basalt_pillar" => Feature1215::BasaltPillar,
@@ -1302,4 +1316,383 @@ fn desert_well<W: FeatureWorld + PlacementContext, R: RandomSource>(
 /// BlockPos.asLong.
 fn block_pos_long(p: [i32; 3]) -> i64 {
     ((p[0] as i64 & 0x3FF_FFFF) << 38) | ((p[2] as i64 & 0x3FF_FFFF) << 12) | (p[1] as i64 & 0xFFF)
+}
+
+// ---- Raw 1.21.5 JSON to Horizon's prepared form ----
+// Mirrors crates/horizon-prepare/src/worldgen1215/features.rs so probes and
+// resource catalogs can decode the raw JAR/1.21.5 JSON as well as the
+// prepared flat forms the game ships. Only syntax and renamed fields change.
+use serde_json::{Map as JsonMap, Value as JsonValue};
+
+fn json_object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
+    JsonValue::Object(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+fn json_str(text: &str) -> JsonValue {
+    JsonValue::String(text.to_owned())
+}
+fn json_tag_predicate(name: &str) -> JsonValue {
+    json_object(vec![
+        ("type", json_str("minecraft:matching_block_tag")),
+        ("tag", json_str(name)),
+    ])
+}
+fn json_blocks_predicate(names: &[&str]) -> JsonValue {
+    json_object(vec![
+        ("type", json_str("minecraft:matching_blocks")),
+        (
+            "blocks",
+            JsonValue::Array(names.iter().map(|n| json_str(n)).collect()),
+        ),
+    ])
+}
+fn json_not(predicate: JsonValue) -> JsonValue {
+    json_object(vec![
+        ("type", json_str("minecraft:not")),
+        ("predicate", predicate),
+    ])
+}
+fn json_any_of(predicates: Vec<JsonValue>) -> JsonValue {
+    json_object(vec![
+        ("type", json_str("minecraft:any_of")),
+        ("predicates", JsonValue::Array(predicates)),
+    ])
+}
+fn json_all_of(predicates: Vec<JsonValue>) -> JsonValue {
+    json_object(vec![
+        ("type", json_str("minecraft:all_of")),
+        ("predicates", JsonValue::Array(predicates)),
+    ])
+}
+fn json_block_state(fields: &JsonMap<String, JsonValue>) -> Option<JsonValue> {
+    if !fields.iter().all(|(k, _)| k == "Name" || k == "Properties") {
+        return None;
+    }
+    let name = fields.get("Name")?.as_str()?;
+    match fields.get("Properties") {
+        Some(JsonValue::Object(properties)) if !properties.is_empty() => {
+            Some(json_object(vec![
+                ("id", json_str(name)),
+                ("properties", JsonValue::Object(properties.clone())),
+            ]))
+        }
+        _ => Some(json_object(vec![("id", json_str(name))])),
+    }
+}
+fn rename_provider(fields: &mut JsonMap<String, JsonValue>) -> Option<JsonValue> {
+    let kind = fields.get("type")?.as_str()?.to_owned();
+    match kind.as_str() {
+        "minecraft:simple_state_provider" => {
+            if let Some(state) = fields.get("state") {
+                return Some(state.clone());
+            }
+        }
+        "minecraft:weighted_state_provider" => {
+            fields.insert("type".into(), json_str("minecraft:weighted"));
+        }
+        "minecraft:noise_provider" => {
+            fields.insert("type".into(), json_str("minecraft:noise"));
+        }
+        "minecraft:noise_threshold_provider" => {
+            fields.insert("type".into(), json_str("minecraft:noise_threshold"));
+        }
+        "minecraft:dual_noise_provider" => {
+            fields.insert("type".into(), json_str("minecraft:dual_noise"));
+        }
+        "minecraft:randomized_int_state_provider" => {
+            fields.insert("type".into(), json_str("minecraft:randomized_int"));
+        }
+        "minecraft:rotated_block_provider" => {
+            // RotatedBlockProvider keeps only the block and uses its default
+            // state before setting the random axis.
+            if let Some(JsonValue::Object(state)) = fields.get_mut("state") {
+                state.remove("properties");
+                state.remove("Properties");
+            }
+            // RotatedBlockProvider.CODEC has only `state`; other fields such as
+            // a 26.3 `direction` are ignored by the codec.
+            fields.remove("direction");
+            fields.insert("type".into(), json_str("minecraft:rotated"));
+        }
+        "minecraft:random_offset" => {
+            let xz = fields
+                .get("xz_spread")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::from(0));
+            let y = fields
+                .get("y_spread")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::from(0));
+            return Some(json_object(vec![
+                ("type", json_str("minecraft:offset")),
+                ("x", xz.clone()),
+                ("y", y),
+                ("z", xz),
+            ]));
+        }
+        "minecraft:alter_ground" => {
+            if let Some(provider) = fields.get("provider").cloned() {
+                let already = provider
+                    .as_object()
+                    .and_then(|p| p.get("type"))
+                    .and_then(JsonValue::as_str)
+                    == Some("minecraft:rule_based");
+                if !already {
+                    fields.remove("provider");
+                    let rule = json_object(vec![
+                        ("type", json_str("minecraft:rule_based")),
+                        (
+                            "rules",
+                            JsonValue::Array(vec![json_object(vec![
+                                ("if_true", json_tag_predicate("minecraft:dirt")),
+                                ("then", provider),
+                            ])]),
+                        ),
+                    ]);
+                    fields.insert("provider".into(), rule);
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+fn normalize_value(value: &mut JsonValue) {
+    match value {
+        JsonValue::Array(items) => items.iter_mut().for_each(normalize_value),
+        JsonValue::Object(fields) => {
+            for (_, field) in fields.iter_mut() {
+                normalize_value(field);
+            }
+            if let Some(state) = json_block_state(fields) {
+                *value = state;
+                return;
+            }
+            if let Some(replacement) = rename_provider(fields) {
+                *value = replacement;
+            }
+        }
+        _ => {}
+    }
+}
+fn take_field(fields: &mut JsonMap<String, JsonValue>, key: &str) -> Option<JsonValue> {
+    fields.remove(key)
+}
+fn rename_field(fields: &mut JsonMap<String, JsonValue>, from: &str, to: &str) {
+    if let Some(value) = fields.remove(from) {
+        fields.insert(to.to_owned(), value);
+    }
+}
+fn dripstone_blocks(fields: &mut JsonMap<String, JsonValue>) {
+    fields.insert("base_block".into(), json_str("minecraft:dripstone_block"));
+    fields.insert(
+        "pointed_block".into(),
+        json_str("minecraft:pointed_dripstone"),
+    );
+    fields.insert(
+        "replaceable_blocks".into(),
+        json_str("#minecraft:dripstone_replaceable_blocks"),
+    );
+}
+fn feature_type(fields: &mut JsonMap<String, JsonValue>, kind: &str) {
+    match kind {
+        "minecraft:tree" if !fields.contains_key("below_trunk_provider") => {
+            let dirt = take_field(fields, "dirt_provider")
+                .unwrap_or_else(|| json_str("minecraft:dirt"));
+            let force = matches!(
+                take_field(fields, "force_dirt"),
+                Some(JsonValue::Bool(true))
+            );
+            let below = if force {
+                dirt
+            } else {
+                let kept = json_all_of(vec![
+                    json_tag_predicate("minecraft:dirt"),
+                    json_not(json_blocks_predicate(&[
+                        "minecraft:grass_block",
+                        "minecraft:mycelium",
+                    ])),
+                ]);
+                json_object(vec![
+                    ("type", json_str("minecraft:rule_based")),
+                    (
+                        "rules",
+                        JsonValue::Array(vec![json_object(vec![
+                            ("if_true", json_not(kept)),
+                            ("then", dirt),
+                        ])]),
+                    ),
+                ])
+            };
+            fields.insert("below_trunk_provider".into(), below);
+        }
+        "minecraft:lake" => {
+            // 1.21.5's lake box starts at the configured origin; the prepared
+            // 26.3-style implementation is centered 8 blocks back and the
+            // prepare step compensates with an offset placement modifier. Raw
+            // configured lakes carry no such modifier, so mark them to use the
+            // unshifted 1.21.5 corner.
+            if !fields.contains_key("can_place_feature") {
+                fields.insert("raw_lake_origin".into(), JsonValue::Bool(true));
+            }
+            fields.insert(
+                "can_place_feature".into(),
+                json_object(vec![("type", json_str("minecraft:true"))]),
+            );
+            fields.insert(
+                "can_replace_with_air_or_fluid".into(),
+                json_not(json_tag_predicate("minecraft:features_cannot_replace")),
+            );
+            fields.insert(
+                "can_replace_with_barrier".into(),
+                json_not(json_tag_predicate("minecraft:lava_pool_stone_cannot_replace")),
+            );
+        }
+        "minecraft:huge_red_mushroom" | "minecraft:huge_brown_mushroom" => {
+            fields.insert(
+                "can_place_on".into(),
+                json_any_of(vec![
+                    json_tag_predicate("minecraft:dirt"),
+                    json_tag_predicate("minecraft:mushroom_grow_block"),
+                ]),
+            );
+        }
+        "minecraft:forest_rock" => {
+            fields.insert("type".into(), json_str("minecraft:block_blob"));
+            fields.insert(
+                "can_place_on".into(),
+                json_any_of(vec![
+                    json_tag_predicate("minecraft:dirt"),
+                    json_tag_predicate("minecraft:base_stone_overworld"),
+                ]),
+            );
+        }
+        "minecraft:ice_spike" => {
+            fields.insert("type".into(), json_str("minecraft:spike"));
+            fields.insert("state".into(), json_str("minecraft:packed_ice"));
+            fields.insert(
+                "can_place_on".into(),
+                json_blocks_predicate(&["minecraft:snow_block"]),
+            );
+            fields.insert(
+                "can_replace".into(),
+                json_any_of(vec![
+                    json_tag_predicate("minecraft:dirt"),
+                    json_blocks_predicate(&["minecraft:snow_block", "minecraft:ice"]),
+                ]),
+            );
+        }
+        "minecraft:dripstone_cluster" => {
+            fields.insert("type".into(), json_str("minecraft:speleothem_cluster"));
+            dripstone_blocks(fields);
+            rename_field(
+                fields,
+                "chance_of_dripstone_column_at_max_distance_from_center",
+                "chance_of_speleothem_at_max_distance_from_center",
+            );
+            rename_field(
+                fields,
+                "max_distance_from_edge_affecting_chance_of_dripstone_column",
+                "max_distance_from_edge_affecting_chance_of_speleothem",
+            );
+            rename_field(
+                fields,
+                "dripstone_block_layer_thickness",
+                "speleothem_block_layer_thickness",
+            );
+        }
+        "minecraft:pointed_dripstone" => {
+            fields.insert("type".into(), json_str("minecraft:speleothem"));
+            dripstone_blocks(fields);
+            rename_field(
+                fields,
+                "chance_of_taller_dripstone",
+                "chance_of_taller_generation",
+            );
+        }
+        "minecraft:large_dripstone" => {
+            fields.insert(
+                "replaceable_blocks".into(),
+                json_str("#minecraft:dripstone_replaceable_blocks"),
+            );
+        }
+        "minecraft:root_system" => {
+            fields.insert("level_test_distance".into(), JsonValue::from(0));
+            fields.insert("max_level_deviation".into(), JsonValue::from(0));
+        }
+        "minecraft:disk" => {
+            if let Some(JsonValue::Object(provider)) = fields.get_mut("state_provider") {
+                if !provider.contains_key("type") {
+                    provider.insert("type".into(), json_str("minecraft:rule_based"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalize one flattened configured feature object (already `{type, ..}`
+/// with raw `config` unwrapped) to the prepared field/state/provider forms.
+pub(crate) fn normalize_feature_value(
+    value: &mut JsonValue,
+    kind: &str,
+) -> std::result::Result<(), DecodeError> {
+    let JsonValue::Object(fields) = value else {
+        return Err(DecodeError::Field("feature object"));
+    };
+    for (_, field) in fields.iter_mut() {
+        normalize_value(field);
+    }
+    feature_type(fields, kind);
+    Ok(())
+}
+
+
+/// Recursively normalize raw 1.21.5 feature/placed-feature resource trees to
+/// the prepared flat form: configured-feature config envelopes become flat
+/// feature objects, block states become `{id, properties}`, provider and
+/// placement types get their prepared names, and feature-specific fields are
+/// rewritten like horizon-prepare's worldgen1215 translation.
+pub(crate) fn normalize_tree_value(
+    value: &mut JsonValue,
+) -> std::result::Result<(), DecodeError> {
+    match value {
+        JsonValue::Array(items) => {
+            for item in items {
+                normalize_tree_value(item)?;
+            }
+        }
+        JsonValue::Object(fields) => {
+            for (_, field) in fields.iter_mut() {
+                normalize_tree_value(field)?;
+            }
+            if let Some(state) = json_block_state(fields) {
+                *value = state;
+                return Ok(());
+            }
+            let raw_feature = match (fields.get("type"), fields.get("config")) {
+                (Some(JsonValue::String(kind)), Some(JsonValue::Object(config))) => {
+                    Some((kind.clone(), config.clone()))
+                }
+                _ => None,
+            };
+            if let Some((kind, config)) = raw_feature {
+                let mut flat = config;
+                flat.insert("type".into(), JsonValue::String(kind.clone()));
+                let kind = super::density::identifier(&kind)?;
+                feature_type(&mut flat, &kind);
+                *value = JsonValue::Object(flat);
+                return Ok(());
+            }
+            if let Some(replacement) = rename_provider(fields) {
+                *value = replacement;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

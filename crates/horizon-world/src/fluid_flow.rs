@@ -10,8 +10,8 @@ pub trait FluidFlowWorld {
     type Block: Copy;
     fn fluid(&mut self, position: BlockPos) -> Result<FluidState, Self::Error>;
     fn block(&mut self, position: BlockPos) -> Result<Self::Block, Self::Error>;
-    /// Resolved BLOCKS_FLUID_FLOW tag membership for the captured state.
-    fn blocks_fluid_flow(&self, state: Self::Block) -> bool;
+    /// BlockState.blocksMotion() for the captured state.
+    fn blocks_motion(&self, state: Self::Block) -> bool;
     /// Actual IceBlock class membership, including its subclasses.
     fn is_ice_class(&self, state: Self::Block) -> bool;
     fn is_face_sturdy(
@@ -74,7 +74,7 @@ pub fn flow_at<W: FluidFlowWorld>(
         let mut difference = 0.0f32;
         if height == 0.0 {
             let block = world.block(p)?;
-            if !world.blocks_fluid_flow(block) {
+            if !world.blocks_motion(block) {
                 let below = world.fluid(p.offset(0, -1, 0))?;
                 if affects_flow(state.kind(), below) {
                     height = below.own_height();

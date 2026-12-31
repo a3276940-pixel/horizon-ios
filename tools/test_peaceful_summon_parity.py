@@ -67,7 +67,7 @@ def run_side(command, out, label):
         server.wait_for(r'Done \(')
         reply('tick freeze')
         reply('tick rate 200')
-        assert any('false' in m for m in reply('gamerule minecraft:spawn_mobs false'))
+        assert any('set to: false' in m for m in reply('gamerule doMobSpawning false'))
         # Zombie horses burn in daylight (Mob.isSunBurnTick rolls each tick), which made Health random.
         reply('time set midnight')
         reply('forceload add 0 0 31 31')

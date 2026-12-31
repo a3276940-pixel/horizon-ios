@@ -47,7 +47,7 @@ ChunkGenerator.doCreateBiomes	port	crates/horizon-world/src/worldgen/generator.r
 ChunkGenerator.getStructureGeneratingAt	port	crates/horizon-client/src/vanillagen.rs::VanillaTerrain::locate	nearest start search for /locate, via the generator worker
 ChunkGenerator.applyBiomeDecoration	port	crates/horizon-world/src/worldgen/generator_decoration.rs::Decoration::decorate	biome feature placement; structure starts are placed in structure/start.rs
 ChunkGenerator.tryGenerateStructure	port	crates/horizon-world/src/worldgen/structure/start.rs::try_generate	-
-ChunkGenerator.fetchReferences	missing	-	minor: unsure: new starts begin at 0 references (start.rs); a previous start's reference count is not read
+ChunkGenerator.fetchReferences	inline	crates/horizon-world/src/worldgen/structure/start.rs::try_generate	gap: minor: new starts begin at 0 references (StructureStart::new); a previous start's reference count is not read (references are tracked by VanillaTerrain's sidecar file and SaveDir::start_references)
 ChunkGeneratorStructureState.createForFlat	inline	crates/horizon-world/src/worldgen/generator.rs::OverworldGenerator::flat	the flat generator's structure state: the flat level's minimum Y, structure_overrides narrowed with restrict_to, and stronghold rings on seed 0
 ChunkGeneratorStructureState.createForNormal	port	crates/horizon-world/src/worldgen/generator_structures.rs::StructureState::new	-
 ChunkGeneratorStructureState.hasBiomesForStructureSet	port	crates/horizon-world/src/worldgen/generator_structures.rs::StructureState::new	keeps the sets with a structure in a possible biome
@@ -71,7 +71,7 @@ LevelChunk.isInLevel	port	crates/horizon-world/src/level/update.rs::Sim::is_in_v
 LevelChunk.getBlockEntityNbtForSaving	port	crates/horizon-client/src/save.rs::encode_block_entity	-
 LevelChunk.removeGameEventListener	skip:java	-	listener registry bookkeeping; game events dispatch by position
 LevelChunk.removeBlockEntityTicker	skip:java	-	tickers are rebuilt from block state (block_entities.rs tickers)
-LevelChunk.runPostLoad	missing	-	minor: unsure: no post-load step for block entities found
+LevelChunk.runPostLoad	inline	crates/horizon-client/src/save.rs::decode_column	block entities are decoded eagerly in decode_column (get_pos_from_tag; keepPacked tags stay raw); saved entity tags attach in Persistent::load and spawn when the column enters the world, no one-shot post-load processor
 LevelChunk.replaceBiomes	port	crates/horizon-client/src/game/commands/terrain_cmds.rs::Game::cmd_fillbiome	the /fillbiome command replaces the biomes of a region
 LevelChunk.postProcessGeneration	port	crates/horizon-client/src/game/postprocess.rs::Game::postprocess_chunks	the marked positions are updated once the chunk is live (aquifer fluids, shape-dependent blocks)
 LevelChunk.promotePendingBlockEntity	skip:java	-	pending NBT slot; Horizon decodes block entities when they load (save.rs decode_block_entity)
@@ -82,7 +82,7 @@ LevelChunk.registerAllBlockEntitiesAfterLevelLoad	skip:java	-	ticker registratio
 LevelChunk.addGameEventListener	skip:java	-	listener registry; game events dispatch by position
 LevelChunk.updateBlockEntityTicker	skip:java	-	ticker bookkeeping; tickers are rebuilt from block state (block_entities.rs tickers)
 LevelChunk.BoundTickingBlockEntity.tick	port	crates/horizon-client/src/game/block_entity_ticks.rs::Game::tick_block_entities	ticks every loaded block entity in one pass
-LevelChunkSection.recalcBlockCounts	missing	-	minor: unsure: no recount of block counts found; non-air counts are kept while writing
+LevelChunkSection.recalcBlockCounts	inline	crates/horizon-client/src/lan/chunks.rs::SectionCoder::section	gap: minor: no stored section counters; non_empty is summed from state flags when the section is written, and randomly ticking sections are recomputed from the changed section in random_tick_sections.rs (PalettedContainer::has) instead of tickingBlockCount/tickingFluidCount
 LevelChunkSection.read	port	crates/horizon-protocol/src/chunk.rs::Section::read	reads block states and biomes together
 LevelChunkSection.readBiomes	inline	crates/horizon-protocol/src/chunk.rs::Section::read	-
 LevelChunkSection.fillBiomesFromNoise	port	crates/horizon-world/src/worldgen/biome_chunk.rs::BiomeChunk::fill	-
@@ -92,19 +92,19 @@ PalettedContainer.createOrReuseData	inline	crates/horizon-core/src/paletted.rs::
 PalettedContainer.getAndSet	port	crates/horizon-core/src/paletted.rs::PalettedContainer::set	set returns the previous value
 PalettedContainer.set	port	crates/horizon-core/src/paletted.rs::PalettedContainer::set	-
 PalettedContainer.get	port	crates/horizon-core/src/paletted.rs::PalettedContainer::get	-
-PalettedContainer.getAll	missing	-	minor: no Horizon caller needs the distinct values; has() answers predicate queries
+PalettedContainer.getAll	port	crates/horizon-core/src/paletted.rs::PalettedContainer::get_all	visits each distinct value in use once; unused palette entries are skipped
 PalettedContainer.reencodeContents	inline	crates/horizon-core/src/paletted.rs::PalettedContainer::resize	palette ids are remapped inside resize
 PalettedContainer.forEachInPalette	inline	crates/horizon-world/src/worldgen/biome_chunk.rs::BiomeRegion::present_in_chunk	gap: minor: no palette walk; collects distinct stored values across the sections
 PalettedContainer.recreate	port	crates/horizon-core/src/paletted.rs::PalettedContainer::new	new container with the same strategy holding one value
-PalettedContainer.count	missing	-	minor: unsure: per-value counts for recalcBlockCounts not found
+PalettedContainer.count	port	crates/horizon-core/src/paletted.rs::PalettedContainer::count	per-value entry counts; list palette calls once per used palette id, matching vanilla's Int2IntOpenHashMap of storage ids
 PalettedContainer.Data.copyFrom	inline	crates/horizon-core/src/paletted.rs::PalettedContainer::resize	copies the old values into the new storage
 PalettedContainer.Data.getSerializedSize	skip:java	-	byte count for the Java packet buffer; Horizon writes the wire form via to_wire
 PalettedContainer.Data.copy	skip:java	-	clone of the storage and palette
 ProtoChunk.getTicksForSerialization	port	crates/horizon-world/src/worldgen/terrain.rs::TerrainChunk::block_ticks	gap: minor: returns the tick lists; no packing for serialization
 ProtoChunk.setBlockEntity	port	crates/horizon-world/src/worldgen/generator_decoration.rs::World::set_block_entity	-
 ProtoChunk.addEntity	port	crates/horizon-world/src/worldgen/generator_decoration.rs::World::add_entity	-
-ProtoChunk.setStartForStructure	missing	-	minor: unsure: no below-zero retrogen bounds check on structure starts found
-ProtoChunk.setPersistedStatus	missing	-	minor: unsure: no setter for a proto chunk's persisted status found
+ProtoChunk.setStartForStructure	inline	crates/horizon-world/src/worldgen/generator.rs::Pipeline::generate_with_context	own starts are filtered through TerrainChunk::accepts_structure_start (below-zero retrogen guard: a valid start whose box leaves height_for_generation() is dropped) before they are stored in ProtoChunk.own_starts
+ProtoChunk.setPersistedStatus	port	crates/horizon-world/src/worldgen/terrain.rs::TerrainChunk::set_generation_stage	sets the status and clears below-zero retrogen once the stage reaches its target; no markUnsaved (dirty tracking is separate)
 ProtoChunk.packOffsetCoordinates	inline	crates/horizon-world/src/worldgen/terrain.rs::TerrainChunk::mark_postprocessing	the packed x|y|z offset is built inline
 ProtoChunk.unpackOffsetCoordinates	inline	crates/horizon-client/src/save.rs::decode_proto	the stored PostProcessing shorts are unpacked to block positions: chunk x/z, the section's Y, and the packed 4-bit offsets
 ProtoChunk.markPosForPostProcessing	port	crates/horizon-world/src/worldgen/terrain.rs::TerrainChunk::mark_postprocessing	-
@@ -123,7 +123,7 @@ IOWorker.isOldChunk	inline	crates/horizon-client/src/save.rs::SaveDir::old_chunk
 IOWorker.store	port	crates/horizon-client/src/save.rs::write_region_records	-
 IOWorker.loadAsync	port	crates/horizon-client-render/src/streaming.rs::ChunkGenerator::load	gap: minor: the saved-chunk hook only; the disk read is in save.rs
 IOWorker.synchronize	skip:java	-	waits for queued async writes; Horizon's save takes a wait flag (streaming.rs Streaming::save)
-IOWorker.scanChunk	missing	-	minor: unsure: no chunk scan step found
+IOWorker.scanChunk	inline	crates/horizon-client/src/save.rs::SaveDir::raw_chunk	reads the pending write first, then the region file, and returns the whole upgraded chunk compound (read_record_raw/read_region_record); no StreamTagVisitor; callers pick the structures fields (SaveDir::start_references, SavedOldWorld::saved_starts)
 IOWorker.submitThrowingTask	skip:java	-	Java future wrapper around submitTask
 IOWorker.submitTask	port	crates/horizon-client-render/src/streaming.rs::Streaming::submit	-
 IOWorker.storePendingChunk	skip:java	-	pending-write map of the Java worker

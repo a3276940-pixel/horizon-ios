@@ -1,6 +1,7 @@
 package dev.horizonlab.parity;
 import com.google.gson.*;
 import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.Lifecycle;
 import java.io.*;
 import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
@@ -18,10 +19,13 @@ import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
+import net.minecraft.world.level.chunk.status.ChunkPyramid;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.chunk.status.ChunkStep;
 import net.minecraft.world.level.levelgen.*;
-import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import net.minecraft.world.level.levelgen.placement.*;
+import net.minecraft.world.level.storage.LevelData;
 
 /** Native feature placement into resident ProtoChunks through a world transport. */
 public final class VanillaFeatureRegionOracle {
@@ -29,6 +33,8 @@ public final class VanillaFeatureRegionOracle {
     // world transport; no ServerLevel constructor or copied destruction body.
     private static final class NativeDestruction extends net.minecraft.server.level.WorldGenRegion {
         WorldGenLevel world;
+        ChunkAccess centerChunk;
+        ChunkStep step;
         private NativeDestruction(){super(null,null,null,null);}
         @Override public BlockState getBlockState(BlockPos p){return world.getBlockState(p);}
         @Override public boolean setBlock(BlockPos p,BlockState state,int flags,int recursion){return world.setBlock(p,state,flags,recursion);}
@@ -37,13 +43,23 @@ public final class VanillaFeatureRegionOracle {
         var field=sun.misc.Unsafe.class.getDeclaredField("theUnsafe");field.setAccessible(true);
         var value=(NativeDestruction)((sun.misc.Unsafe)field.get(null)).allocateInstance(NativeDestruction.class);value.world=world;return value;
     }
-
+    private static void setWorldGenField(NativeDestruction world,String name,Object value)throws ReflectiveOperationException {
+        var field=net.minecraft.server.level.WorldGenRegion.class.getDeclaredField(name);field.setAccessible(true);field.set(world,value);
+    }
+    private static ChunkStep step(int radius) {
+        var base=ChunkPyramid.GENERATION_PYRAMID.getStepTo(ChunkStatus.FEATURES);
+        return new ChunkStep(base.targetStatus(),base.directDependencies(),base.accumulatedDependencies(),radius,base.task());
+    }
     private static void setWriteZone(NativeDestruction world,int x,int z,int radius)throws ReflectiveOperationException {
-        String[] names={"centerChunkX","centerChunkZ","writeRadius"};int[] values={x,z,radius};
-        for(int i=0;i<names.length;i++){var field=net.minecraft.server.level.WorldGenRegion.class.getDeclaredField(names[i]);field.setAccessible(true);field.setInt(world,values[i]);}
+        if(world.centerChunk!=null){var field=ChunkAccess.class.getDeclaredField("chunkPos");field.setAccessible(true);field.set(world.centerChunk,new ChunkPos(x,z));}
+        var value=step(radius);setWorldGenField(world,"generatingStep",value);world.step=value;
+    }
+    private static boolean isWithinWriteZone(NativeDestruction world,int x,int z)throws ReflectiveOperationException {
+        ChunkPos center=world.getCenter();int radius=world.step.blockStateWriteRadius();
+        return Math.abs(center.x-x)<=radius&&Math.abs(center.z-z)<=radius;
     }
     private static void center(NativeDestruction world,ProtoChunk chunk)throws ReflectiveOperationException {
-        var field=net.minecraft.server.level.WorldGenRegion.class.getDeclaredField("center");field.setAccessible(true);field.set(world,chunk);
+        setWorldGenField(world,"center",chunk);world.centerChunk=chunk;
     }
     private static BelowZeroRetrogen retrogen(){return BelowZeroRetrogen.CODEC.parse(JsonOps.INSTANCE,JsonParser.parseString("{\"target_status\":\"minecraft:features\"}")).getOrThrow();}
     private static ProtoChunk chunk(Map<ChunkPos,ProtoChunk> chunks,int x,int z) {
@@ -66,16 +82,16 @@ public final class VanillaFeatureRegionOracle {
     }
     private static void queryState(WorldGenLevel world, BlockPos p, List<String> tags, PrintWriter out) {
         out.println("query "+p.getX()+" "+p.getY()+" "+p.getZ());
-        try { var fluid=world.getFluidState(p); boolean falling=fluid.hasProperty(FlowingFluid.FALLING)&&fluid.getValue(FlowingFluid.FALLING); out.println("fluid "+BuiltInRegistries.FLUID.getKey(fluid.getType())+" "+fluid.getAmount()+" "+falling+" "+fluid.isFull()+" "+fluid.isSource()); }
+        try { var fluid=world.getFluidState(p); boolean falling=fluid.hasProperty(FlowingFluid.FALLING)&&fluid.getValue(FlowingFluid.FALLING); out.println("fluid "+BuiltInRegistries.FLUID.getKey(fluid.getType())+" "+fluid.getAmount()+" "+falling+" "+(fluid.getAmount()==FluidState.AMOUNT_FULL)+" "+fluid.isSource()); }
         catch(RuntimeException error){out.println("fluid error");}
         try {out.println("water "+world.isWaterAt(p));}catch(RuntimeException error){out.println("water error");}
         var bits=new StringBuilder();
         for(var tag:tags){try{bits.append(world.getBlockState(p).is(TagKey.create(Registries.BLOCK,ResourceLocation.parse(tag)))?'1':'0');}catch(RuntimeException error){bits.append('E');}}
         out.println("tags "+bits);
     }
-    private static void upgradeLifecycle(PalettedContainerFactory factory, PrintWriter out)throws ReflectiveOperationException {
-        var stages=new ChunkStatus[]{ChunkStatus.EMPTY,ChunkStatus.STRUCTURE_STARTS,ChunkStatus.STRUCTURE_REFERENCES,ChunkStatus.BIOMES,ChunkStatus.TERRAIN,ChunkStatus.FEATURES};
-        var targets=new ChunkStatus[]{ChunkStatus.STRUCTURE_STARTS,ChunkStatus.STRUCTURE_REFERENCES,ChunkStatus.BIOMES,ChunkStatus.TERRAIN,ChunkStatus.FEATURES,ChunkStatus.INITIALIZE_LIGHT,ChunkStatus.LIGHT,ChunkStatus.SPAWN,ChunkStatus.FULL};
+    private static void upgradeLifecycle(Registry<Biome> factory, PrintWriter out)throws ReflectiveOperationException {
+        var stages=new ChunkStatus[]{ChunkStatus.EMPTY,ChunkStatus.STRUCTURE_STARTS,ChunkStatus.STRUCTURE_REFERENCES,ChunkStatus.BIOMES,ChunkStatus.CARVERS,ChunkStatus.FEATURES};
+        var targets=new ChunkStatus[]{ChunkStatus.STRUCTURE_STARTS,ChunkStatus.STRUCTURE_REFERENCES,ChunkStatus.BIOMES,ChunkStatus.CARVERS,ChunkStatus.FEATURES,ChunkStatus.INITIALIZE_LIGHT,ChunkStatus.LIGHT,ChunkStatus.SPAWN,ChunkStatus.FULL};
         for(var stage:stages)for(var target:targets) {
             out.println("lifecycle "+stage.getName()+" "+target.getName());
             var data=BelowZeroRetrogen.CODEC.parse(JsonOps.INSTANCE,JsonParser.parseString("{\"target_status\":\""+target.getName()+"\"}")).getOrThrow();
@@ -118,18 +134,18 @@ public final class VanillaFeatureRegionOracle {
         var contextMethod=VanillaPlacementOracle.class.getDeclaredMethod("context",JsonObject.class);contextMethod.setAccessible(true);
         var bounds=new JsonObject();bounds.add("context",JsonParser.parseString("[-64,64,0]"));
         var generator=((PlacementContext)contextMethod.invoke(null,bounds)).generator();
-        var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
-            if(key.equals(Registries.BLOCK))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(BuiltInRegistries.BLOCK);
-            if(key.equals(Registries.FLUID))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(BuiltInRegistries.FLUID);
-            return Optional.empty();
+        var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){@SuppressWarnings("unchecked") public <T> Optional<RegistryOps.RegistryInfo<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
+            Registry<?> registry=key.equals(Registries.BLOCK)?BuiltInRegistries.BLOCK:key.equals(Registries.FLUID)?BuiltInRegistries.FLUID:null;
+            return registry==null?Optional.empty():Optional.of(RegistryOps.RegistryInfo.fromRegistryLookup((HolderLookup.RegistryLookup<T>)(Object)registry));
         }});
         var fluids=new Fluid[]{Fluids.EMPTY,Fluids.FLOWING_WATER,Fluids.WATER,Fluids.FLOWING_LAVA,Fluids.LAVA};
         try(var out=new PrintWriter(Files.newBufferedWriter(dir.resolve(args[0]+".txt"),StandardCharsets.UTF_8))) {
             var zoneWorld=destruction(null);
-            var chunkZone=net.minecraft.server.level.WorldGenRegion.class.getDeclaredMethod("isWithinWriteZone",int.class,int.class);chunkZone.setAccessible(true);
+            var zoneCenter=new ProtoChunk(new ChunkPos(0,0),UpgradeData.EMPTY,LevelHeightAccessor.create(0,16),factory,null);
+            center(zoneWorld,zoneCenter);
             for(var value:JsonParser.parseString(Files.readString(dir.resolve("zones.json"))).getAsJsonArray()) {
                 var row=value.getAsJsonArray();setWriteZone(zoneWorld,row.get(0).getAsInt(),row.get(1).getAsInt(),row.get(2).getAsInt());
-                int x=row.get(3).getAsInt(),z=row.get(4).getAsInt();out.println("zone "+chunkZone.invoke(zoneWorld,x,z)+" "+zoneWorld.isWithinWriteZone(new BlockPos(x,Integer.MIN_VALUE,z)));
+                int x=row.get(3).getAsInt(),z=row.get(4).getAsInt();out.println("zone "+isWithinWriteZone(zoneWorld,x,z)+" "+zoneWorld.ensureCanWrite(new BlockPos(x,Integer.MIN_VALUE,z)));
             }
             var heightChunk=new ProtoChunk(new ChunkPos(0,0),UpgradeData.EMPTY,LevelHeightAccessor.create(-64,384),factory,null);
             center(zoneWorld,heightChunk);setWriteZone(zoneWorld,0,0,0);
@@ -144,14 +160,14 @@ public final class VanillaFeatureRegionOracle {
             upgradeLifecycle(factory,out);
             for(var line:Files.readAllLines(dir.resolve("inputs.txt"))) {
                 var f=JsonParser.parseString(line).getAsJsonObject();long seed=f.get("seed").getAsLong();
-                var features=new ArrayList<Feature>();
-                for(var value:f.getAsJsonArray("features"))features.add(Feature.DIRECT_CODEC.parse(ops,value).getOrThrow());
+                var features=new ArrayList<ConfiguredFeature<?,?>>();
+                for(var value:f.getAsJsonArray("features"))features.add(ConfiguredFeature.DIRECT_CODEC.parse(ops,value).getOrThrow());
                 RandomSource random=f.get("legacy").getAsBoolean()?new LegacyRandomSource(seed):new XoroshiroRandomSource(seed);
                 if(f.get("worldgen").getAsBoolean())random=new WorldgenRandom(random);
-                var chunks=new TreeMap<ChunkPos,ProtoChunk>(Comparator.<ChunkPos>comparingInt(p->p.x()).thenComparingInt(p->p.z()));
+                var chunks=new TreeMap<ChunkPos,ProtoChunk>(Comparator.<ChunkPos>comparingInt(p->p.x).thenComparingInt(p->p.z));
                 for(int cx=-1;cx<=1;cx++)for(int cz=-1;cz<=1;cz++) {
                     var cp=new ChunkPos(cx,cz);var chunk=new ProtoChunk(cp,UpgradeData.EMPTY,LevelHeightAccessor.create(-64,64),factory,null);
-                    chunk.setPersistedStatus(f.get("stage").getAsString().equals("terrain")?ChunkStatus.TERRAIN:ChunkStatus.EMPTY);
+                    chunk.setPersistedStatus(f.get("stage").getAsString().equals("terrain")||f.get("stage").getAsString().equals("carvers")?ChunkStatus.CARVERS:ChunkStatus.EMPTY);
                     for(int x=0;x<16;x++)for(int z=0;z<16;z++) {
                         chunk.setBlockState(new BlockPos((cx<<4)+x,-56,(cz<<4)+z),Blocks.STONE.defaultBlockState(),3);
                         if((x+z)%3!=0)chunk.setBlockState(new BlockPos((cx<<4)+x,-48,(cz<<4)+z),Blocks.DIRT.defaultBlockState(),3);
@@ -163,6 +179,11 @@ public final class VanillaFeatureRegionOracle {
                 long[] tickOrder={f.get("tick_order").getAsLong()};
                 int[] calls={0};int fail=f.get("fail").getAsInt(),reject=f.get("reject").getAsInt();
                 NativeDestruction[] destroyer={null};
+                var levelData=(LevelData)Proxy.newProxyInstance(LevelData.class.getClassLoader(),new Class<?>[]{LevelData.class},(proxy,method,values)->switch(method.getName()) {
+                    case "getGameTime"->f.get("game_time").getAsLong();
+                    case "getDayTime"->f.get("game_time").getAsLong();
+                    default->throw new AssertionError(method);
+                });
                 var world=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class<?>[]{WorldGenLevel.class},(proxy,method,values)->switch(method.getName()) {
                     case "destroyBlock"->{
                         if(method.isDefault())yield InvocationHandler.invokeDefault(proxy,method,values);
@@ -171,7 +192,9 @@ public final class VanillaFeatureRegionOracle {
                     case "getBlockTicks"->blockTicks;
                     case "getFluidTicks"->fluidTicks;
                     case "getGameTime"->f.get("game_time").getAsLong();
+                    case "getLevelData"->levelData;
                     case "nextSubTickCount"->tickOrder[0]++;
+                    case "ensureCanWrite"->destroyer[0].ensureCanWrite((BlockPos)values[0]);
                     case "scheduleTick","createTick","isEmptyBlock","isWaterAt"->InvocationHandler.invokeDefault(proxy,method,values);
                     case "getMinY"->-64;
                     case "getSeaLevel"->0;
@@ -184,7 +207,7 @@ public final class VanillaFeatureRegionOracle {
                     case "getBlockState"->{var p=(BlockPos)values[0];yield chunk(chunks,p.getX(),p.getZ()).getBlockState(p);}
                     case "setBlock"->{
                         var p=(BlockPos)values[0];var state=(BlockState)values[1];int flags=(Integer)values[2];
-                        if(!f.get("write_zone").isJsonNull()&&!destroyer[0].isWithinWriteZone(p))yield false;
+                        if(!f.get("write_zone").isJsonNull()&&!isWithinWriteZone(destroyer[0],p.getX()>>4,p.getZ()>>4))yield false;
                         if(!destroyer[0].ensureCanWrite(p))yield false;
                         out.println("write "+p.getX()+" "+p.getY()+" "+p.getZ()+" "+Block.getId(state)+" "+flags);
                         int call=calls[0]++;if(call==fail)throw new IllegalArgumentException("injected write failure");
@@ -200,11 +223,10 @@ public final class VanillaFeatureRegionOracle {
                 center(destroyer[0],centerChunk);setWriteZone(destroyer[0],0,0,Integer.MAX_VALUE);
                 if(!f.get("write_zone").isJsonNull()){var zone=f.getAsJsonArray("write_zone");setWriteZone(destroyer[0],zone.get(0).getAsInt(),zone.get(1).getAsInt(),zone.get(2).getAsInt());}
                 var modifiers=new ArrayList<PlacementModifier>();for(var value:f.getAsJsonArray("placement"))modifiers.add(PlacementModifier.CODEC.parse(JsonOps.INSTANCE,value).getOrThrow());
-                var placer=new FeaturePlacer(world,generator);
                 for(int repeat=0;repeat<2;repeat++) {
                     for(var feature:features) {
                         calls[0]=0;
-                        try {out.println("place "+placer.place(new PlacedFeature(Holder.direct(feature),modifiers),random,new BlockPos(15,-40,15)));}catch(RuntimeException error){out.println("place error");}
+                        try {out.println("place "+new PlacedFeature(Holder.direct(feature),modifiers).place(world,generator,random,new BlockPos(15,-40,15)));}catch(RuntimeException error){out.println("place error");}
                         out.println("next "+random.nextLong());
                         for(int[] p:new int[][]{{0,0},{15,15},{16,16},{-1,-1}})for(var kind:Heightmap.Types.values())out.println("height "+kind.name()+" "+p[0]+" "+p[1]+" "+(chunk(chunks,p[0],p[1]).getHeight(kind,p[0]&15,p[1]&15)+1));
                     }
@@ -230,7 +252,7 @@ public final class VanillaFeatureRegionOracle {
                 }
                 for(int[] xyz:new int[][]{{0,-65,0},{31,0,31},{-1,Integer.MIN_VALUE,-1},{16,Integer.MAX_VALUE,16},{-17,-40,0},{32,-40,0},{Integer.MAX_VALUE,Integer.MIN_VALUE,0}})queryState(world,new BlockPos(xyz[0],xyz[1],xyz[2]),queryTags,out);
                 for(var entry:chunks.entrySet()) {
-                    var cp=entry.getKey();var chunk=entry.getValue();out.println("chunk "+cp.x()+" "+cp.z());
+                    var cp=entry.getKey();var chunk=entry.getValue();out.println("chunk "+cp.x+" "+cp.z);
                     out.println("blockticks "+chunk.getBlockTicks().count());
                     for(var tick:((SerializableTickContainer<Block>)chunk.getBlockTicks()).pack(f.get("game_time").getAsLong()))out.println("bt "+Block.getId(tick.type().defaultBlockState())+" "+tick.pos().getX()+" "+tick.pos().getY()+" "+tick.pos().getZ()+" "+tick.delay()+" "+tick.priority().getValue());
                     out.println("fluidticks "+chunk.getFluidTicks().count());

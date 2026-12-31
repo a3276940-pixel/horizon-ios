@@ -215,8 +215,8 @@ impl FluidFlowWorld for EntityFluidWorld<'_> {
     fn block(&mut self, p: BlockPos) -> Result<BlockStateId, Error> {
         Ok(self.world.block(p.x, p.y, p.z))
     }
-    fn blocks_fluid_flow(&self, s: BlockStateId) -> bool {
-        self.fluids.blocks_flow(s)
+    fn blocks_motion(&self, s: BlockStateId) -> bool {
+        self.fluids.blocks_motion(s)
     }
     fn is_ice_class(&self, s: BlockStateId) -> bool {
         self.fluids.ice(s)
@@ -551,9 +551,12 @@ mod tests {
             subject: None,
         };
         let empty = Default::default();
-        let climbing =
-            horizon_world::climbing::ClimbingRegistry::new(assets.registry, &empty, &empty, &empty)
-                .unwrap();
+        let climbing = horizon_world::climbing::ClimbingRegistry::new(
+            assets.registry,
+            &empty,
+            &empty,
+        )
+        .unwrap();
         still.tick(&mut scene, &facts, &climbing, in_water, None);
         assert_eq!(still.position.x, at.x);
         assert_eq!(still.velocity.x, 0.0);

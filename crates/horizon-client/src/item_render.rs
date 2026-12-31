@@ -48,6 +48,10 @@ pub struct ItemQuad {
     /// The model UVs `GLINT_TEXTURING` scrolls for the glint (vanilla's UV0,
     /// or UV3 for a special model).
     pub foil_uv: [[f32; 2]; 4],
+    /// `SheetedDecalTextureGenerator` UVs for `Foil::Special` (clocks and
+    /// compasses), before `GLINT_TEXTURING`; `None` for standard foil, which
+    /// uses `foil_uv`.
+    pub foil_decal_uv: Option<[[f32; 2]; 4]>,
     /// Standard GUI glint uses the vanilla items atlas; CIT keeps sprite-local UVs.
     pub gui_glint_uv: Option<[[f32; 2]; 4]>,
     pub normal: Vec3,
@@ -433,6 +437,23 @@ pub fn argb(color: i32) -> u32 {
     color as u32
 }
 
+/// `ItemFeatureRenderer.computeFoilDecalPose`: the scaled pose whose inverse a
+/// `SheetedDecalTextureGenerator` uses for special foil (`FoilType.Special`,
+/// clocks and compasses). 1.21.5 does the same in `ItemRenderer.renderItem`'s
+/// SPECIAL branch: the pose copy is multiplied component-wise by 0.5 in the
+/// GUI and 0.75 in first person, so the inverse decal pose maps a posed model
+/// vertex back to 2x or 4/3x its model position; the generator then rotates it
+/// by the quad direction and scales the UVs by 1/128 (0.0078125).
+fn foil_decal_uv(pos: [f32; 3], direction: Direction, display: DisplayContext) -> [f32; 2] {
+    let scale = match display {
+        DisplayContext::Gui => 0.5,
+        DisplayContext::FirstPersonLeftHand | DisplayContext::FirstPersonRightHand => 0.75,
+        _ => 1.0,
+    };
+    let pos = pos.map(|v| v / scale);
+    crate::breaking::decal_uv(pos, direction).map(|v| v * 0.0078125)
+}
+
 /// `ItemFeatureRenderer.prepareMainSubmit` for one cuboid layer.
 fn submit_quads(
     renderer: &ItemRenderer,
@@ -505,10 +526,13 @@ fn submit_quads(
         // dripleaf, #4855; the inside of a held hay block, #4801) and stacks a
         // jelly shell's partial alpha until it looks opaque (#4508).
         let translucent = translucent || q.material.force_translucent;
+        let foil_decal_uv = (foil == Foil::Special)
+            .then(|| q.positions.map(|p| foil_decal_uv(p, q.facing, display)));
         sink.quad(ItemQuad {
             pos,
             uv,
             foil_uv: q.uv,
+            foil_decal_uv,
             gui_glint_uv: (display == DisplayContext::Gui && foil == Foil::Standard)
                 .then(|| atlas.get(sprite_name(&q.material.sprite)))
                 .flatten()
@@ -1106,8 +1130,9 @@ impl ItemSink for WorldSink<'_> {
         } else {
             0
         };
+        let base_uv = q.foil_decal_uv.as_ref().unwrap_or(&q.foil_uv);
         for (i, (p, uv)) in q.pos.iter().zip(q.uv).enumerate() {
-            let glint_uv = glint.map_or([0.0, 0.0], |glint| glint.uv(q.foil_uv[i]));
+            let glint_uv = glint.map_or([0.0, 0.0], |glint| glint.uv(base_uv[i]));
             self.out.push(Vertex {
                 normal: if q.cull_back { CULL_BACK } else { [0; 4] },
                 pos: p.to_array(),
@@ -1239,6 +1264,200 @@ mod tests {
         };
         assert!(missing.glint(0.5).is_none());
         assert_eq!(missing.scroll_ticks(), frame.scroll_ticks());
+    }
+
+    /// `ItemFeatureRenderer.computeFoilDecalPose` (1.21.5
+    /// `ItemRenderer.renderItem`'s SPECIAL branch): the 0.5 GUI and 0.75
+    /// first-person decal scales and the 1/128 `SheetedDecalTextureGenerator`
+    /// UVs, pinned against the real 1.21.5 client jar over a non-trivial pose
+    /// (the pose cancels through the inverse, leaving the scaled model point).
+    #[test]
+    fn special_foil_decal_uv_matches_vanilla_sheeted_decal() {
+        let small = [
+            [-0.5, 0.5, 0.0],
+            [-0.5, -0.5, 0.0],
+            [0.5, -0.5, 0.0],
+            [0.5, 0.5, 0.0],
+        ];
+        let cases = [
+            (
+                DisplayContext::Gui,
+                [
+                    [-0.007_812_5, -0.007_812_5],
+                    [-0.007_812_5, 0.007_812_5],
+                    [0.007_812_5, 0.007_812_5],
+                    [0.007_812_5, -0.007_812_5],
+                ],
+            ),
+            (
+                DisplayContext::FirstPersonLeftHand,
+                [
+                    [-0.005_208_333, -0.005_208_333],
+                    [-0.005_208_333, 0.005_208_333],
+                    [0.005_208_333, 0.005_208_333],
+                    [0.005_208_333, -0.005_208_333],
+                ],
+            ),
+            (
+                DisplayContext::Ground,
+                [
+                    [-0.003_906_25, -0.003_906_25],
+                    [-0.003_906_25, 0.003_906_25],
+                    [0.003_906_25, 0.003_906_25],
+                    [0.003_906_25, -0.003_906_25],
+                ],
+            ),
+        ];
+        for (display, want) in cases {
+            for (p, w) in small.into_iter().zip(want) {
+                let got = foil_decal_uv(p, Direction::South, display);
+                assert!(
+                    (got[0] - w[0]).abs() < 1e-6 && (got[1] - w[1]).abs() < 1e-6,
+                    "{display:?} {p:?}: {got:?} != {w:?}"
+                );
+            }
+        }
+        // Every other context leaves the decal pose unscaled.
+        for display in [
+            DisplayContext::None,
+            DisplayContext::ThirdPersonLeftHand,
+            DisplayContext::ThirdPersonRightHand,
+            DisplayContext::Head,
+            DisplayContext::Fixed,
+            DisplayContext::OnShelf,
+        ] {
+            assert_eq!(
+                foil_decal_uv([0.5, -0.5, 0.0], Direction::South, display),
+                [0.003_906_25, 0.003_906_25],
+                "{display:?}"
+            );
+        }
+        // An off-plane point across the directions and the three scales.
+        let odd = [3.5, 7.25, -2.25];
+        for (display, direction, want) in [
+            (
+                DisplayContext::Gui,
+                Direction::Up,
+                [0.054_687_5, -0.035_156_25],
+            ),
+            (
+                DisplayContext::Gui,
+                Direction::East,
+                [-0.035_156_25, -0.113_281_25],
+            ),
+            (
+                DisplayContext::Gui,
+                Direction::West,
+                [0.035_156_25, -0.113_281_25],
+            ),
+            (
+                DisplayContext::Gui,
+                Direction::Down,
+                [0.054_687_5, 0.035_156_25],
+            ),
+            (
+                DisplayContext::FirstPersonRightHand,
+                Direction::Up,
+                [0.036_458_33, -0.023_437_5],
+            ),
+            (
+                DisplayContext::FirstPersonRightHand,
+                Direction::East,
+                [-0.023_437_5, -0.075_520_83],
+            ),
+            (
+                DisplayContext::Ground,
+                Direction::East,
+                [-0.017_578_125, -0.056_640_625],
+            ),
+        ] {
+            let got = foil_decal_uv(odd, direction, display);
+            assert!(
+                (got[0] - want[0]).abs() < 1e-5 && (got[1] - want[1]).abs() < 1e-5,
+                "{display:?} {direction:?}: {got:?} != {want:?}"
+            );
+        }
+    }
+
+    /// Special foil's glint samples the sheeted decal UV through the glint
+    /// texture transform; standard foil keeps the model UV.
+    #[test]
+    fn world_sink_glint_uses_special_decal_uv() {
+        let decal = [
+            [-0.007_812_5, -0.007_812_5],
+            [-0.007_812_5, 0.007_812_5],
+            [0.007_812_5, 0.007_812_5],
+            [0.007_812_5, -0.007_812_5],
+        ];
+        let quad = ItemQuad {
+            pos: [Vec3::ZERO; 4],
+            uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            foil_uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            foil_decal_uv: Some(decal),
+            gui_glint_uv: None,
+            normal: Vec3::Z,
+            color: u32::MAX,
+            foil: Foil::Special,
+            light_emission: 0,
+            cull_back: false,
+            translucent: false,
+            oit: false,
+        };
+        let glint = Glint {
+            speed: 0.5,
+            alpha: 0.75,
+            millis: 0.0,
+            scale: 0.5,
+        };
+        let angle = std::f32::consts::PI / 18.0;
+        let (sin, cos) = (f64::from(angle).sin() as f32, f64::from(angle).cos() as f32);
+        let expected = |uv: [f32; 2]| {
+            [
+                uv[0] * 0.5 * cos - uv[1] * 0.5 * sin,
+                uv[0] * 0.5 * sin + uv[1] * 0.5 * cos,
+            ]
+        };
+        let mut out = Vec::new();
+        let mut sink = WorldSink {
+            out: &mut out,
+            light: 0,
+            lights: None,
+            glint: Some(glint),
+            tier: 0,
+        };
+        sink.quad(quad);
+        for (vertex, base) in out.iter().zip(decal) {
+            let want = expected(base);
+            assert!(
+                (vertex.glint_uv[0] - want[0]).abs() < 1e-6
+                    && (vertex.glint_uv[1] - want[1]).abs() < 1e-6,
+                "{:?} != {want:?}",
+                vertex.glint_uv
+            );
+        }
+        let standard = ItemQuad {
+            foil: Foil::Standard,
+            foil_decal_uv: None,
+            ..quad
+        };
+        out.clear();
+        let mut sink = WorldSink {
+            out: &mut out,
+            light: 0,
+            lights: None,
+            glint: Some(glint),
+            tier: 0,
+        };
+        sink.quad(standard);
+        for (vertex, base) in out.iter().zip(standard.foil_uv) {
+            let want = expected(base);
+            assert!(
+                (vertex.glint_uv[0] - want[0]).abs() < 1e-6
+                    && (vertex.glint_uv[1] - want[1]).abs() < 1e-6,
+                "{:?} != {want:?}",
+                vertex.glint_uv
+            );
+        }
     }
 
     /// A bad item model surfaces only once items.json has loaded, so a broken

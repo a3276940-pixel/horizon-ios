@@ -23,7 +23,7 @@ fn a_trident_joining_after_tracking_is_paired_before_its_throw_sound() {
     hub.guests[0].sent_chunks.insert((0, 0));
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let border = crate::worldborder::WorldBorder::default();
-    let mut next_entity = 38;
+    let mut next_entity = crate::entity_counter::EntityCounter::from_last(38);
     let mut ctx = TickCtx {
         world: &mut world,
         entities: &[],
@@ -115,7 +115,7 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
     };
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
     let border = crate::worldborder::WorldBorder::default();
-    let mut next_entity = 38;
+    let mut next_entity = crate::entity_counter::EntityCounter::from_last(38);
     let mut ctx = TickCtx {
         world: &mut world,
         entities: std::slice::from_ref(&mooshroom),
@@ -204,7 +204,7 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
             };
             let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
             let border = crate::worldborder::WorldBorder::default();
-            let mut next_entity = 40;
+            let mut next_entity = crate::entity_counter::EntityCounter::from_last(40);
             let previous = [old.clone(), other];
             let current = [fresh];
             let mut ctx = TickCtx {
@@ -485,4 +485,44 @@ fn captured_and_direct_sounds_share_the_server_seed_stream_and_synced_registry()
         panic!("expected positional sound")
     };
     assert_eq!(packet.seed, random.next_long());
+}
+
+/// `ServerLevel.playSeededSound` (port of `Level.playSeededSound`): the
+/// caller's seed stays on the packet for positional and entity-bound sounds,
+/// and only placed guests within `SoundEvent.getRange` receive it.
+#[test]
+fn play_seeded_sound_broadcasts_the_supplied_seed_within_range() {
+    let (mut hub, rx) = hub_with_a_guest();
+    let sound = crate::audio::CapturedSound {
+        event: "fixture:seeded".into(),
+        position: [0.5, 64.0, 0.5],
+        volume: 1.0,
+        pitch: 1.25,
+        source: 6,
+        entity: None,
+        except_entity: None,
+    };
+    hub.play_seeded_sound(&sound, 123456789, None);
+    let C::Sound(packet) = next_sent_packet(&rx) else {
+        panic!("expected positional sound")
+    };
+    assert_eq!(packet.seed, 123456789);
+    assert_eq!((packet.x, packet.y, packet.z), (4, 512, 4));
+    assert_eq!((packet.volume, packet.pitch, packet.source), (1.0, 1.25, 6));
+    // `PlayerList.broadcast` leaves out a player exactly at the radius.
+    hub.guests[0].position = [16.5, 64.0, 0.5];
+    hub.play_seeded_sound(&sound, 7, None);
+    assert!(rx.try_recv().is_err());
+    hub.guests[0].position = [0.5, 64.0, 0.5];
+    let bound = crate::audio::CapturedSound {
+        entity: Some(37),
+        ..sound
+    };
+    hub.play_seeded_sound(&bound, 99, None);
+    let C::SoundEntity(packet) = next_sent_packet(&rx) else {
+        panic!("expected entity sound")
+    };
+    assert_eq!((packet.id, packet.seed), (37, 99));
+    hub.play_seeded_sound(&bound, 100, Some(hub.guests[0].conn));
+    assert!(rx.try_recv().is_err());
 }

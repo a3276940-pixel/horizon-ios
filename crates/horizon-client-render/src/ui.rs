@@ -196,6 +196,123 @@ pub fn nine_slice(
         draw_nine_slice(batch, *r, scaling(sprite, r), [x, y, w, h], color);
     }
 }
+/// The namespace and normalized path of a facade sprite or texture id:
+/// `textures/` and `.png` stripped, `minecraft` when no namespace is given.
+fn sprite_parts(sprite: &str) -> (&str, &str) {
+    let (namespace, path) = match sprite.split_once(':') {
+        Some((namespace, path)) => (namespace, path),
+        None => ("minecraft", sprite),
+    };
+    let path = path.strip_prefix("textures/").unwrap_or(path);
+    let path = path.strip_suffix(".png").unwrap_or(path);
+    (namespace, path)
+}
+/// The atlas keys to try for a facade sprite or texture id: its normalized
+/// raw path first (`minecraft:block/stone` is `block/stone`; another
+/// namespace keeps its prefix), then the GUI sprite it may name
+/// (`gui/sprites/block/stone`).
+pub fn sprite_atlas_keys(sprite: &str) -> Vec<String> {
+    let (namespace, path) = sprite_parts(sprite);
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let (raw, fallback) = if namespace == "minecraft" {
+        (path.to_owned(), format!("gui/sprites/{path}"))
+    } else {
+        (
+            format!("{namespace}:{path}"),
+            format!("{namespace}:gui/sprites/{path}"),
+        )
+    };
+    vec![raw, fallback]
+}
+/// The atlas key of a facade GUI sprite id: `minecraft:widget/button` is
+/// `gui/sprites/widget/button`; another namespace packs under its own prefix.
+pub fn sprite_atlas_key(sprite: &str) -> String {
+    let (namespace, path) = sprite_parts(sprite);
+    match namespace {
+        "minecraft" => format!("gui/sprites/{path}"),
+        namespace => format!("{namespace}:gui/sprites/{path}"),
+    }
+}
+/// The atlas key of a facade texture resource id: `minecraft:textures/gui/x.png`
+/// is `gui/x`; another namespace keeps its prefix (`mod:gui/x`).
+pub fn texture_atlas_key(texture: &str) -> Option<String> {
+    let (namespace, path) = match texture.split_once(':') {
+        Some((namespace, path)) => (namespace, path),
+        None => ("minecraft", texture),
+    };
+    let path = path.strip_prefix("textures/").unwrap_or(path);
+    let path = path.strip_suffix(".png").unwrap_or(path);
+    if path.is_empty() {
+        return None;
+    }
+    Some(if namespace == "minecraft" {
+        path.to_owned()
+    } else {
+        format!("{namespace}:{path}")
+    })
+}
+/// `GuiGraphics.blit`: the `src` texel region (`[u, v, src_w, src_h]`) of a
+/// `tex`-texel texture (`minecraft:textures/gui/x.png` is `gui/x`) drawn at
+/// `[x, y, w, h]` in `color`. False when the atlas lacks the texture.
+pub fn blit_texture_region(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    texture: &str,
+    [x, y, w, h]: [f32; 4],
+    [u, v, src_w, src_h]: [f32; 4],
+    [tex_w, tex_h]: [f32; 2],
+    color: u32,
+) -> bool {
+    let Some(key) = texture_atlas_key(texture) else {
+        return false;
+    };
+    let Some(r) = atlas.sprites.get(&key).copied() else {
+        return false;
+    };
+    if w <= 0.0 || h <= 0.0 || src_w <= 0.0 || src_h <= 0.0 || tex_w <= 0.0 || tex_h <= 0.0 {
+        return true;
+    }
+    batch.rect_uv(
+        x,
+        y,
+        w,
+        h,
+        sub(r, [tex_w, tex_h], [u, v, src_w, src_h]),
+        color,
+    );
+    true
+}
+/// `GuiGraphics.blitSprite` with a texture region: the `src` texel region
+/// (`[u, v, src_w, src_h]`) of the sprite at atlas key `key`, `tex_w × tex_h`
+/// texels large, drawn at `[x, y, w, h]` in `color`. False when the atlas
+/// lacks the sprite.
+pub fn blit_sprite_region(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    key: &str,
+    [x, y, w, h]: [f32; 4],
+    [u, v, src_w, src_h]: [f32; 4],
+    [tex_w, tex_h]: [f32; 2],
+    color: u32,
+) -> bool {
+    let Some(r) = atlas.sprites.get(key).copied() else {
+        return false;
+    };
+    if w <= 0.0 || h <= 0.0 || src_w <= 0.0 || src_h <= 0.0 || tex_w <= 0.0 || tex_h <= 0.0 {
+        return true;
+    }
+    batch.rect_uv(
+        x,
+        y,
+        w,
+        h,
+        sub(r, [tex_w, tex_h], [u, v, src_w, src_h]),
+        color,
+    );
+    true
+}
 /// `GuiGraphicsExtractor.blitSprite`: a sprite over `w` × `h` as its
 /// `gui.scaling` says, nine-sliced, or stretched when it has no metadata.
 /// (`tile`, which no vanilla sprite uses, isn't read yet: it stretches.)
@@ -991,9 +1108,10 @@ pub fn tooltip(batch: &mut HudBatch, atlas: &HudAtlas, lines: &[Text], cursor: (
     }
     tooltip_box(batch, atlas, lines, x, y, w, h);
 }
-/// `WidgetTooltipHolder.createTooltipPositioner`'s focused branch
-/// (`MenuTooltipPositioner`): a widget with the keyboard focus keeps the
-/// pointer where it is, and its tooltip stays against the widget at `rect`.
+/// `WidgetTooltipHolder.createTooltipPositioner`'s pointer branch
+/// (`MenuTooltipPositioner`): the tooltip is placed from the pointer at
+/// `cursor`, beside the widget at `rect`. The keyboard-focus branch without
+/// the pointer is `tooltip_below_or_above`.
 pub fn tooltip_menu(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -1008,6 +1126,26 @@ pub fn tooltip_menu(
     let (x, y) = menu_tooltip_position(
         (batch.width as i32, batch.height as i32),
         (cursor.0 as i32, cursor.1 as i32),
+        rect.map(|v| v as i32),
+        (w.ceil() as i32, h.ceil() as i32),
+    );
+    tooltip_box(batch, atlas, lines, x as f32, y as f32, w, h);
+}
+/// `WidgetTooltipHolder.createTooltipPositioner`'s keyboard-focus branch
+/// without the pointer (`BelowOrAboveWidgetTooltipPositioner`): the tooltip
+/// goes under the widget at `rect`, or over it when it does not fit.
+pub fn tooltip_below_or_above(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    lines: &[Text],
+    rect: [f32; 4],
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let (w, h) = tooltip_size(atlas, lines);
+    let (x, y) = below_or_above_tooltip_position(
+        (batch.width as i32, batch.height as i32),
         rect.map(|v| v as i32),
         (w.ceil() as i32, h.ceil() as i32),
     );
@@ -1040,6 +1178,28 @@ pub fn menu_tooltip_position(
         pos.1 -= below + widget_offset(pos.1, y + height, height);
     }
     pos
+}
+/// `BelowOrAboveWidgetTooltipPositioner.positionTooltip`: the tooltip's top
+/// left under the widget at `rect` 3 px in from its left and 4 px below its
+/// bottom (`bottom() + 3 + 1`), over it 4 px above its top when the tooltip
+/// would come within 3 px of the screen's foot, and moved left to end 3 px
+/// inside the widget's right edge when it would pass the screen's right,
+/// never left of 4.
+pub fn below_or_above_tooltip_position(
+    screen: (i32, i32),
+    rect: [i32; 4],
+    size: (i32, i32),
+) -> (i32, i32) {
+    let [left, top, width, height] = rect;
+    let mut x = left + 3;
+    let mut y = top + height + 3 + 1;
+    if y + size.1 + 3 > screen.1 {
+        y = top - size.1 - 3 - 1;
+    }
+    if x + size.0 > screen.0 {
+        x = (left + width - size.0 - 3).max(4);
+    }
+    (x, y)
 }
 /// `MenuTooltipPositioner.getOffset`: how far the tooltip keeps from the
 /// widget's top (or bottom) edge, from `MAX_DISTANCE_TO_WIDGET` 5 to
@@ -1109,6 +1269,9 @@ pub struct EditBox {
     display: usize,
     pub max_length: usize,
     pub bordered: bool,
+    /// `EditBox.isEditable`: false is the read-only box (the command block's
+    /// previous output, an anvil's name box with nothing to name).
+    pub editable: bool,
     /// `MultiLineEditBox`: a book page keeps line breaks. A single-line box strips them.
     pub multiline: bool,
     pub x: f32,
@@ -1120,6 +1283,8 @@ pub struct EditBox {
     /// Grey completion shown after the text (EditBox.setSuggestion).
     pub suggestion: Option<String>,
     pub text_color: u32,
+    /// `textColorUneditable`: the text colour of a box `setEditable(false)`.
+    pub text_color_uneditable: u32,
     /// `getMessage`: what the narrator calls the box ("<message> edit box:
     /// <value>").
     pub message: String,
@@ -1375,6 +1540,7 @@ impl EditBox {
             display: 0,
             max_length: 32,
             bordered: true,
+            editable: true,
             multiline: false,
             x,
             y,
@@ -1384,6 +1550,7 @@ impl EditBox {
             focused_at: Instant::now(),
             suggestion: None,
             text_color: rgba(224, 224, 224, 255),
+            text_color_uneditable: rgba(112, 112, 112, 255),
             message: String::new(),
         }
     }
@@ -1415,6 +1582,12 @@ impl EditBox {
         self.value = value.chars().take(self.max_length).collect();
         self.move_cursor_to_end(false);
     }
+    /// EditBox.setEditable: a read-only box keeps its value, cursor and
+    /// selection (copy and Select All still work), but ignores typing,
+    /// Backspace/Delete and paste/cut, and draws its text uneditable.
+    pub fn set_editable(&mut self, editable: bool) {
+        self.editable = editable;
+    }
     fn selected(&self) -> (usize, usize) {
         (
             self.cursor.min(self.highlight),
@@ -1427,6 +1600,9 @@ impl EditBox {
     }
     /// EditBox.insertText: replace the selection, respecting the maximum length.
     pub fn insert_text(&mut self, text: &str) {
+        if !self.editable {
+            return;
+        }
         let (a, b) = self.selected();
         let filtered = crate::clipboard::filter_text(text, self.multiline);
         let room = self
@@ -1440,6 +1616,9 @@ impl EditBox {
     }
     /// Delete `n` characters (negative: backwards) or the selection.
     pub fn delete_chars(&mut self, n: isize) {
+        if !self.editable {
+            return;
+        }
         if self.cursor != self.highlight {
             self.insert_text("");
             return;
@@ -1632,7 +1811,11 @@ impl EditBox {
                 u32::MAX,
             );
         }
-        let color = self.text_color;
+        let color = if self.editable {
+            self.text_color
+        } else {
+            self.text_color_uneditable
+        };
         let rest: String = self.value.chars().skip(self.display).collect();
         let shown_len = atlas.font.fit(&rest, self.inner_width());
         let displayed: String = rest.chars().take(shown_len).collect();
@@ -1770,6 +1953,56 @@ mod tests {
     }
     fn faithful(json: &str) -> NineSlice {
         parse_nine_slice(&serde_json::from_str(json).unwrap()).unwrap()
+    }
+    #[test]
+    fn facade_resource_ids_map_to_atlas_keys() {
+        assert_eq!(
+            sprite_atlas_key("minecraft:widget/button"),
+            "gui/sprites/widget/button"
+        );
+        assert_eq!(
+            sprite_atlas_key("modid:foo/bar"),
+            "modid:gui/sprites/foo/bar"
+        );
+        assert_eq!(sprite_atlas_key("plain"), "gui/sprites/plain");
+        assert_eq!(
+            texture_atlas_key("minecraft:textures/gui/container/inventory.png").as_deref(),
+            Some("gui/container/inventory")
+        );
+        assert_eq!(
+            texture_atlas_key("modid:textures/gui/foo.png").as_deref(),
+            Some("modid:gui/foo")
+        );
+        assert_eq!(
+            texture_atlas_key("textures/gui/foo.png").as_deref(),
+            Some("gui/foo")
+        );
+        assert_eq!(texture_atlas_key("minecraft:textures/"), None);
+    }
+    #[test]
+    fn sprite_atlas_keys_tries_the_raw_sprite_before_the_gui_fallback() {
+        assert_eq!(
+            sprite_atlas_keys("minecraft:block/stone"),
+            vec![
+                "block/stone".to_owned(),
+                "gui/sprites/block/stone".to_owned()
+            ]
+        );
+        assert_eq!(
+            sprite_atlas_keys("minihud:textures/misc/light_level_numbers.png")[0],
+            "minihud:misc/light_level_numbers"
+        );
+        assert_eq!(
+            sprite_atlas_keys("minihud:misc/light_level_numbers")[0],
+            "minihud:misc/light_level_numbers"
+        );
+        assert_eq!(
+            sprite_atlas_keys("minecraft:widget/button"),
+            vec![
+                "widget/button".to_owned(),
+                "gui/sprites/widget/button".to_owned()
+            ]
+        );
     }
     #[test]
     fn centered_label_matches_vanilla_integer_center() {
@@ -2255,6 +2488,48 @@ mod tests {
         assert_eq!(e.cursor, 2);
     }
     #[test]
+    fn uneditable_edit_box_keeps_its_value_but_moves_and_copies() {
+        use crate::clipboard::{EditShortcut, MemoryClipboard};
+        let mut e = EditBox::new(0.0, 0.0, 100.0, 20.0);
+        e.set_value("hello");
+        e.set_editable(false);
+        // charTyped/insertText does nothing, and Backspace/Delete still consume
+        // the key without deleting.
+        e.insert_text("!");
+        assert_eq!(e.value, "hello");
+        assert!(e.key(winit::keyboard::KeyCode::Backspace, false, false));
+        assert!(e.key(winit::keyboard::KeyCode::Delete, false, false));
+        assert_eq!(e.value, "hello");
+        // Cursor movement, Select All, Copy and the selection still work.
+        e.set_cursor(5, false);
+        assert!(e.key(winit::keyboard::KeyCode::ArrowLeft, false, false));
+        assert_eq!(e.cursor, 4);
+        let mut clipboard = MemoryClipboard::default();
+        e.set_cursor(0, false);
+        e.set_cursor(3, true);
+        assert!(!e.shortcut(EditShortcut::Copy, &mut clipboard));
+        assert_eq!(clipboard.0, "hel");
+        assert_eq!(e.selected_text(), "hel");
+        assert!(!e.shortcut(EditShortcut::SelectAll, &mut clipboard));
+        assert_eq!(e.selected_text(), "hello");
+        // Cut only copies; Paste changes nothing.
+        clipboard.0 = "Z".to_owned();
+        assert!(!e.shortcut(EditShortcut::Cut, &mut clipboard));
+        assert_eq!(clipboard.0, "hello");
+        assert_eq!(e.value, "hello");
+        clipboard.0 = "Z".to_owned();
+        assert!(!e.shortcut(EditShortcut::Paste, &mut clipboard));
+        assert_eq!(e.value, "hello");
+        // Editable again: typing and deleting work.
+        e.set_editable(true);
+        e.move_cursor_to_end(false);
+        e.insert_text("!");
+        assert_eq!(e.value, "hello!");
+        e.set_cursor(5, false);
+        e.delete_chars(-1);
+        assert_eq!(e.value, "hell!");
+    }
+    #[test]
     fn word_position_steps_over_a_word_and_its_spaces() {
         assert_eq!(word_position("hello world", -1, 11), 6);
         assert_eq!(word_position("hello world", -1, 6), 0);
@@ -2326,6 +2601,46 @@ mod tests {
         assert_eq!(
             menu_tooltip_position(screen, (100, 200), [100, 200, 150, 20], size),
             (112, 170)
+        );
+    }
+    /// `BelowOrAboveWidgetTooltipPositioner.positionTooltip`: 3 px in from
+    /// the widget's left and 4 px under its bottom, 4 px over its top when it
+    /// would pass the bottom of the screen, and inside the widget's right
+    /// edge (4 px from the screen's left at least).
+    #[test]
+    fn a_below_or_above_tooltip_sits_under_or_over_its_widget() {
+        let screen = (427, 240);
+        let widget = [100, 100, 150, 20];
+        let size = (80, 10);
+        // Under the widget: left + 3, bottom + 3 + 1.
+        assert_eq!(
+            below_or_above_tooltip_position(screen, widget, size),
+            (103, 124)
+        );
+        // A tooltip whose bottom edge fits exactly still goes under.
+        assert_eq!(
+            below_or_above_tooltip_position((427, 137), widget, size),
+            (103, 124)
+        );
+        // Too close to the bottom: over the widget, top - height - 3 - 1.
+        assert_eq!(
+            below_or_above_tooltip_position(screen, [100, 220, 150, 20], size),
+            (103, 206)
+        );
+        // Too close to the right: inside the widget's right edge, 3 px in.
+        assert_eq!(
+            below_or_above_tooltip_position(screen, [350, 100, 100, 20], size),
+            (367, 124)
+        );
+        // Both: over the widget and inside its right edge.
+        assert_eq!(
+            below_or_above_tooltip_position(screen, [350, 220, 100, 20], size),
+            (367, 206)
+        );
+        // The right shift keeps 4 px on screen.
+        assert_eq!(
+            below_or_above_tooltip_position((60, 240), [0, 100, 20, 20], size),
+            (4, 124)
         );
     }
 }

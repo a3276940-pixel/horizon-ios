@@ -50,7 +50,7 @@ BellRenderer.submit	port	crates/horizon-client-render/src/block_entity_render.rs
 BlockEntityRenderDispatcher.getRenderer	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::kind	renderer chosen from the block state
 BlockEntityRenderDispatcher.tryExtractRenderState	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::render	gap: minor: distance cull only (256 for gateways); no frustum, type-validity or off-screen test here
 BlockEntityRenderDispatcher.submit	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::render_one	draws each kind; no crash report wrapper
-BlockEntityRenderDispatcher.onResourceManagerReload	missing		minor: block entity models load once in BlockEntityRenderer::load; no reload path found
+BlockEntityRenderDispatcher.onResourceManagerReload	port	crates/horizon-client/src/game/packs.rs::Game::apply_staged_pack	stage_pack rebuilds the renderer from the new root through BlockEntityRenderer::reload (load_with_visibility plus mod signs); apply_staged_pack replaces the renderer in Resources
 BlockEntityRenderers.createEntityRenderers	skip:data		renderer registration table; Horizon's classify table replaces it
 BlockEntityWithBoundingBoxRenderer.extractRenderState	port	crates/horizon-client/src/game/structure_blocks.rs::Game::bounding_box_gizmos	for a game-master or spectator: each structure block's box and, with Show Invisible Blocks on, its invisible-block markers, all within getViewDistance (96)
 BlockEntityWithBoundingBoxRenderer.extract	port	crates/horizon-client/src/game/structure_blocks.rs::Game::bounding_box_gizmos	the renderable box comes from the block's own render mode and offset/size, and a box past the view distance or in RenderMode::None is skipped
@@ -103,8 +103,8 @@ StandingSignRenderer.createTransformations	inline	crates/horizon-client-render/s
 TestInstanceRenderer.extractRenderState	port	crates/horizon-client/src/game/structure_blocks.rs::Game::bounding_box_gizmos	the block's box as a game-master gizmo (TestInstanceBlockEntity.renderMode is BOX); the beacon beam is beacon.rs::test_instance_beam and the error marker text test_instances.rs::test_instance_marker_geometry
 TestInstanceRenderer.submit	port	crates/horizon-client/src/game/test_instances.rs::Game::test_instance_marker_geometry	the per-block loop drawing the error markers and their billboards; the beam sections come from Game::test_instance_beam and the box from Game::bounding_box_gizmos, both drawn per frame
 TestInstanceRenderer.submitErrorMarker	port	crates/horizon-client/src/gizmos.rs::error_marker_shape	the red box and its text, drawn by Game::test_instance_marker_geometry
-TestInstanceRenderer.shouldRenderOffScreen	missing		minor: culling policy of a renderer Horizon lacks
-TestInstanceRenderer.shouldRender	missing		minor: culling policy of a renderer Horizon lacks
+TestInstanceRenderer.shouldRenderOffScreen	skip:other		both delegated 1.21.5 renderers return true; game/test_instances.rs draws markers/beams unconditionally per frame
+TestInstanceRenderer.shouldRender	skip:other		vanilla delegates to beacon/box checks; Horizon draws from test_instance_marker_geometry per loaded-view frame; no standalone cull policy
 TheEndGatewayRenderer.submit	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::render_one	beam and visible cube faces in the end gateway branch
 TheEndPortalRenderer.submit	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::render_one	portal slab in the end portal branch
 TrialSpawnerRenderer.extractRenderState	port	crates/horizon-client/src/mobs/spawner.rs::display_pose	same spin and scale rule as spawners

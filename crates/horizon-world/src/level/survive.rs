@@ -375,14 +375,27 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let data = b.data(state);
         for class in &data.chain {
             let result = match class {
-                // 1.21.5 `StemBlock`/`AttachedStemBlock.mayPlaceOn`: farmland (no support tag in the export).
-                Class::AttachedStem | Class::Stem if data.support_tag.is_none() => {
+                // 1.21.5 `StemBlock`/`AttachedStemBlock`/`CropBlock`/`PitcherCropBlock`
+                // `mayPlaceOn`: farmland.
+                Class::AttachedStem | Class::Stem | Class::Crop | Class::PitcherCrop => {
                     b.is_block(ground, b.named.farmland)
                 }
-                Class::AttachedStem | Class::NetherFungus | Class::NetherRoots | Class::Stem => {
-                    data.support_tag
-                        .as_ref()
-                        .is_some_and(|tag| b.in_set(ground, tag))
+                Class::NetherFungus => {
+                    // 1.21.5 `FungusBlock.mayPlaceOn`: NYLIUM, MYCELIUM, SOUL_SOIL,
+                    // or `VegetationBlock.mayPlaceOn` (DIRT or FARMLAND).
+                    b.in_set(ground, &t.nylium)
+                        || b.is_block(ground, b.named.mycelium)
+                        || b.is_block(ground, b.named.soul_soil)
+                        || b.in_set(ground, &t.dirt)
+                        || b.is_block(ground, b.named.farmland)
+                }
+                Class::NetherRoots | Class::NetherSprouts => {
+                    // 1.21.5 `RootsBlock`/`NetherSproutsBlock.mayPlaceOn`:
+                    // NYLIUM, SOUL_SOIL, or `VegetationBlock.mayPlaceOn`.
+                    b.in_set(ground, &t.nylium)
+                        || b.is_block(ground, b.named.soul_soil)
+                        || b.in_set(ground, &t.dirt)
+                        || b.is_block(ground, b.named.farmland)
                 }
                 Class::Azalea => b.in_set(ground, &t.supports_azalea),
                 Class::CactusFlower => {
@@ -390,18 +403,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     b.in_set(below, &t.support_override_cactus_flower)
                         || b.is_face_sturdy_center(below, Direction::Up)
                 }
-                Class::Crop | Class::PitcherCrop => b.in_set(ground, &t.supports_crops),
                 Class::DryVegetation => b.in_set(ground, &t.supports_dry_vegetation),
                 Class::LilyPad => {
                     let fluid = self.fluid_at(ground_pos);
                     let above = self.fluid_at(above(ground_pos));
-                    (b.fluid_in(fluid.kind(), b.fluid_tags.supports_lily_pad)
+                    // 1.21.5 `LilyPadBlock.canSurvive`: water fluid (the 26.x fluid tag
+                    // `supports_lily_pad` does not exist in 1.21.5) or a block in
+                    // `#minecraft:supports_lily_pad`, with air above.
+                    (b.fluid_in(fluid.kind(), b.fluid_tags.water)
                         || b.in_set(ground, &t.supports_lily_pad))
                         && above.kind() == crate::fluid::FluidKind::Empty
                 }
                 Class::MangrovePropagule => b.in_set(ground, &t.supports_mangrove_propagule),
                 Class::Mushroom => b.solid_render(ground),
-                Class::NetherSprouts => b.in_set(ground, &t.supports_nether_sprouts),
                 Class::NetherWart => b.in_set(ground, &t.supports_nether_wart),
                 Class::SeaPickle => {
                     self.shape_info_at(ground, ground_pos).nonempty_faces

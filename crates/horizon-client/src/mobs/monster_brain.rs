@@ -14,7 +14,9 @@ use super::{
     brain::{Timed, living_near},
     goals::Cx,
     path::Path,
-    villager_brain::{NEVER, Slot, Tracker, Visible, WalkTarget, compute_path, reached},
+    villager_brain::{
+        NEVER, Slot, Tracker, Visible, WalkTarget, compute_path, is_walk_target_spectator, reached,
+    },
 };
 use crate::projectiles::{Projectile, ProjectileKind};
 use horizon_core::{
@@ -943,10 +945,11 @@ impl B {
             } => {
                 let still = path.is_some()
                     && last_target.is_some()
-                    && mem(m)
-                        .walk_target
-                        .value()
-                        .is_some_and(|walk| !m.ai.nav.is_done() && !reached(m, cx.w, &walk));
+                    && mem(m).walk_target.value().is_some_and(|walk| {
+                        !m.ai.nav.is_done()
+                            && !reached(m, cx.w, &walk)
+                            && !is_walk_target_spectator(cx.w, &walk)
+                    });
                 if now > t.end || !still {
                     self.do_stop(m, cx);
                     return;
@@ -1075,7 +1078,7 @@ fn manhattan_sq(a: [i32; 3], b: [i32; 3]) -> i64 {
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
+        (Some(a), Some(b)) => a.same_as(Some(b)) && a.target == b.target,
         _ => false,
     }
 }

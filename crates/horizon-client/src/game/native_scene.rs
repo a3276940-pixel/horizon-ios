@@ -306,7 +306,13 @@ mod tests {
         for w in [0, 64, -128] {
             assert!(!entity_quad_culled(w), "w={w} is two-sided");
         }
-        assert!(entity_quad_culled(-64), "negative shaded-cull marker remains culled");
-        assert!(entity_quad_culled(-126), "lower culling marker boundary is inclusive");
+        assert!(
+            entity_quad_culled(-64),
+            "negative shaded-cull marker remains culled"
+        );
+        assert!(
+            entity_quad_culled(-126),
+            "lower culling marker boundary is inclusive"
+        );
     }
 }

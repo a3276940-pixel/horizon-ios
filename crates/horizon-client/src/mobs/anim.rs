@@ -281,8 +281,52 @@ pub struct State {
 pub fn walk_position(m: &Mob, alpha: f32) -> f32 {
     (m.limb_position - m.limb_speed * (1.0 - alpha)) * if m.is_baby() { 3.0 } else { 1.0 }
 }
+/// `LivingEntityRenderer.solveBodyRot`: the body yaw a living entity renders
+/// with at `partial` through the tick. `head_yaw` is its own `(yHeadRotO,
+/// yHeadRot)`, `own_body` its own `(yBodyRotO, yBodyRot)`, and `vehicle_body`
+/// the `(yBodyRotO, yBodyRot)` of the living entity it rides (`None` for no
+/// vehicle or a non-living one, as a boat or minecart).
+pub fn solve_body_rot(
+    head_yaw: (f32, f32),
+    own_body: (f32, f32),
+    vehicle_body: Option<(f32, f32)>,
+    partial: f32,
+) -> f32 {
+    let lerp = |(previous, yaw): (f32, f32)| previous + wrap(yaw - previous) * partial;
+    // `Mth.rotLerp(partialTick, entity.yBodyRotO, entity.yBodyRot)` when not
+    // riding a living entity.
+    let Some(vehicle_body) = vehicle_body else {
+        return lerp(own_body);
+    };
+    let vehicle_yaw = lerp(vehicle_body);
+    let head_yaw = lerp(head_yaw);
+    // `Mth.clamp(Mth.wrapDegrees(headRot - vehicleBodyRot), -85.0F, 85.0F)`.
+    let clamped = wrap(head_yaw - vehicle_yaw).clamp(-85.0, 85.0);
+    let mut body = head_yaw - clamped;
+    if clamped.abs() > 50.0 {
+        // Past 50 degrees the rider's body lags 20% of the turn.
+        body += clamped * 0.2;
+    }
+    body
+}
+/// `LivingEntityRenderer.extractRenderState`'s `state.bodyRot`:
+/// `solveBodyRot` from the mob's head and body yaw and, when it rides a
+/// living mob, the vehicle body yaw `game/passengers.rs::position_riders`
+/// stored in `Extra::vehicle_body_yaw`.
+pub fn body_yaw(m: &Mob, partial: f32) -> f32 {
+    solve_body_rot(
+        (m.previous_head_yaw, m.head_yaw),
+        (m.previous_body_yaw, m.body_yaw),
+        if m.extra.mount.is_some() {
+            m.extra.vehicle_body_yaw
+        } else {
+            None
+        },
+        partial,
+    )
+}
 pub fn state(m: &Mob, alpha: f32) -> State {
-    let body = m.previous_body_yaw + wrap(m.body_yaw - m.previous_body_yaw) * alpha;
+    let body = body_yaw(m, alpha);
     let head = m.previous_head_yaw + wrap(m.head_yaw - m.previous_head_yaw) * alpha;
     let mut swing = m.anim.attack_anim - m.anim.attack_anim_o;
     if swing < 0.0 {
@@ -388,8 +432,6 @@ pub struct Hum {
     pub fly_speed_scale: f32,
     /// `Some(aggressive)` for `ZombieModel`-style `animateZombieArms`.
     pub zombie: Option<bool>,
-    /// The main hand holds something (`getMainHandItemStack() != EMPTY`).
-    pub holding: bool,
     /// `maxCrossbowChargeDuration`, `ticksUsingItem`.
     pub charge: (f32, f32),
     /// `PiglinModel.setupAttackAnimation`: swing a held weapon down.
@@ -419,7 +461,6 @@ impl Hum {
             fall_flying: false,
             fly_speed_scale: 1.0,
             zombie: None,
-            holding: false,
             charge: (0.0, 0.0),
             weapon_swing: false,
             swim: 0.0,
@@ -619,32 +660,6 @@ pub(super) fn humanoid(p: &mut Poses, s: &State, h: &Hum) {
             r[5] += (swing * PI).msin() * -0.4;
         }
     }
-    // AnimationUtils.animateZombieArms leaves the arms of a spear alone.
-    let using_spear = h.right == ArmPose::Spear || h.left == ArmPose::Spear;
-    if let Some(aggressive) = h.zombie.filter(|_| !using_spear) {
-        // AnimationUtils.animateZombieArms
-        let raise = !s.baby || !h.holding;
-        let drop = if raise {
-            -PI / if aggressive { 1.5 } else { 2.25 }
-        } else {
-            0.0
-        };
-        let ym = if raise { 1.0 } else { -1.0 } * (swing * PI).msin();
-        let xm = ((1.0 - (1.0 - swing) * (1.0 - swing)) * PI).msin();
-        let x = drop + ym * 1.2 - xm * 0.4;
-        let y = 0.1 - ym * 0.6;
-        // An arm raising a trident keeps its pose.
-        if h.right != ArmPose::ThrowTrident {
-            p.xrot("right_arm", x);
-            p.yrot("right_arm", if raise { -y } else { y });
-            p.zrot("right_arm", 0.0);
-        }
-        if h.left != ArmPose::ThrowTrident {
-            p.xrot("left_arm", x);
-            p.yrot("left_arm", if raise { y } else { -y });
-            p.zrot("left_arm", 0.0);
-        }
-    }
     if h.crouching {
         p.xrot("body", 0.5);
         p.get("right_arm")[3] += 0.4;
@@ -660,6 +675,23 @@ pub(super) fn humanoid(p: &mut Poses, s: &State, h: &Hum) {
     bob(p, "left_arm", s.age, -1.0);
     if h.swim > 0.0 {
         swim(p, s.pos, h);
+    }
+    // ZombieModel.setupAnim: AnimationUtils.animateZombieArms runs after
+    // HumanoidModel's own pose, overwriting both arms, then bobs them.
+    if let Some(aggressive) = h.zombie {
+        let f = (swing * PI).msin();
+        let g = ((1.0 - (1.0 - swing) * (1.0 - swing)) * PI).msin();
+        let drop = -PI / if aggressive { 1.5 } else { 2.25 };
+        let x = drop + f * 1.2 - g * 0.4;
+        let y = 0.1 - f * 0.6;
+        p.xrot("right_arm", x);
+        p.yrot("right_arm", -y);
+        p.zrot("right_arm", 0.0);
+        p.xrot("left_arm", x);
+        p.yrot("left_arm", y);
+        p.zrot("left_arm", 0.0);
+        bob(p, "right_arm", s.age, 1.0);
+        bob(p, "left_arm", s.age, -1.0);
     }
 }
 /// `Mth.rotLerpRad`.
@@ -861,11 +893,19 @@ pub fn setup(
                 }
             }
             h.zombie = Some(m.ai.aggressive);
-            h.holding = m.extra.main_hand.is_some();
             h.crouching = m.extra.crouching;
             h.passenger = m.extra.passenger;
             humanoid(p, s, &h);
             if m.kind.anim == Anim::Drowned {
+                // DrownedModel.setupAnim: after the zombie arms, an arm
+                // raising a trident folds forward and points straight.
+                for (arm, pose) in [("left_arm", h.left), ("right_arm", h.right)] {
+                    if pose == ArmPose::ThrowTrident {
+                        let x = p.get(arm)[3];
+                        p.xrot(arm, x * 0.5 - PI);
+                        p.yrot(arm, 0.0);
+                    }
+                }
                 drowned_swim(p, s, m.extra.swim.amount(s.partial));
             }
             if m.kind.anim == Anim::ZombifiedPiglin {
@@ -1302,15 +1342,177 @@ mod flight_pose_tests {
         humanoid(&mut flight, &state, &h);
         assert_eq!(flight.get("head")[3], -std::f32::consts::FRAC_PI_4);
         assert_eq!(flight.get("right_leg")[3], ground.get("right_leg")[3] / 8.0);
-        // THROW_TRIDENT: the arm goes up over the head, and zombie arms leave it there.
+        // THROW_TRIDENT (no zombie arms): the arm goes up over the head.
         let mut throw = make();
-        let mut h = Hum::new(ArmPose::ThrowTrident, ArmPose::Item);
-        h.zombie = Some(true);
+        let h = Hum::new(ArmPose::ThrowTrident, ArmPose::Item);
         humanoid(&mut throw, &state, &h);
         let still = (state.pos * 0.6662 + PI).mcos() * 2.0 * 0.5;
         assert_eq!(throw.get("right_arm")[3], still * 0.5 - PI);
         assert_eq!(throw.get("right_arm")[4], 0.0);
-        assert_eq!(throw.get("left_arm")[3], -PI / 1.5);
+        // 1.21.5 ZombieModel: animateZombieArms runs last and overwrites both
+        // arms, even the one raising a trident.
+        let mut zombie = make();
+        let mut h = Hum::new(ArmPose::ThrowTrident, ArmPose::Item);
+        h.zombie = Some(true);
+        humanoid(&mut zombie, &state, &h);
+        assert_eq!(zombie.get("right_arm")[3], -PI / 1.5);
+        assert_eq!(zombie.get("right_arm")[4], -0.1);
+        assert_eq!(zombie.get("left_arm")[3], -PI / 1.5);
+        assert_eq!(zombie.get("left_arm")[4], 0.1);
+    }
+
+    /// 1.21.5 ZombieModel: animateZombieArms runs after HumanoidModel's walk,
+    /// crouch and bob, overwriting the arms' rotations and bobbing them again;
+    /// the crouch's offsets stay.
+    #[test]
+    fn zombie_arms_come_after_the_crouch_and_bob() {
+        let state = State {
+            pos: 3.7,
+            speed: 0.6,
+            age: 57.3,
+            y_rot: 20.0,
+            x_rot: -15.0,
+            swing: 0.0,
+            baby: false,
+            partial: 0.0,
+        };
+        let mut p = Poses {
+            map: [
+                "head",
+                "body",
+                "right_arm",
+                "left_arm",
+                "right_leg",
+                "left_leg",
+            ]
+            .into_iter()
+            .map(|n| (key(n), [0.0; 9]))
+            .collect(),
+            dummy: [0.0; 9],
+            skipped: Default::default(),
+            hidden: Default::default(),
+            version: 0,
+        };
+        let mut h = Hum::new(ArmPose::Empty, ArmPose::Empty);
+        h.zombie = Some(false);
+        h.crouching = true;
+        humanoid(&mut p, &state, &h);
+        let bob_x = (state.age * 0.067).msin() * 0.05;
+        let bob_z = (state.age * 0.09).mcos() * 0.05 + 0.05;
+        let drop = -PI / 2.25;
+        let right = *p.get("right_arm");
+        let left = *p.get("left_arm");
+        assert!((right[3] - (drop + bob_x)).abs() < 1e-5, "{right:?}");
+        assert!((left[3] - (drop - bob_x)).abs() < 1e-5, "{left:?}");
+        assert_eq!(right[4], -0.1);
+        assert_eq!(left[4], 0.1);
+        assert!((right[5] - bob_z).abs() < 1e-6, "{right:?}");
+        assert!((left[5] + bob_z).abs() < 1e-6, "{left:?}");
+        // The crouch's positions and body pitch are kept.
+        assert_eq!(p.get("body")[3], 0.5);
+        assert_eq!(p.get("head")[1], 4.2);
+        assert_eq!(p.get("body")[1], 3.2);
+        assert_eq!(p.get("right_arm")[1], 3.2);
+        assert_eq!(p.get("left_arm")[1], 3.2);
+        assert!((p.get("right_leg")[2] - 4.0).abs() < 1e-6);
+        assert!((p.get("left_leg")[2] - 4.0).abs() < 1e-6);
+        assert_eq!(p.get("right_leg")[4], 0.005);
+        assert_eq!(p.get("left_leg")[4], -0.005);
+        assert_eq!(p.get("right_leg")[5], 0.005);
+        assert_eq!(p.get("left_leg")[5], -0.005);
+    }
+
+    /// 1.21.5 AnimationUtils.animateZombieArms takes no baby (or holding)
+    /// guard: a baby zombie's arms hang like an adult's.
+    #[test]
+    fn zombie_arms_ignore_baby() {
+        let state = State {
+            pos: 0.0,
+            speed: 0.0,
+            age: 0.0,
+            y_rot: 0.0,
+            x_rot: 0.0,
+            swing: 0.0,
+            baby: true,
+            partial: 0.0,
+        };
+        let mut p = Poses {
+            map: [
+                "head",
+                "body",
+                "right_arm",
+                "left_arm",
+                "right_leg",
+                "left_leg",
+            ]
+            .into_iter()
+            .map(|n| (key(n), [0.0; 9]))
+            .collect(),
+            dummy: [0.0; 9],
+            skipped: Default::default(),
+            hidden: Default::default(),
+            version: 0,
+        };
+        let mut h = Hum::new(ArmPose::Empty, ArmPose::Empty);
+        h.zombie = Some(true);
+        humanoid(&mut p, &state, &h);
+        assert_eq!(p.get("right_arm")[3], -PI / 1.5);
+        assert_eq!(p.get("right_arm")[4], -0.1);
+        assert_eq!(p.get("left_arm")[3], -PI / 1.5);
+        assert_eq!(p.get("left_arm")[4], 0.1);
+    }
+
+    /// DrownedModel.setupAnim (1.21.5): after the zombie arms, the arm
+    /// holding a trident to throw folds forward and points straight.
+    #[test]
+    fn a_drowned_throwing_arm_folds_forward_after_zombie_arms() {
+        use super::super::{Mob, Species};
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let k = Arc::make_mut(&mut kind);
+        k.species = Species::Drowned;
+        k.anim = Anim::Drowned;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        m.ai.aggressive = true;
+        m.extra.main_hand = Some("minecraft:trident".into());
+        let state = State {
+            pos: 0.0,
+            speed: 0.0,
+            age: 0.0,
+            y_rot: 0.0,
+            x_rot: 0.0,
+            swing: 0.0,
+            baby: false,
+            partial: 0.0,
+        };
+        let mut p = Poses {
+            map: [
+                "head",
+                "body",
+                "right_arm",
+                "left_arm",
+                "right_leg",
+                "left_leg",
+            ]
+            .into_iter()
+            .map(|n| (key(n), [0.0; 9]))
+            .collect(),
+            dummy: [0.0; 9],
+            skipped: Default::default(),
+            hidden: Default::default(),
+            version: 0,
+        };
+        setup(&m, &state, &mut p, &HashMap::new());
+        let right = *p.get("right_arm");
+        let left = *p.get("left_arm");
+        // Zombie arms put both at -PI/1.5; the Drowned post-step folds the
+        // throwing right arm to xRot * 0.5 - PI with yRot 0.0.
+        assert!(
+            (right[3] - (-PI / 1.5 * 0.5 - PI)).abs() < 1e-6,
+            "{right:?}"
+        );
+        assert_eq!(right[4], 0.0);
+        assert_eq!(left[3], -PI / 1.5);
+        assert_eq!(left[4], 0.1);
     }
 
     #[test]
@@ -1543,5 +1745,82 @@ mod flight_pose_tests {
         };
         let mut p = Poses::new(&root);
         assert_eq!(p.get("leg")[3], 0.5);
+    }
+}
+
+#[cfg(test)]
+mod body_rot_tests {
+    use super::*;
+    use horizon_core::geometry::Vec3;
+
+    fn close_angle(a: f32, b: f32) -> bool {
+        wrap(a - b).abs() < 1.0e-4
+    }
+
+    /// `LivingEntityRenderer.solveBodyRot`: a rider's body is clamped to ±85°
+    /// of its living vehicle's body yaw and lags 20% past 50°, replacing the
+    /// rider's own body yaw inside the limit.
+    #[test]
+    fn a_riders_body_yaw_is_clamped_to_the_vehicle_with_the_lag_past_50() {
+        let at = |head: f32| {
+            solve_body_rot((head, head), (-40.0, -40.0), Some((0.0, 0.0)), 1.0)
+        };
+        // 30° off the vehicle: no clamp or lag; the body is the vehicle's yaw,
+        // not the rider's own -40.
+        assert!(close_angle(at(30.0), 0.0), "diff 30: {}", at(30.0));
+        // 50° is not past the lag threshold (`abs(clamped) > 50`).
+        assert!(close_angle(at(50.0), 0.0), "diff 50: {}", at(50.0));
+        // 60°: clamped 60, body = 60 - 60 + 60 * 0.2 = 12.
+        assert!(close_angle(at(60.0), 12.0), "diff 60: {}", at(60.0));
+        assert!(close_angle(at(-60.0), -12.0), "diff -60: {}", at(-60.0));
+        // At the ±85° clamp: 85 * 0.2 = 17.
+        assert!(close_angle(at(85.0), 17.0), "diff 85: {}", at(85.0));
+        // Past it: 120 - 85 + 85 * 0.2 = 52, and -52.
+        assert!(close_angle(at(120.0), 52.0), "diff 120: {}", at(120.0));
+        assert!(close_angle(at(-120.0), -52.0), "diff -120: {}", at(-120.0));
+    }
+
+    #[test]
+    fn a_riders_body_yaw_interpolates_the_head_and_the_vehicles_body_yaw() {
+        // Vehicle body yaw 0 -> 40 and head yaw 10 -> 50 are 20 and 30 at
+        // half a tick: inside 50 degrees, the body is the vehicle's 20.
+        let yaw = solve_body_rot((10.0, 50.0), (0.0, 0.0), Some((0.0, 40.0)), 0.5);
+        assert!(close_angle(yaw, 20.0), "{yaw}");
+        // A turn across 360 degrees takes the short way (350 -> 10 is 360 at
+        // half a tick, the same angle as 0).
+        let yaw = solve_body_rot((0.0, 0.0), (350.0, 10.0), None, 0.5);
+        assert!(close_angle(yaw, 0.0), "{yaw}");
+    }
+
+    #[test]
+    fn a_non_living_vehicle_uses_the_riders_own_body_lerp() {
+        // A boat or minecart has no body rotation to solve from: the mob's
+        // own body yaw is rotLerped and its head yaw is not read.
+        let yaw = solve_body_rot((90.0, 90.0), (350.0, 10.0), None, 0.25);
+        assert!(close_angle(yaw, 355.0), "{yaw}");
+        let yaw = solve_body_rot((90.0, 90.0), (350.0, 10.0), None, 0.5);
+        assert!(close_angle(yaw, 0.0), "{yaw}");
+    }
+
+    #[test]
+    fn a_mobs_body_yaw_uses_its_living_vehicles_body_yaw() {
+        let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+        m.previous_body_yaw = 100.0;
+        m.body_yaw = 100.0;
+        m.previous_head_yaw = 60.0;
+        m.head_yaw = 60.0;
+        m.extra.mount = Some(2);
+        m.extra.vehicle_body_yaw = Some((0.0, 0.0));
+        // Head 60 off the vehicle (0): body = 0 + 60 * 0.2 = 12.
+        assert!(close_angle(body_yaw(&m, 0.0), 12.0), "{}", body_yaw(&m, 0.0));
+        // The model's head turn is measured from the solved body: 60 - 12.
+        assert!(close_angle(state(&m, 0.0).y_rot, 48.0));
+        // Without a living vehicle (or without a vehicle at all), the mob's
+        // own body yaw (100) is used as before.
+        m.extra.vehicle_body_yaw = None;
+        assert!(close_angle(body_yaw(&m, 0.0), 100.0), "{}", body_yaw(&m, 0.0));
+        m.extra.vehicle_body_yaw = Some((0.0, 0.0));
+        m.extra.mount = None;
+        assert!(close_angle(body_yaw(&m, 0.0), 100.0), "{}", body_yaw(&m, 0.0));
     }
 }

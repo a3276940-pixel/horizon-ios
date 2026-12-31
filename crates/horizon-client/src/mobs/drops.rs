@@ -45,6 +45,8 @@ pub struct Death<'a> {
     /// The `doMobLoot` game rule.
     pub mob_drops: bool,
     pub world_seed: i64,
+    /// The victim's `Entity.getScoreboardName` for `entity_scores`.
+    pub this_score_holder: Option<String>,
 }
 
 /// `instanceof Monster` (Monster.shouldDropLoot/shouldDropExperience).
@@ -392,6 +394,15 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     use Species as S;
     let s = m.species();
     let mut e = LootEntity::new(&m.kind.id);
+    e.custom_name = m
+        .custom_name_text
+        .as_ref()
+        .map(|text| text.component())
+        .or_else(|| {
+            m.custom_name
+                .as_ref()
+                .map(|name| serde_json::Value::String(name.clone()))
+        });
     e.on_fire = m.fire_ticks > 0 && !m.kind.flags.fire_immune;
     e.baby = m.is_baby();
     e.vehicle = vehicle.map(Box::new);
@@ -456,7 +467,8 @@ pub fn die(
 ) -> (Vec<Drop>, bool) {
     let mut out = Vec::new();
     death_state(m);
-    let this = loot_entity(m, d.vehicle.clone());
+    let mut this = loot_entity(m, d.vehicle.clone());
+    this.score_holder = d.this_score_holder.clone();
     let mut skulls = false;
     let killed_by_player = d.player.is_some();
     let s = m.species();
@@ -717,6 +729,7 @@ mod death_loot_table_tests {
             vehicle: None,
             mob_drops: true,
             world_seed: 0,
+            this_score_holder: None,
         };
         let items = |seed: i64, own: bool| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -822,6 +835,7 @@ mod victim_head_tests {
             vehicle: None,
             mob_drops,
             world_seed: 1,
+            this_score_holder: None,
         };
         let mut sequences = RandomSequences::default();
         let (out, skulls) = die(&mut m, &death, &mut sequences, &mut LegacyRandom::new(7));

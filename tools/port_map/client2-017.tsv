@@ -49,7 +49,7 @@ ServerSelectionList.OnlineServerEntry.getNarration	port	crates/horizon-client/sr
 ServerSelectionList.OnlineServerEntry.matches	skip:java		selection is kept by index, so no entry identity match is needed
 WarningScreen	home	crates/horizon-client/src/game/code_of_conduct.rs	title, the text box with 12 px around it, the checkbox, then the footer 8 px apart (Prompt::layout); title.rs warning_top is the same column for the safety warning
 AccessibilityOptionsScreen.options	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::list_rows	ACCESSIBILITY_OPTIONS list, same options in the same order
-AccessibilityOptionsScreen.init	missing		minor: High Contrast is not greyed out when the high_contrast pack is unavailable, and gets no error tooltip; Rotate with Minecarts is greyed out (layout)
+AccessibilityOptionsScreen.init	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::layout	High Contrast inactive with options.accessibility.high_contrast.error.tooltip when pack_infos lacks high_contrast; Rotate with Minecarts active only in_world && minecart_improvements; footer link in layout
 AccessibilityOptionsScreen.addOptions	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::list_rows	Narrator row with the Controls button, then the rest of the rows
 AccessibilityOptionsScreen.addFooter	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::layout	the Accessibility Help link button sits beside Done on the Accessibility page, and Act::AccessibilityHelp confirms CommonLinks.ACCESSIBILITY_HELP over the options screen
 AccessibilityOptionsScreen.isMinecartOptionEnabled	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::layout	Rotate with Minecarts is inactive unless a world is open whose feature flags include minecart_improvements
@@ -85,7 +85,7 @@ OptionsSubScreen.onClose	port	crates/horizon-client-render/src/options_ui.rs::Op
 SkinCustomizationScreen.addOptions	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::list_rows	Page::Skin: the seven skin layers and Main Hand as paired options
 SoundOptionsScreen.addOptions	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::list_rows	master and per-source volumes, subtitles, music frequency, sound device; directional audio and the music toast are greyed until something reads them
 SoundOptionsScreen.getAllSoundOptionsExceptMaster	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::list_rows	per-source volume rows (Volume(1..))
-UnsupportedGraphicsWarningScreen	missing		minor: no GPU warn list in Horizon, so the unsupported-graphics warning never appears when Improved Transparency is turned on
+UnsupportedGraphicsWarningScreen	skip:data		GPU warn list (gpu_warnlist.json) is an OpenGL driver warning table, not used by Horizon's wgpu renderer (docs/resource-packs.md); the screen is never opened
 VideoSettingsScreen.qualityOptions	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::list_rows	Video page quality rows, Texture Filtering and Max Anisotropy included
 VideoSettingsScreen.displayOptions	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::list_rows	framerate, vsync, inactivity FPS, GUI scale, fullscreen, exclusive fullscreen, gamma, graphics backend
 VideoSettingsScreen.preferenceOptions	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::list_rows	autosave indicator, vignette, attack indicator, chunk fade-in
@@ -93,7 +93,7 @@ VideoSettingsScreen.addOptions	port	crates/horizon-client-render/src/options_ui.
 VideoSettingsScreen.addTitle	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::layout	options.restartRequired in red above the list while the graphics API differs from the one the game started with
 VideoSettingsScreen.tick	port	crates/horizon-client-render/src/options_ui.rs::option_widget	Max Anisotropy is greyed unless Texture Filtering is Anisotropic; the restart line is drawn in layout
 VideoSettingsScreen.removed	port	crates/horizon-client/src/game/options.rs::Game::apply_ui_settings	gap: minor: applied on every apply, not only when the value changed; mipmap levels, texture filtering and anisotropy applied to the renderer
-VideoSettingsScreen.mouseClicked	missing		minor: no unsupported-graphics warning when Improved Transparency is turned on
+VideoSettingsScreen.mouseClicked	inline	crates/horizon-client-render/src/options_ui.rs::OptionsUi::click	gap: minor: click delegates to the page widgets (graphics mode included); no UnsupportedGraphicsWarningScreen warning because the GPU warn list is unused (see UnsupportedGraphicsWarningScreen)
 VideoSettingsScreen.mouseScrolled	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::video_wheel_gui_scale	Ctrl with the wheel steps the GUI scale (auto counts as one past the maximum) and the list goes back to the top
 VideoSettingsScreen.updateFullscreenButton	skip:ui		rows are rebuilt from Settings on each layout, so there is no fullscreen widget to set
 VideoSettingsScreen.repositionElements	port	crates/horizon-client-input/src/window.rs::VideoModeList::refresh	the current monitor's modes are listed again for another monitor while the Video page is open (game/options.rs Game::apply_fullscreen)
@@ -114,9 +114,9 @@ PackSelectionModel.getUnselected	port	crates/horizon-client-render/src/packs.rs:
 PackSelectionModel.getSelected	port	crates/horizon-client-render/src/packs.rs::SelectionModel::list	selected list (list(true)), returned as a slice rather than a stream
 PackSelectionModel.updateRepoSelectedList	port	crates/horizon-client-render/src/packs.rs::SelectionModel::commit	selection written bottom first, as options.txt stores it; downloaded server/… packs are omitted from the saved list
 PackSelectionModel.findNewPacks	port	crates/horizon-client/src/game/packs.rs::Game::refresh_pack_lists	gap: minor: rescans when the options open and lists the data pack folder again once a second while the screen is open (OptionsUi::watch_data_packs); no watch on the resource pack folder; active server packs are included
-PackSelectionModel.EntryBase.updateHighContrastOptionInstance	missing		minor: selecting the high_contrast pack does not switch the High Contrast option on, as vanilla does
+PackSelectionModel.EntryBase.updateHighContrastOptionInstance	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::sync_high_contrast	a high_contrast pack move in either list (mouse or keyboard) flips settings.high_contrast and emits Event::Changed, as vanilla's set(!get()) does
 PackSelectionModel.EntryBase.move	port	crates/horizon-client-render/src/packs.rs::SelectionModel::move_by	move up or down within the list when the neighbour is not fixed
-PackSelectionScreen.closeWatcher	missing		minor: no folder watcher to close (see PackSelectionScreen.Watcher)
+PackSelectionScreen.closeWatcher	inline	crates/horizon-client-render/src/options_ui.rs::OptionsUi::back	polling watcher, no WatchService handle: leaving the Packs page drops data_pack_dir and the PackScreen, stopping watch_data_packs and Game::watch_pack_folder
 PackSelectionScreen.setInitialFocus	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::set_focus	search box focused on open
 PackSelectionScreen.updateFilteredEntries	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::filter	filters both lists by the search text
 PackSelectionScreen.repositionElements	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::reposition	search box and both list boxes
@@ -126,14 +126,14 @@ PackSelectionScreen.copyPacks	port	crates/horizon-client/src/title.rs::Title::dr
 PackSelectionScreen.onFilesDrop	port	crates/horizon-client/src/title.rs::Title::drop_file	a zip or pack folder dropped on the create world screen is copied into its pack folder (datapack.rs::copy_pack); the standalone pack screen takes no drops
 PackSelectionScreen.getPackIcon	port	crates/horizon-client-render/src/pack_screen.rs::load_icon	icons decoded once into PackInfo.icon, then bound as textures (icon_texture)
 PackSelectionScreen.Watcher	port	crates/horizon-client-render/src/datapack.rs::folder_stamp	polling instead of a WatchService: the folder is stamped once a second (`OptionsUi::watch_data_packs`) and a changed stamp re-lists the packs
-TransferableSelectionList.keyPressed	missing		minor: no keyboard entry navigation: keys reach only the search box (type_text, shortcut, erase), not a selected pack
+TransferableSelectionList.keyPressed	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::key_pressed	Space/Enter keyboard selection, Shift+Up/Down pack reorder; arrows and Tab move focus/selection; ConfirmScreen Escape answers no
 TransferableSelectionList.HeaderEntry.extractContent	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::draw_list	header row (Available or Selected) drawn in the list
 TransferableSelectionList.PackEntry.getNarration	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::draw_list	the row under the mouse else the selected one: a pack narrates as narrator.select with its title, a header as its own title
-TransferableSelectionList.PackEntry.keyPressed	missing		minor: no keyboard select or move for a pack (Enter, Shift+Up/Down); nothing calls activate or move_by from keys
+TransferableSelectionList.PackEntry.keyPressed	skip:java		26.3-only: 1.21.5 TransferableSelectionList.PackEntry declares keyboardSelection, keyboardMoveUp/Down and mouseClicked but no keyPressed; Space/Enter and Shift+Up/Down live in TransferableSelectionList.keyPressed
 TransferableSelectionList.PackEntry.showHoverOverlay	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::overlay	overlay shown unless the pack is both fixed and required
-TransferableSelectionList.PackEntry.keyboardSelection	missing		minor: no keyboard selection (see PackEntry.keyPressed)
+TransferableSelectionList.PackEntry.keyboardSelection	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::keyboard_select	select or unselect the pack and focus the other list's first entry; an incompatible pack opens its confirmation instead of selecting
 TransferableSelectionList.PackEntry.handlePackSelection	port	crates/horizon-client-render/src/pack_screen.rs::PackScreen::entry_click	gap: minor: keyboard path missing (keyboardSelection); icon click selects; an incompatible pack opens the confirmation (open_confirm) first
 TransferableSelectionList.PackEntry.shouldTakeFocusAfterInteraction	skip:ui		focus after a click matters only for keyboard entry navigation, which Horizon does not have
-CraftingRecipeBookComponent.isCraftingSlot	missing		minor: unsure: no crafting-slot check found in the recipe book code
+CraftingRecipeBookComponent.isCraftingSlot	port	crates/horizon-client/src/game/recipe_book.rs::Game::is_book_slot	crafting branch: result slot (200) or the input grid slots (100..109)
 CraftingRecipeBookComponent.fillGhostRecipe	port	crates/horizon-client/src/recipe_book.rs::Book::ghost	crafting branch: shaped recipes placed by place_cells, shapeless in order; result set first
 FurnaceRecipeBookComponent.fillGhostRecipe	port	crates/horizon-client/src/recipe_book.rs::Book::ghost	furnace branch: ingredient, and the fuel only when the fuel slot is empty (fuel_empty)

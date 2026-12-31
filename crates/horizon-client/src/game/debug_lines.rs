@@ -25,6 +25,8 @@ pub(super) struct ServerDebug {
     pub spawn_counts: Option<String>,
     /// `ServerLevel.gatherChunkSourceStats`.
     pub chunks: Option<String>,
+    /// `LevelChunk.isOldNoiseGeneration`: the server chunk has blending data.
+    pub blending_old: bool,
 }
 
 impl Game<'_> {
@@ -119,8 +121,9 @@ impl Game<'_> {
                     None => "Local Difficulty: ??".to_owned(),
                 });
             }
-            // "Blending: Old" (`isOldNoiseGeneration`) needs the server chunk's
-            // marker; Horizon's chunks keep none, so the line is never added.
+            if server.is_some_and(|s| s.blending_old) {
+                lines.push("Blending: Old".to_owned());
+            }
         }
         if self.integrated.is_some() {
             // ServerLevel's generator: `NoiseBasedChunkGenerator.addDebugScreenInfo` and
@@ -151,12 +154,20 @@ impl Game<'_> {
         ));
     }
 
-    /// `getSystemInformation`: the right column. Horizon has no JVM: the `Java:` line is
-    /// left out.
+    /// `getSystemInformation`: the right column.
     pub(super) fn system_information(&self, framebuffer: [i32; 2]) -> Vec<String> {
-        let mut lines = Vec::new();
-        // Mem, Allocation rate, Allocated: the process's memory where the system
-        // tells (Linux); nowhere else, and then no lines.
+        static JAVA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let mut lines = vec![JAVA
+            .get_or_init(|| {
+                // Horizon has no JVM; report what the client is instead of a Java version.
+                overlay::java_line(&format!(
+                    "Horizon {} (native)",
+                    horizon_core::release::VERSION
+                ))
+            })
+            .clone()];
+        // Mem, Allocation rate, Allocated: the process's memory where the
+        // system tells.
         if let Some(memory) = self.memory_meter.borrow_mut().lines() {
             lines.extend(memory);
             lines.push(String::new());
@@ -184,8 +195,8 @@ impl Game<'_> {
             let driver = format!("{} {}", info.driver, info.driver_info);
             lines.push(
                 format!(
-                    "{:?} {}",
-                    info.backend,
+                    "{} {}",
+                    overlay::backend_name(info.backend),
                     driver.trim().lines().next().unwrap_or("")
                 )
                 .trim_end()
@@ -587,7 +598,7 @@ impl Game<'_> {
         });
         let spawn_counts = Some(overlay::spawn_counts_line(
             self.spawn_counts
-                .get(&self.dim)
+                .as_ref()
                 .map(|(chunks, counts)| (*chunks, counts)),
         ));
         // ServerLevel.gatherChunkSourceStats: the chunk map's size, then
@@ -607,13 +618,29 @@ impl Game<'_> {
                 0,
             ],
         ));
+        let blending_old = self
+            .world
+            .chunks
+            .get(&key)
+            .is_some_and(|chunk| old_noise_generation(chunk));
         ServerDebug {
             heights,
             difficulty,
             spawn_counts,
             chunks,
+            blending_old,
         }
     }
+}
+
+/// `LevelChunk.isOldNoiseGeneration`: `ChunkAccess.getBlendingData() != null`.
+/// Horizon keeps the saved chunk's `blending_data` root key in `ChunkExtras`.
+fn old_noise_generation(chunk: &horizon_client::chunk::Chunk) -> bool {
+    chunk.saved.as_ref().is_some_and(|extras| {
+        extras
+            .root
+            .contains_key(&horizon_world::nbt::JavaString::from("blending_data"))
+    })
 }
 
 /// The fluid tags (`data/*/tags/fluid`), loaded once.
@@ -623,4 +650,22 @@ fn fluid_tags(root: &std::path::Path) -> &'static HashMap<String, HashSet<String
         horizon_client::items::load_tags(root, "fluid", &horizon_world::loot::PackOverlay::NONE)
             .unwrap_or_default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_client::chunk::{Chunk, ChunkExtras};
+    use horizon_world::nbt::Tag;
+    use std::sync::Arc;
+
+    #[test]
+    fn blending_old_comes_from_the_chunks_saved_blending_data() {
+        let mut chunk = Chunk::empty(0, 0);
+        assert!(!old_noise_generation(&chunk));
+        let mut extras = ChunkExtras::default();
+        extras.root.insert("blending_data".into(), Tag::Int(1));
+        chunk.saved = Some(Arc::new(extras));
+        assert!(old_noise_generation(&chunk));
+    }
 }

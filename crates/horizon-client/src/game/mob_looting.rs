@@ -33,10 +33,11 @@ impl Game<'_> {
             }
             // `Mob.ITEM_PICKUP_REACH`.
             let reach = m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0));
-            if !near.may_meet(&self.dropped, self.next_entity, reach) {
+            if !near.may_meet(&self.dropped, self.next_entity.get(), reach) {
                 continue;
             }
             let (species, baby, passenger) = (m.species(), m.is_baby(), m.extra.passenger);
+            let mob_kind = m.kind.id.clone();
             let mut j = 0;
             while j < self.dropped.len() {
                 let e = &self.dropped[j];
@@ -69,7 +70,12 @@ impl Game<'_> {
                 let e = &mut self.dropped[j];
                 e.stack.count -= taken;
                 if e.stack.count == 0 {
-                    self.remove_dropped(j);
+                    self.remove_dropped_reason(
+                        j,
+                        horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(
+                            mob_kind.clone(),
+                        ),
+                    );
                 } else {
                     j += 1;
                 }

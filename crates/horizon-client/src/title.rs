@@ -333,6 +333,17 @@ pub enum Mode {
         /// An AlertScreen, not the access failure.
         alert: Option<Alert>,
     },
+    /// `DatapackLoadFailureScreen`: the selected data packs kept a new world
+    /// from loading. Safe Mode reopens it fresh with only the vanilla data
+    /// pack; Back returns to the screen that started the create.
+    DatapackFailure {
+        folder: String,
+        name: String,
+        seed: Option<i64>,
+        creative: bool,
+        options: WorldOptions,
+        return_to: Box<Mode>,
+    },
     Multiplayer(crate::multiplayer::Screen),
     Realms(crate::realms::Screen),
     /// SafetyScreen: the warning before the first Multiplayer click, with its
@@ -569,7 +580,11 @@ pub fn list_worlds(saves: &Path) -> Vec<WorldEntry> {
             };
             let data = root.get("Data")?;
             let modified = match data.get("LastPlayed") {
-                Some(horizon_world::nbt::Tag::Long(millis)) if *millis >= 0 => std::time::UNIX_EPOCH + std::time::Duration::from_millis(*millis as u64),
+                // Past the year 9999 it can't be a time an edited or corrupt level.dat meant, and a huge
+                // value overflows `SystemTime` on Windows: the file's time stands in, as for a negative one.
+                Some(horizon_world::nbt::Tag::Long(millis @ 0..=253_402_300_799_999)) => {
+                    std::time::UNIX_EPOCH + std::time::Duration::from_millis(*millis as u64)
+                }
                 _ => modified,
             };
             Some(WorldEntry {
@@ -740,6 +755,7 @@ impl Mode {
             Self::Recover { .. } => "world_recover",
             Self::Recovered { .. } => "world_recovered",
             Self::Error { .. } => "error",
+            Self::DatapackFailure { .. } => "datapack_failure",
             Self::Multiplayer(screen) => screen.id(),
             Self::MultiplayerWarning { .. } => "multiplayer_warning",
             Self::Onboarding(_) => "onboarding",
@@ -1353,6 +1369,29 @@ impl Title {
         let issues = [Some(issue), crate::save::level_dat_issue(&dir, true)];
         self.mode = Mode::Recover { world, issues };
         true
+    }
+    /// `WorldOpenFlows.openWorldLoadLevelStem`'s catch: the selected data packs
+    /// kept a new world from loading, which opens `DatapackLoadFailureScreen`.
+    /// Safe Mode retries it with only the vanilla data pack; Back returns to
+    /// the screen that asked to create the world.
+    pub fn datapack_failure(
+        &mut self,
+        folder: String,
+        name: String,
+        seed: Option<i64>,
+        creative: bool,
+        options: WorldOptions,
+    ) {
+        let return_to = Box::new(self.mode.clone());
+        self.focused_button = None;
+        self.mode = Mode::DatapackFailure {
+            folder,
+            name,
+            seed,
+            creative,
+            options,
+            return_to,
+        };
     }
     /// `WorldOpenFlows.openWorld`: a world that can't be locked, as one another
     /// instance has open, stays closed behind `onWorldAccessFailure`
@@ -2108,6 +2147,29 @@ impl Title {
                     .does(crate::widgets::Action::Back),
                 ]
             }
+            Mode::DatapackFailure { .. } => {
+                let y = (h / 6.0).floor() + 96.0;
+                let x = (w / 2.0).floor() - 155.0;
+                vec![
+                    b(
+                        x,
+                        y,
+                        150.0,
+                        &lang::get_or("datapackFailure.safeMode", "Safe Mode"),
+                        true,
+                        98,
+                    ),
+                    b(
+                        x + 160.0,
+                        y,
+                        150.0,
+                        &lang::get_or("gui.back", "Back"),
+                        true,
+                        99,
+                    )
+                    .does(crate::widgets::Action::Back),
+                ]
+            }
             Mode::BackupBeforeUpgrade { .. } => {
                 // BackupConfirmScreen.init: the buttons sit under the text at fixed offsets.
                 let y = 109.0 + self.message_lines.get() as f32 * 9.0;
@@ -2424,6 +2486,13 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 };
                 ScreenInfo::new("world_error", join(&[&title, message]))
             }
+            Mode::DatapackFailure { .. } => ScreenInfo::new(
+                "datapack_failure",
+                get(
+                    "datapackFailure.title",
+                    "Errors in currently selected data packs prevented the world from loading.\nYou can either try to load it with only the vanilla data pack (\"safe mode\"), or go back to the title screen and fix it manually.",
+                ),
+            ),
             // SafetyScreen: WarningScreen's narration, the header and the
             // message on the next line.
             Mode::MultiplayerWarning { .. } => ScreenInfo::new(
@@ -3095,6 +3164,19 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 centered(atlas, batch, &lang::get_or(key, fallback), top, color);
                 for (i, line) in lines.iter().enumerate() {
                     centered(atlas, batch, line, text_top + i as f32 * 9.0, u32::MAX);
+                }
+            }
+            Mode::DatapackFailure { .. } => {
+                crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+                let message = lang::get_or(
+                    "datapackFailure.title",
+                    "Errors in currently selected data packs prevented the world from loading.\nYou can either try to load it with only the vanilla data pack (\"safe mode\"), or go back to the title screen and fix it manually.",
+                );
+                let lines = wrapped(atlas, &message, w - 50.0);
+                self.message_lines.set(lines.len());
+                // DatapackLoadFailureScreen.render: MultiLineLabel.renderCentered at width / 2, 70.
+                for (i, line) in lines.iter().enumerate() {
+                    centered(atlas, batch, line, 70.0 + i as f32 * 9.0, u32::MAX);
                 }
             }
             Mode::MultiplayerWarning { check } => {
@@ -3802,6 +3884,39 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 Action::None
             }
             (Mode::Error { return_to, .. }, Some(39)) => {
+                self.mode = *return_to.clone();
+                Action::None
+            }
+            // DatapackLoadFailureScreen: Safe Mode retries the create with only
+            // the vanilla data pack; Back returns to the create screen. The
+            // failed attempt's temp pack folder goes.
+            (
+                Mode::DatapackFailure {
+                    folder,
+                    name,
+                    seed,
+                    creative,
+                    options,
+                    return_to,
+                },
+                Some(98),
+            ) => {
+                let mut options = options.clone();
+                if let Some(dir) = options.pack_dir.take() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                options.data_packs = vec!["vanilla".into()];
+                let action = Action::Create {
+                    folder: folder.clone(),
+                    name: name.clone(),
+                    seed: *seed,
+                    creative: *creative,
+                    options,
+                };
+                self.mode = *return_to.clone();
+                action
+            }
+            (Mode::DatapackFailure { return_to, .. }, Some(99)) => {
                 self.mode = *return_to.clone();
                 Action::None
             }
@@ -4641,6 +4756,8 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         match &self.mode {
             // OptimizeWorldScreen: `shouldCloseOnEsc` is false; the Backup wait takes no input.
             Mode::Backup { .. } | Mode::Optimize { .. } => {}
+            // DatapackLoadFailureScreen.shouldCloseOnEsc is false.
+            Mode::DatapackFailure { .. } => {}
             // BackupConfirmScreen.keyPressed: Escape runs `onCancel`, the Edit World screen again.
             Mode::OptimizeConfirm { world, name, .. } => {
                 self.mode = Mode::Edit {

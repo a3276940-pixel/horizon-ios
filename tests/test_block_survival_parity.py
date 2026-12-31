@@ -26,13 +26,13 @@ class SurvivalCheckpointTests(unittest.TestCase):
 
 class BlockSurvivalCorpusTests(unittest.TestCase):
     def test_definition_dispatch_preserves_virtual_support_methods(self):
-        classes = {'a': 'VegetationBlock', 'b': 'VegetationBlock', 'c': 'VegetationBlock', 'd': 'DoublePlantBlock', 'e': 'DoublePlantBlock'}
-        placement = {'a': 'VegetationBlock', 'b': 'StemBlock', 'c': 'UnknownVegetationBlock', 'd': 'VegetationBlock', 'e': 'UnknownPlantBlock'}
-        tags = {'b': {'stemSupportBlocks': 'minecraft:supports_melon_stem', 'fruitSupportBlocks': 'minecraft:wrong_for_survival'}}
+        classes = {'a': 'VegetationBlock', 'b': 'VegetationBlock', 'c': 'VegetationBlock', 'd': 'DoublePlantBlock', 'e': 'DoublePlantBlock', 'f': 'VegetationBlock'}
+        placement = {'a': 'VegetationBlock', 'b': 'StemBlock', 'c': 'UnknownVegetationBlock', 'd': 'VegetationBlock', 'e': 'UnknownPlantBlock', 'f': 'AttachedStemBlock'}
+        tags = {'b': {'stemSupportBlocks': 'minecraft:other_support', 'fruitSupportBlocks': 'minecraft:other_fruit_support'}, 'f': {'supportBlocks': 'minecraft:other_support'}}
         rules = survival.bind_definitions(classes, placement, tags)
-        self.assertEqual(rules, {'a': 'TagBelow:minecraft:supports_vegetation', 'b': 'TagBelow:minecraft:supports_melon_stem', 'd': 'DoublePlant'})
+        self.assertEqual(rules, {'a': 'TagBelow:minecraft:supports_vegetation', 'b': 'FarmlandBelow', 'd': 'DoublePlant', 'f': 'FarmlandBelow'})
         with self.assertRaises(KeyError):
-            survival.bind_definitions(classes, placement, {})
+            survival.bind_definitions(classes, {k: v for k, v in placement.items() if k != 'c'}, {})
 
     def test_branching_neighbor_sequences_and_candidate_properties(self):
         names=['air','stone','end_stone','chorus_plant','chorus_flower','scaffolding','bell','pitcher_crop']

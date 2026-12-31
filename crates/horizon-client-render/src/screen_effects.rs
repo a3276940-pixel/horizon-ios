@@ -104,7 +104,12 @@ pub fn lightmap_brightness(ambient_light: f32, level: u8) -> f32 {
 }
 /// Clip-space scale of the hand projection (fov 70) at view depth 0.5.
 fn hand_scale(aspect: f32) -> [f32; 2] {
-    let half = 0.5 * (35.0f32).to_radians().tan();
+    // The hand projection's `h`, `setPerspective(70 * DEG_TO_RAD, ..)`: the f32 product
+    // widened to `Math.tan` (JOML).
+    let h = horizon_core::jmath::tan(f64::from(
+        70.0f32 * horizon_core::geometry::trig::DEG_TO_RAD * 0.5,
+    )) as f32;
+    let half = 0.5 * h;
     [1.0 / (half * aspect), 1.0 / half]
 }
 impl ScreenEffects {
@@ -202,7 +207,9 @@ impl ScreenEffects {
             && let Some(rect) = sprite("block/fire_1")
         {
             for (dx, angle) in [(0.24f32, -10.0f32), (-0.24, 10.0)] {
-                let (s, c) = angle.to_radians().sin_cos();
+                let rad = angle * horizon_core::geometry::trig::DEG_TO_RAD;
+                let s = crate::camera::joml::sin(rad);
+                let c = crate::camera::joml::cos_from_sin(s, rad);
                 // rotateY about the quad then translate; z = -0.5 feeds into x.
                 let corner = |x: f32, y: f32| [x * c + -0.5 * s + dx, y - 0.3 - input.fire_lower];
                 let corners = [

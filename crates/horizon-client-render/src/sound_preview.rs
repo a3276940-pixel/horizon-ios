@@ -16,7 +16,6 @@ pub fn preview_event(source: usize) -> Option<&'static str> {
         "neutral" => "minecraft:entity.cow.ambient",
         "player" => "minecraft:entity.generic.eat",
         "ambient" => "minecraft:ambient.cave",
-        "ui" => "minecraft:ui.button.click",
         _ => return None,
     })
 }
@@ -72,7 +71,7 @@ impl SoundPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sound_engine::{Bound, TickContext, UI, test_backend::Null};
+    use crate::sound_engine::{Bound, MASTER, TickContext, test_backend::Null};
     use crate::sound_events::SoundRegistry;
 
     fn engine() -> SoundEngine {
@@ -104,7 +103,6 @@ mod tests {
             ("player", Some("minecraft:entity.generic.eat")),
             ("ambient", Some("minecraft:ambient.cave")),
             ("voice", None),
-            ("ui", Some("minecraft:ui.button.click")),
         ];
         for (name, event) in expected {
             assert_eq!(preview_event(source(name)), event, "{name}");
@@ -138,7 +136,7 @@ mod tests {
             .expect("the hostile slider plays a preview");
         let instance = engine.instance(first).unwrap();
         assert_eq!(instance.identifier, "minecraft:entity.zombie.ambient");
-        assert_eq!(instance.source, UI);
+        assert_eq!(instance.source, MASTER);
         assert_eq!((instance.volume, instance.pitch), (0.4, 1.0));
         assert!(instance.relative);
         assert!(engine.is_active(first));

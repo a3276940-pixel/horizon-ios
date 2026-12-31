@@ -9,7 +9,7 @@ use horizon_client::{
     gossip::{GossipType, Gossips},
     items::{ItemStack, Items},
     menu::{Env, Input, Kind, Menu},
-    merchant::{self, Event, MerchantOffer, Session, TradeContext, TradeEnv, Trader, Trades},
+    merchant::{self, Event, Session, TradeContext, TradeEnv, Trader, Trades},
     random_sequences::RandomSequences,
 };
 use horizon_core::random::{LegacyRandom, RandomSource};
@@ -102,6 +102,9 @@ struct World<'a> {
     trades: &'a Trades,
     sequences: RandomSequences,
     seed: i64,
+    /// 1.21.5's merchants draw from their own `LegacyRandomSource`; the world
+    /// cases share this one, reset to the case seed.
+    legacy_random: LegacyRandom,
 }
 /// A merchant from PROF:TYPE:LEVEL or "wt", generated level by level.
 struct Merchant {
@@ -115,42 +118,46 @@ impl World<'_> {
     fn reset(&mut self, seed: i64) {
         self.sequences = RandomSequences::default();
         self.seed = seed;
+        self.legacy_random = LegacyRandom::new(seed);
     }
-    fn add_set(
+    /// A merchant from PROF:TYPE:LEVEL or "wt". 1.21.5 keeps its trades in
+    /// code, drawn with the merchant's own random: the case's shared stream
+    /// for world cases, or the trade screen's `vseed` stream passed in here.
+    fn merchant_with(
         &mut self,
-        offers: &mut Vec<MerchantOffer>,
-        set: &str,
-        variant: &str,
+        spec: &str,
         origin: [f64; 3],
-    ) {
-        let Some(sequence) = self.trades.sequence(set) else {
-            return;
-        };
-        let ctx = TradeContext {
-            items: self.items,
-            enchantments: self.enchantments,
-            variant,
-            origin,
-            maps: None,
-        };
-        let random = self.sequences.get(&sequence, self.seed);
-        offers.extend(self.trades.offers_from_set(&ctx, set, random));
-    }
-    fn merchant(&mut self, spec: &str, origin: [f64; 3]) -> Merchant {
-        let mut offers = Vec::new();
+        random: Option<&mut LegacyRandom>,
+    ) -> Merchant {
+        let (items, enchantments, trades) = (self.items, self.enchantments, self.trades);
+        let legacy = trades.is_legacy();
         if spec == "wt" {
-            for set in ["buying", "uncommon", "common"] {
-                self.add_set(
-                    &mut offers,
-                    &format!("minecraft:wandering_trader/{set}"),
-                    "minecraft:plains",
-                    origin,
-                );
-            }
+            let variant = "minecraft:plains";
+            let ctx = TradeContext {
+                items,
+                enchantments,
+                variant,
+                origin,
+                maps: None,
+            };
+            let offers = if legacy {
+                trades.legacy_wandering_offers(&ctx, random.unwrap_or(&mut self.legacy_random))
+            } else {
+                let mut offers = Vec::new();
+                for set in ["buying", "uncommon", "common"] {
+                    let id = format!("minecraft:wandering_trader/{set}");
+                    let Some(sequence) = trades.sequence(&id) else {
+                        continue;
+                    };
+                    let r = self.sequences.get(&sequence, self.seed);
+                    offers.extend(trades.offers_from_set(&ctx, &id, r));
+                }
+                offers
+            };
             return Merchant {
                 villager: false,
                 profession: "minecraft:wandering_trader".into(),
-                variant: "minecraft:plains".into(),
+                variant: variant.into(),
                 level: 1,
                 trader: Trader {
                     offers,
@@ -161,10 +168,30 @@ impl World<'_> {
         let p: Vec<&str> = spec.split(':').collect();
         let (profession, variant) = (format!("minecraft:{}", p[0]), format!("minecraft:{}", p[1]));
         let max: i32 = p[2].parse().unwrap_or(1);
-        for level in 1..=max {
-            let set = Trades::set_for(&profession, level);
-            if self.trades.sets.contains_key(&set) {
-                self.add_set(&mut offers, &set, &variant, origin);
+        let ctx = TradeContext {
+            items,
+            enchantments,
+            variant: &variant,
+            origin,
+            maps: None,
+        };
+        let mut offers = Vec::new();
+        if legacy {
+            let r = random.unwrap_or(&mut self.legacy_random);
+            for level in 1..=max {
+                offers.extend(trades.legacy_level_offers(&ctx, &profession, level, r));
+            }
+        } else {
+            for level in 1..=max {
+                let set = Trades::set_for(&profession, level);
+                if !trades.sets.contains_key(&set) {
+                    continue;
+                }
+                let Some(sequence) = trades.sequence(&set) else {
+                    continue;
+                };
+                let r = self.sequences.get(&sequence, self.seed);
+                offers.extend(trades.offers_from_set(&ctx, &set, r));
             }
         }
         Merchant {
@@ -177,6 +204,9 @@ impl World<'_> {
                 ..Default::default()
             },
         }
+    }
+    fn merchant(&mut self, spec: &str, origin: [f64; 3]) -> Merchant {
+        self.merchant_with(spec, origin, None)
     }
 }
 
@@ -265,6 +295,7 @@ pub fn main() -> horizon_client::Result<()> {
         trades: &trades,
         sequences: RandomSequences::default(),
         seed: 0,
+        legacy_random: LegacyRandom::new(0),
     };
     let mut out = String::new();
     for line in input.lines().filter(|l| !l.trim().is_empty()) {
@@ -322,7 +353,9 @@ pub fn main() -> horizon_client::Result<()> {
                         "check" => {
                             let time: i64 = f[1].parse().unwrap_or(0);
                             let day: i64 = f[2].parse().unwrap_or(0);
-                            let should = m.trader.should_restock(time, day);
+                            // The oracle sets the day time to day * 24000 + 1000.
+                            let day_time = day * 24000 + 1000;
+                            let should = m.trader.should_restock(time, day_time);
                             if should {
                                 m.trader.restock(time);
                             }
@@ -408,7 +441,10 @@ fn trade(
     origin: [f64; 3],
 ) -> horizon_client::Result<()> {
     let vseed: i64 = kv.get("vseed").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let mut m = world.merchant(&kv["v"], origin);
+    // The merchant's own random: 1.21.5's offers, unhappy sound and trade
+    // rewards all draw from one stream.
+    let mut voice = LegacyRandom::new(vseed);
+    let mut m = world.merchant_with(&kv["v"], origin, Some(&mut voice));
     let mut gossips = Gossips::default();
     if m.villager {
         prepare(&mut m, &mut gossips, kv);
@@ -431,7 +467,6 @@ fn trade(
     // Villager.mobInteract / WanderingTrader.mobInteract.
     let open = !m.trader.offers.is_empty();
     let unhappy = if m.villager && !open { 40 } else { 0 };
-    let mut voice = LegacyRandom::new(vseed);
     if unhappy > 0 {
         // setUnhappy: makeSound(VILLAGER_NO) draws the voice pitch.
         voice.next_float();
@@ -473,13 +508,12 @@ fn trade(
                     && sess.villager
                     && sess.last_traded
                 {
+                    // Villager.customServerAiStep: the TRADE reputation event
+                    // only adds gossip and clears lastTradedPlayer; special
+                    // prices are not recomputed.
                     sess.last_traded = false;
                     gossips.add(PLAYER, GossipType::Trading, 2);
                     sess.reputation = gossips.reputation(PLAYER);
-                    if open_menu {
-                        sess.update_special_prices();
-                        menu.merchant_update(env);
-                    }
                 }
             }
             "close" if open_menu => {

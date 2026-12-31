@@ -75,7 +75,7 @@ FollowFlockLeaderGoal	home	crates/horizon-client/src/mobs/aquatic.rs	FollowFlock
 FollowMobGoal	home	crates/horizon-client/src/mobs/goals.rs	FollowMob in that file; the mutual-look branch is left out: only parrots have the goal
 FollowPlayerRiddenEntityGoal	home	crates/horizon-client/src/mobs/dolphin.rs	FollowPlayerRidden in that file; only the player the mob sees (the nearest) is considered; tick for tick with vanilla in mob_ai dolphin_boat_*
 GoalSelector.removeAllGoals	port	crates/horizon-client/src/mobs/goals.rs::GoalSelector::clear	gap: minor: clear() takes no predicate and does not stop running goals
-GoalSelector.removeGoal	missing		minor: no per-goal removal; callers (cat and ocelot trust, zombie break door, skeleton weapon swap, skeleton horse trap) fold the condition into can_use
+GoalSelector.removeGoal	inline	crates/horizon-client/src/mobs/doors.rs::BreakDoor::can_use	no per-goal add/remove: each caller folds its condition into the goal (zombie break-door checks can_break_doors here, cat and ocelot trust via when(!tame) in tame.rs, skeleton bow/melee swap in undead.rs::SkeletonWeapon, skeleton horse trap as a bool polled by game/passengers.rs::tick_skeleton_traps); gap: minor: a running goal is not stopped when its condition turns false
 GoalSelector.goalContainsAnyFlags	inline	crates/horizon-client/src/mobs/goals.rs::GoalSelector::tick	flags & disabled
 GoalSelector.goalCanBeReplacedForAllFlags	inline	crates/horizon-client/src/mobs/goals.rs::GoalSelector::tick	the replaceable check over the locked slots
 GoalSelector.tickRunningGoals	port	crates/horizon-client/src/mobs/goals.rs::GoalSelector::tick_running	
@@ -97,8 +97,8 @@ RemoveBlockGoal.getPosWithBlock	inline	crates/horizon-client/src/mobs/undead.rs:
 RunAroundLikeCrazyGoal.start	inline	crates/horizon-client/src/mobs/equine.rs::RunAroundLikeCrazy::can_use	navigation to the random spot starts in can_use
 SpearUseGoal	home	crates/horizon-client/src/mobs/spear_use.rs	
 SpearUseGoal.SpearUseState	home	crates/horizon-client/src/mobs/spear_use.rs	the charge's engagement phase, its spear-down timer and the flee state (struct SpearUseState)
-StrollThroughVillageGoal.tick	missing		minor: foxes do not wander through villages at night (goal missing; no village-bound step)
-StrollThroughVillageGoal.moveRandomly	missing		minor: foxes do not wander through villages at night
+StrollThroughVillageGoal.tick	port	crates/horizon-client/src/mobs/fox.rs::StrollVillage::tick	with the navigation done and the spot more than 10 blocks away, walk 10 blocks from the fox toward a point 40% of the way to the spot at the MOTION_BLOCKING_NO_LEAVES heightmap, or a random spot within 8 when no path is found; Fox.FoxStrollThroughVillageGoal adds the fox conditions and clearStates
+StrollThroughVillageGoal.moveRandomly	port	crates/horizon-client/src/mobs/fox.rs::StrollVillage::move_randomly	a heightmap spot within 8 blocks either way, walked to at speed 1
 TemptGoal.shouldFollow	inline	crates/horizon-client/src/mobs/goals.rs::Tempt::can_use	main hand or off hand holds a tempt item
 TemptGoal.ForNonPathfinders.navigateTowards	port	crates/horizon-client/src/mobs/happy_ghast.rs::GhastTempt::tick	random fraction of the way to the player's eye as the wanted position; the sulfur cube has its own SulfurTempt
 WaterAvoidingRandomFlyingGoal.getPosition	inline	crates/horizon-client/src/mobs/goals.rs::Stroll::can_use	gap: minor: a flying stroll (the wither) draws a plain default_random_pos(10, 7), not HoverRandomPos along its view direction and AirAndWaterRandomPos
@@ -109,10 +109,10 @@ WrappedGoal.equals	skip:java		identity of wrapped goals in a set
 HurtByTargetGoal.alertOthers	inline	crates/horizon-client/src/mobs/goals.rs::HurtByTarget::start	gap: player: the owner and team checks are missing, so when a wolf is hurt every wolf nearby is called, including other owners' and the player's own tamed wolves
 NonTameRandomTargetGoal.canUse	inline	crates/horizon-client/src/mobs/tame.rs::register	wolf and cat target goals use NearestTarget with when(!tame)
 NonTameRandomTargetGoal.canContinueToUse	inline	crates/horizon-client/src/mobs/goals.rs::NearestTarget::can_continue	gap: minor: the prey filter is not re-tested while hunting, only the base TargetGoal rules
-ResetUniversalAngerTargetGoal.wasHurtByPlayer	missing		minor: the universal_anger rule is never read by mobs (default off)
-ResetUniversalAngerTargetGoal.getNearbyMobsOfSameType	missing		minor: the universal_anger rule is never read by mobs (default off)
+ResetUniversalAngerTargetGoal.wasHurtByPlayer	inline	crates/horizon-client/src/mobs/golem.rs::ResetUniversalAnger::can_use	the rule and a newer player hit: universal_anger, last_hurt_by is the player and its timestamp passed the remembered one; gap: minor: only the iron golem alertOthersOfSameType=false arm is registered; wolf, bee and zombified piglin never add the goal
+ResetUniversalAngerTargetGoal.getNearbyMobsOfSameType	inline	crates/horizon-client/src/mobs/golem.rs::ResetUniversalAnger::start	gap: minor: only the iron golem alertOthersOfSameType=false arm is implemented, so it does no same-type sweep; wolf, bee and zombified piglin never register the goal and alerting another mob needs a cross-mob event
 TargetGoal.canAttack	inline	crates/horizon-client/src/mobs/goals.rs::NearestTarget::can_use	gap: minor: no isWithinHome test and no must-reach path test
-TargetGoal.canReach	missing		minor: must_reach is stored by reach() but never read, so polar bears, llamas and endermen pick targets they cannot path to
+TargetGoal.canReach	skip:other		dead code in 1.21.5 and 26.3: private, called only from TargetGoal.canAttack when mustReach is set, and every canAttack caller (HurtByTargetGoal, OwnerHurtByTargetGoal, OwnerHurtTargetGoal, Fox.DefendTrustedTargetGoal, TraderLlamaDefendWanderingTraderGoal, VexCopyOwnerTargetGoal) constructs mustReach false; NearestAttackableTargetGoal pathfinds through TargetingConditions/Mob.canAttack, so reach() storing must_reach unread is parity
 GossipContainer.getGossipEntries	port	crates/horizon-client/src/gossip.rs::Gossips::entries	
 GossipContainer.add	port	crates/horizon-client/src/gossip.rs::Gossips::add	
 GossipContainer.remove	port	crates/horizon-client/src/gossip.rs::Gossips::remove	gap: minor: only the per-target, per-type removal; the by-amount and all-targets overloads have no caller

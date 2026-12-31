@@ -68,12 +68,28 @@ impl Game<'_> {
         }
         // The villager is gone without dying: no drops, no death animation.
         let old = self.mobs[v].clone();
+        let old_kind = old.kind.id.clone();
         self.mobs[v].removed = true;
         self.mobs[v].health = 0.0;
         let at = [old.position.x, old.position.y, old.position.z];
+        super::server_mods::lifetime::on_remove(
+            old.id,
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::RemovalReason::MobConversion(
+                "minecraft:zombie_villager".to_owned(),
+            ),
+            Some(at),
+        );
         let Some(id) = self.spawn_mob("minecraft:zombie_villager", at, old.persistent) else {
             return;
         };
+        super::server_mods::lifetime::on_spawn(
+            id,
+            "minecraft:zombie_villager",
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::SpawnReason::MobConversion(old_kind),
+            Some(at),
+        );
         let ensure = self.mobs.iter().position(|m| m.id == victim);
         if let Some(i) = ensure {
             self.ensure_offers(i);
@@ -150,11 +166,27 @@ impl Game<'_> {
             return;
         }
         let old = self.mobs[i].clone();
+        let old_kind = old.kind.id.clone();
         self.mobs[i].removed = true;
         let at = [old.position.x, old.position.y, old.position.z];
+        super::server_mods::lifetime::on_remove(
+            old.id,
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::RemovalReason::MobConversion(
+                "minecraft:villager".to_owned(),
+            ),
+            Some(at),
+        );
         let Some(vid) = self.spawn_mob("minecraft:villager", at, old.persistent) else {
             return;
         };
+        super::server_mods::lifetime::on_spawn(
+            vid,
+            "minecraft:villager",
+            self.dim.id(),
+            horizon_server_mods::tis_lifetime::SpawnReason::MobConversion(old_kind),
+            Some(at),
+        );
         let Some(v) = self.mobs.iter_mut().find(|m| m.id == vid) else {
             return;
         };
@@ -263,6 +295,7 @@ fn carry_over(from: &Mob, to: &mut Mob) {
     // minecart, a boat or a mob) and its lead.
     to.extra.mount = from.extra.mount;
     to.extra.passenger = from.extra.passenger;
+    to.extra.vehicle_body_yaw = from.extra.vehicle_body_yaw;
     to.extra.leash = from.extra.leash;
     to.extra.leash_pending = from.extra.leash_pending;
     to.extra.leash_player = from.extra.leash_player;

@@ -3821,7 +3821,7 @@ impl Game<'_> {
     pub(super) fn screen_hooks_open(&self) -> bool {
         self.renderer.is_some()
             && !self.screen_over_playing()
-            && !self.remote_loading()
+            && !self.remote_screen_open()
             && (self.screen != Screen::Playing || self.title.is_some())
     }
     /// The open screen as an input hook sees it (`NativeScreenView`), or None
@@ -9104,7 +9104,7 @@ impl Game<'_> {
             || self.lan_acting.is_some()
             || self.player.is_none()
             || self.screen_over_playing()
-            || self.remote_loading();
+            || self.remote_screen_open();
         let owner = self.native_mod_screen();
         if let Some(open) = mod_screen_opens(self.screen, blocked, owner, mod_id) {
             return open;

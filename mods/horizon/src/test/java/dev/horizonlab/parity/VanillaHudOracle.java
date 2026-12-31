@@ -1,3 +1,8 @@
+/*
+ * RETIRED 1.21.5: 1.21.5 has no 26.3 Hud, GuiGraphicsExtractor, renderpearl RenderPipeline, client.gui.contextualbar or entity.animal.equine; HUD rendering is monolithic through Gui/GuiGraphics.
+ * 1.21.5 replacement plan: Retire the 630-line oracle; split any needed parity into small 1.21.5 Gui/GuiGraphics recording oracles (hotbar, chat, boss bar, titles, sidebar) and update hud_fixture/Rust HUD tests to 1.21.5 draw calls.
+ * See docs/port-1.21.5-oracles.md. Do not delete: parity oracles stay in the tree and are excluded from the 1.21.5 gate until replaced.
+ */
 package dev.horizonlab.parity;
 
 import com.google.gson.*;

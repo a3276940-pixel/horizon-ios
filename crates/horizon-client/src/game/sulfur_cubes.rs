@@ -222,6 +222,7 @@ impl Game<'_> {
                 .bounds()
                 .inflate(horizon_core::geometry::Vec3::new(8.0, 8.0, 8.0));
             let pos = m.position;
+            let mob_kind = m.kind.id.clone();
             let best = self
                 .dropped
                 .iter()
@@ -261,7 +262,12 @@ impl Game<'_> {
             let e = &mut self.dropped[j];
             e.stack.count -= 1;
             if e.stack.count == 0 {
-                self.remove_dropped(j);
+                self.remove_dropped_reason(
+                    j,
+                    horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(
+                        mob_kind.clone(),
+                    ),
+                );
             }
             let m = &mut self.mobs[i];
             m.extra.body = Some(item);

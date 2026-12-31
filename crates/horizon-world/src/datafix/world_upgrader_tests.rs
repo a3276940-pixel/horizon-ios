@@ -60,7 +60,14 @@ fn level(world: &TempWorld) -> Vec<String> {
 
 fn run(world: &TempWorld, erase: bool, recreate: bool) -> Arc<UpgradeProgress> {
     let progress = Arc::new(UpgradeProgress::new());
-    work(&world.0, &level(world), &progress, erase, recreate);
+    work(
+        &world.0,
+        &level(world),
+        &progress,
+        erase,
+        recreate,
+        Compression::Zlib,
+    );
     progress
 }
 
@@ -263,6 +270,29 @@ fn the_worker_thread_finishes_and_a_cancel_joins_it() {
     upgrader.cancel();
     assert_eq!(version_of(&file, ChunkPos::new(0, 0)), CURRENT);
     assert_eq!(upgrader.levels(), [OVERWORLD, NETHER, END]);
+}
+
+#[test]
+fn chunks_for_the_worker_use_the_selected_compression() {
+    let world = TempWorld::new("compression");
+    let file = world.folder(OVERWORLD, "entities").join("r.0.0.mca");
+    write_chunks(&file, &[(ChunkPos::new(0, 0), entity_chunk(4000, 0, 0))]);
+    let mut upgrader = WorldUpgrader::new_with_compression(
+        &world.0,
+        vec![OVERWORLD.into()],
+        false,
+        false,
+        Compression::Lz4,
+    );
+    while !upgrader.is_finished() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    upgrader.cancel();
+    let mut region = RegionFile::open(&file).unwrap();
+    let stored = region.read(ChunkPos::new(0, 0)).unwrap().unwrap();
+    assert_eq!(stored.compression, Compression::Lz4);
+    drop(region);
+    assert_eq!(version_of(&file, ChunkPos::new(0, 0)), CURRENT);
 }
 
 #[test]

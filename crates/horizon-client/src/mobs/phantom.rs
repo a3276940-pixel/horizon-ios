@@ -282,8 +282,15 @@ impl Goal for SweepAttack {
             super::ai::do_hurt_target(m, who, cx);
             m.extra.flag = false;
             // LevelEvent 1039: the bite.
-            cx.events
-                .push(MobEvent::Sound("entity.phantom.bite", m.center(), 1.0, 1.0));
+            cx.events.push(MobEvent::LevelEvent {
+                id: 1039,
+                pos: [
+                    m.position.x.floor() as i32,
+                    m.position.y.floor() as i32,
+                    m.position.z.floor() as i32,
+                ],
+                data: 0,
+            });
         } else if m.horizontal_collision || m.hurt_time > 0 {
             m.extra.flag = false;
         }

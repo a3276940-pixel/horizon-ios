@@ -11,15 +11,22 @@ use horizon_core::{geometry::Vec3, random::RandomSource};
 impl Game<'_> {
     /// The egg item at the parent (`Sniffer.spawnChildFromBreeding`; the
     /// brain already played the plop and dropped the experience).
-    pub(super) fn lay_sniffer_egg(&mut self, parent: &Mob) {
+    pub(super) fn lay_sniffer_egg(&mut self, parent: &Mob, egg_velocity: Option<[f64; 3]>) {
         let at = [parent.position.x, parent.position.y, parent.position.z];
-        // new ItemEntity(level, x, y, z, stack): a little random push.
-        let vx = self.world.random.next_double() * 0.2 - 0.1;
-        let vz = self.world.random.next_double() * 0.2 - 0.1;
+        // new ItemEntity(level, x, y, z, stack): a little random push, drawn
+        // during the parent's tick (the brain passes it along); a caller
+        // without it draws here.
+        let [vx, vy, vz] = egg_velocity.unwrap_or_else(|| {
+            [
+                self.world.random.next_double() * 0.2 - 0.1,
+                0.2,
+                self.world.random.next_double() * 0.2 - 0.1,
+            ]
+        });
         self.spawn_item(
             ItemStack::new("minecraft:sniffer_egg", 1),
             at,
-            [vx, 0.2, vz],
+            [vx, vy, vz],
             10,
         );
     }

@@ -11,8 +11,8 @@ def arithmetic_inputs():
 
 
 def orb_water(raw=False):
-    out = setup('/tick freeze', '/gamerule minecraft:spawn_mobs false',
-                '/gamerule minecraft:advance_time false', '/gamemode spectator',
+    out = setup('/tick freeze', '/gamerule doMobSpawning false',
+                '/gamerule doDaylightCycle false', '/gamemode spectator',
                 '/tp @s 24.5 210 24.5 0 0')
     out += [cmd('/forceload add 0 0 31 31', expect_result=4), {'op': 'settle'}]
     for x in [0, 16]:

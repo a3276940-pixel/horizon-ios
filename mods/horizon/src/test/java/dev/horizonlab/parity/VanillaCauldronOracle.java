@@ -115,7 +115,7 @@ public final class VanillaCauldronOracle {
         @Override public void setItemInHand(InteractionHand hand, ItemStack stack) { inv.setItem(0, stack); }
         @Override public ItemStack getItemInHand(InteractionHand hand) { return inv.getItem(0); }
         @Override public void awardStat(net.minecraft.stats.Stat<?> stat, int count) { }
-        @Override public ItemEntity drop(ItemStack stack, boolean thrown, net.minecraft.util.Prediction p) {
+        @Override public ItemEntity drop(ItemStack stack, boolean thrown, boolean p) {
             if (!stack.isEmpty()) events.add("drop " + ParityData.canon(stack));
             return null;
         }

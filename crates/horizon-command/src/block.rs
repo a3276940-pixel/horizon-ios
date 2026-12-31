@@ -210,7 +210,7 @@ impl<'r, 'a> BlockParser<'r, 'a> {
             if !self.reader.can_read() || self.reader.peek() != '=' {
                 return Err(CommandError::tr_at(
                     "argument.block.property.novalue",
-                    &[&key, &self.id],
+                    &[&self.id, &key],
                     self.reader,
                 ));
             }
@@ -280,7 +280,7 @@ impl<'r, 'a> BlockParser<'r, 'a> {
                 self.reader.cursor = key_start;
                 return Err(CommandError::tr_at(
                     "argument.block.property.novalue",
-                    &[&key, &self.id],
+                    &[&self.id, &key],
                     self.reader,
                 ));
             }

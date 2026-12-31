@@ -24,7 +24,7 @@ public final class VanillaContextualCollisionAudit {
         public VoxelShape getCollisionShape(BlockState s,CollisionGetter w,BlockPos p){throw new Query("shape");}
     }
     static class RejectEntityContext extends EntityCollisionContext {
-        RejectEntityContext(){super(false,false,0.0,ItemStack.EMPTY,false,null);}
+        RejectEntityContext(){super(false,false,0.0,ItemStack.EMPTY,f -> false,null);}
         public boolean isDescending(){throw new Query("descending");}
         public boolean isAbove(VoxelShape s,BlockPos p,boolean d){throw new Query("above");}
         public boolean isHoldingItem(Item i){throw new Query("item");}

@@ -159,10 +159,8 @@ fn float_provider(
     high: f32,
 ) -> Result<FloatProvider, DecodeError> {
     let value = FloatProvider::from_json(raw.get())?;
-    let [min, max] = value.bounds();
-    if min < low || max > high {
-        return Err(DecodeError::Field("float provider bounds"));
-    }
+    FloatProvider::validate(&value, low, high)
+        .map_err(|_| DecodeError::Field("float provider bounds"))?;
     Ok(value)
 }
 fn float_range(

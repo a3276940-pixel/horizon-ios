@@ -214,6 +214,49 @@ fn corrupt_allocations_are_dropped_and_bad_payloads_fail() {
 }
 
 #[test]
+fn every_region_codec_roundtrips_through_the_header() {
+    let root = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("message", Tag::String(JavaString::from("codec round trip"))),
+        ]),
+    };
+    for codec in [
+        Compression::Gzip,
+        Compression::Zlib,
+        Compression::None,
+        Compression::Lz4,
+    ] {
+        let dir = Directory::new();
+        let pos = ChunkPos::new(-32, 0);
+        let record = ChunkRecord::from_nbt(&root, codec, 42, Limits::default()).unwrap();
+        let mut writer = RegionWriter::create(dir.region()).unwrap();
+        writer.write(pos, &record).unwrap();
+        writer.finish().unwrap();
+        // The chunk's compression byte is the codec's region ID.
+        let bytes = fs::read(dir.region()).unwrap();
+        assert_eq!(bytes[8192 + 4], codec as u8, "{codec:?}");
+        let mut reader = RegionFile::open(dir.region()).unwrap();
+        let stored = reader.read(pos).unwrap().unwrap();
+        assert_eq!(stored.compression, codec);
+        assert_eq!(stored.compressed, record.compressed);
+        assert_eq!(stored.nbt(Limits::default()).unwrap(), root);
+        drop(reader);
+        // In-place writes use the same codec header and payload.
+        let other = ChunkPos::new(-31, 0);
+        let mut region = RegionFile::open_writable(dir.region(), false).unwrap();
+        region.write(other, &record).unwrap();
+        region.sync().unwrap();
+        drop(region);
+        let mut reader = RegionFile::open(dir.region()).unwrap();
+        let stored = reader.read(other).unwrap().unwrap();
+        assert_eq!(stored.compression, codec);
+        assert_eq!(stored.nbt(Limits::default()).unwrap(), root);
+    }
+}
+
+#[test]
 fn chunk_storage_edit_preserves_unknown_fields_and_other_blocks() {
     let palette =
         PalettedContainer::uniform(Tag::String(JavaString::from("minecraft:air")), 4096, 4)

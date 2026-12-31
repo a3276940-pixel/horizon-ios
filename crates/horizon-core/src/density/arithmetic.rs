@@ -12,29 +12,29 @@ pub(super) fn java_power(base: f64, exponent: f64) -> f64 {
     }
 }
 
-pub(super) fn java_min(a: f32, b: f32) -> f32 {
+pub(super) fn java_min(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
-        f32::NAN
+        f64::NAN
     } else if a == 0.0 && b == 0.0 {
-        f32::from_bits(a.to_bits() | b.to_bits())
+        f64::from_bits(a.to_bits() | b.to_bits())
     } else if a <= b {
         a
     } else {
         b
     }
 }
-pub(super) fn java_max(a: f32, b: f32) -> f32 {
+pub(super) fn java_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
-        f32::NAN
+        f64::NAN
     } else if a == 0.0 && b == 0.0 {
-        f32::from_bits(a.to_bits() & b.to_bits())
+        f64::from_bits(a.to_bits() & b.to_bits())
     } else if a >= b {
         a
     } else {
         b
     }
 }
-fn clamp(value: f32, min: f32, max: f32) -> f32 {
+fn clamp(value: f64, min: f64, max: f64) -> f64 {
     if value < min {
         min
     } else {
@@ -57,38 +57,37 @@ pub enum UnaryOp {
     Reciprocal,
     Sign,
     Squeeze,
-    LeakyRelu(f32),
-    Add(f32),
-    SubtractFrom(f32),
-    Multiply(f32),
-    DivideInto(f32),
-    Minimum(f32),
-    Maximum(f32),
+    LeakyRelu(f64),
+    Add(f64),
+    SubtractFrom(f64),
+    Multiply(f64),
+    DivideInto(f64),
+    Minimum(f64),
+    Maximum(f64),
     ConstantRangeChoice {
-        min_inclusive: f32,
-        max_exclusive: f32,
-        inside: f32,
-        outside: f32,
+        min_inclusive: f64,
+        max_exclusive: f64,
+        inside: f64,
+        outside: f64,
     },
     Clamp {
-        min: f32,
-        max: f32,
+        min: f64,
+        max: f64,
     },
 }
 // One expression definition for scalar dispatch and specialized bulk loops.
 macro_rules! unary_apply {
-    ($operation:expr, $value:expr, $bulk:expr) => {{
+    ($operation:expr, $value:expr) => {{
         let value = $value;
-        let bulk = $bulk;
         match $operation {
             Self::Abs => value.abs(),
             Self::Negate => -value,
             Self::Square => value * value,
             Self::Cube => value * value * value,
-            Self::Sqrt => (value as f64).sqrt() as f32,
-            Self::Log => crate::jmath::log(value as f64) as f32,
-            Self::PowerBase(base) => java_power(base, value as f64) as f32,
-            Self::PowerExponent(exponent) => java_power(value as f64, exponent) as f32,
+            Self::Sqrt => value.sqrt(),
+            Self::Log => crate::jmath::log(value),
+            Self::PowerBase(base) => java_power(base, value),
+            Self::PowerExponent(exponent) => java_power(value, exponent),
             Self::Reciprocal => 1.0 / value,
             Self::Sign => {
                 if value == 0.0 || value.is_nan() {
@@ -112,20 +111,8 @@ macro_rules! unary_apply {
             Self::SubtractFrom(left) => left - value,
             Self::Multiply(right) => value * right,
             Self::DivideInto(left) => left / value,
-            Self::Minimum(right) => {
-                if bulk {
-                    if right < value { right } else { value }
-                } else {
-                    java_min(value, right)
-                }
-            }
-            Self::Maximum(right) => {
-                if bulk {
-                    if right > value { right } else { value }
-                } else {
-                    java_max(value, right)
-                }
-            }
+            Self::Minimum(right) => java_min(value, right),
+            Self::Maximum(right) => java_max(value, right),
             Self::Clamp { min, max } => clamp(value, min, max),
             Self::ConstantRangeChoice {
                 min_inclusive,
@@ -143,12 +130,12 @@ macro_rules! unary_apply {
     }};
 }
 impl UnaryOp {
-    pub(super) fn apply(self, value: f32, bulk: bool) -> f32 {
-        unary_apply!(self, value, bulk)
+    pub(super) fn apply(self, value: f64) -> f64 {
+        unary_apply!(self, value)
     }
     /// Dispatch once per volume so each loop has one fixed arithmetic operation.
     /// Keep the scalar expression shared, including the bulk min/max behavior.
-    fn apply_bulk(self, buffer: &mut [f32]) {
+    fn apply_bulk(self, buffer: &mut [f64]) {
         // Specialization can reverse which NaN operand supplies the payload.
         // Retain the original dispatch for non-finite constant operands.
         let non_finite = match self {
@@ -176,14 +163,14 @@ impl UnaryOp {
         };
         if non_finite {
             for value in buffer {
-                *value = self.apply(*value, true);
+                *value = self.apply(*value);
             }
             return;
         }
         macro_rules! apply {
             ($operation:expr) => {
                 for value in buffer {
-                    *value = unary_apply!($operation, *value, true);
+                    *value = unary_apply!($operation, *value);
                 }
             };
         }
@@ -231,15 +218,15 @@ impl DensitySampler for UnarySampler {
         &self,
         context: &mut SamplerContext,
         position: [i32; 3],
-    ) -> Result<f32, SampleError> {
+    ) -> Result<f64, SampleError> {
         Ok(self
             .operation
-            .apply(self.input.sample_value(context, position)?, false))
+            .apply(self.input.sample_value(context, position)?))
     }
     fn sample_volume(
         &self,
         context: &mut SamplerContext,
-        buffer: &mut [f32],
+        buffer: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         check_buffer(buffer, volume)?;
@@ -257,33 +244,21 @@ pub enum BinaryOp {
     Subtract,
     Multiply,
     Divide,
-    Minimum { right_min: f32 },
-    Maximum { right_max: f32 },
+    Minimum { right_min: f64 },
+    Maximum { right_max: f64 },
 }
 impl BinaryOp {
-    fn apply(self, left: f32, right: f32, bulk: bool) -> f32 {
+    fn apply(self, left: f64, right: f64) -> f64 {
         match self {
             Self::Add => left + right,
             Self::Subtract => left - right,
             Self::Multiply => left * right,
             Self::Divide => left / right,
-            Self::Minimum { .. } => {
-                if bulk {
-                    if right < left { right } else { left }
-                } else {
-                    java_min(left, right)
-                }
-            }
-            Self::Maximum { .. } => {
-                if bulk {
-                    if right > left { right } else { left }
-                } else {
-                    java_max(left, right)
-                }
-            }
+            Self::Minimum { .. } => java_min(left, right),
+            Self::Maximum { .. } => java_max(left, right),
         }
     }
-    fn apply_bulk(self, buffer: &mut [f32], right: &[f32]) {
+    fn apply_bulk(self, buffer: &mut [f64], right: &[f64]) {
         macro_rules! apply {
             ($operation:expr) => {
                 for (left, &right) in buffer.iter_mut().zip(right) {
@@ -296,8 +271,8 @@ impl BinaryOp {
             Self::Subtract => apply!(|left, right| left - right),
             Self::Multiply => apply!(|left, right| left * right),
             Self::Divide => apply!(|left, right| left / right),
-            Self::Minimum { .. } => apply!(|left, right| if right < left { right } else { left }),
-            Self::Maximum { .. } => apply!(|left, right| if right > left { right } else { left }),
+            Self::Minimum { .. } => apply!(java_min),
+            Self::Maximum { .. } => apply!(java_max),
         }
     }
 }
@@ -312,33 +287,77 @@ impl DensitySampler for BinarySampler {
         &self,
         context: &mut SamplerContext,
         position: [i32; 3],
-    ) -> Result<f32, SampleError> {
+    ) -> Result<f64, SampleError> {
         let left = self.left.sample_value(context, position)?;
         match self.operation {
+            // 1.21.5 Ap2.compute: MUL returns +0.0 for a zero left operand
+            // without computing the right side.
             BinaryOp::Multiply | BinaryOp::Divide if left == 0.0 => return Ok(0.0),
-            BinaryOp::Minimum { right_min } if left <= right_min => return Ok(left),
-            BinaryOp::Maximum { right_max } if left >= right_max => return Ok(left),
+            // 1.21.5 Ap2.compute uses strict comparisons against the right
+            // child's declared range; equality still evaluates the right side.
+            BinaryOp::Minimum { right_min } if left < right_min => return Ok(left),
+            BinaryOp::Maximum { right_max } if left > right_max => return Ok(left),
             _ => {}
         }
         Ok(self
             .operation
-            .apply(left, self.right.sample_value(context, position)?, false))
+            .apply(left, self.right.sample_value(context, position)?))
     }
     fn sample_volume(
         &self,
         context: &mut SamplerContext,
-        buffer: &mut [f32],
+        buffer: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         check_exact_buffer(buffer, volume)?;
         // Vanilla reads a volume-sized temporary through every output index.
         // Restrict this API to the valid equal-size case before invoking children.
         self.left.sample_volume(context, buffer, volume)?;
-        context.with_buffer(volume.size(), |context, right| {
-            self.right.sample_volume(context, right, volume)?;
-            self.operation.apply_bulk(buffer, right);
-            Ok(())
-        })
+        match self.operation {
+            BinaryOp::Add => context.with_buffer(volume.size(), |context, right| {
+                self.right.sample_volume(context, right, volume)?;
+                for (left, &right) in buffer.iter_mut().zip(&*right) {
+                    *left += right;
+                }
+                Ok(())
+            }),
+            // 1.21.5 Ap2.fillArray computes MUL, MIN and MAX right operands
+            // per index through compute(), after the left fillArray.
+            BinaryOp::Multiply => visit(volume, |index, position| {
+                let left = buffer[index];
+                buffer[index] = if left == 0.0 {
+                    0.0
+                } else {
+                    left * self.right.sample_value(context, position)?
+                };
+                Ok(())
+            }),
+            BinaryOp::Minimum { right_min } => visit(volume, |index, position| {
+                let left = buffer[index];
+                buffer[index] = if left < right_min {
+                    left
+                } else {
+                    java_min(left, self.right.sample_value(context, position)?)
+                };
+                Ok(())
+            }),
+            BinaryOp::Maximum { right_max } => visit(volume, |index, position| {
+                let left = buffer[index];
+                buffer[index] = if left > right_max {
+                    left
+                } else {
+                    java_max(left, self.right.sample_value(context, position)?)
+                };
+                Ok(())
+            }),
+            BinaryOp::Subtract | BinaryOp::Divide => {
+                context.with_buffer(volume.size(), |context, right| {
+                    self.right.sample_volume(context, right, volume)?;
+                    self.operation.apply_bulk(buffer, right);
+                    Ok(())
+                })
+            }
+        }
     }
 }
 
@@ -347,8 +366,8 @@ mod bulk_tests {
     use super::*;
 
     #[inline(never)]
-    fn dispatched_reference(operation: UnaryOp, value: f32) -> f32 {
-        operation.apply(value, true)
+    fn dispatched_reference(operation: UnaryOp, value: f64) -> f64 {
+        operation.apply(value)
     }
 
     #[test]
@@ -364,7 +383,7 @@ mod bulk_tests {
             UnaryOp::Sign,
             UnaryOp::Squeeze,
         ];
-        for factor in [0.0, -0.0, 0.5, -1.0, f32::INFINITY, f32::NAN] {
+        for factor in [0.0, -0.0, 0.5, -1.0, f64::INFINITY, f64::NAN] {
             operations.extend([
                 UnaryOp::LeakyRelu(factor),
                 UnaryOp::Add(factor),
@@ -391,34 +410,34 @@ mod bulk_tests {
                 UnaryOp::PowerExponent(exponent),
             ]);
         }
-        let mut values: Vec<f32> = [
+        let mut values: Vec<f64> = [
             0,
-            0x8000_0000,
+            0x8000_0000_0000_0000,
             1,
-            0x8000_0001,
-            0x007f_ffff,
-            0x0080_0000,
-            0x3f00_0000,
-            0xbf00_0000,
-            0x3f80_0000,
-            0xbf80_0000,
-            0x7f7f_ffff,
-            0xff7f_ffff,
-            0x7f80_0000,
-            0xff80_0000,
-            0x7fc0_0000,
-            0x7fa0_0001,
-            0xffc0_1234,
+            0x8000_0000_0000_0001,
+            0x000f_ffff_ffff_ffff,
+            0x0010_0000_0000_0000,
+            0x3fe0_0000_0000_0000,
+            0xbfe0_0000_0000_0000,
+            0x3ff0_0000_0000_0000,
+            0xbff0_0000_0000_0000,
+            0x7fef_ffff_ffff_ffff,
+            0xffef_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+            0xfff0_0000_0000_0000,
+            0x7ff8_0000_0000_0000,
+            0x7ff4_0000_0000_0001,
+            0xfff8_0000_0000_1234,
         ]
         .into_iter()
-        .map(f32::from_bits)
+        .map(f64::from_bits)
         .collect();
-        let mut bits = 0x484f_5249u32;
+        let mut bits = 0x484f_5249_5f464c54u64;
         for _ in 0..4096 {
             bits ^= bits << 13;
-            bits ^= bits >> 17;
-            bits ^= bits << 5;
-            values.push(f32::from_bits(bits));
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            values.push(f64::from_bits(bits));
         }
         for operation in operations {
             for length in [0, 1, 3, 16, 257, values.len()] {
@@ -437,47 +456,153 @@ mod bulk_tests {
     }
 
     #[inline(never)]
-    fn dispatched_binary_reference(operation: BinaryOp, left: f32, right: f32) -> f32 {
-        operation.apply(left, right, true)
+    fn dispatched_binary_reference(operation: BinaryOp, left: f64, right: f64) -> f64 {
+        operation.apply(left, right)
+    }
+
+    #[test]
+    fn unary_min_max_use_java_math_semantics_in_scalar_and_bulk() {
+        let values = [
+            0.0_f64,
+            -0.0,
+            1.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for constant in values {
+            for operation in [UnaryOp::Minimum(constant), UnaryOp::Maximum(constant)] {
+                for value in values {
+                    let expected = match operation {
+                        UnaryOp::Minimum(_) => java_min(value, constant),
+                        UnaryOp::Maximum(_) => java_max(value, constant),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(operation.apply(value).to_bits(), expected.to_bits());
+                    let mut bulk = [value];
+                    operation.apply_bulk(&mut bulk);
+                    assert_eq!(bulk[0].to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_binary_shortcuts_skip_or_evaluate_the_right_side() {
+        #[derive(Debug)]
+        struct Counted {
+            value: f64,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl DensitySampler for Counted {
+            fn sample_value(
+                &self,
+                _: &mut SamplerContext,
+                _: [i32; 3],
+            ) -> Result<f64, SampleError> {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(self.value)
+            }
+        }
+        let mut context = SamplerContext::default();
+        let multiply = |left: f64, right: f64| {
+            let counted = Arc::new(Counted {
+                value: right,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let sampler = BinarySampler {
+                left: Arc::new(ConstantSampler(left)),
+                right: counted.clone(),
+                operation: BinaryOp::Multiply,
+            };
+            (sampler, counted)
+        };
+        let (sampler, right) = multiply(-0.0, f64::NAN);
+        assert_eq!(
+            sampler
+                .sample_value(&mut context, [0; 3])
+                .unwrap()
+                .to_bits(),
+            0
+        );
+        assert_eq!(right.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let (sampler, right) = multiply(2.0, 3.0);
+        assert_eq!(sampler.sample_value(&mut context, [0; 3]), Ok(6.0));
+        assert_eq!(right.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        for (kind, right_bound, left, evaluate) in [
+            (0, 1.0, 0.0, false),
+            (0, 1.0, 1.0, true),
+            (0, 1.0, 0.5, false),
+            (1, 1.0, 2.0, false),
+            (1, 1.0, 1.0, true),
+            (1, 1.0, 1.5, false),
+        ] {
+            let counted = Arc::new(Counted {
+                value: -0.0,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let operation = if kind == 0 {
+                BinaryOp::Minimum {
+                    right_min: right_bound,
+                }
+            } else {
+                BinaryOp::Maximum {
+                    right_max: right_bound,
+                }
+            };
+            let sampler = BinarySampler {
+                left: Arc::new(ConstantSampler(left)),
+                right: counted.clone(),
+                operation,
+            };
+            sampler.sample_value(&mut context, [0; 3]).unwrap();
+            assert_eq!(
+                counted.calls.load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(evaluate),
+                "kind {kind}, left {left}, bound {right_bound}"
+            );
+        }
     }
 
     #[test]
     fn fixed_binary_loops_preserve_float_bits() {
         let edges = [
             0,
-            0x8000_0000,
+            0x8000_0000_0000_0000,
             1,
-            0x8000_0001,
-            0x007f_ffff,
-            0x0080_0000,
-            0x3f80_0000,
-            0xbf80_0000,
-            0x7f7f_ffff,
-            0xff7f_ffff,
-            0x7f80_0000,
-            0xff80_0000,
-            0x7fc0_0000,
-            0x7fa0_0001,
-            0xffc0_1234,
+            0x8000_0000_0000_0001,
+            0x000f_ffff_ffff_ffff,
+            0x0010_0000_0000_0000,
+            0x3ff0_0000_0000_0000,
+            0xbff0_0000_0000_0000,
+            0x7fef_ffff_ffff_ffff,
+            0xffef_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+            0xfff0_0000_0000_0000,
+            0x7ff8_0000_0000_0000,
+            0x7ff4_0000_0000_0001,
+            0xfff8_0000_0000_1234,
         ];
         let mut left = Vec::new();
         let mut right = Vec::new();
         for a in edges {
             for b in edges {
-                left.push(f32::from_bits(a));
-                right.push(f32::from_bits(b));
+                left.push(f64::from_bits(a));
+                right.push(f64::from_bits(b));
             }
         }
-        let mut bits = 0x484f_5249u32;
+        let mut bits = 0x484f_5249_5f464c54u64;
         for _ in 0..8192 {
             bits ^= bits << 13;
-            bits ^= bits >> 17;
-            bits ^= bits << 5;
-            left.push(f32::from_bits(bits));
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            left.push(f64::from_bits(bits));
             bits ^= bits << 13;
-            bits ^= bits >> 17;
-            bits ^= bits << 5;
-            right.push(f32::from_bits(bits));
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            right.push(f64::from_bits(bits));
         }
         for operation in [
             BinaryOp::Add,
@@ -485,10 +610,10 @@ mod bulk_tests {
             BinaryOp::Multiply,
             BinaryOp::Divide,
             BinaryOp::Minimum {
-                right_min: f32::NEG_INFINITY,
+                right_min: f64::NEG_INFINITY,
             },
             BinaryOp::Maximum {
-                right_max: f32::INFINITY,
+                right_max: f64::INFINITY,
             },
         ] {
             for length in [0, 1, 3, 16, 257, left.len()] {

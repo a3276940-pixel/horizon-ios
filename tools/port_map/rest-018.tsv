@@ -81,11 +81,11 @@ ServerTextFilter.getURLConnection	skip:service		text filter / notification servi
 ServerTextFilter.PlayerContext.processMessageBundle	skip:service		text filter / notification service: the LAN host wires no such service
 ServerTextFilter.PlayerContext.processStreamMessage	skip:service		text filter / notification service: the LAN host wires no such service
 PrepareSpawnTask.start	port	crates/horizon-client/src/game/lan.rs::Game::lan_guest_joined	gap: minor: no wait for the spawn chunks; the saved state is applied and a new player is placed by server_player_spawn
-PrepareSpawnTask.tick	missing		minor: no spawn-chunk wait before a joining player is placed (see Preparing.tick)
+PrepareSpawnTask.tick	skip:java		26.3-only: absent in 1.21.5; no spawn-chunk wait before a joining player is placed (see Preparing.tick)
 PrepareSpawnTask.spawnPlayer	inline	crates/horizon-client/src/game/lan.rs::Game::lan_guest_joined	the load and the placement run here, through place_new_player
 PrepareSpawnTask.keepAlive	skip:other		no preparing state to hold spawn chunks for
 PrepareSpawnTask.close	skip:other		no preparing state to cancel
-PrepareSpawnTask.Preparing.tick	missing		minor: no spawn-chunk load (radius 3) and no LOAD_PLAYER_CHUNKS progress before the join
+PrepareSpawnTask.Preparing.tick	skip:java		26.3-only: absent in 1.21.5; no spawn-chunk load (radius 3) or LOAD_PLAYER_CHUNKS progress before the join
 PrepareSpawnTask.Ready.keepAlive	skip:other		no waiting state to hold spawn chunks for
 PrepareSpawnTask.Ready.spawn	port	crates/horizon-client/src/lan/hub.rs::Hub::place_new_player	the saved state is loaded in lan_guest_joined; placeNewPlayer is here
 ServerResourcePackConfigurationTask.start	port	crates/horizon-client/src/lan/conn.rs::offer_pack	sends ResourcePackPush; the answer is awaited

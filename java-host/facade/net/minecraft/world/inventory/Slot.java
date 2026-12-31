@@ -24,6 +24,7 @@ public class Slot {
     public ItemStack remove(int n) { return this.container.removeItem(this.slot, n); }
     public boolean mayPlace(ItemStack s) { return true; }
     public boolean mayPickup(Player p) { return true; }
+    public void onTake(Player p, ItemStack s) { this.setChanged(); }
     public boolean isActive() { return true; }
     public int getContainerSlot() { return this.slot; }
     public ItemStack safeInsert(ItemStack s) { return this.safeInsert(s, s.getCount()); }

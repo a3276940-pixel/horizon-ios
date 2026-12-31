@@ -8,7 +8,6 @@ use std::{collections::BTreeSet, fmt, io};
 #[derive(Clone, Copy)]
 struct State {
     climbable: bool,
-    glide_through: bool,
     open_trapdoor: Option<u8>,
     ladder: Option<u8>,
 }
@@ -33,9 +32,8 @@ impl<'r> ClimbingRegistry<'r> {
         registry: &'r BlockRegistry,
         trapdoors: &BTreeSet<String>,
         climbable: &BTreeSet<String>,
-        glide_through: &BTreeSet<String>,
     ) -> io::Result<Self> {
-        for names in [trapdoors, climbable, glide_through] {
+        for names in [trapdoors, climbable] {
             if names.iter().any(|n| registry.default_state(n).is_none()) {
                 return Err(invalid("unknown climbing block member"));
             }
@@ -56,7 +54,6 @@ impl<'r> ClimbingRegistry<'r> {
             };
             states.push(State {
                 climbable: climbable.contains(&s.name),
-                glide_through: glide_through.contains(&s.name),
                 open_trapdoor,
                 ladder: if s.name == "minecraft:ladder" {
                     Some(facing.ok_or_else(|| invalid("invalid climbing facing"))?)
@@ -85,7 +82,6 @@ pub trait ClimbingWorld {
     fn is_spectator(&mut self) -> Result<bool, Self::Error>;
     fn block_position(&mut self) -> Result<BlockPos, Self::Error>;
     fn in_block_state(&mut self) -> Result<BlockStateId, Self::Error>;
-    fn is_fall_flying(&mut self) -> Result<bool, Self::Error>;
     fn block_state(&mut self, position: BlockPos) -> Result<BlockStateId, Self::Error>;
     fn set_last_climbable_position(&mut self, position: BlockPos);
 }
@@ -105,6 +101,7 @@ impl<E: fmt::Display> fmt::Display for ClimbingError<E> {
 impl<E: std::error::Error + 'static> std::error::Error for ClimbingError<E> {}
 /// Failed/negative queries retain the existing last-climbable position. Only a
 /// positive result overwrites it, using the position captured before state reads.
+/// 1.21.5 has no gliding exception: a gliding entity on a climbable still climbs.
 pub fn on_climbable<W: ClimbingWorld>(
     world: &mut W,
     registry: &ClimbingRegistry<'_>,
@@ -117,9 +114,6 @@ pub fn on_climbable<W: ClimbingWorld>(
     let state = registry
         .state(world.in_block_state().map_err(World)?)
         .map_err(Data)?;
-    if world.is_fall_flying().map_err(World)? && state.glide_through {
-        return Ok(false);
-    }
     let climbable = if state.climbable {
         true
     } else if let Some(facing) = state.open_trapdoor {
@@ -191,9 +185,6 @@ mod tests {
         fn in_block_state(&mut self) -> Result<BlockStateId, Infallible> {
             Ok(self.inside)
         }
-        fn is_fall_flying(&mut self) -> Result<bool, Infallible> {
-            Ok(false)
-        }
         fn block_state(&mut self, _: BlockPos) -> Result<BlockStateId, Infallible> {
             Ok(self.below)
         }
@@ -223,7 +214,7 @@ mod tests {
             "mod:odd",
         ]);
         let empty = BTreeSet::new();
-        let climbing = ClimbingRegistry::new(&registry, &tagged, &empty, &empty)
+        let climbing = ClimbingRegistry::new(&registry, &tagged, &empty)
             .expect("a tag member that is not a trapdoor must not stop the start");
 
         // The real trapdoor still climbs, and only open over a ladder facing the same way.
@@ -244,7 +235,7 @@ mod tests {
         // `open`; `mod:odd` has `open` but no `facing`; `mod:pier` has neither.
         for name in ["mod:bridge", "mod:odd", "mod:pier"] {
             let tagged = names(&[name]);
-            assert!(ClimbingRegistry::new(&registry, &tagged, &empty, &empty).is_ok());
+            assert!(ClimbingRegistry::new(&registry, &tagged, &empty).is_ok());
         }
     }
 }

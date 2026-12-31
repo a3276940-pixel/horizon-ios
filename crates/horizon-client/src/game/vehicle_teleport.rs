@@ -85,7 +85,11 @@ impl Game<'_> {
 
     /// `AbstractMinecart.getDismountLocationForPassenger` of `cart` (which need
     /// not be in the cart list: the one being ticked) for the standing `rider`.
-    pub(super) fn cart_dismount_point_of(&self, cart: &super::minecarts::Minecart, rider: &horizon_client::mobs::Mob) -> Vec3 {
+    pub(super) fn cart_dismount_point_of(
+        &self,
+        cart: &super::minecarts::Minecart,
+        rider: &horizon_client::mobs::Mob,
+    ) -> Vec3 {
         use horizon_core::geometry::Aabb;
         let direction =
             (f64::from(cart.yaw) / 90.0 + 0.5).floor() as i32 + if cart.flipped { 3 } else { 1 };
@@ -263,10 +267,32 @@ impl Game<'_> {
                 game.snap_mob_passengers(root);
             }
             game.prepare_vehicle_transition(root);
-            game.teleport_to_in_level(target, at, rotation, turn_riders);
             let mounts: Vec<_> = game.mobs.iter().map(|m| (m.id, m.extra.mount)).collect();
             let tree = super::persist::vehicle_tree(root, &mounts);
-            let tag = game.vehicle_tree_nbt(root).ok_or("missing vehicle tree")?;
+            let source_id = source.id();
+            let destination_id = destination.id();
+            // The whole tree leaves the source level and is loaded afresh under
+            // new ids in the destination: snapshot every old entity for the
+            // removal hook recorded once the tree is actually removed.
+            let old_tree: Vec<(u32, Option<[f64; 3]>)> = tree
+                .iter()
+                .map(|&id| {
+                    let pos = if let Some(m) = game.mobs.iter().find(|m| m.id == id) {
+                        Some([m.position.x, m.position.y, m.position.z])
+                    } else if let Some(b) = game.boats.iter().find(|b| b.id == id) {
+                        Some([b.position.x, b.position.y, b.position.z])
+                    } else if let Some(c) = game.carts.iter().find(|c| c.id == id) {
+                        Some([c.position.x, c.position.y, c.position.z])
+                    } else {
+                        None
+                    };
+                    (id, pos)
+                })
+                .collect();
+            game.teleport_to_in_level(target, at, rotation, turn_riders);
+            let tag = game
+                .vehicle_tree_nbt_moving(root)
+                .ok_or("missing vehicle tree")?;
             let kind = horizon_client::entity_nbt::kind(&tag).ok_or("missing vehicle type")?;
             let uuid = horizon_client::entity_nbt::uuid(&tag);
             let mut players = Vec::new();
@@ -299,6 +325,16 @@ impl Game<'_> {
                 .into_iter()
                 .map(|(conn, at, rotation, mount)| (conn, at, rotation, game.uuid_for(mount)))
                 .collect();
+            for (id, pos) in old_tree {
+                super::server_mods::lifetime::on_remove(
+                    id,
+                    source_id,
+                    horizon_server_mods::tis_lifetime::RemovalReason::TransDimension(Some(
+                        destination_id.to_owned(),
+                    )),
+                    pos,
+                );
+            }
             game.mobs.retain(|m| !tree.contains(&m.id));
             game.boats.retain(|b| !tree.contains(&b.id));
             game.carts.retain(|c| !tree.contains(&c.id));
@@ -312,32 +348,52 @@ impl Game<'_> {
             // retaining navigation paths or goals from the old level.
             game.load_listed(&kind, uuid, game.level.player_uuid, tag)
                 .map_err(|_| "could not restore vehicle tree")?;
-            // AbstractHorse.addPassenger snaps a reattached passenger to the
-            // new horse's getViewYRot(0) / getViewXRot(0). A fresh living
-            // entity's previous head yaw is still zero, before its first tick.
             let new_root = uuid
                 .and_then(|uuid| game.vehicle_by_uuid(uuid))
                 .ok_or("restored vehicle is missing")?;
             let mounts: Vec<_> = game.mobs.iter().map(|m| (m.id, m.extra.mount)).collect();
             let restored = super::persist::vehicle_tree(new_root, &mounts);
-            let horses: Vec<_> = game
-                .mobs
-                .iter()
-                .filter(|m| restored.contains(&m.id) && is_horse(m.species()))
-                .map(|m| (m.id, m.head_pitch))
-                .collect();
-            for (horse, pitch) in horses {
-                for rider in game
-                    .mobs
-                    .iter_mut()
-                    .filter(|m| m.extra.mount == Some(horse))
-                {
-                    rider.yaw = 0.0;
-                    rider.previous_yaw = 0.0;
-                    rider.head_pitch = pitch;
-                    rider.previous_head_pitch = pitch;
+            // Every reloaded tree entity spawned in the destination, from the
+            // source dimension.
+            let spawn_reason = horizon_server_mods::tis_lifetime::SpawnReason::TransDimension(Some(
+                source_id.to_owned(),
+            ));
+            for &id in &restored {
+                if let Some(m) = game.mobs.iter().find(|m| m.id == id) {
+                    let pos = [m.position.x, m.position.y, m.position.z];
+                    let name = super::server_mods::lifetime::mob_spawn_name(m);
+                    super::server_mods::lifetime::on_mob_spawn(
+                        id,
+                        &m.kind.id,
+                        destination_id,
+                        spawn_reason.clone(),
+                        Some(pos),
+                        m.persistent,
+                        horizon_client::mobs::ai::requires_custom_persistence(m),
+                        name.as_deref(),
+                    );
+                } else if let Some(b) = game.boats.iter().find(|b| b.id == id) {
+                    let kind = b.entity_type();
+                    super::server_mods::lifetime::on_spawn(
+                        id,
+                        kind.as_str(),
+                        destination_id,
+                        spawn_reason.clone(),
+                        Some([b.position.x, b.position.y, b.position.z]),
+                    );
+                } else if let Some(c) = game.carts.iter().find(|c| c.id == id) {
+                    super::server_mods::lifetime::on_spawn(
+                        id,
+                        c.kind.id(),
+                        destination_id,
+                        spawn_reason.clone(),
+                        Some([c.position.x, c.position.y, c.position.z]),
+                    );
                 }
             }
+            // The riders keep the rotation `teleport_to_in_level` saved for
+            // them in the tree (`calculatePassengerTransition`): vanilla's
+            // reload does not reset a passenger's yaw or head pitch.
             for (conn, at, rotation, mount) in players {
                 game.level_teleports
                     .push(super::server_travel::LevelTeleport {

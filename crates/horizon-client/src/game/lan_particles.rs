@@ -215,6 +215,28 @@ pub(super) fn send_hub_level_particles(
     }
 }
 
+/// A `ClientboundLevelParticlesPacket` of one particle at `at`, at rest: the
+/// `pathfinding` logger's visualizer draws one of these per path point and at
+/// the target (`ServerLevel.sendParticles` with count 0, no spread). `hub` is
+/// the hub of the host (not `self.lan`, which may be taken for a guest's turn).
+pub(in crate::game) fn single_particle_packet(
+    hub: &Hub,
+    options: &ParticleOptions,
+    at: [f64; 3],
+) -> Option<C> {
+    let particle = Game::hub_particle(hub, options, None)?;
+    Some(C::LevelParticles(play::LevelParticles {
+        particle,
+        override_limiter: false,
+        always_show: false,
+        pos: at,
+        dist: [0.0; 3],
+        max_speed: [0.0; 3],
+        count: 0,
+        randomization: 0,
+    }))
+}
+
 impl Game<'_> {
     /// `SonicBoom.tick` uses `ServerLevel.sendParticles` for each ray point.
     /// Keep the local event's rendering; connected players receive one at rest.

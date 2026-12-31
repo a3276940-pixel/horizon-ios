@@ -243,22 +243,21 @@ pub fn ghast_move_control(m: &mut Mob, w: &MobWorld) {
     // canReach: the swept box stays clear along the way.
     let b = m.bounds();
     let steps = len.ceil() as i32;
-    let clear = (1..=steps).all(|i| {
-        let f = f64::from(i) / f64::from(steps);
-        let d = Vec3::new(travel.x * f, travel.y * f, travel.z * f);
+    let unit = travel.normalize();
+    let clear = (1..steps).all(|i| {
+        let d = Vec3::new(
+            unit.x * f64::from(i),
+            unit.y * f64::from(i),
+            unit.z * f64::from(i),
+        );
         w.no_collision(Aabb::new(
             b.min_position().add_vector(d),
             b.max_position().add_vector(d),
         ))
     });
     if clear {
-        // FLYING_SPEED 0.06 * 5 / 3.
-        let speed = 0.06 * 5.0 / 3.0;
-        m.velocity = m.velocity.add_vector(Vec3::new(
-            travel.x / len * speed,
-            travel.y / len * speed,
-            travel.z / len * speed,
-        ));
+        // `GhastMoveControl`: `getDeltaMovement().add(movement.scale(0.1))`.
+        m.velocity = m.velocity.add_vector(unit.scale(0.1));
     } else {
         m.ai.mov.operation = Operation::Wait;
     }
@@ -362,11 +361,14 @@ impl Goal for GhastShoot {
             if self.charge == 10 {
                 // LevelEvent 1015: the warning cry, its pitch the client's.
                 if !m.silent {
-                    cx.events.push(MobEvent::LevelEventSound {
-                        sound: "entity.ghast.warn",
-                        at: m.center(),
-                        volume: 10.0,
-                        spread: 0.2,
+                    cx.events.push(MobEvent::LevelEvent {
+                        id: 1015,
+                        pos: [
+                            m.position.x.floor() as i32,
+                            m.position.y.floor() as i32,
+                            m.position.z.floor() as i32,
+                        ],
+                        data: 0,
                     });
                 }
             }
@@ -382,11 +384,14 @@ impl Goal for GhastShoot {
                 ];
                 // LevelEvent 1016: the shot, its pitch the client's.
                 if !m.silent {
-                    cx.events.push(MobEvent::LevelEventSound {
-                        sound: "entity.ghast.shoot",
-                        at: m.center(),
-                        volume: 10.0,
-                        spread: 0.2,
+                    cx.events.push(MobEvent::LevelEvent {
+                        id: 1016,
+                        pos: [
+                            m.position.x.floor() as i32,
+                            m.position.y.floor() as i32,
+                            m.position.z.floor() as i32,
+                        ],
+                        data: 0,
                     });
                 }
                 let start = Vec3::new(

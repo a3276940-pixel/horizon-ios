@@ -5,7 +5,10 @@ Minecraft target may differ from this 1.21.5 port. Pages that name 26.3 describe
 behavior or historical port context; they are not 1.21.5 specifications unless explicitly
 validated for this branch. For the port's current evidence and acceptance criteria, see
 [Horizon on Minecraft 1.21.5](port-1.21.5.md#parity-status-and-acceptance) and its dated
-[differential results](../../horizon-1.21.5-data/parity-1215.md).
+[differential results](../../horizon-1.21.5-data/parity-1215.md). The 1.21.5 port pages are
+[Horizon on Minecraft 1.21.5](port-1.21.5.md),
+[World generation on 1.21.5](port-1.21.5-worldgen.md) and the
+[Java parity oracle audit](port-1.21.5-oracles.md).
 
 To play, use [the launcher](../launcher/README.md); the project site is [playhorizon.dev](https://playhorizon.dev). These pages are for developers. What is being done now and next, the work board and how to help: [the hub](https://playhorizon.dev/hub) ([ROADMAP.md](../ROADMAP.md), [roadmap/README.md](../roadmap/README.md) for keeping it current).
 
@@ -29,7 +32,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 - [Extras](extras.md): optional zoom, minimap, FPS and keystroke overlays and auto-reconnect, all off by default.
 - [Narrator](narrator.md): vanilla's text-to-speech (Ctrl+B): the voices per platform, how screens record what they narrate, `horizon-ctl narration`, and where it still differs from vanilla.
 - [Shader packs](shaders.md): Horizon's own WGSL shader packs, how to make and check one (`horizon-shader`).
-- [Mods](mods.md): content mods (data) and native mods (Rust), how to make, install and publish them. [Native mods](native-mods.md): how the launcher builds them. [Native hook points modelled on NeoForge](native-hooks-neoforge.md): the proposal for new hooks.
+- [Mods](mods.md): content mods (data) and native mods (Rust), how to make, install and publish them. [Native mods](native-mods.md): how the launcher builds them. [Native hook points modelled on NeoForge](native-hooks-neoforge.md): the proposal for new hooks. [Java/Fabric mod host](java-mod-host.md): running standalone Fabric client jars (MaLiLib, MiniHUD, Litematica, …) in an embedded JVM over a versioned facade.
 - [Upgrading a 26.2 data pack](datapack-upgrade.md): `horizon-port-pack upgrade-datapack` rewrites a 26.2 worldgen pack in 26.3's formats, and how the rewrite is checked against vanilla.
 - [Modpacks](modpacks.md): porting whole packs (ATM10 and smaller): import, inventory, carry-over, an agent per mod with a harness against the Java original, coverage, and how "10x" is measured.
 - [Launcher](../launcher/README.md): installs, updates and starts builds; its CLI and MCP server; releasing it.

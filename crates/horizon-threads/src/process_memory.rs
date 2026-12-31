@@ -62,6 +62,54 @@ pub fn resident_bytes() -> Option<u64> {
     None
 }
 
+/// The machine's total physical memory, in bytes (the `Mem:` line's
+/// denominator in F3's system information).
+#[cfg(windows)]
+pub fn total_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: all-zero is a valid value of this plain C struct, its length is set as the call
+    // requires, and the call only writes into it.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys)
+    }
+}
+
+/// The machine's total physical memory, in bytes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn total_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// The machine's total physical memory, in bytes.
+#[cfg(target_os = "macos")]
+pub fn total_bytes() -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `name` is a nul-terminated static string, and the kernel writes
+    // at most `size` bytes into `value`.
+    let ok = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut value).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        ) == 0
+    };
+    ok.then_some(value)
+}
+
+/// The machine's total physical memory, in bytes: not known on this system.
+#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+pub fn total_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(all(test, any(windows, target_os = "linux", target_vendor = "apple")))]
 mod tests {
     use super::*;
@@ -77,5 +125,12 @@ mod tests {
             during >= before + SIZE as u64 / 2,
             "{before} then {during} bytes"
         );
+    }
+
+    #[test]
+    fn total_memory_is_above_the_process() {
+        let total = total_bytes().unwrap();
+        assert!(total > 0);
+        assert!(total >= resident_bytes().unwrap());
     }
 }

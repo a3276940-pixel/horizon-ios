@@ -30,12 +30,12 @@ def corpus(info):
     def cell(state):return dict(seed['default'],state=state)
     def op(**kw):
         v=copy.deepcopy(seed);v.update(mode='registered',default=cell(air),cells={},eye=bits(.9),block_tag=0);v.update(kw);return v
-    def row(ops,player=False,order=(0,1,2)):return dict(ops=ops,player=player,order=order)
+    def row(ops,player=False,order=(0,1,2)):return dict(ops=ops,player=player,order=order,registered=True)
     for state in range(len(states)):
         for cells in [{'0 0 0':cell(state)},{'0 0 0':cell(water),'0 1 0':cell(state)}]:
             yield row([op(cells=cells),op(mode='apply',tag=0),op(mode='apply',tag=1),op(bounds=None),op(bounds=None)])
     special=[defaults['minecraft:'+n] for n in ['air','stone','water','lava','ice','frosted_ice','blue_ice','packed_ice','shulker_box','moving_piston','scaffolding','bamboo','oak_slab','powder_snow','pointed_dripstone']]
-    liquids=[i for i,s in enumerate(states) if s['id'] in ['minecraft:water','minecraft:lava']]
+    liquids=[i for i,s in enumerate(states) if s['Name'] in ['minecraft:water','minecraft:lava']]
     rng=random.Random(0x454e54524547464c)
     for _ in range(4000):
         ops=[]
@@ -67,11 +67,11 @@ def main():
     with (build/'inputs.txt').open('w') as output:
         for f in corpus(info):output.write(json.dumps(f,separators=(',',':'))+'\n');count+=1
     fixture_paths=[build/n for n in ['inputs.txt','facts.json','fluid-info.json','block-registry.nbt','cached-support.nbt','tags.json']];fixtures=base.source_hashes(fixture_paths)
-    run(['cargo','build','--locked','--release','-p','horizon-world','--example','world_probe'],'compile-rust');metadata=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'],cwd=lab.ROOT));binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe');run([binary,'entity_fluid_fixture',build],'rust');references=[]
+    run(['cargo','build','--locked','--profile','fast','-p','horizon-world','--example','world_probe'],'compile-rust');metadata=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'],cwd=lab.ROOT));binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe');run([binary,'entity_fluid_fixture',build],'rust');references=[]
     for side,jar in jars.items():
         java(side,side);matched=base.compare(build/(side+'.txt'),build/'rust.txt');references.append(dict(side=side,jar_sha256=lab.digest(jar,'sha256'),output_sha256=lab.digest(build/(side+'.txt'),'sha256'),matched_output_lines=matched));print(f'{side}: {matched:,} registered entity fluid output lines match Rust',flush=True)
     base.ensure_sources_unchanged(sources,tested);base.ensure_sources_unchanged(fixture_paths,fixtures)
-    report=dict(schema=1,minecraft=lock['minecraft']['version'],manifest_sha1=lock['minecraft']['manifest_sha1'],platform=platform.platform(),java=subprocess.check_output(['java','--version'],text=True).splitlines()[0],rustc=subprocess.check_output(['rustc','--version'],text=True).strip(),fixtures=count,registry_states=len(info['states']),sources_sha256=tested,fixtures_sha256=fixtures,rust_output_sha256=lab.digest(build/'rust.txt','sha256'),references=references,scope='Actual EntityFluidInteraction update and current application with registered contained fluids, native height/camera/current calculations and cached/dynamic block support. All registered states in immersed cells and above-eye support cells; mixed water/lava grids, ordered/reloaded tags, retained trackers, current velocities, callback mutations and failures. Chunk presence/section wet flags and cell storage are controlled; block entities are absent. Live chunk/entity lifecycle, fluid propagation and complete playable gameplay remain pending.')
+    report=dict(schema=1,minecraft=lock['minecraft']['version'],manifest_sha1=lock['minecraft']['manifest_sha1'],platform=platform.platform(),java=subprocess.check_output(['java','--version'],text=True).splitlines()[0],rustc=subprocess.check_output(['rustc','--version'],text=True).strip(),fixtures=count,registry_states=len(info['states']),sources_sha256=tested,fixtures_sha256=fixtures,rust_output_sha256=lab.digest(build/'rust.txt','sha256'),references=references,scope='Actual 1.21.5 Entity.updateFluidHeightAndDoFluidPushing(tag,speed), updateInWaterStateAndDoFluidPushing and updateFluidOnEyes over registered block-state fluid states, native height/flow and cached/dynamic block support. All registered states in immersed cells and above-eye support cells; mixed water/lava grids, fixture tag bindings, player/nonplayer classes, callback mutations and injected failures. 1.21.5 has no 26.3 EntityFluidInteraction trackers or current accumulators, so the legacy tracker/current field lines are replaced by the shared 1.21.5 schema (trackers 0, per-tag fluidHeight/eyes and final velocity). Chunk presence/section wet flags and cell storage are controlled; block entities are absent. Live chunk/entity lifecycle, fluid propagation and complete playable gameplay remain pending.')
     lab.write_json(report_path,report);print(f'Scoped registered entity fluid parity passed: {report_path}',flush=True)
 
 

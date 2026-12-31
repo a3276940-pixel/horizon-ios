@@ -76,6 +76,82 @@ fn encode_profile(profile: &ResolvedProfile) -> (Tag, serde_json::Value) {
     (Tag::compound(fields), json)
 }
 #[cfg(test)]
+mod debug_trace_tests {
+    use super::*;
+    use crate::game::{Audio, Options, Progress, Settings, load_resources};
+
+    /// `DebugCommand.Tracer.sendSystemMessage`: messages a traced function
+    /// line sends (`/say`, feedback, a direct system message) appear as
+    /// `[M]` lines at the message indent.
+    #[test]
+    fn traced_say_and_feedback_are_written_as_m_lines() {
+        let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let settings = Settings::default();
+        let loaded = load_resources(
+            root.clone(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            true,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+        let mut game = Game::new(
+            &loaded.resources,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&root),
+            None,
+        )
+        .unwrap();
+        game.build_registries();
+        game.set_allow_commands(true);
+        let lines = [
+            "say hello".to_owned(),
+            "time query daytime".to_owned(),
+            "seed".to_owned(),
+        ];
+        let mut trace = String::new();
+        game.trace_function("test:trace", &lines, 0, &mut trace);
+        let messages: Vec<&str> = trace
+            .lines()
+            .filter(|line| line.trim_start().starts_with("[M] "))
+            .collect();
+        let indent = "            [M] ";
+        assert!(
+            trace
+                .lines()
+                .any(|line| line.starts_with(indent) && line.contains("hello")),
+            "traced /say: {trace}"
+        );
+        assert!(
+            trace
+                .lines()
+                .any(|line| line.starts_with(indent) && line.contains("The time is")),
+            "traced feedback: {trace}"
+        );
+        assert!(
+            trace
+                .lines()
+                .any(|line| line.starts_with(indent) && line.contains("Seed:")),
+            "traced system message: {trace}"
+        );
+        assert_eq!(messages.len(), 3, "{trace}");
+    }
+}
+
+#[cfg(test)]
 mod fetchprofile_tests {
     use super::*;
     #[test]
@@ -216,15 +292,6 @@ impl Game<'_> {
             return Err(tr_error(
                 "commands.spectate.not_spectator",
                 &[self.target_name(player)],
-            ));
-        }
-        // EntityType.clientTrackingRange: only a marker's is zero.
-        if let Some(t) = target
-            && self.target_type(t) == "minecraft:marker"
-        {
-            return Err(tr_error(
-                "commands.spectate.cannot_spectate",
-                &[self.target_name(t)],
             ));
         }
         // A guest's camera is the hub's: the view moves in the guests' tick.
@@ -660,15 +727,7 @@ impl Game<'_> {
             p.position.y + f64::from(p.dimensions.eye_height),
             p.position.z,
         );
-        let (yaw, pitch) = (
-            f64::from(self.yaw).to_radians(),
-            f64::from(self.pitch).to_radians(),
-        );
-        let dir = [
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        ];
+        let dir = super::super::view_vector(self.yaw, self.pitch);
         let end = Vec3::new(
             eye.x + dir[0] * 10.0,
             eye.y + dir[1] * 10.0,
@@ -1057,7 +1116,8 @@ impl Game<'_> {
         self.feedback(message);
         Ok(total)
     }
-    /// The tracer's `[F]`/`[C]` lines for one function, running its commands.
+    /// The tracer's `[F]`/`[C]`/`[E]`/`[M]` lines for one function, running
+    /// its commands.
     fn trace_function(&mut self, id: &str, lines: &[String], depth: usize, out: &mut String) {
         let indent = |d: usize| "    ".repeat(d + 1);
         out.push_str(&format!("{}[F] {id} size={}\n", indent(depth), lines.len()));
@@ -1067,11 +1127,20 @@ impl Game<'_> {
         };
         for line in lines {
             out.push_str(&format!("{}[C] {line}", indent(depth + 1)));
-            match self.execute_line(line, source) {
+            let outer = self.exec.trace.replace(Vec::new());
+            let result = self.execute_line(line, source);
+            let messages = std::mem::replace(&mut self.exec.trace, outer).unwrap_or_default();
+            match result {
                 Ok(v) => out.push_str(&format!(" -> {v}\n")),
                 Err(e) => {
                     out.push('\n');
-                    out.push_str(&format!("{}[E] {}", indent(depth + 2), e.message.plain()));
+                    out.push_str(&format!("{}[E] {}\n", indent(depth + 2), e.message.plain()));
+                }
+            }
+            for message in messages {
+                let plain = message.plain();
+                if !plain.is_empty() {
+                    out.push_str(&format!("{}[M] {plain}\n", indent(depth + 2)));
                 }
             }
         }

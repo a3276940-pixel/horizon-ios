@@ -11,8 +11,6 @@ import net.minecraft.client.Options;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.*;
 import net.minecraft.client.gui.screens.recipebook.*;
-import net.minecraft.client.input.MouseButtonEvent;
-import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.NonNullList;
 import net.minecraft.world.SimpleContainer;
@@ -23,19 +21,38 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
 /**
- * Original oracle for the mouse handling of the survival and container
- * screens: the real AbstractContainerScreen.mouseClicked/mouseReleased of
- * ContainerScreen, HopperScreen, ShulkerBoxScreen and BeaconScreen (one slot
- * in the menu, the carried stack, the event's Shift modifiers and whether the
- * player has infinite materials from the case) recording every slotClicked
- * call they make, and the real hasClickedOutside of those screens,
- * MerchantScreen and the recipe book screens (InventoryScreen,
- * CraftingScreen, FurnaceScreen) with their RecipeBookComponent's visibility
- * and selected tab hover from the case.
+ * 1.21.5 container-screen mouse handling oracle.
+ *
+ * <p>Drives the real 1.21.5 {@code AbstractContainerScreen.mouseClicked(double,
+ * double, int)} / {@code mouseReleased(double, double, int)} of
+ * ContainerScreen, HopperScreen, ShulkerBoxScreen and BeaconScreen, records
+ * every {@code slotClicked(Slot, int, int, ClickType)} call, and checks the
+ * real 5-argument {@code hasClickedOutside(double, double, int, int, int)} of
+ * those screens, MerchantScreen and the recipe-book screens (InventoryScreen,
+ * CraftingScreen, FurnaceScreen) with their RecipeBookComponent visibility and
+ * selected tab hover.
+ *
+ * <p>1.21.5 differences from 26.3: the menu input enum is
+ * {@code net.minecraft.world.inventory.ClickType} (not {@code ContainerInput}),
+ * mouse events are direct {@code (x, y, button)} calls (no
+ * {@code MouseButtonEvent}/{@code MouseButtonInfo}), and the fixture's legacy
+ * button ids are mapped to 1.21.5 GLFW button ids (1=left -> 0, 3=right -> 1,
+ * 2=middle -> 2).  The output still records the 1.21.5 click button (0/1/2).
+ *
+ * <p><b>Shift limitation:</b> 1.21.5 reads the physical modifier keys through
+ * {@code InputConstants.isKeyDown(Minecraft.getInstance().getWindow().getWindow(),
+ * 340/344)} (GLFW key state), not from the event.  The oracle therefore
+ * creates a hidden GLFW window for the stand-in Minecraft window, so Shift is
+ * not held and only non-Shift cases are reproducible headlessly; the fixture's
+ * modifier field ([4]) is ignored.  A display/Xvfb is required for GLFW.
+ * Double-click timing is not represented in the fixture either: the screen's
+ * {@code lastClickSlot} is cleared before each event so events model
+ * clicks more than 250 ms apart (no double-click), as the harness does.
  */
 public final class VanillaContainerScreenOracle {
     static Object unsafe;
     static Method allocate;
+    static long glfwWindow;
     static final StringBuilder clicks = new StringBuilder();
 
     @SuppressWarnings("unchecked")
@@ -47,34 +64,45 @@ public final class VanillaContainerScreenOracle {
         Field f = owner.getDeclaredField(name);
         long offset = (long) unsafe.getClass().getMethod("objectFieldOffset", Field.class).invoke(unsafe, f);
         Class<?> t = f.getType();
-        String setter = t == int.class ? "putInt" : t == boolean.class ? "putBoolean" : "putObject";
+        String setter = t == int.class ? "putInt" : t == boolean.class ? "putBoolean"
+            : t == long.class ? "putLong" : "putObject";
         Class<?> param = t.isPrimitive() ? t : Object.class;
         unsafe.getClass().getMethod(setter, Object.class, long.class, param).invoke(unsafe, target, offset, value);
     }
 
-    static void record(int slotId, int button, ContainerInput input) {
+    static void record(int slotId, int button, ClickType input) {
         clicks.append(" click ").append(slotId).append(' ').append(button).append(' ').append(input.name());
+    }
+
+    /** Fixture button ids (1=left, 3=right, 2=middle) to 1.21.5 GLFW button ids. */
+    static int button(int fixtureButton) {
+        return switch (fixtureButton) {
+            case 1 -> 0; // GLFW_MOUSE_BUTTON_LEFT
+            case 3 -> 1; // GLFW_MOUSE_BUTTON_RIGHT
+            case 2 -> 2; // GLFW_MOUSE_BUTTON_MIDDLE
+            default -> throw new IllegalArgumentException("unknown fixture mouse button: " + fixtureButton);
+        };
     }
 
     // The screens with slotClicked recording what the real mouse handling sends.
     public static final class Chest extends ContainerScreen {
         Chest() { super(null, null, null); }
-        @Override protected void slotClicked(Slot slot, int slotId, int button, ContainerInput input) { record(slotId, button, input); }
+        @Override protected void slotClicked(Slot slot, int slotId, int button, ClickType input) { record(slotId, button, input); }
     }
 
     public static final class Hopper extends HopperScreen {
         Hopper() { super(null, null, null); }
-        @Override protected void slotClicked(Slot slot, int slotId, int button, ContainerInput input) { record(slotId, button, input); }
+        @Override protected void slotClicked(Slot slot, int slotId, int button, ClickType input) { record(slotId, button, input); }
     }
 
     public static final class Shulker extends ShulkerBoxScreen {
         Shulker() { super(null, null, null); }
-        @Override protected void slotClicked(Slot slot, int slotId, int button, ContainerInput input) { record(slotId, button, input); }
+        @Override protected void slotClicked(Slot slot, int slotId, int button, ClickType input) { record(slotId, button, input); }
     }
 
     public static final class Beacon extends BeaconScreen {
         Beacon() { super(null, null, null); }
-        @Override protected void slotClicked(Slot slot, int slotId, int button, ContainerInput input) { record(slotId, button, input); }
+        @Override protected void slotClicked(Slot slot, int slotId, int button, ClickType input) { record(slotId, button, input); }
     }
 
     static AbstractContainerScreen<?> screen(String kind) throws Exception {
@@ -91,6 +119,24 @@ public final class VanillaContainerScreenOracle {
         };
     }
 
+    /** A hidden GLFW window handle so 1.21.5's physical Shift lookup can run (returns not-held). */
+    static void installWindow(Minecraft shell) throws Exception {
+        if (!org.lwjgl.glfw.GLFW.glfwInit()) {
+            throw new IllegalStateException("GLFW init failed: 1.21.5 container-screen input reads physical "
+                + "key state (Shift) through GLFW; run with a display/Xvfb (non-Shift cases only)");
+        }
+        org.lwjgl.glfw.GLFW.glfwDefaultWindowHints();
+        org.lwjgl.glfw.GLFW.glfwWindowHint(org.lwjgl.glfw.GLFW.GLFW_VISIBLE, org.lwjgl.glfw.GLFW.GLFW_FALSE);
+        glfwWindow = org.lwjgl.glfw.GLFW.glfwCreateWindow(1, 1, "horizon-container-screen-oracle", 0L, 0L);
+        if (glfwWindow == 0L) {
+            throw new IllegalStateException("GLFW hidden window creation failed");
+        }
+        com.mojang.blaze3d.platform.Window window =
+            alloc(com.mojang.blaze3d.platform.Window.class);
+        put(window, com.mojang.blaze3d.platform.Window.class, "window", glfwWindow);
+        put(shell, Minecraft.class, "window", window);
+    }
+
     public static void main(String[] args) throws Exception {
         ParityData.init();
         var u = Class.forName("sun.misc.Unsafe");
@@ -105,7 +151,9 @@ public final class VanillaContainerScreenOracle {
         instance.set(null, shell);
         Options options = new Options(shell, Files.createTempDirectory("opts").toFile());
         put(shell, Minecraft.class, "options", options);
-        Method outside = AbstractContainerScreen.class.getDeclaredMethod("hasClickedOutside", double.class, double.class, int.class, int.class);
+        installWindow(shell);
+        Method outside = AbstractContainerScreen.class.getDeclaredMethod(
+            "hasClickedOutside", double.class, double.class, int.class, int.class, int.class);
         outside.setAccessible(true);
         Method hovered = AbstractContainerScreen.class.getDeclaredMethod("getHoveredSlot", double.class, double.class);
         hovered.setAccessible(true);
@@ -159,22 +207,30 @@ public final class VanillaContainerScreenOracle {
                     var ev = e.getAsJsonArray();
                     String name = ev.get(0).getAsString();
                     double x = ev.get(1).getAsDouble(), y = ev.get(2).getAsDouble();
+                    boolean point = name.equals("point");
+                    int clickButton = point ? 0 : button(ev.get(3).getAsInt());
                     var sb = new StringBuilder(name);
-                    sb.append(' ').append(outside.invoke(screen, x, y, left, top));
-                    if (!name.equals("point")) {
+                    sb.append(' ').append(outside.invoke(screen, x, y, left, top, clickButton));
+                    if (!point) {
                         sb.append(' ').append(hovered.invoke(screen, x, y) != null);
                         carried.set(menu, ev.get(5).getAsBoolean() ? new ItemStack(Items.STONE, 5) : ItemStack.EMPTY);
-                        var event = new MouseButtonEvent(x, y, new MouseButtonInfo(ev.get(3).getAsInt(), ev.get(4).getAsInt()));
+                        // Model non-double clicks: clear the previous-click slot so
+                        // Util.getMillis() cannot make a fast replay a double click.
+                        put(screen, AbstractContainerScreen.class, "lastClickSlot", null);
                         clicks.setLength(0);
                         if (name.equals("press")) {
-                            screen.mouseClicked(event, false);
+                            screen.mouseClicked(x, y, clickButton);
                         } else {
-                            screen.mouseReleased(event);
+                            screen.mouseReleased(x, y, clickButton);
                         }
                         sb.append(clicks);
                     }
                     out.println(sb);
                 }
+            }
+        } finally {
+            if (glfwWindow != 0L) {
+                org.lwjgl.glfw.GLFW.glfwDestroyWindow(glfwWindow);
             }
         }
         System.exit(0);

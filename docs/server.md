@@ -43,9 +43,9 @@ The dedicated server is the game itself, run headless:
 ### Measured (2026-10-16, Mac mini M4 Pro, main at bd8dff20, release build)
 
 The server ran in a scratch folder with `online-mode=false`, `level-seed=12345` and view and simulation
-distance 10. The vanilla server was the pinned 26.3 `server.jar` on Java 25 with `-Xmx4G`.
+distance 10. The vanilla server was the pinned 1.21.5 `server.jar` on Java 25 with `-Xmx4G`.
 
-| | Horizon (`horizon-client --dedicated`) | Vanilla 26.3 |
+| | Horizon (`horizon-client --dedicated`) | Vanilla 1.21.5 |
 |---|---|---|
 | Start, new world (wall clock, to `Done`) | 11.4 s (`Done (9.762s)`) | 12.5 s (`Done (2.066s)`, includes the bundler's first unpack) |
 | Start, existing world (wall clock) | **5.8 s** (resources load in 1.6 s) | 10.7 s (`Done (0.446s)`: the JVM and DataFixerUpper take the rest) |
@@ -377,12 +377,15 @@ hardcore = false
 
 # Any other server.properties key, spelled as vanilla spells it, for example:
 # spawn-protection = 16
+# horizon-server-mods = "carpet,carpet-tis,shulkerfix,alternate-current,servux,fastback"   # built-in server mods (docs/server-mods.md)
 [properties]
 
 [engine]
 path = ""                    # the game program; empty: the one installed beside horizon-server
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true
+low_memory = false
+files_in_ram = false         # true: keep the world's save files in RAM; reads come from memory, saves still go to disk
 
 [backups]
 every = "6h"                 # automatic backups while the server runs: 30m, 6h, 1d...; "0" turns them off
@@ -603,8 +606,14 @@ runtime or new dependency. Server-sent events can replace the polling later if a
   game's `server-status`, read at most once a second, and a full stat is kept 5 seconds, as in vanilla. Differences,
   each one named in `query.rs`: nothing answers while the game isn't running, and a session id outside ASCII is
   echoed as lossy UTF-8.
+- **Bare dedicated server.** Without the supervisor, `horizon-client --dedicated` serves the same RCON and GS4 query
+  itself from `server.properties` (`enable-rcon`, `rcon.port`, `rcon.password`, `enable-query`, `query.port`) through
+  `horizon-server-mods::{rcon,query}` and the game's `game/server_mods/network.rs`, with the same protocol and vanilla
+  warning texts. `horizon-server` sets `HORIZON_SUPERVISOR=1` when it launches the game, so the game leaves its
+  listeners off (and Fastback's periodic snapshots off, since the supervisor's `[backups]` schedule owns them;
+  `/backup` still works) and the supervisor keeps serving them.
 - **Vanilla's own management protocol.** Horizon serves vanilla's server management protocol, added in
-  26.3: JSON-RPC over a WebSocket, set up by the `management-server-*` keys in server.properties, so tools
+  1.21.5: JSON-RPC over a WebSocket, set up by the `management-server-*` keys in server.properties, so tools
   written for vanilla can manage a Horizon server too. The supervisor serves it (`management.rs`, the
   WebSocket in `websocket.rs`, std
   only like `http.rs`; TLS, on by default as in vanilla, through rustls in `management_tls.rs`, from a PKCS12
@@ -649,7 +658,7 @@ reproducible by anyone, and show the same gameplay on both sides.
 
 - **Servers:**
   - Horizon (`horizon-server`);
-  - vanilla 26.3 (the owner's `server.jar`);
+  - vanilla 1.21.5 (the owner's `server.jar`);
   - Paper (a jar the owner downloads; Paper's defaults are kept, and noted as non-vanilla);
   - optionally Fabric + Lithium (via the pinned `tools/benchmark-deps/mods.lock.json`).
 
@@ -719,7 +728,7 @@ reproducible by anyone, and show the same gameplay on both sides.
   ticks, both of which grow with players (the README has the profile).
 - **Mixed bots, as installed (2026-10-18,** `benchmarks/server-mixed-2026-10-18/`, the first published
   run for the working version). It used the v2026.10.18.15 release as `install.sh` installs it, against
-  vanilla 26.3, with 1, 10, 25 and 50 `mixed` bots and vanilla's default game rules on both (Horizon has
+  vanilla 1.21.5, with 1, 10, 25 and 50 `mixed` bots and vanilla's default game rules on both (Horizon has
   the locator bar now). The servers ran on the ThinkPad and the bots on the Mac mini. Results:
   - Both kept 20 TPS in every run.
   - Horizon's RSS was 3.7 to 5.2 times smaller (1.0 GB against 4.0 GB at 50).
@@ -760,7 +769,7 @@ reproducible by anyone, and show the same gameplay on both sides.
 
 ## 10. Working version for 2026-10-23
 
-Goal: `horizon-server` installs with one command, starts from a clean config, serves Horizon and vanilla 26.3
+Goal: `horizon-server` installs with one command, starts from a clean config, serves Horizon and vanilla 1.21.5
 clients, backs up and restores, has a CLI and a basic web panel, and has a first published benchmark against
 vanilla.
 

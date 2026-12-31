@@ -27,7 +27,7 @@ impl Game<'_> {
             let reach = m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0));
             if griefing
                 && m.can_pick_up_loot()
-                && near.may_meet(&self.dropped, self.next_entity, reach)
+                && near.may_meet(&self.dropped, self.next_entity.get(), reach)
             {
                 let mut j = 0;
                 while j < self.dropped.len() {
@@ -53,7 +53,7 @@ impl Game<'_> {
             // `FoxSearchForItemsGoal`: the first allowed item within 8 blocks.
             let m = &self.mobs[i];
             let area = m.bounds().inflate(Vec3::new(8.0, 8.0, 8.0));
-            let at = if near.may_meet(&self.dropped, self.next_entity, area) {
+            let at = if near.may_meet(&self.dropped, self.next_entity.get(), area) {
                 self.dropped
                     .iter()
                     .find(|e| e.pickup_delay == 0 && e.health > 0 && area.intersects(e.bounds()))
@@ -90,7 +90,7 @@ impl Game<'_> {
             let reach = m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0));
             if griefing
                 && m.can_pick_up_loot()
-                && near.may_meet(&self.dropped, self.next_entity, reach)
+                && near.may_meet(&self.dropped, self.next_entity.get(), reach)
             {
                 let mut j = 0;
                 while j < self.dropped.len() {
@@ -110,11 +110,16 @@ impl Game<'_> {
                     set_drop_chance(m, Slot::MainHand.index(), 2.0);
                     let id = m.id;
                     self.add_pickup(Taken::Item(Box::new(before)), Collector::Mob(id));
-                    self.remove_dropped(j);
+                    self.remove_dropped_reason(
+                        j,
+                        horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(
+                            "minecraft:dolphin".to_owned(),
+                        ),
+                    );
                 }
             }
             let area = self.mobs[i].bounds().inflate(Vec3::new(8.0, 8.0, 8.0));
-            let at = if near.may_meet(&self.dropped, self.next_entity, area) {
+            let at = if near.may_meet(&self.dropped, self.next_entity.get(), area) {
                 self.dropped
                     .iter()
                     .find(|e| {
@@ -175,6 +180,11 @@ impl Game<'_> {
         let id = m.id;
         // `take(entity, count)` and `entity.discard()`.
         self.add_pickup(Taken::Item(Box::new(before)), Collector::Mob(id));
-        self.remove_dropped(item_index);
+        self.remove_dropped_reason(
+            item_index,
+            horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(
+                "minecraft:fox".to_owned(),
+            ),
+        );
     }
 }

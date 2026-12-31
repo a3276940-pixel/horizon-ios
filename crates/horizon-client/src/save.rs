@@ -433,7 +433,6 @@ pub fn poi_type(state: &horizon_world::chunk::BlockState) -> Option<(&'static st
         "bee_nest" => ("minecraft:bee_nest", 0),
         "nether_portal" => ("minecraft:nether_portal", 0),
         "lodestone" => ("minecraft:lodestone", 0),
-        "test_instance_block" => ("minecraft:test_instance", 0),
         // PoiTypes.BEDS is the sixteen colours: no straw bed.
         bed if bed.ends_with("_bed") && bed != "straw_bed" => {
             if state.properties.get("part").map(String::as_str) != Some("head") {
@@ -887,6 +886,15 @@ fn decode_mod_block_entity(id: String, tag: &Tag) -> Option<crate::containers::M
     )
 }
 pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::containers::BlockEntity)> {
+    decode_block_entity_with(tag, &mut |_| None)
+}
+/// [`decode_block_entity`], with `resolve_sign` resolving each stored sign
+/// message component (`SignBlockEntity.loadLines`/`loadLine`) before it is
+/// flattened into the sign's lines.
+pub fn decode_block_entity_with(
+    tag: &Tag,
+    resolve_sign: &mut dyn FnMut(&Tag) -> Option<String>,
+) -> Option<((i32, i32, i32), crate::containers::BlockEntity)> {
     use crate::containers::BlockEntity;
     let int = |k: &str| number(tag.get(k)).map(|v| v as i32);
     let id = text(tag.get("id"))?;
@@ -1032,7 +1040,7 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
             };
             b.hit_direction = int("hit_direction").filter(|v| (0..=5).contains(v));
         }
-        BlockEntity::Sign(sign) => sign.decode(tag),
+        BlockEntity::Sign(sign) => sign.decode_with(tag, resolve_sign),
         BlockEntity::Sculk(s) => s.load(tag),
         BlockEntity::Shelf(shelf) => {
             for (slot, item) in decode_items(tag.get("Items"), 3).into_iter().enumerate() {
@@ -1650,6 +1658,27 @@ pub fn decode_lit(
     load_light(&root.tag, &mut chunk, sky_light);
     chunk.light_loaded.then_some(chunk)
 }
+/// `BlockEntity.getPosFromTag`: the saved position of a block entity, moved
+/// into `chunk` when its saved x or z lies in another chunk (vanilla logs a
+/// warning and keeps only the in-chunk bits of x and z).
+pub fn get_pos_from_tag(chunk: (i32, i32), tag: &Tag) -> Option<(i32, i32, i32)> {
+    let int = |k: &str| number(tag.get(k)).map(|v| v as i32);
+    let (mut x, y, mut z) = (int("x")?, int("y")?, int("z")?);
+    if (x >> 4) != chunk.0 || (z >> 4) != chunk.1 {
+        x = chunk.0 * 16 + (x & 15);
+        z = chunk.1 * 16 + (z & 15);
+    }
+    Some((x, y, z))
+}
+/// A copy of `tag` with its saved `x`/`z` replaced by `pos`'s (the same `y`).
+fn with_saved_xz(tag: &Tag, pos: (i32, i32, i32)) -> Tag {
+    let mut tag = tag.clone();
+    if let Tag::Compound(map) = &mut tag {
+        map.insert("x".into(), Tag::Int(pos.0));
+        map.insert("z".into(), Tag::Int(pos.2));
+    }
+    tag
+}
 /// `decode_with` whatever the chunk's status, into a chunk of `layout`
 /// (sections outside it are left out).
 fn decode_column(
@@ -1768,28 +1797,58 @@ fn decode_column(
     };
     if let Some(Tag::List(entities)) = tag.get("block_entities") {
         for e in entities {
+            let keep_packed =
+                matches!(e.get("keepPacked"), Some(Tag::Byte(b)) if *b != 0);
             let int = |k: &str| number(e.get(k)).map(|v| v as i32);
-            if let (Some(x), Some(y), Some(z)) = (int("x"), int("y"), int("z")) {
-                extras.block_entity_order.push((x, y, z));
+            let pos = if keep_packed {
+                match (int("x"), int("y"), int("z")) {
+                    (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+                    _ => None,
+                }
+            } else {
+                get_pos_from_tag((*x, *z), e)
+            };
+            if let Some((px, py, pz)) = pos {
+                extras.block_entity_order.push((px, py, pz));
             }
-            match decode_block_entity(e) {
+            // `SerializableChunkData.read`: `keepPacked` keeps the raw tag;
+            // otherwise the position comes from `getPosFromTag`.
+            let corrected = if keep_packed {
+                None
+            } else {
+                let saved = (int("x"), int("y"), int("z"));
+                match (saved, pos) {
+                    ((Some(sx), Some(_), Some(sz)), Some((px, _, pz)))
+                        if (sx, sz) != (px, pz) =>
+                    {
+                        Some(with_saved_xz(e, (px, 0, pz)))
+                    }
+                    _ => None,
+                }
+            };
+            let source = corrected.as_ref().unwrap_or(e);
+            match decode_block_entity(source) {
                 Some(mut be) => {
-                    if let Ok(Some(data)) = attachment_compound(e.get(ATTACHMENTS_KEY)) {
+                    if let Ok(Some(data)) = attachment_compound(source.get(ATTACHMENTS_KEY)) {
                         extras.block_entity_attachments.push((
                             be.0,
                             horizon_world::attachments::Attachments::from_nbt(data.clone()),
                         ));
                     }
-                    if let Some(name) = text(e.get("CustomName")) {
+                    if let Some(name) = text(source.get("CustomName")) {
                         chunk.block_names.push((be.0, name));
                     }
-                    if let Some(rolled) = roll_loaded_loot(&chunk, biomes, e, &mut be) {
+                    if let Some(rolled) = roll_loaded_loot(&chunk, biomes, source, &mut be) {
                         extras.rolled_loot.push(rolled);
                     }
-                    extras.block_entity_sources.push((be.0, e.clone()));
+                    extras
+                        .block_entity_sources
+                        .push((be.0, source.clone()));
                     chunk.block_entities.push(be);
                 }
-                None => extras.block_entities.push(e.clone()),
+                None => extras
+                    .block_entities
+                    .push(corrected.unwrap_or_else(|| e.clone())),
             }
         }
     }
@@ -2081,11 +2140,12 @@ fn write_region_records(
     cache: &RegionCache,
     folder: &str,
     records: &[((i32, i32), &Record)],
+    compression: Compression,
 ) -> Result<()> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32);
-    let compressed = compress_records(records, timestamp);
+    let compressed = compress_records(records, timestamp, compression);
     let mut by_region: BTreeMap<(i32, i32), Vec<(ChunkPos, Option<ChunkRecord>)>> = BTreeMap::new();
     for (&((x, z), _), record) in records.iter().zip(compressed) {
         let record = record?;
@@ -2131,11 +2191,12 @@ const CHUNKS_PER_HELPER: usize = 4;
 fn compress_records(
     records: &[((i32, i32), &Record)],
     timestamp: u32,
+    compression: Compression,
 ) -> Vec<std::io::Result<Option<ChunkRecord>>> {
     let compress = |record: &Record| {
         record
             .tag()
-            .map(|tag| ChunkRecord::from_nbt(&tag, Compression::Zlib, timestamp, Limits::saved()))
+            .map(|tag| ChunkRecord::from_nbt(&tag, compression, timestamp, Limits::saved()))
             .transpose()
     };
     let helpers = horizon_threads::worker_count()
@@ -2286,23 +2347,38 @@ struct DatafixContext {
     generator: Option<String>,
 }
 impl DatafixContext {
-    /// From a dimension folder made by [`dimension_dir`] and the world's
-    /// `world_gen_settings.dat`; None for a folder outside a world's `dimensions/`.
+    /// From a dimension folder made by [`dimension_dir`] (1.21.5's layout: the
+    /// world folder for the Overworld, `DIM-1`/`DIM1`, or
+    /// `dimensions/<namespace>/<path>`) and the world's generator settings.
     fn of(root: &Path) -> Option<Self> {
-        let mut parts = Vec::new();
-        let mut at = root;
-        while at.file_name()? != "dimensions" {
-            parts.push(at.file_name()?.to_str()?);
-            at = at.parent()?;
-        }
-        let world = at.parent()?;
-        let namespace = parts.pop()?;
-        if parts.is_empty() {
-            return None;
-        }
-        parts.reverse();
-        let dimension = format!("{namespace}:{}", parts.join("/"));
-        let generator = horizon_world::datafix::files::generators(world)
+        let (world, dimension) = if let Some(dim_dir) = root
+            .ancestors()
+            .find(|at| at.file_name().and_then(|n| n.to_str()) == Some("dimensions"))
+        {
+            let world = dim_dir.parent().unwrap_or(Path::new("."));
+            let mut parts = root
+                .strip_prefix(dim_dir)
+                .ok()?
+                .components()
+                .filter_map(|c| c.as_os_str().to_str());
+            let namespace = parts.next()?;
+            let path: Vec<&str> = parts.collect();
+            if path.is_empty() {
+                return None;
+            }
+            (
+                world.to_path_buf(),
+                format!("{namespace}:{}", path.join("/")),
+            )
+        } else {
+            let parent = root.parent().unwrap_or(Path::new("."));
+            match root.file_name().and_then(|n| n.to_str()) {
+                Some("DIM-1") => (parent.to_path_buf(), "minecraft:the_nether".to_owned()),
+                Some("DIM1") => (parent.to_path_buf(), "minecraft:the_end".to_owned()),
+                _ => (root.to_path_buf(), "minecraft:overworld".to_owned()),
+            }
+        };
+        let generator = horizon_world::datafix::files::generators(&world)
             .ok()
             .and_then(|g| g.into_iter().find(|(d, _)| *d == dimension))
             .map(|(_, g)| g);
@@ -2403,6 +2479,9 @@ pub struct SaveDir {
     pub tables: OnceLock<Arc<SaveTables>>,
     /// The dimension's skylight and height, from its folder name.
     pub shape: LevelShape,
+    /// The region codec chunk saves use (`region-file-compression`):
+    /// `RegionFileVersion.getSelected`, deflate unless set.
+    compression: Compression,
     /// Which chunks each region file holds, for far terrain (`lod_saved`).
     lod_regions: Mutex<crate::fast_hash::FxHashMap<(i32, i32), LodRegion>>,
     /// Saved chunks decoded for far terrain, shared by its sampling threads
@@ -2455,7 +2534,13 @@ impl SaveDir {
                     path.display(),
                     aside.display()
                 );
-                let _ = fs::rename(&path, &aside);
+                let mut rename =
+                    || -> std::io::Result<()> { horizon_world::ram_files::rename(&path, &aside) };
+                let mut steps: [&mut dyn FnMut() -> std::io::Result<()>; 1] = [&mut rename];
+                let _ = horizon_world::ram_files::run_with_retries(
+                    &format!("move {}", path.display()),
+                    &mut steps,
+                );
                 Default::default()
             })
     }
@@ -2499,10 +2584,20 @@ impl SaveDir {
             outstanding: Default::default(),
             tables: OnceLock::new(),
             shape,
+            compression: Compression::Zlib,
             lod_regions: Default::default(),
             lod_decoded: Default::default(),
             datafix_context: OnceLock::new(),
         }
+    }
+    /// Set the codec chunk saves use (`RegionFileVersion.getSelected`).
+    pub fn with_compression(mut self, compression: Compression) -> Self {
+        self.compression = compression;
+        self
+    }
+    /// The codec chunk saves use.
+    pub fn compression(&self) -> Compression {
+        self.compression
     }
     /// TicketStorage's file: each dimension's `data/chunks.dat`.
     fn tickets_path(&self) -> PathBuf {
@@ -2597,7 +2692,7 @@ impl SaveDir {
     }
     /// The chunks of a region file that an older version generated, as
     /// `IOWorker.createOldDataForRegion` finds them (bit `x + z * 32`): saved
-    /// before DataVersion 4997, or with `blending_data`.
+    /// before DataVersion 4295, or with `blending_data`.
     pub fn old_chunk_bits(&self, rx: i32, rz: i32) -> [u64; 16] {
         let mut bits = [0u64; 16];
         let Ok(region) = RegionFile::open(self.region_path("region", rx, rz)) else {
@@ -2830,6 +2925,7 @@ impl SaveDir {
     fn start_writer(&self) -> Writer {
         let (send, receive) = mpsc::channel::<WriteBatch>();
         let root = self.root.clone();
+        let compression = self.compression;
         let (regions, entity_regions, poi_regions) = (
             self.regions.clone(),
             self.entity_regions.clone(),
@@ -2860,7 +2956,7 @@ impl SaveDir {
                         .filter_map(|(k, r, _)| Some((*k, resolve_poi(&root, cache, *k, r)?)))
                         .collect();
                     let records: Vec<_> = resolved.iter().map(|(k, r)| (*k, r)).collect();
-                    let result = write_region_records(&root, cache, folder, &records);
+                    let result = write_region_records(&root, cache, folder, &records, compression);
                     if let Err(e) = &result {
                         let message = format!("failed to write {folder} files: {e}");
                         log::warn!("Horizon: {message}");
@@ -3020,15 +3116,38 @@ impl Drop for SaveDir {
 pub fn read_dat(path: &Path) -> Option<Tag> {
     try_read_dat(path).ok()
 }
-/// `read_dat`, with why the file did not read.
-fn try_read_dat(path: &Path) -> std::result::Result<Tag, DatIssue> {
-    let bytes = fs::read(path).map_err(|e| match e.kind() {
+/// Read a file's raw bytes, refusing one larger than `max` without reading it
+/// whole (`read_dat_bytes` of the player backup's comparison).
+fn read_dat_bytes(path: &Path, max: usize) -> std::result::Result<Vec<u8>, DatIssue> {
+    use std::io::Read as _;
+    let file = fs::File::open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => DatIssue::Missing,
         _ => DatIssue::Unreadable(e.to_string()),
     })?;
-    let raw = match Compression::Gzip.decode(&bytes, Limits::saved().max_bytes) {
+    if file
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > max as u64)
+    {
+        return Err(DatIssue::Unreadable("file too large".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| DatIssue::Unreadable(e.to_string()))?;
+    if bytes.len() > max {
+        return Err(DatIssue::Unreadable("file too large".into()));
+    }
+    Ok(bytes)
+}
+/// `read_dat`, with why the file did not read.
+fn try_read_dat(path: &Path) -> std::result::Result<Tag, DatIssue> {
+    let bytes = horizon_world::ram_files::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => DatIssue::Missing,
+        _ => DatIssue::Unreadable(e.to_string()),
+    })?;
+    let raw = match Compression::Gzip.decode(&bytes[..], Limits::saved().max_bytes) {
         Ok(raw) => raw,
-        Err(_) => bytes,
+        Err(_) => bytes.to_vec(),
     };
     nbt::read_named(&raw, Limits::saved())
         .map(|(named, _)| named.tag)
@@ -3069,12 +3188,35 @@ pub fn level_data_needs_recovery(world: &Path) -> Option<DatIssue> {
 pub fn restore_level_data_from_old(dir: &Path) -> bool {
     let (current, latest) = (dir.join("level.dat"), dir.join("level.dat_old"));
     let backup = dir.join(format!("level.dat_corrupted_{}", backup_stamp()));
-    if current.exists() && fs::rename(&current, &backup).is_err() {
-        return false;
-    }
-    if fs::rename(&latest, &current).is_err() {
-        if backup.exists() {
-            let _ = fs::rename(&backup, &current);
+    let old_move_started = std::cell::Cell::new(false);
+    let mut move_current_aside = || -> std::io::Result<()> {
+        if current.exists() {
+            horizon_world::ram_files::rename(&current, &backup)?;
+        }
+        Ok(())
+    };
+    let mut move_old_in = || -> std::io::Result<()> {
+        old_move_started.set(true);
+        horizon_world::ram_files::rename(&latest, &current)
+    };
+    let mut steps: [&mut dyn FnMut() -> std::io::Result<()>; 2] =
+        [&mut move_current_aside, &mut move_old_in];
+    if horizon_world::ram_files::run_with_retries(
+        &format!("move {}", latest.display()),
+        &mut steps,
+    )
+    .is_err()
+    {
+        if old_move_started.get() && backup.exists() {
+            let mut rollback = || -> std::io::Result<()> {
+                horizon_world::ram_files::rename(&backup, &current)
+            };
+            let mut rollback_steps: [&mut dyn FnMut() -> std::io::Result<()>; 1] =
+                [&mut rollback];
+            let _ = horizon_world::ram_files::run_with_retries(
+                &format!("rollback {}", latest.display()),
+                &mut rollback_steps,
+            );
         }
         return false;
     }
@@ -3107,28 +3249,127 @@ fn restore_level_dat(dir: &Path) {
         return;
     }
     if path.exists() {
-        let _ = fs::rename(
-            &path,
-            dir.join(format!("level.dat_corrupted_{}", backup_stamp())),
+        let backup = dir.join(format!("level.dat_corrupted_{}", backup_stamp()));
+        let mut rename =
+            || -> std::io::Result<()> { horizon_world::ram_files::rename(&path, &backup) };
+        let mut steps: [&mut dyn FnMut() -> std::io::Result<()>; 1] = [&mut rename];
+        let _ = horizon_world::ram_files::run_with_retries(
+            &format!("move {}", path.display()),
+            &mut steps,
         );
     }
     let old = dir.join("level.dat_old");
     if read_dat(&old).is_some() {
-        let _ = fs::rename(old, path);
+        let mut rename =
+            || -> std::io::Result<()> { horizon_world::ram_files::rename(&old, &path) };
+        let mut steps: [&mut dyn FnMut() -> std::io::Result<()>; 1] = [&mut rename];
+        let _ = horizon_world::ram_files::run_with_retries(
+            &format!("move {}", old.display()),
+            &mut steps,
+        );
     }
 }
 /// `PlayerDataStorage.backup`: a player file that fails to load is copied to
-/// `<uuid>_corrupted_<time>.dat` before it is written over.
-fn back_up_unreadable_player(path: &Path) {
+/// `<uuid>_corrupted_<time>.dat` at load, before the `.dat_old` fallback, and
+/// before it is written over (a destination no load reached).
+///
+/// Horizon deliberately refuses an existing destination instead (`create_new`):
+/// a file already standing at the `_corrupted_<time>` name (the stamp has
+/// one-second resolution), or a planted symlink there, is left alone rather
+/// than truncated or followed out of the player-data directory. The same
+/// unreadable bytes already copied aside are not copied again under a later
+/// second's stamp: one copy of a given broken file is enough.
+pub(crate) fn back_up_unreadable_player(path: &Path) {
     if path.is_file()
         && read_dat(path).is_none()
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
     {
-        let _ = fs::copy(
-            path,
-            path.with_file_name(format!("{stem}_corrupted_{}.dat", backup_stamp())),
-        );
+        let max = Limits::saved().max_bytes;
+        if let (Ok(bytes), Some(parent)) = (read_dat_bytes(path, max), path.parent()) {
+            let prefix = format!("{stem}_corrupted_");
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with(&prefix)
+                        && entry.path().extension().is_some_and(|e| e == "dat")
+                        && !entry
+                            .path()
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                        && entry
+                            .path()
+                            .metadata()
+                            .is_ok_and(|m| m.len() == bytes.len() as u64)
+                        && read_dat_bytes(&entry.path(), max).is_ok_and(|seen| seen == bytes)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        let destination = path.with_file_name(format!("{stem}_corrupted_{}.dat", backup_stamp()));
+        if let Ok(mut backup) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+            && let Ok(mut source) = fs::File::open(path)
+        {
+            let _ = std::io::copy(&mut source, &mut backup);
+        }
     }
+}
+/// Write `bytes` to `path` through `<name>_new` and a rename, synced to the
+/// disk: a crash or a full disk leaves the old file whole, and never a
+/// half-written one in place.
+pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    Ok(write_durable_io(path, bytes)?)
+}
+/// [`write_durable`], keeping the operating system's error (its kind and code).
+pub fn write_durable_io(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let file = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let temporary = path.with_file_name(format!("{file}_new"));
+    write_synced(&temporary, bytes)?;
+    let mut rename =
+        || -> std::io::Result<()> { horizon_world::ram_files::rename(&temporary, path) };
+    let mut steps: [&mut dyn FnMut() -> std::io::Result<()>; 1] = [&mut rename];
+    if let Err(error) = horizon_world::ram_files::run_with_retries(
+        &format!("move {}", temporary.display()),
+        &mut steps,
+    ) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    horizon_world::ram_files::remember(path, bytes);
+    sync_folder(path)
+}
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+#[cfg(unix)]
+fn sync_folder(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        // A bare file name's parent is "": the working directory.
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn sync_folder(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 /// Write a gzip NBT file the way vanilla does (`<name>_new`, keep `_old`).
 pub fn write_dat(path: &Path, tag: Tag) -> Result<()> {
@@ -3153,16 +3394,28 @@ fn write_dat_with(path: &Path, tag: Tag, keep_old: bool) -> Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("data.dat");
     let temporary = path.with_file_name(format!("{file}_new"));
-    fs::write(&temporary, compressed)?;
-    if keep_old && path.exists() {
-        let old = match file.strip_suffix(".dat") {
-            Some(stem) => path.with_file_name(format!("{stem}.dat_old")),
-            None => path.with_file_name(format!("{file}_old")),
-        };
-        // Util.safeReplaceFile: no backup, no replacement.
-        fs::rename(path, old).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    fs::rename(temporary, path)?;
+    horizon_world::ram_files::write(&temporary, &compressed)?;
+    let mut move_old = || -> std::io::Result<()> {
+        if keep_old && path.exists() {
+            let old = match file.strip_suffix(".dat") {
+                Some(stem) => path.with_file_name(format!("{stem}.dat_old")),
+                None => path.with_file_name(format!("{file}_old")),
+            };
+            // Util.safeReplaceFile: no backup, no replacement.
+            horizon_world::ram_files::rename(path, &old)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        } else {
+            Ok(())
+        }
+    };
+    let mut move_new = || -> std::io::Result<()> {
+        horizon_world::ram_files::rename(&temporary, path)
+    };
+    let mut steps: [&mut dyn FnMut() -> std::io::Result<()>; 2] = [&mut move_old, &mut move_new];
+    horizon_world::ram_files::run_with_retries(
+        &format!("move {}", temporary.display()),
+        &mut steps,
+    )?;
     Ok(())
 }
 /// A saved data file of 1.21.5's `DimensionDataStorage`: `{data: ...,
@@ -3284,7 +3537,7 @@ pub fn random_uuid() -> [i32; 4] {
 pub(crate) fn uuid_tag(u: [i32; 4]) -> Tag {
     Tag::IntArray(u.to_vec())
 }
-pub(crate) fn uuid_from_tag(tag: Option<&Tag>) -> Option<[i32; 4]> {
+pub fn uuid_from_tag(tag: Option<&Tag>) -> Option<[i32; 4]> {
     match tag? {
         Tag::IntArray(v) if v.len() == 4 => Some([v[0], v[1], v[2], v[3]]),
         Tag::String(s) => uuid_from_text(&s.to_string_lossy()),
@@ -3720,6 +3973,10 @@ pub struct Level {
     pub inventory_components: HashMap<u8, Box<crate::item_data::StackData>>,
     /// Player.XpSeed: the enchanting table seed.
     pub xp_seed: i32,
+    /// `LivingEntity`'s `sleeping_pos`: the head of the bed the player
+    /// sleeps in while asleep, so a sleeper saved in bed loads asleep
+    /// (and wakes on the first tick if the bed is gone).
+    pub sleeping_pos: Option<[i32; 3]>,
     /// ServerPlayer.seenCredits: the end poem has been shown.
     pub seen_credits: bool,
     /// ServerPlayer.postEffects: the `post_effect` chains `/posteffect` set.
@@ -3970,6 +4227,12 @@ impl Level {
         self.selected_slot = n("SelectedItemSlot").unwrap_or(0) as i32;
         self.fall_distance = f("fall_distance").unwrap_or(0.0);
         self.on_ground = n("OnGround").unwrap_or(0) != 0;
+        // LivingEntity.readAdditionalSaveData: `sleeping_pos` sets the
+        // sleeping pose again; anything but a 3-int array leaves it awake.
+        self.sleeping_pos = match p.get("sleeping_pos") {
+            Some(Tag::IntArray(a)) if a.len() == 3 => Some([a[0], a[1], a[2]]),
+            _ => None,
+        };
         self.seen_credits = n("seenCredits").unwrap_or(0) != 0;
         self.post_effects = match p.get("post_effects") {
             Some(Tag::List(list)) => list
@@ -4113,6 +4376,7 @@ impl Level {
                 "recipeBook",
                 "LastDeathLocation",
                 "previousPlayerGameType",
+                "sleeping_pos",
             ] {
                 map.remove(&JavaString::from(key));
             }
@@ -4246,6 +4510,11 @@ impl Level {
         if let Some(pos) = self.position {
             entries.push(("Pos", doubles(&pos)));
         }
+        // LivingEntity.addAdditionalSaveData stores `sleeping_pos` only
+        // while the player sleeps; awake, a stale loaded key goes.
+        if let Some(pos) = self.sleeping_pos {
+            entries.push(("sleeping_pos", Tag::IntArray(pos.to_vec())));
+        }
         entries.push(("seenCredits", Tag::Byte(i8::from(self.seen_credits))));
         // `output.store` writes the list even when it is empty.
         entries.push((
@@ -4351,6 +4620,21 @@ impl Level {
         write_dat(&player_file, self.player_tag())
     }
 
+    /// Replace `Data.Player` in an existing level.dat with this player's
+    /// compound, leaving the rest of the level data as it is. A single-player
+    /// logout updates the inline copy the owner loads next (`PlayerList.load`)
+    /// before the world's next full save.
+    pub fn write_inline_player(&self, dir: &Path) -> Result<()> {
+        let path = dir.join("level.dat");
+        let Some(mut root) = read_dat(&path) else {
+            return Ok(());
+        };
+        let mut data = compound_or_empty(root.get("Data").cloned());
+        put(&mut data, "Player", self.player_tag());
+        put(&mut root, "Data", data);
+        write_dat(&path, root)
+    }
+
     fn write_internal(&mut self, dir: &Path, write_player: bool) -> Result<()> {
         use horizon_world::datafix::level_parts;
         fs::create_dir_all(dir)?;
@@ -4358,14 +4642,14 @@ impl Level {
         let existing = read_dat(&dir.join("level.dat")).and_then(|r| r.get("Data").cloned());
         let mut data = compound_or_empty(existing);
         if let Tag::Compound(map) = &mut data {
-            // 26.x's keys (a world an earlier Horizon build wrote), and the player,
-            // written again below when the world has one.
+            // 26.x's keys (a world an earlier Horizon build wrote). `Player`
+            // stays as loaded unless a single-player save replaces it below
+            // (`PrimaryLevelData.loadedPlayerTag`'s fallback on dedicated saves).
             for key in [
                 "spawn",
                 "difficulty_settings",
                 "singleplayer_uuid",
                 "version_history",
-                "Player",
             ] {
                 map.remove(&JavaString::from(key));
             }
@@ -4527,7 +4811,9 @@ impl Level {
             }
         }
         // A single-player world holds its player in level.dat too (the
-        // integrated server's getSingleplayerData).
+        // integrated server's getSingleplayerData). A dedicated save leaves
+        // the loaded Player tag as PrimaryLevelData.createTag does when no
+        // player is passed.
         if write_player && !self.dedicated {
             let player = self.player_tag();
             put(&mut data, "Player", player);
@@ -5119,11 +5405,11 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
 }
 
-/// `IOWorker.createOldDataForRegion`'s test of one record: saved before DataVersion 4997, or
+/// `IOWorker.createOldDataForRegion`'s test of one record: saved before DataVersion 4295, or
 /// with `blending_data`.
 fn record_is_old(root: &NamedTag) -> bool {
     let before_blending = match root.tag.get("DataVersion") {
-        Some(Tag::Int(version)) => *version < 4997,
+        Some(Tag::Int(version)) => *version < 4295,
         _ => true,
     };
     before_blending || root.tag.get("blending_data").is_some()
@@ -5131,6 +5417,75 @@ fn record_is_old(root: &NamedTag) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::mobs::spawner::SpawnDataExt;
+
+    #[test]
+    fn block_entity_position_is_pulled_into_its_chunk() {
+        let tag = |x: i32, y: i32, z: i32| {
+            Tag::compound([
+                ("x", Tag::Int(x)),
+                ("y", Tag::Int(y)),
+                ("z", Tag::Int(z)),
+            ])
+        };
+        // Correct chunk: position kept.
+        assert_eq!(
+            super::get_pos_from_tag((2, -1), &tag(33, 64, -14)),
+            Some((33, 64, -14))
+        );
+        // Wrong chunk (6, 6): x and z take the loading chunk's block origin
+        // plus the saved relative coordinates.
+        assert_eq!(
+            super::get_pos_from_tag((2, -1), &tag(97, 64, 98)),
+            Some((33, 64, -14))
+        );
+        // Negative coordinates use floor-division coordinates and relative bits.
+        assert_eq!(
+            super::get_pos_from_tag((-1, -2), &tag(-15, 70, -17)),
+            Some((-15, 70, -17))
+        );
+        assert_eq!(
+            super::get_pos_from_tag((-1, -2), &tag(1, 70, 0)),
+            Some((-15, 70, -32))
+        );
+    }
+
+    #[test]
+    fn a_block_entity_saved_in_another_chunk_loads_at_its_in_chunk_position() {
+        let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let assets = crate::assets::Assets::load(&root).expect("assets");
+        let biomes = Biomes::load(&root).expect("biomes");
+        let chest = assets.registry.default_state("minecraft:chest").unwrap();
+        let mut chunk = Chunk::empty(2, -1);
+        chunk.set(1, 64, 2, chest.0);
+        chunk.block_entities.push((
+            (33, 64, -14),
+            crate::containers::BlockEntity::Chest(vec![None; 27]),
+        ));
+        let mut saved = encode(&chunk, assets.registry, &biomes);
+        if let Some(Tag::List(list)) = saved.tag.get_mut("block_entities")
+            && let Some(Tag::Compound(map)) = list.first_mut()
+        {
+            // Same relative x/z (1, 2), but from chunk (6, 6).
+            map.insert("x".into(), Tag::Int(6 * 16 + 1));
+            map.insert("z".into(), Tag::Int(6 * 16 + 2));
+        }
+        let loaded = decode(&saved, assets.registry, &biomes).expect("chunk decodes");
+        assert_eq!(loaded.block_entities[0].0, (33, 64, -14));
+        let source = &loaded.saved.as_ref().unwrap().block_entity_sources[0];
+        assert_eq!(source.0, (33, 64, -14));
+        assert_eq!(source.1.get("x"), Some(&Tag::Int(33)));
+        assert_eq!(source.1.get("z"), Some(&Tag::Int(-14)));
+    }
+
+    /// A bare file name lives in the working directory: syncing its folder syncs `.`, not the
+    /// empty path, so a durable write there that renamed its file into place also succeeds.
+    #[test]
+    fn a_bare_file_name_syncs_the_working_directory() {
+        super::sync_folder(std::path::Path::new("level-not-written.json")).unwrap();
+    }
 
     #[test]
     fn a_server_falls_back_to_level_dat_old_and_restores_it() {
@@ -5168,6 +5523,26 @@ mod tests {
     }
 
     #[test]
+    fn test_instance_block_has_no_point_of_interest() {
+        // 1.21.5 has no `PoiTypes.TEST_INSTANCE`: a saved test instance block
+        // must not add a `minecraft:test_instance` record to its chunk's POI.
+        let state = |name: &str| horizon_world::chunk::BlockState {
+            name: name.into(),
+            properties: Default::default(),
+        };
+        assert_eq!(poi_type(&state("minecraft:test_instance_block")), None);
+        // The real POI blocks still map to their 1.21.5 types.
+        assert_eq!(
+            poi_type(&state("minecraft:beehive")),
+            Some(("minecraft:beehive", 0))
+        );
+        assert_eq!(
+            poi_type(&state("minecraft:barrel")),
+            Some(("minecraft:fisherman", 1))
+        );
+    }
+
+    #[test]
     fn points_of_interest_save_as_poi_sections() {
         let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") else {
             return;
@@ -5190,7 +5565,14 @@ mod tests {
         chunk.set(1, 70, 2, state("minecraft:red_bed", &[("part", "foot")]));
         chunk.set(5, 71, 5, state("minecraft:bell", &[]));
         chunk.set(6, 71, 5, state("minecraft:stone", &[]));
-        chunk.set(9, 70, 9, state("minecraft:straw_bed", &[("part", "head")]));
+        // PoiTypes.BEDS is the sixteen colours: no straw bed.
+        let straw = horizon_world::chunk::BlockState {
+            name: "minecraft:straw_bed".into(),
+            properties: [("part".to_string(), "head".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(poi_type(&straw), None);
         assert!(encode_poi(&Chunk::empty(0, 0), &tables).is_none());
         let saved = encode_poi(&chunk, &tables).expect("records");
         let Some(Tag::Compound(sections)) = saved.tag.get("Sections") else {
@@ -5955,7 +6337,7 @@ mod tests {
             })
             .collect();
         let refs: Vec<_> = records.iter().map(|(k, r)| (*k, r)).collect();
-        let compressed = compress_records(&refs, 1234);
+        let compressed = compress_records(&refs, 1234, Compression::Zlib);
         assert_eq!(compressed.len(), records.len());
         for ((_, record), got) in records.iter().zip(compressed) {
             let want = record
@@ -5968,6 +6350,46 @@ mod tests {
                 got.as_ref().map(|r| (&r.compressed, r.timestamp)),
                 want.as_ref().map(|r| (&r.compressed, r.timestamp))
             );
+        }
+    }
+
+    #[test]
+    fn chunk_saves_use_the_save_dirs_region_compression() {
+        for codec in [
+            Compression::Gzip,
+            Compression::Zlib,
+            Compression::None,
+            Compression::Lz4,
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "horizon-save-codec-{}-{:?}",
+                std::process::id(),
+                codec
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let save =
+                super::SaveDir::new(root.clone(), LevelShape::OVERWORLD).with_compression(codec);
+            let tag = NamedTag {
+                name: "".into(),
+                tag: Tag::compound([
+                    ("DataVersion", Tag::Int(DATA_VERSION)),
+                    ("xPos", Tag::Int(0)),
+                    ("zPos", Tag::Int(0)),
+                    ("Note", Tag::String("codec".into())),
+                ]),
+            };
+            save.write_records("region", vec![((0, 0), Some(tag.clone()))], true)
+                .unwrap();
+            let path = super::region_path(&save.root, "region", 0, 0);
+            let stored = RegionFile::open(&path)
+                .unwrap()
+                .read(ChunkPos::new(0, 0))
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.compression, codec);
+            assert_eq!(stored.nbt(Limits::saved()).unwrap(), tag);
+            drop(save);
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 
@@ -6904,8 +7326,7 @@ mod tests {
         level.write(&dir).unwrap();
         let uuid = level.player_uuid.unwrap();
         let player_file = dir
-            .join("players")
-            .join("data")
+            .join("playerdata")
             .join(format!("{}.dat", uuid_text(uuid)));
 
         let before = fs::read(&player_file).unwrap();
@@ -6921,9 +7342,11 @@ mod tests {
         let after = fs::read(&player_file).unwrap();
         assert_eq!(before, after, "dedicated save overwrote player data");
 
-        // The world metadata must still be persisted.
+        // The world metadata must still be persisted, and the loaded Player
+        // tag is left as PrimaryLevelData.createTag does.
         let reopened = Level::read(&dir).unwrap();
         assert_eq!(reopened.day_time, 12345);
+        assert_eq!(reopened.position, Some([12.5, 70.0, -8.25]));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7419,10 +7842,11 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A world that still needs its file fixes keeps its generator settings in level.dat; they
-    /// are read as the fixes would leave them, so the question is asked on the first open.
+    /// A world saved at an older DataVersion keeps its generator settings in
+    /// level.dat; they are read in memory (as 1.21.5 has no FileFixerUpper
+    /// stage), so the open question is asked on the first try.
     #[test]
-    fn world_gen_settings_of_a_world_needing_file_fixes_are_read_in_memory() {
+    fn world_gen_settings_of_an_older_world_are_read_in_memory() {
         let dir = gen_world("stem-prefix");
         write_world_gen_settings(&dir, 7, WorldGen::default()).unwrap();
         let settings = world_gen_settings(&dir).unwrap();
@@ -7438,13 +7862,13 @@ mod tests {
             Tag::compound([(
                 "Data",
                 Tag::compound([
-                    ("DataVersion", Tag::Int(4700)),
+                    ("DataVersion", Tag::Int(4189)),
                     ("WorldGenSettings", customized),
                 ]),
             )]),
         )
         .unwrap();
-        assert!(needs_file_fixes(&dir));
+        assert!(!needs_file_fixes(&dir));
         let read = world_gen_settings(&dir).expect("settings");
         assert!(read.get("dimensions").is_some());
         assert!(!world_gen_unstable(&dir));
@@ -7613,7 +8037,14 @@ mod tests {
             Folder::Entities => &save.entity_regions,
             Folder::Poi => &save.poi_regions,
         };
-        super::write_region_records(&save.root, cache, folder, &[((0, 0), &record)]).unwrap();
+        super::write_region_records(
+            &save.root,
+            cache,
+            folder,
+            &[((0, 0), &record)],
+            save.compression(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -7666,11 +8097,11 @@ mod tests {
             panic!("no palette");
         };
         assert_eq!(
-            text(palette[0].get("id")).as_deref(),
+            text(palette[0].get("Name")).as_deref(),
             Some("minecraft:short_grass")
         );
-        // Decoded, it keeps its blocks: read raw, the 26.x decoder finds no `id` in a
-        // 1.20 palette (`Name`) and the whole column is air.
+        // Decoded, it keeps its blocks: 1.21.5's decoder reads the palette's
+        // `Name`, which the upgrade preserved (26.x would write `id`).
         if let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") {
             let root = PathBuf::from(root);
             let assets = crate::assets::Assets::load(&root).expect("assets");
@@ -7723,7 +8154,7 @@ mod tests {
         );
         // A 1.20.1 Nether chunk: upgraded it has no `blending_data` (only Overworld
         // chunks blend) and the current DataVersion, so only the saved record says
-        // it is older than blending (4997), as `IOWorker.isOldChunk` reads it.
+        // it is older than blending (4295), as `IOWorker.isOldChunk` reads it.
         write_old_record(
             &nether,
             "region",
@@ -7757,6 +8188,7 @@ mod tests {
             &nether.regions,
             "region",
             &[((1, 0), &current)],
+            nether.compression(),
         )
         .unwrap();
         assert!(nether.is_old_chunk(0, 0));
@@ -7790,6 +8222,9 @@ mod tests {
     fn a_chunk_from_before_1_18_is_brought_to_the_current_layout() {
         let world = std::env::temp_dir().join(format!("horizon-lazy-117-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&world);
+        // The chunk fixes need the world's generator type (`minecraft:noise`)
+        // from level.dat's WorldGenSettings to blend the new height.
+        write_world_gen_settings(&world, 7, WorldGen::default()).unwrap();
         let save = SaveDir::new(
             super::dimension_dir(&world, "minecraft:overworld"),
             LevelShape::OVERWORLD,

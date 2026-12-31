@@ -198,6 +198,7 @@ impl Game<'_> {
                 continue;
             }
             let pos = m.position;
+            let mob_kind = m.kind.id.clone();
             // NearestItemSensor: the nearest wanted item within 32 that the piglin
             // sees (eye to eye); GoToWantedItem then walks to it within 9 blocks.
             let w = self.mob_world_base(&[]);
@@ -242,7 +243,11 @@ impl Game<'_> {
             // LivingEntity.onItemPickup, before PiglinAi.pickUpItem splits the stack.
             self.mob_item_pickup_trigger(i, &taken_item);
             let stack = if &*item == "minecraft:gold_nugget" {
-                self.remove_dropped(j).stack
+                self.remove_dropped_reason(
+                    j,
+                    horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(mob_kind.clone()),
+                )
+                .stack
             } else {
                 let e = &mut self.dropped[j];
                 e.stack.count -= 1;
@@ -251,7 +256,12 @@ impl Game<'_> {
                     ..e.stack.clone()
                 };
                 if e.stack.count == 0 {
-                    self.remove_dropped(j);
+                    self.remove_dropped_reason(
+                        j,
+                        horizon_server_mods::tis_lifetime::RemovalReason::MobPickup(
+                            mob_kind.clone(),
+                        ),
+                    );
                 }
                 one
             };

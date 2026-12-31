@@ -126,10 +126,13 @@ impl Game<'_> {
                 .into_iter()
                 .map(|slot| {
                     let stack = c.get(&view, slot);
+                    let can_take = stack
+                        .as_ref()
+                        .is_some_and(|s| c.can_take(&view, slot, s, face));
                     NativeContainerSlot {
                         slot,
-                        stack: stack.cloned(),
-                        can_take: stack.is_some_and(|s| c.can_take(&view, slot, s, face)),
+                        stack,
+                        can_take,
                     }
                 })
                 .collect(),
@@ -151,21 +154,16 @@ impl Game<'_> {
         if count == 0 || !view.slots_for_face(Some(face)).contains(&slot) {
             return None;
         }
+        if view.kind == Kind::DecoratedPot {
+            let (at, _) = view.locate(slot)?;
+            let _ = self.the_item([at.0, at.1, at.2]);
+        }
         let c = self.containers();
-        if !c.can_take(&view, slot, c.get(&view, slot)?, face) {
+        let stack = c.get(&view, slot)?;
+        if !c.can_take(&view, slot, &stack, face) {
             return None;
         }
-        let target = self.slot_mut_at(&view, slot)?;
-        let current = target.as_mut()?;
-        let taken = count.min(current.count);
-        let out = ItemStack {
-            count: taken,
-            ..current.clone()
-        };
-        current.count -= taken;
-        if current.count == 0 {
-            *target = None;
-        }
+        let out = self.take_from_slot(&view, slot, count)?;
         self.view_changed(&view);
         Some(out)
     }
@@ -203,6 +201,10 @@ impl Game<'_> {
             max
         };
         let into = target.slots_to_add(Some(to_face));
+        if source.kind == Kind::DecoratedPot {
+            let (at, _) = source.parts[0];
+            let _ = self.the_item([at.0, at.1, at.2]);
+        }
         let mut moved = 0;
         for slot in source.slots_for_face(Some(from_face)) {
             while moved < max {
@@ -211,7 +213,7 @@ impl Game<'_> {
                     break;
                 };
                 if item.is_some_and(|i| i != &*stack.item)
-                    || !c.can_take(&source, slot, stack, from_face)
+                    || !c.can_take(&source, slot, &stack, from_face)
                 {
                     break;
                 }

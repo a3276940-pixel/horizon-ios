@@ -7,7 +7,7 @@ use horizon_client::{
         Species,
         drops::{self, SLOTS},
         finalize::equip_stack,
-        gear::{self, ARMOR, MAIN},
+        gear::{self, MAIN},
         spawner::equipment_table,
     },
     raid::{self, RaiderType},
@@ -71,8 +71,10 @@ impl Game<'_> {
         if !loot.has_table(&name) {
             return;
         }
+        let mut this = drops::loot_entity(m, None);
+        this.score_holder = self.mob_score_holder(m.id);
         let params = EntityLootParams {
-            this: drops::loot_entity(m, None),
+            this,
             ..EntityLootParams::default()
         };
         let seed = self.level.seed;
@@ -120,12 +122,13 @@ impl Game<'_> {
             .local_difficulty([m.position.x, m.position.y, m.position.z])
             .special();
         self.enchant_slot(id, MAIN, 0.25, special);
-        for slot in ARMOR {
-            self.enchant_slot(id, slot, 0.5, special);
-        }
         // Pillager.enchantSpawnedWeapon: one crossbow in 300 pierces.
         if species == Species::Pillager && self.world.random.next_int_bound(300).unwrap_or(1) == 0 {
             self.enchant_single(id, MAIN, "minecraft:piercing", 1, "minecraft:crossbow");
+        }
+        // EquipmentSlot.VALUES order: feet, legs, chest, head.
+        for slot in [gear::FEET, gear::LEGS, gear::CHEST, gear::HEAD] {
+            self.enchant_slot(id, slot, 0.5, special);
         }
     }
     /// `Zombie` / `AbstractSkeleton` halloween pumpkin after spawn gear.
@@ -134,9 +137,8 @@ impl Game<'_> {
         let Some(i) = self.mobs.iter().position(|m| m.id == id) else {
             return;
         };
-        let mut random = self.mobs[i].random.clone();
-        horizon_client::mobs::finalize::halloween_head(&mut self.mobs[i], &mut random, halloween);
-        self.mobs[i].random = random;
+        let m = &mut self.mobs[i];
+        horizon_client::mobs::finalize::halloween_head(m, &mut self.world.random, halloween);
     }
     fn enchant_slot(&mut self, id: u32, slot: usize, chance: f32, special: f32) {
         let Some(item) = self

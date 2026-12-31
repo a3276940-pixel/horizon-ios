@@ -130,6 +130,24 @@ impl Hub {
         next_sound_seed(&mut *self.sound_seeds.lock().unwrap())
     }
 
+    /// `ServerLevel.playSeededSound`: broadcast a captured sound with the
+    /// seed the caller supplies as `ClientboundSoundPacket` at its position,
+    /// or `ClientboundSoundEntityPacket` when `sound.entity` names an
+    /// emitter, within the sound event's range (`SoundEvent.getRange`).
+    pub fn play_seeded_sound(
+        &self,
+        sound: &crate::audio::CapturedSound,
+        seed: i64,
+        except: Option<u32>,
+    ) {
+        let (packet, range) = captured_sound_packet(
+            sound,
+            self.sync.id("minecraft:sound_event", &sound.event),
+            seed,
+        );
+        self.broadcast_near(sound.position, range, &packet, except);
+    }
+
     /// The entity overload of `ServerLevel.playSeededSound`. The emitter stays
     /// an entity id on the wire; clients which do not know it drop the sound.
     pub fn captured_sound(&self, sound: &crate::audio::CapturedSound, except: Option<u32>) {
@@ -142,12 +160,7 @@ impl Hub {
             })
         });
         let seed = self.next_sound_seed();
-        let (packet, range) = captured_sound_packet(
-            sound,
-            self.sync.id("minecraft:sound_event", &sound.event),
-            seed,
-        );
-        self.broadcast_near(sound.position, range, &packet, except);
+        self.play_seeded_sound(sound, seed, except);
     }
 
     pub fn sound(

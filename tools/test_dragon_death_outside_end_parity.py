@@ -68,7 +68,7 @@ def run_side(label, command, out):
     try:
         server.wait_for(r'Done \(')
         reply('tick freeze')
-        reply('gamerule minecraft:spawn_mobs false')
+        reply('gamerule doMobSpawning false')
         reply('forceload add -16 -16 15 15')
         deadline = time.monotonic() + 180
         while not all(any('Test passed' in line for line in reply(f'execute if loaded {x} 100 {z}'))

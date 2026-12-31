@@ -5,6 +5,7 @@
 extern crate horizon_client_lib as horizon_client;
 use horizon_client::{
     chunk::{Chunk, MIN_Y},
+    entity_counter::EntityCounter,
     lan::{
         Lan, NetConfig, OwnerProfile,
         chunks::ChunkEncoder,
@@ -154,7 +155,7 @@ fn connect(port: u16, name: &str, known_pack: bool) -> Result<Bot, String> {
             _ => {}
         }
     }
-    assert!(registries >= 28, "registries: {registries}");
+    assert!(registries >= 20, "registries: {registries}");
     assert!(tags >= 5, "tag registries: {tags}");
     assert_eq!(features, 1);
     Ok(Bot {
@@ -167,7 +168,7 @@ fn connect(port: u16, name: &str, known_pack: bool) -> Result<Bot, String> {
 struct Server {
     hub: Hub,
     world: World,
-    next_entity: u32,
+    next_entity: EntityCounter,
     placed: Vec<(u32, [i32; 3], u32, i32)>,
 }
 impl Server {
@@ -257,7 +258,7 @@ fn server_sync(sync: Arc<SyncData>, net: NetConfig) -> Server {
     Server {
         hub,
         world: flat_world(),
-        next_entity: 100,
+        next_entity: EntityCounter::from_last(100),
         placed: Vec::new(),
     }
 }
@@ -1030,6 +1031,7 @@ fn guests_see_each_other_and_the_world_entities() {
         head_yaw: 0.0,
         on_ground: true,
         velocity: [0.0; 3],
+        living: true,
         minecart_steps: None,
         data: 0,
         meta: Vec::new(),

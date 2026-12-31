@@ -367,6 +367,7 @@ impl Book {
                     height,
                     cells,
                     result,
+                    show_notification: _,
                 } => (
                     Display::Shaped {
                         width: *width,

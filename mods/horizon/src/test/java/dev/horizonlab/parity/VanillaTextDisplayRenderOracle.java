@@ -3,7 +3,7 @@ package dev.horizonlab.parity;
 import com.google.gson.*;
 import com.mojang.blaze3d.font.GlyphInfo;
 import com.mojang.blaze3d.font.GlyphProvider;
-import com.mojang.blaze3d.font.UnbakedGlyph;
+import com.mojang.blaze3d.font.SheetGlyphInfo;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.serialization.JsonOps;
@@ -14,42 +14,42 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Options;
+import net.minecraft.client.OptionInstance;
 import net.minecraft.client.gui.Font;
-import net.minecraft.client.gui.GlyphSource;
-import net.minecraft.client.gui.font.TextRenderable;
+import net.minecraft.client.gui.font.FontSet;
+import net.minecraft.client.gui.font.GlyphRenderTypes;
 import net.minecraft.client.gui.font.glyphs.BakedGlyph;
-import net.minecraft.client.gui.font.glyphs.BakedSheetGlyph;
+import net.minecraft.client.gui.font.glyphs.SpecialGlyphs;
 import net.minecraft.client.gui.font.providers.GlyphProviderDefinition;
-import net.minecraft.client.renderer.GameRenderer;
-import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.entity.DisplayRenderer;
 import net.minecraft.client.renderer.entity.state.TextDisplayEntityRenderState;
-import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.nbt.TagParser;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.*;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.syncher.EntityDataAccessor;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.ResourceManager;
-import net.minecraft.util.FormattedCharSequence;
-import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Display;
 import org.joml.Matrix4f;
 
 /**
- * A text display's text as vanilla draws it: the real TextDisplayRenderer.submitInner
- * submits to a recording collector, then each submit becomes vertices the way
- * TextFeatureRenderer.buildGroup makes them (Font.prepareText / prepareBackground
- * visited, TextRenderable.render with flat false), from glyphs baked by the real
- * providers through a stitcher without a GPU. Out: the submit pose and every quad
- * in text units [x, y, z, ARGB], so the depths of background, shadow, glyph, bold
- * copy and lines are compared too.
+ * A text display's text as 1.21.5 draws it: the real
+ * TextDisplayRenderer.renderInner is called with an identity PoseStack and a
+ * recording MultiBufferSource/VertexConsumer. 1.21.5 draws the background and
+ * each line directly through Font.drawInBatch (there is no SubmitNodeCollector
+ * / TextFeatureRenderer split): the oracle records the local text-unit vertex
+ * positions and colours, and captures the pose matrix that renderInner builds
+ * in place (rotateY(pi), scale(-0.025), translate(1-width/2, -height, 0)).
+ * Glyphs come from the real `space` and `default` providers via a FontSet that
+ * stitches bounds only (no GPU texture). Out: wire entity data, pose and every
+ * quad in text units [x, y, z, ARGB].
  */
 public final class VanillaTextDisplayRenderOracle {
     static final class Level extends net.minecraft.server.level.ServerLevel {
         Level() { super(null,null,null,null,null,null,null,false,0L,List.of(),false,null); }
-        @Override public int getNextEntityId() { return 7; }
         @Override public net.minecraft.core.RegistryAccess registryAccess() { return ParityData.access; }
     }
 
@@ -64,27 +64,53 @@ public final class VanillaTextDisplayRenderOracle {
     static void set(Object target, Class<?> owner, String name, Object value) throws Exception {
         Field field = owner.getDeclaredField(name);
         field.setAccessible(true);
-        field.set(target, value);
+        boolean isStatic = Modifier.isStatic(field.getModifiers());
+        long offset = isStatic
+            ? (long) unsafe.getClass().getMethod("staticFieldOffset", Field.class).invoke(unsafe, field)
+            : (long) unsafe.getClass().getMethod("objectFieldOffset", Field.class).invoke(unsafe, field);
+        Object base = isStatic ? unsafe.getClass().getMethod("staticFieldBase", Field.class).invoke(unsafe, field) : target;
+        Class<?> t = field.getType();
+        String setter = t == int.class ? "putInt" : t == boolean.class ? "putBoolean" : t == float.class ? "putFloat" : t == long.class ? "putLong" : "putObject";
+        Class<?> param = t.isPrimitive() ? t : Object.class;
+        unsafe.getClass().getMethod(setter, Object.class, long.class, param).invoke(unsafe, base, offset, value);
     }
 
-    /** FontTexture.add without the texture: the bitmap's own bounds. */
-    static final UnbakedGlyph.Stitcher STITCHER = new UnbakedGlyph.Stitcher() {
-        @Override
-        public BakedGlyph stitch(GlyphInfo info, com.mojang.blaze3d.font.GlyphBitmap bitmap) {
-            return new BakedSheetGlyph(info, null, null, 0, 0, 0, 0, bitmap.getLeft(), bitmap.getRight(), bitmap.getTop(), bitmap.getBottom());
-        }
+    /** Stitches glyph bounds without a GPU texture, as TextFeatureRenderer's atlas is absent headless. */
+    static BakedGlyph stitch(SheetGlyphInfo glyph) {
+        return new BakedGlyph(GlyphRenderTypes.createForIntensityTexture(ResourceLocation.withDefaultNamespace("font/oracle")),
+            0.0F, 0.0F, 0.0F, 0.0F, glyph.getLeft(), glyph.getRight(), glyph.getTop(), glyph.getBottom());
+    }
 
-        @Override
-        public BakedGlyph getMissing() {
-            throw new IllegalStateException("missing glyph");
+    /** Real provider metrics/glyph outlines, baked without a GPU. */
+    static final class OracleFontSet extends FontSet {
+        final List<GlyphProvider> providers;
+        final BakedGlyph white;
+        OracleFontSet(List<GlyphProvider> providers) {
+            super(null, ResourceLocation.withDefaultNamespace("default"));
+            this.providers = providers;
+            this.white = SpecialGlyphs.WHITE.bake(VanillaTextDisplayRenderOracle::stitch);
         }
-    };
+        @Override public GlyphInfo getGlyphInfo(int codepoint, boolean filterFishy) {
+            for (GlyphProvider provider : providers) {
+                GlyphInfo glyph = provider.getGlyph(codepoint);
+                if (glyph != null) return glyph;
+            }
+            return SpecialGlyphs.MISSING;
+        }
+        @Override public BakedGlyph getGlyph(int codepoint) {
+            return getGlyphInfo(codepoint, false).bake(VanillaTextDisplayRenderOracle::stitch);
+        }
+        @Override public BakedGlyph getRandomGlyph(GlyphInfo info) {
+            return info.bake(VanillaTextDisplayRenderOracle::stitch);
+        }
+        @Override public BakedGlyph whiteGlyph() { return white; }
+    }
 
-    /** The `space` and `include/default` providers (ParityFont.create), baked. */
+    /** The `space` and `include/default` providers, loaded by vanilla's provider definitions. */
     static Font font(ResourceManager resources) throws Exception {
         List<GlyphProvider> providers = new ArrayList<>();
         for (String include : new String[] {"space", "default"}) {
-            var id = Identifier.withDefaultNamespace("font/include/" + include + ".json");
+            var id = ResourceLocation.withDefaultNamespace("font/include/" + include + ".json");
             try (var reader = new InputStreamReader(resources.open(id), StandardCharsets.UTF_8)) {
                 for (var element : JsonParser.parseReader(reader).getAsJsonObject().getAsJsonArray("providers")) {
                     var conditional = GlyphProviderDefinition.Conditional.CODEC.parse(JsonOps.INSTANCE, element).getOrThrow();
@@ -92,51 +118,73 @@ public final class VanillaTextDisplayRenderOracle {
                 }
             }
         }
-        Map<Integer, BakedGlyph> baked = new HashMap<>();
-        GlyphSource source = new GlyphSource() {
-            @Override
-            public BakedGlyph getGlyph(int codepoint) {
-                return baked.computeIfAbsent(codepoint, c -> {
-                    for (GlyphProvider provider : providers) {
-                        UnbakedGlyph glyph = provider.getGlyph(c);
-                        if (glyph != null) return glyph.bake(STITCHER);
-                    }
-                    throw new IllegalArgumentException("no glyph for " + c);
-                });
-            }
-
-            @Override
-            public BakedGlyph getRandomGlyph(RandomSource random, int width) {
-                throw new UnsupportedOperationException();
-            }
-        };
-        // SpecialGlyphs.WHITE: a 5x8 white glyph; effects only use their own corners.
-        var white = new BakedSheetGlyph(GlyphInfo.simple(6.0F), null, null, 0, 0, 0, 0, 0, 5, 0, 8);
-        return new Font(new Font.Provider() {
-            @Override
-            public GlyphSource glyphs(net.minecraft.network.chat.FontDescription description) {
-                return source;
-            }
-
-            @Override
-            public net.minecraft.client.gui.font.glyphs.EffectGlyph effect() {
-                return white;
-            }
-        });
+        OracleFontSet set = new OracleFontSet(providers);
+        return new Font(font -> set, false);
     }
 
-    static VertexConsumer recorder(List<float[]> out) {
-        InvocationHandler handler = (proxy, method, args) -> {
-            if (method.isDefault()) return InvocationHandler.invokeDefault(proxy, method, args);
-            switch (method.getName()) {
-                case "addVertex" -> out.add(new float[] {(float) args[0], (float) args[1], (float) args[2], 0});
-                case "setColor" -> out.get(out.size() - 1)[3] = Float.intBitsToFloat(args.length == 1 ? (int) args[0]
-                    : ((int) args[3] << 24) | ((int) args[0] << 16) | ((int) args[1] << 8) | (int) args[2]);
-                default -> { }
-            }
-            return proxy;
-        };
-        return (VertexConsumer) Proxy.newProxyInstance(VertexConsumer.class.getClassLoader(), new Class<?>[] {VertexConsumer.class}, handler);
+    static void setOption(OptionInstance<?> option, Object value) throws Exception {
+        Field f = OptionInstance.class.getDeclaredField("value");
+        f.setAccessible(true);
+        f.set(option, value);
+    }
+
+    /** Recording vertex consumer: keeps local text-unit positions and ARGB colors. */
+    static final class Recorder {
+        final List<float[]> vertices = new ArrayList<>();
+        final List<String> modes = new ArrayList<>();
+        final VertexConsumer consumer;
+        Recorder() {
+            InvocationHandler handler = (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "addVertex" -> {
+                        float x, y, z;
+                        if (args.length == 3) {
+                            x = (float) args[0]; y = (float) args[1]; z = (float) args[2];
+                        } else if (args.length == 4) {
+                            // Matrix4f/PoseStack.Pose overload: keep the local text-unit coordinates.
+                            x = (float) args[1]; y = (float) args[2]; z = (float) args[3];
+                        } else {
+                            return proxy;
+                        }
+                        vertices.add(new float[] {x, y, z, 0});
+                        return proxy;
+                    }
+                    case "setColor" -> {
+                        int argb = 0;
+                        if (args.length == 1) {
+                            if (args[0] instanceof Integer i) argb = i;
+                            else if (args[0] instanceof Float f) argb = Float.floatToRawIntBits(f);
+                        } else if (args.length == 4) {
+                            if (args[0] instanceof Integer) {
+                                argb = ((int) args[3] << 24) | ((int) args[0] << 16) | ((int) args[1] << 8) | (int) args[2];
+                            } else if (args[0] instanceof Float) {
+                                int r = (int) ((float) args[0] * 255.0F);
+                                int g = (int) ((float) args[1] * 255.0F);
+                                int b = (int) ((float) args[2] * 255.0F);
+                                int a = (int) ((float) args[3] * 255.0F);
+                                argb = (a << 24) | (r << 16) | (g << 8) | b;
+                            }
+                        }
+                        if (!vertices.isEmpty()) vertices.get(vertices.size() - 1)[3] = Float.intBitsToFloat(argb);
+                        return proxy;
+                    }
+                    case "setWhiteAlpha" -> {
+                        if (!vertices.isEmpty() && args.length == 1) {
+                            int alpha = (int) args[0];
+                            int rgb = Float.floatToRawIntBits(vertices.get(vertices.size() - 1)[3]) & 0xFFFFFF;
+                            vertices.get(vertices.size() - 1)[3] = Float.intBitsToFloat((alpha << 24) | rgb);
+                        }
+                        return proxy;
+                    }
+                    default -> { return proxy; }
+                }
+            };
+            consumer = (VertexConsumer) Proxy.newProxyInstance(VertexConsumer.class.getClassLoader(),
+                new Class<?>[] {VertexConsumer.class}, handler);
+        }
+        MultiBufferSource buffers() {
+            return renderType -> { modes.add(String.valueOf(renderType)); return consumer; };
+        }
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -148,28 +196,25 @@ public final class VanillaTextDisplayRenderOracle {
         allocate = unsafe.getClass().getMethod("allocateInstance", Class.class);
         ResourceManager resources = ParityFont.resources();
         Font font = font(resources);
-        // Font.split's Language.getVisualOrder is the client's (FormattedBidiReorder: one
-        // sequence per run of a style), not the server's default.
+        // Font.split's Language.getVisualOrder is the client's (client language), not the server's default.
         net.minecraft.locale.Language.inject(
             net.minecraft.client.resources.language.ClientLanguage.loadFrom(resources, List.of("en_us"), false));
-        // Minecraft.getInstance().gameRenderer.gameRenderState().optionsRenderState, for the default background.
-        var options = new GameRenderState();
-        var gameRenderer = allocate(GameRenderer.class);
-        set(gameRenderer, GameRenderer.class, "gameRenderState", options);
         var minecraft = allocate(Minecraft.class);
-        set(minecraft, Minecraft.class, "gameRenderer", gameRenderer);
+        // Options only needs the two fields renderInner's default background reads.
+        var options = new Options(minecraft, Files.createTempDirectory("opts").toFile());
+        set(minecraft, Minecraft.class, "options", options);
         set(null, Minecraft.class, "instance", minecraft);
         var renderer = allocate(DisplayRenderer.TextDisplayRenderer.class);
         set(renderer, DisplayRenderer.TextDisplayRenderer.class, "font", font);
         Method split = DisplayRenderer.TextDisplayRenderer.class.getDeclaredMethod("splitLines", Component.class, int.class);
         split.setAccessible(true);
-        Method submitInner = DisplayRenderer.TextDisplayRenderer.class.getDeclaredMethod("submitInner",
-            TextDisplayEntityRenderState.class, PoseStack.class, SubmitNodeCollector.class, int.class, float.class);
-        submitInner.setAccessible(true);
+        Method renderInner = DisplayRenderer.TextDisplayRenderer.class.getDeclaredMethod("renderInner",
+            TextDisplayEntityRenderState.class, PoseStack.class, MultiBufferSource.class, int.class, float.class);
+        renderInner.setAccessible(true);
         Method fresh = Display.TextDisplay.class.getDeclaredMethod("createFreshTextRenderState");
         fresh.setAccessible(true);
         var level = (Level) allocate(Level.class);
-        var type = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse("minecraft:text_display"));
+        var type = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getValue(ResourceLocation.parse("minecraft:text_display"));
         String[][] keys = {{"text", "DATA_TEXT_ID"}, {"line_width", "DATA_LINE_WIDTH_ID"},
             {"background", "DATA_BACKGROUND_COLOR_ID"}, {"opacity", "DATA_TEXT_OPACITY_ID"}, {"flags", "DATA_STYLE_FLAGS_ID"}};
         var out = new ArrayList<String>();
@@ -200,54 +245,24 @@ public final class VanillaTextDisplayRenderOracle {
                 buf.release();
                 result.addProperty("wire", HexFormat.of().formatHex(bytes));
 
-                options.optionsRenderState.backgroundForChatOnly = input.get("chat_only").getAsBoolean();
-                options.optionsRenderState.textBackgroundOpacity = input.get("background_opacity").getAsFloat();
+                setOption(options.backgroundForChatOnly(), input.get("chat_only").getAsBoolean());
+                setOption(options.textBackgroundOpacity(), input.get("background_opacity").getAsDouble());
                 var state = new TextDisplayEntityRenderState();
                 state.textRenderState = (Display.TextDisplay.TextRenderState) fresh.invoke(display);
                 state.cachedInfo = (Display.TextDisplay.CachedInfo) split.invoke(renderer,
                     state.textRenderState.text(), state.textRenderState.lineWidth());
-                List<Object[]> submits = new ArrayList<>();
-                var collector = (SubmitNodeCollector) Proxy.newProxyInstance(SubmitNodeCollector.class.getClassLoader(),
-                    new Class<?>[] {SubmitNodeCollector.class}, (proxy, method, a) -> {
-                        switch (method.getName()) {
-                            case "submitText", "submitTextBackground" -> submits.add(new Object[] {method.getName(),
-                                new Matrix4f(((PoseStack) a[0]).last().pose()), a});
-                            default -> throw new UnsupportedOperationException(method.getName());
-                        }
-                        return null;
-                    });
-                submitInner.invoke(renderer, state, new PoseStack(), collector, 0xF000F0, 1.0F);
-                // TextFeatureRenderer.buildGroup, in text units: the pose is reported once.
-                List<float[]> vertices = new ArrayList<>();
-                VertexConsumer consumer = recorder(vertices);
-                Matrix4f identity = new Matrix4f();
-                Font.GlyphVisitor visitor = new Font.GlyphVisitor() {
-                    @Override
-                    public void acceptRenderable(TextRenderable renderable) {
-                        renderable.render(identity, consumer, 0xF000F0, false);
-                    }
-                };
+                var recorder = new Recorder();
+                var poseStack = new PoseStack();
+                renderInner.invoke(renderer, state, poseStack, recorder.buffers(), 0xF000F0, 1.0F);
+                float[] pose = new float[16];
+                poseStack.last().pose().get(pose);
                 var poses = new JsonArray();
-                var modes = new JsonArray();
-                for (Object[] submit : submits) {
-                    Object[] a = (Object[]) submit[2];
-                    float[] m = new float[16];
-                    ((Matrix4f) submit[1]).get(m);
-                    if (poses.isEmpty()) for (float v : m) poses.add(v);
-                    if (submit[0].equals("submitText")) {
-                        modes.add(a[5].toString());
-                        font.prepareText((FormattedCharSequence) a[3], (float) a[1], (float) a[2], (int) a[7], (boolean) a[4], false, (int) a[8])
-                            .visit(visitor);
-                    } else {
-                        modes.add(a[6].toString());
-                        visitor.acceptRenderable(font.prepareBackground((float) a[1], (float) a[2], (float) a[3], (float) a[4], (int) a[5]));
-                    }
-                }
+                for (float v : pose) poses.add(v);
                 var quads = new JsonArray();
-                for (int i = 0; i + 3 < vertices.size(); i += 4) {
+                for (int i = 0; i + 3 < recorder.vertices.size(); i += 4) {
                     var quad = new JsonArray();
                     for (int j = 0; j < 4; j++) {
-                        float[] v = vertices.get(i + j);
+                        float[] v = recorder.vertices.get(i + j);
                         var vertex = new JsonArray();
                         vertex.add(v[0]);
                         vertex.add(v[1]);
@@ -258,7 +273,6 @@ public final class VanillaTextDisplayRenderOracle {
                     quads.add(quad);
                 }
                 result.add("pose", poses);
-                result.add("modes", modes);
                 result.add("quads", quads);
             } catch (Throwable e) {
                 Throwable cause = e instanceof InvocationTargetException t ? t.getCause() : e;

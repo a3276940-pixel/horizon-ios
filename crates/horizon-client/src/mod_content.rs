@@ -455,10 +455,17 @@ fn set_state_properties(row: &mut J, combo: &[(String, String)]) {
     let Some(J::Obj(state)) = parts.get_mut(4) else {
         return;
     };
-    if !state.iter().any(|(k, _)| k == "properties") {
-        state.push(("properties".into(), J::Obj(Vec::new())));
+    // 1.21.5's `BlockState.CODEC` uses `Name`/`Properties`; older tables use `id`/`properties`.
+    let key =
+        if state.iter().any(|(k, _)| k == "Properties") || state.iter().any(|(k, _)| k == "Name") {
+            "Properties"
+        } else {
+            "properties"
+        };
+    if !state.iter().any(|(k, _)| k == key) {
+        state.push((key.into(), J::Obj(Vec::new())));
     }
-    let Some((_, properties)) = state.iter_mut().find(|(k, _)| k == "properties") else {
+    let Some((_, properties)) = state.iter_mut().find(|(k, _)| k == key) else {
         return;
     };
     for (name, value) in combo {
@@ -476,8 +483,17 @@ fn set_nbt_properties(state: &mut Tag, combo: &[(String, String)]) {
     let Tag::Compound(c) = state else {
         return;
     };
+    // 1.21.5's state NBT spells these `Name`/`Properties`; older tables use `id`/`properties`.
+    let key = if c.contains_key(&JavaString::from("Properties"))
+        || c.contains_key(&JavaString::from("Name"))
+        || !c.contains_key(&JavaString::from("properties"))
+    {
+        "Properties"
+    } else {
+        "properties"
+    };
     let properties = c
-        .entry(JavaString::from("properties"))
+        .entry(JavaString::from(key))
         .or_insert_with(|| Tag::Compound(Compound::new()));
     let Tag::Compound(properties) = properties else {
         return;
@@ -992,7 +1008,9 @@ impl<'a> Plan<'a> {
                     };
                     let shapes = states.clone().map(|id| {
                         let props = match &rows[id as usize] {
-                            J::Arr(row) => row.get(4).and_then(|p| p.get("properties")),
+                            J::Arr(row) => row
+                                .get(4)
+                                .and_then(|p| p.get("Properties").or_else(|| p.get("properties"))),
                             _ => None,
                         };
                         let sides = ["down", "up", "north", "south", "west", "east"]
@@ -1016,7 +1034,9 @@ impl<'a> Plan<'a> {
                     let J::Arr(row) = rows.get(id as usize)? else {
                         return None;
                     };
-                    row.get(4)?.get("properties")
+                    row.get(4)?
+                        .get("Properties")
+                        .or_else(|| row.get(4)?.get("properties"))
                 };
                 for key in decl.state_properties.keys() {
                     if properties(default).is_some_and(|p| p.get(key).is_some()) {
@@ -1780,6 +1800,8 @@ impl<'a> Plan<'a> {
                         for (id, combo) in b.state_combinations() {
                             let mut state = list[id as usize].clone();
                             if let Some(slot) = state.get_mut("id") {
+                                *slot = Tag::String(b.decl.id.as_str().into());
+                            } else if let Some(slot) = state.get_mut("Name") {
                                 *slot = Tag::String(b.decl.id.as_str().into());
                             }
                             set_nbt_properties(&mut state, combo);

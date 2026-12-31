@@ -71,10 +71,10 @@ pub(super) struct Decoration {
     catalog: FeatureCatalog,
     /// Placed features referenced by name (feature pool elements), decoded lazily.
     named: std::sync::Mutex<HashMap<String, Option<Arc<PlacedFeatureDefinition>>>>,
-    /// BlockBehaviour.Properties.postProcess: states whose worldgen writes mark
-    /// their own position (mushrooms) or the one above (soul sand, magma).
+    /// `BlockBehaviour.Properties.hasPostProcess` states (always true in
+    /// 1.21.5 for mushrooms and magma blocks): worldgen writes mark their own
+    /// position.
     postprocess_self: Vec<BlockStateId>,
-    postprocess_above: Vec<BlockStateId>,
     /// A superflat world's `FillLayerFeature`s (`TOP_LAYER_MODIFICATION`): the level Y and state
     /// of each layer that is not opaque to `MOTION_BLOCKING`, filled after the structures.
     pub(super) top_layers: Vec<(i32, BlockStateId)>,
@@ -297,11 +297,15 @@ impl Decoration {
                 .filter_map(|n| registry.default_state(n))
                 .collect()
         };
-        let postprocess_self = states(&["minecraft:brown_mushroom", "minecraft:red_mushroom"]);
-        let postprocess_above = states(&["minecraft:soul_sand", "minecraft:magma_block"]);
+        // 1.21.5 blocks whose `BlockBehaviour.Properties.hasPostProcess` is
+        // always true (Blocks.always): brown/red mushrooms and magma blocks.
+        let postprocess_self = states(&[
+            "minecraft:brown_mushroom",
+            "minecraft:red_mushroom",
+            "minecraft:magma_block",
+        ]);
         Ok(Some(Self {
             postprocess_self,
-            postprocess_above,
             plan,
             names,
             features,
@@ -911,17 +915,11 @@ impl FeatureWorld for World<'_> {
         if !same_block {
             self.block_entities.retain(|(p, _)| *p != position);
         }
-        // WorldGenRegion.setBlock: BlockState.getPostProcessPos unless UPDATE_KNOWN_SHAPE.
+        // WorldGenRegion.setBlock marks the written position when the state
+        // hasPostProcess, unless UPDATE_KNOWN_SHAPE (16) is set.
         if flags & 16 == 0 {
             let [x, y, z] = position;
-            let mark = if self.decoration.postprocess_self.contains(&state) {
-                Some(y)
-            } else if self.decoration.postprocess_above.contains(&state) {
-                Some(y.wrapping_add(1))
-            } else {
-                None
-            };
-            if let Some(y) = mark {
+            if self.decoration.postprocess_self.contains(&state) {
                 self.region
                     .chunk_mut(x >> 4, z >> 4)?
                     .mark_postprocessing(x, y, z);

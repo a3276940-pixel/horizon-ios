@@ -69,10 +69,10 @@ GameRenderer.resetData	inline	crates/horizon-client/src/game.rs::Game::finish_cl
 GameRenderer.projectPointToScreen	skip:other		no callers in vanilla 26.3
 GameRenderer.useImprovedTransparency	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	the option builds the OIT pass
 GlobalSettingsUniform.update	skip:other		global uniform (window size, time, gamma, glint) written per pass; Horizon sets its own uniforms
-GpuWarnlistManager.getAllWarnings	missing		minor: no GPU driver warnlist; Horizon does not check the driver against known-bad lists
-GpuWarnlistManager.compilePatterns	missing		minor: no GPU driver warnlist patterns
-GpuWarnlistManager.parseJson	missing		minor: no GPU driver warnlist JSON
-GpuWarnlistManager.Preparations.matchAny	missing		minor: no GPU driver warnlist matching
+GpuWarnlistManager.getAllWarnings	skip:data		1.21.5 joins the renderer/version/vendor warnings from gpu_warnlist.json for UnsupportedGraphicsWarningScreen; that table is an OpenGL driver warnlist and Horizon's wgpu renderer does not use it (docs/resource-packs.md; client2-017 UnsupportedGraphicsWarningScreen is skip:data)
+GpuWarnlistManager.compilePatterns	skip:data		1.21.5 compiles gpu_warnlist.json's renderer/version/vendor regex arrays into Patterns for the OpenGL-only driver warnlist; Horizon's wgpu renderer does not use the GPU warnlist (docs/resource-packs.md)
+GpuWarnlistManager.parseJson	skip:data		1.21.5 reads minecraft:gpu_warnlist.json into a JsonObject and logs "Failed to load GPU warnlist" on I/O or syntax errors; the OpenGL driver table is not used by Horizon's wgpu renderer (docs/resource-packs.md)
+GpuWarnlistManager.Preparations.matchAny	skip:data		1.21.5 joins all regex matches in an OpenGL renderer/version/vendor string with ", " for the GPU warnlist; unused by Horizon's wgpu renderer (docs/resource-packs.md)
 LevelEventHandler.playJukeboxSong	port	crates/horizon-client/src/game/jukebox.rs::Game::start_song	song starts and the now-playing overlay is shown
 LevelEventHandler.stopJukeboxSong	port	crates/horizon-client/src/game/jukebox.rs::Game::stop_song	song sound stops for that jukebox
 LevelRenderer.<init>	port	crates/horizon-client-render/src/gfx.rs::Renderer::new	targets, pipelines and buffers built once
@@ -115,7 +115,7 @@ MappableRingBuffer.rotate	skip:other		GPU ring buffer bookkeeping
 MappableRingBuffer.close	skip:other		GPU buffer release
 MultiblockChestResources.select	inline	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::render_one	single, left and right chest sprite chosen by ChestPart
 MultiblockChestResources.map	skip:java		record mapping of the three sprites
-Octree.isClose	missing		unsure: vanilla flags sections next to the camera so the occlusion walk keeps them; not traced in Horizon's occlusion path
+Octree.isClose	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	1.21.5 SectionOcclusionGraph.addSectionsInFrustum uses it only to fill nearbyVisibleSections for scheduleTranslucentSectionResort: the camera section centre must lie within 32 blocks of a section's 16-block box, i.e. |dx|,|dy|,|dz| <= 2; the same nearby test is inline in the translucent-sort loop; gap: minor: SortState::update does not take the nearby flag, so nearby sections still need an axis-aligned point of view to resort on a block crossing
 Octree.AxisSorting.getAxisSorting	skip:java		traversal-order helper; Resident::visible sorts visible sections by distance
 Octree.Branch.<init>	skip:other		octree node; Horizon keeps sections in a resident grid instead
 Octree.Branch.add	skip:other		octree insert; Horizon keeps sections in a resident grid instead

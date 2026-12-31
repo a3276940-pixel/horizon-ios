@@ -1089,14 +1089,8 @@ impl TrialSpawnerExt for TrialSpawner {
         let yaw = random.next_float() * 360.0;
         let placed = spawner::entity_position(species, at);
         let own = placed.map(|v| v.floor() as i32);
-        let scale = spawner::cube_scale(&id, &data.entity);
-        let bounds = spawn_selection::spawn_box(
-            placed[0],
-            placed[1],
-            placed[2],
-            width * scale,
-            height * scale,
-        );
+        let (width, height) = spawner::loaded_dimensions(&id, species, width, height, &data.entity);
+        let bounds = spawn_selection::spawn_box(placed[0], placed[1], placed[2], width, height);
         if !spawn_selection::spawn_obstruction(
             species,
             l,

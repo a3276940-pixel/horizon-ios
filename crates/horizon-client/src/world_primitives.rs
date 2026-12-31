@@ -195,6 +195,35 @@ pub fn vertex_color(argb: u32, alpha: u32) -> u32 {
     a << 24 | b << 16 | g << 8 | r
 }
 
+/// Whether a Java mod's world pipeline draws through walls: no depth test, named for it
+/// (`NO_DEPTH`, `NO_DEPTH_NO_CULL`, `see_through`, `on_top`, `through`). Everything else is depth
+/// tested, as vanilla's `lines`/`debug_line` and selection overlays are.
+pub fn world_pipeline_through_walls(pipeline: &str) -> bool {
+    let name = pipeline.to_ascii_lowercase();
+    [
+        "no_depth",
+        "no-depth",
+        "nodepth",
+        "through",
+        "always_depth",
+        "always_on_top",
+        "alwaysontop",
+        "on_top",
+        "ontop",
+    ]
+    .iter()
+    .any(|token| name.contains(token))
+}
+
+/// Maps a view-space point recorded by a Java mod (the camera-relative world point with the
+/// camera's view rotation applied as model-view) back to camera-relative world axes. `inv_view`
+/// is the inverse (transpose) of the frame's view rotation.
+pub fn camera_relative_from_view(inv_view: glam::Mat4, view_pos: [f32; 3]) -> [f32; 3] {
+    inv_view
+        .transform_point3(glam::Vec3::from_array(view_pos))
+        .to_array()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +247,82 @@ mod tests {
             [0xFF, 0x20, 0x10, 0x80]
         );
         assert_eq!(vertex_color(0xFFFF_FFFF, 32).to_le_bytes()[3], 32);
+    }
+
+    #[test]
+    fn world_pipelines_draw_through_walls_only_when_named_for_it() {
+        for name in [
+            "malilib:debug_lines_NO_DEPTH_NO_CULL",
+            "malilib:pipeline/debug_lines_no_depth_no_cull",
+            "minecraft:see_through",
+            "text_see_through",
+            "lines_on_top",
+            "debug_lines_through",
+        ] {
+            assert!(world_pipeline_through_walls(name), "{name}");
+        }
+        for name in [
+            "lines",
+            "line_strip",
+            "debug_line",
+            "debug_line_strip",
+            "debug_quads",
+            "debug_filled_box",
+            "secondary_block_outline",
+            "solid",
+            "cutout",
+            "entity_cutout:minecraft:textures/entity/pig/pig.png",
+            "malilib:pipeline/debug_lines",
+        ] {
+            assert!(!world_pipeline_through_walls(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn view_space_points_rotate_back_to_camera_relative_world() {
+        use crate::camera::view_matrix;
+        // Yaw 0 looks south (+Z): five blocks ahead is +Z in world axes and -Z in view space.
+        let view = view_matrix(0.0, 0.0);
+        let ahead = glam::Vec3::new(0.0, 0.0, 5.0);
+        let in_view = view.transform_point3(ahead);
+        assert!(
+            (in_view - glam::Vec3::new(0.0, 0.0, -5.0)).length() < 1e-5,
+            "{in_view:?}"
+        );
+        let back = camera_relative_from_view(view.inverse(), in_view.to_array());
+        assert!(
+            (glam::Vec3::from_array(back) - ahead).length() < 1e-5,
+            "{back:?}"
+        );
+        // Yaw 90 looks west (-X): the same view-space point is five blocks west.
+        let view = view_matrix(90.0, 0.0);
+        let west = glam::Vec3::new(-5.0, 0.0, 0.0);
+        let in_view = view.transform_point3(west);
+        assert!(
+            (in_view - glam::Vec3::new(0.0, 0.0, -5.0)).length() < 1e-5,
+            "{in_view:?}"
+        );
+        let back = camera_relative_from_view(view.inverse(), [0.0, 0.0, -5.0]);
+        assert!(
+            (glam::Vec3::from_array(back) - west).length() < 1e-5,
+            "{back:?}"
+        );
+        // Arbitrary yaw/pitch round trips.
+        let view = view_matrix(-37.0, 25.0);
+        let inverse = view.inverse();
+        for p in [
+            [1.5f32, -2.0, 8.25],
+            [-3.0, 4.0, -12.5],
+            [0.25, 0.0, 0.5],
+        ] {
+            let in_view = view.transform_point3(glam::Vec3::from_array(p));
+            let back = camera_relative_from_view(inverse, in_view.to_array());
+            for i in 0..3 {
+                assert!(
+                    (back[i] - p[i]).abs() < 1e-4,
+                    "{p:?} -> {in_view:?} -> {back:?}"
+                );
+            }
+        }
     }
 }

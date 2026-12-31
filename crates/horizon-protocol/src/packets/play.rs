@@ -628,23 +628,142 @@ impl Codec<Vec<u8>> for Signature {
     }
 }
 /// FilterMask: 0 pass-through, 1 fully filtered, 2 partially (with a BitSet).
-pub struct FilterMask;
-impl Codec<(i32, Vec<i64>)> for FilterMask {
-    fn read(r: &mut Reader) -> Result<(i32, Vec<i64>)> {
+/// The BitSet indexes UTF-16 code units of the signed content, as vanilla's
+/// `char[]` does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterMask {
+    kind: i32,
+    mask: Vec<i64>,
+}
+impl FilterMask {
+    pub const PASS_THROUGH: Self = Self {
+        kind: 0,
+        mask: Vec::new(),
+    };
+    pub const FULLY_FILTERED: Self = Self {
+        kind: 1,
+        mask: Vec::new(),
+    };
+    /// A partially filtered mask with its raw BitSet words.
+    pub fn partial(mask: Vec<i64>) -> Self {
+        Self { kind: 2, mask }
+    }
+    /// `FilterMask.setFiltered`.
+    pub fn set_filtered(&mut self, index: usize) {
+        let word = index / 64;
+        if self.mask.len() <= word {
+            self.mask.resize(word + 1, 0);
+        }
+        self.mask[word] |= 1i64 << (index % 64);
+    }
+    fn bit(&self, index: usize) -> bool {
+        self.mask
+            .get(index / 64)
+            .is_some_and(|w| (w >> (index % 64)) & 1 != 0)
+    }
+    fn next_set_bit(&self, from: usize) -> Option<usize> {
+        let end = self.mask.len().saturating_mul(64);
+        (from..end).find(|&i| self.bit(i))
+    }
+    fn next_clear_bit(&self, from: usize) -> usize {
+        let end = self.mask.len().saturating_mul(64);
+        let mut i = from;
+        while i < end && self.bit(i) {
+            i += 1;
+        }
+        i
+    }
+    /// `FilterMask.isEmpty`.
+    pub fn is_empty(&self) -> bool {
+        self.kind == 0
+    }
+    /// `FilterMask.isFullyFiltered`.
+    pub fn is_fully_filtered(&self) -> bool {
+        self.kind == 1
+    }
+    /// `FilterMask.apply`: pass-through, None when fully filtered, or each
+    /// filtered UTF-16 character replaced with `#`.
+    pub fn apply(&self, text: &str) -> Option<String> {
+        match self.kind {
+            0 => Some(text.to_owned()),
+            1 => None,
+            _ => {
+                let mut units: Vec<u16> = text.encode_utf16().collect();
+                for (i, unit) in units.iter_mut().enumerate() {
+                    if self.bit(i) {
+                        *unit = u16::from(b'#');
+                    }
+                }
+                Some(String::from_utf16_lossy(&units))
+            }
+        }
+    }
+    /// `FilterMask.applyWithFormatting`: filtered runs become `#` repeated
+    /// in dark gray with the `chat.filtered` hover, the rest plain, under an
+    /// empty root; None when fully filtered.
+    pub fn apply_with_formatting(&self, text: &str) -> Option<Tag> {
+        match self.kind {
+            0 => Some(crate::text::literal(text)),
+            1 => None,
+            _ => {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let len = units.len();
+                let mut parts = Vec::new();
+                let mut pos = 0usize;
+                let mut filtered = self.bit(0);
+                loop {
+                    let end = if filtered {
+                        self.next_clear_bit(pos)
+                    } else {
+                        self.next_set_bit(pos).unwrap_or(len).min(len)
+                    };
+                    if end == pos {
+                        break;
+                    }
+                    if filtered {
+                        let hashes = "#".repeat(end - pos);
+                        parts.push(Tag::compound([
+                            ("text", Tag::String(hashes.as_str().into())),
+                            ("color", Tag::String("dark_gray".into())),
+                            (
+                                "hover_event",
+                                Tag::compound([
+                                    ("action", Tag::String("show_text".into())),
+                                    ("value", crate::text::translatable("chat.filtered", &[])),
+                                ]),
+                            ),
+                        ]));
+                    } else {
+                        let piece = String::from_utf16_lossy(&units[pos..end]);
+                        parts.push(Tag::String(piece.as_str().into()));
+                    }
+                    pos = end;
+                    filtered = !filtered;
+                }
+                Some(Tag::compound([
+                    ("text", Tag::String("".into())),
+                    ("extra", Tag::List(parts)),
+                ]))
+            }
+        }
+    }
+}
+impl Codec<FilterMask> for FilterMask {
+    fn read(r: &mut Reader) -> Result<FilterMask> {
         let kind = r.varint()?;
-        Ok((
+        Ok(FilterMask {
             kind,
-            if kind == 2 {
+            mask: if kind == 2 {
                 r.long_array()?
             } else {
                 Vec::new()
             },
-        ))
+        })
     }
-    fn write(v: &(i32, Vec<i64>), w: &mut Writer) {
-        w.varint(v.0);
-        if v.0 == 2 {
-            w.long_array(&v.1);
+    fn write(v: &FilterMask, w: &mut Writer) {
+        w.varint(v.kind);
+        if v.kind == 2 {
+            w.long_array(&v.mask);
         }
     }
 }
@@ -658,7 +777,7 @@ packet!(PlayerChat {
     salt: i64 => Long,
     last_seen: Vec<(i32, Option<Vec<u8>>)> => List<PackedSignature>,
     unsigned_content: Option<Tag> => Opt<Nbt>,
-    filter: (i32, Vec<i64>) => FilterMask,
+    filter: FilterMask => FilterMask,
     chat_type: ChatTypeBound => ChatTypeBound,
 });
 packet!(
@@ -3390,7 +3509,7 @@ mod tests {
                 salt: 2,
                 last_seen: vec![(3, None), (-1, Some(vec![7; 256]))],
                 unsigned_content: None,
-                filter: (0, vec![]),
+                filter: FilterMask::PASS_THROUGH,
                 chat_type: ChatTypeBound {
                     chat_type: 0,
                     name: literal("Steve"),
@@ -4282,5 +4401,69 @@ mod tests {
             Serverbound::encode,
             Serverbound::decode,
         );
+    }
+
+    #[test]
+    fn filter_mask_applies_and_formats_like_vanilla() {
+        assert_eq!(
+            FilterMask::PASS_THROUGH.apply("hello"),
+            Some("hello".to_owned())
+        );
+        assert_eq!(FilterMask::FULLY_FILTERED.apply("hello"), None);
+        let mut mask = FilterMask::partial(Vec::new());
+        mask.set_filtered(1);
+        mask.set_filtered(2);
+        mask.set_filtered(4);
+        assert_eq!(mask.apply("abcde"), Some("a##d#".to_owned()));
+        // The wire form keeps the BitSet only for partially filtered masks.
+        let mut w = Writer::new();
+        FilterMask::write(&mask, &mut w);
+        assert_eq!(FilterMask::read(&mut Reader::new(&w.data)).unwrap(), mask);
+
+        let component = mask.apply_with_formatting("abcde").unwrap();
+        let extra = match component.get("extra") {
+            Some(Tag::List(parts)) => parts,
+            _ => panic!("expected extra parts"),
+        };
+        assert_eq!(
+            extra,
+            &vec![
+                Tag::String("a".into()),
+                Tag::compound([
+                    ("text", Tag::String("##".into())),
+                    ("color", Tag::String("dark_gray".into())),
+                    (
+                        "hover_event",
+                        Tag::compound([
+                            ("action", Tag::String("show_text".into())),
+                            (
+                                "value",
+                                Tag::compound([("translate", Tag::String("chat.filtered".into()))]),
+                            ),
+                        ]),
+                    ),
+                ]),
+                Tag::String("d".into()),
+                Tag::compound([
+                    ("text", Tag::String("#".into())),
+                    ("color", Tag::String("dark_gray".into())),
+                    (
+                        "hover_event",
+                        Tag::compound([
+                            ("action", Tag::String("show_text".into())),
+                            (
+                                "value",
+                                Tag::compound([("translate", Tag::String("chat.filtered".into()))]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ]
+        );
+        assert_eq!(
+            FilterMask::PASS_THROUGH.apply_with_formatting("hi"),
+            Some(Tag::String("hi".into()))
+        );
+        assert_eq!(FilterMask::FULLY_FILTERED.apply_with_formatting("hi"), None);
     }
 }

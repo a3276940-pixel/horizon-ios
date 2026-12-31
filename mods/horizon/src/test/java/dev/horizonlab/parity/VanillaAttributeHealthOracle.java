@@ -2,7 +2,7 @@ package dev.horizonlab.parity;
 import com.google.gson.*;import java.io.*;import java.lang.reflect.*;import java.nio.file.*;import java.util.*;
 import net.minecraft.core.*;import net.minecraft.core.registries.*;import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.*;import net.minecraft.world.entity.ai.attributes.*;import net.minecraft.server.level.*;import net.minecraft.network.syncher.*;
-import net.minecraft.world.food.FoodData;import net.minecraft.world.Difficulty;import net.minecraft.world.damagesource.*;import net.minecraft.world.level.gamerules.*;
+import net.minecraft.world.food.FoodData;import net.minecraft.world.Difficulty;import net.minecraft.world.damagesource.*;import net.minecraft.world.level.GameRules;
 /** Actual registered attributes, synchronized health and hunger regeneration. */
 public final class VanillaAttributeHealthOracle {
     static final class Stop extends RuntimeException {}
@@ -15,7 +15,7 @@ public final class VanillaAttributeHealthOracle {
     static double number(JsonElement v){return Double.longBitsToDouble(Long.parseUnsignedLong(v.getAsString(),16));}
     static final class Data {JsonObject f;PrintWriter out;Actor actor;Level level;Rules rules;Sources sources;AttributeMap attributes;FoodData food;int calls;
         void effect(String s){out.println(s);if(calls++==f.get("fail").getAsInt())throw new Stop();}}
-    static final class Rules extends GameRules {Data d;Rules(){super(net.minecraft.world.flag.FeatureFlagSet.of());}@SuppressWarnings("unchecked")@Override public <T>T get(GameRule<T> r){if(r!=GameRules.NATURAL_HEALTH_REGENERATION)throw new AssertionError();return (T)Boolean.valueOf(d.f.get("regen").getAsBoolean());}}
+    static final class Rules extends GameRules {Data d;Rules(){super(net.minecraft.world.flag.FeatureFlagSet.of());}@Override public boolean getBoolean(GameRules.Key<GameRules.BooleanValue> r){if(r!=GameRules.RULE_NATURAL_REGENERATION)throw new AssertionError();return d.f.get("regen").getAsBoolean();}}
     static final class Sources extends DamageSources {DamageSource source;Sources(){super(null);}@Override public DamageSource starve(){return source;}}
     static final class Level extends ServerLevel {Data d;Level(){super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);}@Override public Difficulty getDifficulty(){return Difficulty.values()[d.f.get("difficulty").getAsInt()];}@Override public GameRules getGameRules(){return d.rules;}}
     static final class Actor extends ServerPlayer {Data d;Actor(){super(null,null,null,null);}

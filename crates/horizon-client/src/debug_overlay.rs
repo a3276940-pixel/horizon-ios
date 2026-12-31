@@ -534,14 +534,26 @@ pub struct ProcessMemory {
 }
 
 impl ProcessMemory {
-    /// From `/proc/self/status` and `/proc/meminfo`; `None` elsewhere.
+    /// From `/proc/self/status` and `/proc/meminfo` on Linux/Android; elsewhere
+    /// the process's resident memory and the machine's physical memory, where
+    /// `horizon_threads::process_memory` knows them.
     pub fn read() -> Option<Self> {
-        if !cfg!(target_os = "linux") {
-            return None;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+            Self::parse(&status, &meminfo)
         }
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        Self::parse(&status, &meminfo)
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let resident = horizon_threads::process_memory::resident_bytes()?;
+            let max = horizon_threads::process_memory::total_bytes()?.max(1);
+            Some(Self {
+                used: resident,
+                allocated: resident,
+                max,
+            })
+        }
     }
     fn parse(status: &str, meminfo: &str) -> Option<Self> {
         let kib = |text: &str, key: &str| -> Option<u64> {
@@ -583,6 +595,24 @@ impl MemoryMeter {
         };
         Some(memory_lines(memory, self.rate))
     }
+}
+
+/// `GpuDevice.getBackendName` for a wgpu backend.
+pub fn backend_name(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Vulkan => "Vulkan",
+        wgpu::Backend::Dx12 => "DirectX 12",
+        wgpu::Backend::Gl => "OpenGL",
+        wgpu::Backend::Metal => "Metal",
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        _ => "unknown",
+    }
+}
+
+/// `getSystemInformation`'s first line: `"Java: %s"` in vanilla. Horizon
+/// runs no JVM; its caller passes what this client runs as instead.
+pub fn java_line(version: &str) -> String {
+    format!("Java: {version}")
 }
 
 /// `getSystemInformation`'s memory lines: `"Mem: %2d%% %03d/%03dMB"`,
@@ -813,6 +843,12 @@ mod tests {
 
     #[test]
     fn memory_lines_follow_get_system_information() {
+        assert_eq!(java_line("21.0.5"), "Java: 21.0.5");
+        assert_eq!(java_line("Horizon 0.1.0 (native)"), "Java: Horizon 0.1.0 (native)");
+        assert_eq!(backend_name(wgpu::Backend::Gl), "OpenGL");
+        assert_eq!(backend_name(wgpu::Backend::Vulkan), "Vulkan");
+        assert_eq!(backend_name(wgpu::Backend::Dx12), "DirectX 12");
+        assert_eq!(backend_name(wgpu::Backend::Metal), "Metal");
         let mib = 1024 * 1024;
         let memory = ProcessMemory {
             used: 512 * mib,
@@ -850,6 +886,17 @@ mod tests {
             sound_mood_line([3, 1], [247, 8], 0.256),
             "Sounds: 3/247 + 1/8 (Mood 26%)"
         );
+    }
+
+    #[test]
+    fn process_memory_reads_where_the_platform_reports_it() {
+        #[cfg(any(target_os = "linux", target_os = "android", windows, target_os = "macos"))]
+        {
+            let memory = ProcessMemory::read().expect("platform memory counters");
+            assert!(memory.max > 0);
+            assert!(memory.used <= memory.allocated);
+            assert!(memory.allocated <= memory.max);
+        }
     }
 
     #[test]

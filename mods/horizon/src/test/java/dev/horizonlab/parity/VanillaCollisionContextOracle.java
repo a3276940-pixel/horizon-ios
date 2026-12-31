@@ -2,6 +2,7 @@ package dev.horizonlab.parity;
 import com.google.gson.*;
 import java.io.*;
 import java.nio.file.*;
+import java.util.Optional;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.player.Player;
@@ -15,7 +16,39 @@ import java.lang.reflect.Proxy;
 import net.minecraft.world.level.material.*;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.*;
-/** Executes native collision-context factories and queries over controlled snapshots. */
+
+/**
+ * 1.21.5 collision-context oracle over the context factories that exist in
+ * 1.21.5: {@code CollisionContext.empty()}, {@code of(entity)},
+ * {@code of(entity, boolean)} (the boolean is the can-stand-on-fluid
+ * predicate, not 26.3's always-collide-with-fluid flag),
+ * {@code placementContext(entity|null)}, plus the real contextual collision
+ * shapes of powder snow, water/lava {@code LiquidBlock}s and scaffolding,
+ * {@code isAbove} and the five-fluid-type {@code canStandOnFluid} matrix.
+ *
+ * <p>The 26.3-only {@code emptyWithFluidCollisions}, {@code positionContext},
+ * {@code withPosition}, {@code alwaysCollideWithFluid},
+ * {@code getLiquidCollisionShape} and position-parameter context modes are
+ * gone; those modes are rejected.  Modes accepted here:
+ * {@code empty}, {@code player}, {@code marker}, {@code falling},
+ * {@code player_stand}, {@code marker_stand}, {@code falling_stand},
+ * {@code factory_player}, {@code factory_marker}, {@code placement},
+ * {@code placement_null}.  ({@code player}/{@code marker}/{@code falling}
+ * ignore the old fixture's {@code always} flag; use the {@code *_stand}
+ * modes for {@code of(entity, true)}.)
+ *
+ * <p>Output schema changes: the context line is
+ * {@code context descending placement entity heldMask} (no
+ * always-collide-with-fluid column); the liquid fixture's old
+ * liquid-shape index (element 4) is ignored because 1.21.5 has no
+ * {@code getLiquidCollisionShape} (the real LiquidBlock contextual shape is
+ * computed from {@code canStandOnFluid} and the fluid above); in registry
+ * mode the old {@code always} field (or new {@code fall}) selects
+ * fallDistance 3.0 vs 0.0.  {@code getType().is(POWDER_SNOW_WALKABLE_MOBS)}
+ * is traced as {@code walkable_tag 1/2} through a stand-in EntityType, and
+ * leather boots via {@code getItemBySlot(FEET)} as {@code feet 1}, lazily as
+ * 1.21.5 {@code PowderSnowBlock.canEntityWalkOnPowderSnow} does.
+ */
 public final class VanillaCollisionContextOracle {
     static { net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap(); }
     private static final Item[] ITEMS={Items.AIR,Items.STONE,Items.SCAFFOLDING,Items.POWDER_SNOW_BUCKET,Items.LEATHER_BOOTS};
@@ -25,17 +58,25 @@ public final class VanillaCollisionContextOracle {
         PrintWriter out;int calls,fail;
         void query(String value){out.println(value);if(calls++==fail)throw new Stop();}
     }
+    /** Stand-in EntityType that traces the real powder-snow tag query. */
+    public static class StubType extends EntityType<Entity> {
+        Trace trace;boolean powderTag;int which;
+        public StubType(){super(null,null,false,false,false,false,null,null,0f,0,0,"",Optional.empty(),null);}
+        @Override public boolean is(TagKey<EntityType<?>> tag){
+            if(tag!=EntityTypeTags.POWDER_SNOW_WALKABLE_MOBS)throw new AssertionError(tag);
+            trace.query("walkable_tag "+which);
+            return powderTag;
+        }
+    }
     public static class PlayerSnapshot extends Player {
-        Trace trace;VoxelShape liquidShape;boolean powderTag;ItemStack feet;
-        @Override public boolean is(TagKey<EntityType<?>> tag){if(tag!=EntityTypeTags.POWDER_SNOW_WALKABLE_MOBS)throw new AssertionError(tag);trace.query("walkable_tag 1");return powderTag;}
+        Trace trace;StubType type;ItemStack feet;
+        @Override public EntityType<?> getType(){return type;}
         @Override public ItemStack getItemBySlot(EquipmentSlot slot){if(slot!=EquipmentSlot.FEET)throw new AssertionError(slot);trace.query("feet 1");return feet;}
-
-        @Override public VoxelShape getLiquidCollisionShape(){trace.query("liquid_shape 1");return liquidShape;}
 
         boolean descending,stand,fail;
         ItemStack held;
         int calls,lastFluid;
-        public PlayerSnapshot(){super(null,null);}
+        public PlayerSnapshot(){super(null,null,0f,null);}
         @Override public GameType gameMode(){return GameType.SURVIVAL;}
         @Override public boolean isDescending(){return descending;}
         @Override public ItemStack getMainHandItem(){return held;}
@@ -46,9 +87,9 @@ public final class VanillaCollisionContextOracle {
         }
     }
     public static class MarkerSnapshot extends Marker {
-        boolean descending,powderTag;Trace trace;
-        @Override public boolean is(TagKey<EntityType<?>> tag){if(tag!=EntityTypeTags.POWDER_SNOW_WALKABLE_MOBS)throw new AssertionError(tag);trace.query("walkable_tag 2");return powderTag;}
+        boolean descending;StubType type;
         public MarkerSnapshot(){super(null,null);}
+        @Override public EntityType<?> getType(){return type;}
         @Override public boolean isDescending(){return descending;}
     }
     public static class FallingSnapshot extends FallingBlockEntity {
@@ -58,7 +99,6 @@ public final class VanillaCollisionContextOracle {
     }
     private static int fluidIndex(FluidState state){for(int i=0;i<FLUIDS.length;i++)if(FLUIDS[i]==state.getType())return i;throw new AssertionError();}
     private static FluidState liquidAbove(int index){return index<0?Fluids.EMPTY.defaultFluidState():(index<16?Blocks.WATER:Blocks.LAVA).defaultBlockState().setValue(LiquidBlock.LEVEL,index%16).getFluidState();}
-    private static VoxelShape liquidShape(int index){return switch(index){case 0->Shapes.empty();case 1->Shapes.block();case 2->Shapes.box(0,0,0,1,0.5,1);case 3->Shapes.box(0.25,-0.5,0.25,0.75,1.5,0.75);default->throw new AssertionError();};}
     private static double number(JsonElement value){return Double.longBitsToDouble(Long.parseUnsignedLong(value.getAsString(),16));}
     public static void main(String[] args)throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
@@ -73,40 +113,41 @@ public final class VanillaCollisionContextOracle {
                 var player=(PlayerSnapshot)allocate.invoke(unsafe,PlayerSnapshot.class);
                 var marker=(MarkerSnapshot)allocate.invoke(unsafe,MarkerSnapshot.class);
                 var falling=(FallingSnapshot)allocate.invoke(unsafe,FallingSnapshot.class);
+                player.type=(StubType)allocate.invoke(unsafe,StubType.class);player.type.which=1;
+                marker.type=(StubType)allocate.invoke(unsafe,StubType.class);marker.type.which=2;
                 player.descending=marker.descending=falling.descending=f.get("descending").getAsBoolean();
                 // Query only item identity/count; component loading and inventory lifecycle are outside this fixture.
                 player.held=(ItemStack)allocate.invoke(unsafe,ItemStack.class);
-                stackItem.set(player.held,ITEMS[f.get("item").getAsInt()].builtInRegistryHolder());
+                // 1.21.5 ItemStack.item is a final Item field (26.3 stored a Holder reference).
+                stackItem.set(player.held,ITEMS[f.get("item").getAsInt()]);
                 stackCount.setInt(player.held,f.get("count").getAsInt());
-                player.stand=f.get("stand").getAsBoolean();player.fail=f.get("fail").getAsBoolean();
-                double y=number(f.get("y")),other=number(f.get("other"));
+                player.stand=f.get("stand").getAsBoolean();
+                player.fail=f.has("fail")&&f.get("fail").getAsBoolean();
+                double y=number(f.get("y"));
                 position.set(player,new Vec3(0,y,0));position.set(marker,new Vec3(0,y,0));position.set(falling,new Vec3(0,y,0));
-                boolean always=f.get("always").getAsBoolean();
+                boolean fallDistanceHigh=f.has("fall")?f.get("fall").getAsBoolean():(f.has("always")&&f.get("always").getAsBoolean());
                 var context=switch(f.get("mode").getAsString()){
-                    case "empty"->always?CollisionContext.emptyWithFluidCollisions():CollisionContext.empty();
-                    case "position"->CollisionContext.positionContext(y);
-                    case "player"->CollisionContext.of(player,always);
-                    case "marker"->CollisionContext.of(marker,always);
-                    case "falling"->CollisionContext.of(falling,always);
-                    case "with_falling"->CollisionContext.withPosition(falling,other);
-                    case "factory_player"->CollisionContext.of(player);
-                    case "factory_marker"->CollisionContext.of(marker);
+                    case "empty"->CollisionContext.empty();
+                    case "player","factory_player"->CollisionContext.of(player);
+                    case "marker","factory_marker"->CollisionContext.of(marker);
+                    case "falling"->CollisionContext.of(falling);
+                    case "player_stand"->CollisionContext.of(player,true);
+                    case "marker_stand"->CollisionContext.of(marker,true);
+                    case "falling_stand"->CollisionContext.of(falling,true);
                     case "placement"->CollisionContext.placementContext(player);
                     case "placement_null"->CollisionContext.placementContext(null);
-                    case "with_player"->CollisionContext.withPosition(player,other);
-                    case "with_marker"->CollisionContext.withPosition(marker,other);
-                    case "with_null"->CollisionContext.withPosition(null,other);
-                    default->throw new AssertionError();
+                    default->throw new IllegalArgumentException("unsupported 1.21.5 collision-context mode: "+f.get("mode").getAsString());
                 };
                 int entity=context instanceof EntityCollisionContext ec?(ec.getEntity()==player?1:ec.getEntity()==marker?2:ec.getEntity()==falling?3:0):0;
                 int held=0;for(int i=0;i<ITEMS.length;i++)if(context.isHoldingItem(ITEMS[i]))held|=1<<i;
-                out.printf("context %b %b %b %d %d%n",context.isDescending(),context.isPlacement(),context.alwaysCollideWithFluid(),entity,held);
+                out.printf("context %b %b %d %d%n",context.isDescending(),context.isPlacement(),entity,held);
                 if(f.has("registry")) {
                     var config=f.getAsJsonArray("registry");var state=Block.stateById(config.get(0).getAsInt());
                     var pos=new BlockPos(config.get(1).getAsInt(),config.get(2).getAsInt(),config.get(3).getAsInt());
-                    var trace=new Trace();trace.out=out;trace.fail=-1;player.trace=marker.trace=trace;player.liquidShape=liquidShape(2);
-                    player.fallDistance=marker.fallDistance=falling.fallDistance=always?3.0:0.0;player.powderTag=marker.powderTag=false;
-                    player.feet=(ItemStack)allocate.invoke(unsafe,ItemStack.class);stackItem.set(player.feet,Items.LEATHER_BOOTS.builtInRegistryHolder());stackCount.setInt(player.feet,1);
+                    var trace=new Trace();trace.out=out;trace.fail=-1;player.trace=trace;player.type.trace=marker.type.trace=trace;
+                    player.fallDistance=marker.fallDistance=falling.fallDistance=fallDistanceHigh?3.0:0.0;
+                    player.type.powderTag=marker.type.powderTag=false;
+                    player.feet=(ItemStack)allocate.invoke(unsafe,ItemStack.class);stackItem.set(player.feet,Items.LEATHER_BOOTS);stackCount.setInt(player.feet,1);
                     var world=(CollisionGetter)Proxy.newProxyInstance(CollisionGetter.class.getClassLoader(),new Class<?>[]{CollisionGetter.class},(proxy,method,values)->{
                         var at=(BlockPos)values[0];
                         if(method.getName().equals("getFluidState")){trace.query("fluid_at "+at.getX()+" "+at.getY()+" "+at.getZ());return Fluids.EMPTY.defaultFluidState();}
@@ -123,10 +164,10 @@ public final class VanillaCollisionContextOracle {
                 if(f.has("powder")) {
                     var config=f.getAsJsonArray("powder");
                     var pos=new BlockPos(17,config.get(0).getAsInt(),-33);
-                    var trace=new Trace();trace.out=out;trace.fail=config.get(5).getAsInt();player.trace=marker.trace=trace;
+                    var trace=new Trace();trace.out=out;trace.fail=config.get(5).getAsInt();player.trace=trace;player.type.trace=marker.type.trace=trace;
                     player.fallDistance=marker.fallDistance=falling.fallDistance=number(config.get(1));
-                    player.powderTag=marker.powderTag=config.get(2).getAsBoolean();
-                    player.feet=(ItemStack)allocate.invoke(unsafe,ItemStack.class);stackItem.set(player.feet,ITEMS[config.get(3).getAsInt()].builtInRegistryHolder());stackCount.setInt(player.feet,config.get(4).getAsInt());
+                    player.type.powderTag=marker.type.powderTag=config.get(2).getAsBoolean();
+                    player.feet=(ItemStack)allocate.invoke(unsafe,ItemStack.class);stackItem.set(player.feet,ITEMS[config.get(3).getAsInt()]);stackCount.setInt(player.feet,config.get(4).getAsInt());
                     var world=(CollisionGetter)Proxy.newProxyInstance(CollisionGetter.class.getClassLoader(),new Class<?>[]{CollisionGetter.class},(proxy,method,values)->{throw new AssertionError("unexpected powder world query: "+method);});
                     var emit=VanillaFaceSupportOracle.class.getDeclaredMethod("emit",PrintWriter.class,VoxelShape.class);emit.setAccessible(true);
                     try{emit.invoke(null,out,context.getCollisionShape(Blocks.POWDER_SNOW.defaultBlockState(),world,pos));}catch(Stop error){out.println("shape error");}
@@ -137,7 +178,8 @@ public final class VanillaCollisionContextOracle {
                     var config=f.getAsJsonArray("liquid");
                     var state=(config.get(1).getAsBoolean()?Blocks.LAVA:Blocks.WATER).defaultBlockState().setValue(LiquidBlock.LEVEL,config.get(0).getAsInt());
                     var pos=new BlockPos(17,config.get(2).getAsInt(),-33);
-                    var trace=new Trace();trace.out=out;trace.fail=config.get(5).getAsInt();player.trace=trace;player.liquidShape=liquidShape(config.get(4).getAsInt());
+                    // config[4] was the 26.3 getLiquidCollisionShape index; 1.21.5 has no such hook.
+                    var trace=new Trace();trace.out=out;trace.fail=config.get(5).getAsInt();player.trace=trace;
                     var world=(CollisionGetter)Proxy.newProxyInstance(CollisionGetter.class.getClassLoader(),new Class<?>[]{CollisionGetter.class},(proxy,method,values)->{
                         if(!method.getName().equals("getFluidState"))throw new AssertionError(method);
                         var at=(BlockPos)values[0];trace.query("fluid_at "+at.getX()+" "+at.getY()+" "+at.getZ());return liquidAbove(config.get(3).getAsInt());

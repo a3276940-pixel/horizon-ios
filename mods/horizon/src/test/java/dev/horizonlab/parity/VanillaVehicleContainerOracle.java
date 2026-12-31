@@ -9,20 +9,19 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import com.mojang.authlib.GameProfile;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
-import net.minecraft.world.entity.EntitySpawnRequest;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.item.component.ResolvableProfile;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 
@@ -36,17 +35,10 @@ import net.minecraft.world.level.Level;
  * and the title's name key.
  */
 public final class VanillaVehicleContainerOracle {
-    /** A stand-in server level: only the entity id counter is real. */
+    /** A stand-in server level: only registry access and feature flags are real. */
     static final class Lvl extends ServerLevel {
-        int next = 1;
-
         Lvl() {
             super(null,null,null,null,null,null,null,false,0L,List.of(),false,null);
-        }
-
-        @Override
-        public int getNextEntityId() {
-            return next++;
         }
 
         @Override
@@ -68,17 +60,12 @@ public final class VanillaVehicleContainerOracle {
     /** A player the menu constructor may ask isSpectator() (a loot roll). */
     static final class FakePlayer extends Player {
         FakePlayer(Lvl level) {
-            super(level, new GameProfile(new UUID(1L, 2L), "oracle"));
+            super(level, BlockPos.ZERO, 0.0F, new GameProfile(new UUID(1L, 2L), "oracle"));
         }
 
         @Override
         public GameType gameMode() {
             return GameType.SURVIVAL;
-        }
-
-        @Override
-        public ResolvableProfile getProfile() {
-            return ResolvableProfile.createResolved(this.getGameProfile());
         }
 
         @Override
@@ -111,11 +98,11 @@ public final class VanillaVehicleContainerOracle {
     }
 
     static String menu(Lvl level, String id) throws Exception {
-        EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(id));
+        EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(ResourceLocation.parse(id));
         if (type == null) {
             return "error";
         }
-        Entity entity = type.create(level, new EntitySpawnRequest(EntitySpawnReason.LOAD, true));
+        Entity entity = type.create(level, EntitySpawnReason.LOAD);
         if (!(entity instanceof MenuProvider provider)) {
             return "error";
         }

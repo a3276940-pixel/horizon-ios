@@ -272,7 +272,10 @@ fn whole(b: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
 fn device_to_view(near: f32, far: f32, fov_y: f32, aspect: f32) -> [f32; 4] {
     let (f_min, f_max) = (near.max(far), near.min(far));
     let q = f_max / (f_min - f_max);
-    let cot_half_fov = (0.5 * fov_y).cos() / (0.5 * fov_y).sin();
+    let half = 0.5 * fov_y;
+    let half_sin = horizon_core::jmath::sin(f64::from(half));
+    let half_cos = horizon_core::jmath::cos(f64::from(half));
+    let cot_half_fov = (half_cos / half_sin) as f32;
     [-q, q * f_min, aspect / cot_half_fov, 1.0 / cot_half_fov]
 }
 
@@ -403,7 +406,9 @@ impl Interpolation {
             optical_flow_scale: self.display.map(|v| 1.0 / v as f32),
             optical_flow_size: flow_size,
             reset: u32::from(reset),
-            tan_half_fov: (0.5 * inputs.fov_y).tan() * render[0] as f32 / render[1].max(1) as f32,
+            tan_half_fov: horizon_core::jmath::tan(f64::from(0.5 * inputs.fov_y)) as f32
+                * render[0] as f32
+                / render[1].max(1) as f32,
             level_size: [0; 2],
             _pad: [0; 2],
         };
@@ -826,13 +831,16 @@ mod tests {
     }
 
     /// The camera turning: the game's motion vectors put the made frame halfway.
+    /// The optical flow reports the first 6 frames after a reset as scene changes,
+    /// during which interpolation shows the current frame; 12 frames leave room for
+    /// the motion vectors to draw the 12th frame halfway between frames 10 and 11.
     #[test]
     fn moves_the_view_halfway_with_the_camera() {
         let size = [512.0, 288.0];
         // What is at a pixel now was 16 pixels to its right last frame.
         let reproject = Mat4::from_translation(glam::Vec3::new(32.0 / size[0], 0.0, 0.0));
-        let shifts = [[0, 0], [-16, 0], [-32, 0], [-48, 0]];
-        let Some([made, previous, current]) = interpolate(1, &shifts, reproject, None, [-40, 0])
+        let shifts: Vec<[i32; 2]> = (0..12).map(|i| [-16 * i, 0]).collect();
+        let Some([made, previous, current]) = interpolate(1, &shifts, reproject, None, [-168, 0])
         else {
             return;
         };
@@ -843,14 +851,15 @@ mod tests {
     }
 
     /// Something moving on its own with its own motion vectors (the camera still): the
-    /// made frame is halfway, as with the camera's.
+    /// made frame is halfway, as with the camera's. 12 frames clear the 6-frame scene
+    /// change warmup.
     #[test]
     fn moves_what_has_its_own_motion_vectors_halfway() {
         let size = [512.0, 288.0];
-        let shifts = [[0, 0], [16, 8], [32, 16], [48, 24]];
+        let shifts: Vec<[i32; 2]> = (0..12).map(|i| [16 * i, 8 * i]).collect();
         let mv = [-16.0 / size[0], -8.0 / size[1]];
         let Some([made, previous, current]) =
-            interpolate(1, &shifts, Mat4::IDENTITY, Some(mv), [40, 20])
+            interpolate(1, &shifts, Mat4::IDENTITY, Some(mv), [168, 84])
         else {
             return;
         };

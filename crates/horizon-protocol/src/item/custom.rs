@@ -1,5 +1,5 @@
 //! Internal wire IDs for native data components. Installed once before networking.
-use super::{Component, Stack, Template, component};
+use super::{Component, Slot, Stack, Template, component};
 use crate::buf::{Codec, Reader};
 use std::sync::OnceLock;
 
@@ -124,6 +124,9 @@ pub fn permitted(stack: &Stack, negotiated: bool) -> crate::Result<bool> {
                 {
                     return Ok(true);
                 }
+                // 1.21.5 stream codecs: ItemStack.STREAM_CODEC for use_remainder and
+                // sulfur_cube_content, PotDecorations' item ids, and ItemContainerContents'
+                // optional stacks.
                 Component::Raw(bytes)
                     if matches!(
                         *id,
@@ -134,19 +137,30 @@ pub fn permitted(stack: &Stack, negotiated: bool) -> crate::Result<bool> {
                     ) =>
                 {
                     let mut reader = Reader::new(bytes);
-                    let count = match *id {
-                        component::USE_REMAINDER | component::SULFUR_CUBE_CONTENT => 1,
-                        component::POT_DECORATIONS => 4,
-                        _ => reader.count(256)?,
-                    };
-                    for _ in 0..count {
-                        if (matches!(
-                            *id,
-                            component::USE_REMAINDER | component::SULFUR_CUBE_CONTENT
-                        ) || reader.bool()?)
-                            && contains_custom(&Template::read(&mut reader)?)?
-                        {
-                            return Ok(true);
+                    match *id {
+                        component::USE_REMAINDER | component::SULFUR_CUBE_CONTENT => {
+                            if contains_custom(&Template::read(&mut reader)?)? {
+                                return Ok(true);
+                            }
+                        }
+                        // PotDecorations.STREAM_CODEC: up to four item ids, no stacks.
+                        component::POT_DECORATIONS => {
+                            let count = reader.count(4)?;
+                            for _ in 0..count {
+                                reader.varint()?;
+                            }
+                        }
+                        // ItemContainerContents.STREAM_CODEC: up to 256 optional stacks.
+                        _ => {
+                            let count = reader.count(256)?;
+                            for _ in 0..count {
+                                let Some(stack) = Slot::read(&mut reader)? else {
+                                    continue;
+                                };
+                                if contains_custom(&stack)? {
+                                    return Ok(true);
+                                }
+                            }
                         }
                     }
                 }

@@ -96,10 +96,10 @@ public final class VanillaSceneCollisionOracle {
                 level.entities=new ArrayList<>();
                 if(f.has("entities"))for(var shape:f.getAsJsonArray("entities"))level.entities.add(boxShape(shape));
                 float step=Float.intBitsToFloat(Integer.parseUnsignedInt(f.get("step").getAsString(),16));
-                entity.configure(level,bounds,step,f.get("grounded").getAsBoolean());level.context=CollisionContext.positionContext(bounds.minY);
+                entity.configure(level,bounds,step,f.get("grounded").getAsBoolean());level.context=new VanillaRegistryCollisionScanOracle.PositionContext(bounds.minY);
                 var movement=(Vec3)collide.invoke(entity,vector(f.get("delta")));
                 boolean before=level.noCollision(entity,bounds);var moved=bounds.move(movement);
-                level.context=CollisionContext.positionContext(moved.minY);boolean after=level.noCollision(entity,moved);
+                level.context=new VanillaRegistryCollisionScanOracle.PositionContext(moved.minY);boolean after=level.noCollision(entity,moved);
                 out.printf("move %016x %016x %016x clear %s %s%n",Double.doubleToLongBits(movement.x),Double.doubleToLongBits(movement.y),Double.doubleToLongBits(movement.z),before,after);
             }
         }

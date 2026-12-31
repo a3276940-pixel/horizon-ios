@@ -538,6 +538,19 @@ fn macro_parameters(line: &str) -> Result<Vec<String>, String> {
     }
     Ok(out)
 }
+/// `CommandFunction.checkCommandLineLength`: refuse a line over 2,000,000
+/// characters (Java UTF-16 units), naming its length and first 512.
+fn check_command_line_length(line: &str) -> Result<(), String> {
+    let length = line.encode_utf16().count();
+    if length <= 2_000_000 {
+        return Ok(());
+    }
+    let utf16: Vec<u16> = line.encode_utf16().collect();
+    let prefix = String::from_utf16_lossy(&utf16[..utf16.len().min(512)]);
+    Err(format!(
+        "Command too long: {length} characters, contents: {prefix}..."
+    ))
+}
 /// `CommandFunction.fromLines`: comments, blank lines, `\` continuation and
 /// `$` macro lines. Command syntax is checked by the caller.
 pub fn parse_function(id: &str, text: &str) -> Result<Function, String> {
@@ -556,12 +569,14 @@ pub fn parse_function(id: &str, text: &str) -> Result<Function, String> {
                 }
                 line.pop();
                 line.push_str(raw[i].trim());
+                check_command_line_length(&line)?;
                 if !line.ends_with('\\') {
                     break;
                 }
             }
         }
         i += 1;
+        check_command_line_length(&line)?;
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -692,13 +707,19 @@ impl DataStore {
                     slot.extend(entries);
                 } else if let Some(id) = resource_id(&f, "predicate", ".json")
                     && let Some(bytes) = pack.read(&f)
-                    && let Ok(v) = serde_json::from_slice(&bytes)
+                    && let Ok(mut v) = serde_json::from_slice(&bytes)
                 {
+                    // 1.21.5 pack predicates (`condition`/`type`) read as the
+                    // engine's `type` shape.
+                    horizon_world::loot::normalize_1215(&mut v);
                     s.predicates.insert(id, v);
                 } else if let Some(id) = resource_id(&f, "item_modifier", ".json")
                     && let Some(bytes) = pack.read(&f)
-                    && let Ok(v) = serde_json::from_slice(&bytes)
+                    && let Ok(mut v) = serde_json::from_slice(&bytes)
                 {
+                    // 1.21.5 item modifier files use `function`/`functions`;
+                    // normalize them like the world loot tables.
+                    horizon_world::loot::normalize_1215(&mut v);
                     s.item_modifiers.insert(id, v);
                 } else if !builtin
                     && let Some(id) = content_id(&f)
@@ -1040,6 +1061,33 @@ mod tests {
     }
 
     #[test]
+    fn refuses_command_lines_over_two_million_characters() {
+        let ok = format!("say {}", "a".repeat(2_000_000 - 4));
+        assert_eq!(ok.chars().count(), 2_000_000);
+        assert!(parse_function("a:b", &ok).is_ok());
+        let long = "a".repeat(2_000_001);
+        assert_eq!(
+            parse_function("a:b", &long).unwrap_err(),
+            format!(
+                "Command too long: 2000001 characters, contents: {}...",
+                "a".repeat(512)
+            )
+        );
+        let comment = format!("#{}", "b".repeat(2_000_000));
+        assert!(
+            parse_function("a:b", &comment)
+                .unwrap_err()
+                .starts_with("Command too long: 2000001 characters")
+        );
+        let continued = format!("say {}\\\ny", "a".repeat(2_000_000));
+        assert!(
+            parse_function("a:b", &continued)
+                .unwrap_err()
+                .starts_with("Command too long: 2000005 characters")
+        );
+    }
+
+    #[test]
     fn macros_substitute_vanilla_text() {
         let f = parse_function("a:b", "$say $(s) $(i) $(d) $(l) $(b) $(c)\nsay plain").unwrap();
         let args = parse_snbt("{s:\"hi\",i:5,d:1.5d,l:7L,b:1b,c:{x:1}}")
@@ -1106,6 +1154,49 @@ mod tests {
             ["mine:a", "mine:sub/b"]
         );
         assert!(store.predicates.contains_key("mine:p"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 1.21.5 predicate and item_modifier pack files are normalized on load
+    /// (`condition`/`function`/`functions` to `type`/`modifier`), including
+    /// entity predicate fields and nested function lists.
+    #[test]
+    fn pack_predicates_and_item_modifiers_are_normalized() {
+        let dir = std::env::temp_dir().join(format!(
+            "hz-datapack-normalize-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack = dir.join("datapacks/mypack");
+        let write = |p: &str, t: &str| {
+            let path = pack.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
+        };
+        write("pack.mcmeta", "{\"pack\":{\"description\":\"P\",\"pack_format\":1}}");
+        write(
+            "data/mine/predicate/p.json",
+            "{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"type\":\"minecraft:player\"}}",
+        );
+        write(
+            "data/mine/item_modifier/m.json",
+            "{\"function\":\"minecraft:set_count\",\"count\":2,\"conditions\":[{\"condition\":\"minecraft:random_chance\",\"chance\":1}]}",
+        );
+        write(
+            "data/mine/item_modifier/l.json",
+            "{\"function\":\"minecraft:sequence\",\"functions\":[{\"function\":\"minecraft:set_count\",\"count\":3}]}",
+        );
+        let packs = discover(&dir);
+        let store = DataStore::load(&[&packs[0]]);
+        let p = &store.predicates["mine:p"];
+        assert_eq!(p["type"], "minecraft:entity_properties");
+        assert_eq!(p["predicate"]["minecraft:entity_type"], "minecraft:player");
+        let m = &store.item_modifiers["mine:m"];
+        assert_eq!(m["type"], "minecraft:set_count");
+        assert_eq!(m["conditions"][0]["type"], "minecraft:random_chance");
+        let l = &store.item_modifiers["mine:l"];
+        assert_eq!(l["type"], "minecraft:sequence");
+        assert_eq!(l["modifier"][0]["type"], "minecraft:set_count");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1193,17 +1284,9 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, t).unwrap();
         };
-        write(
-            "fns",
-            "pack.mcmeta",
-            r#"{"pack":{"min_format":121,"max_format":121}}"#,
-        );
+        write("fns", "pack.mcmeta", r#"{"pack":{"pack_format":71}}"#);
         write("fns", "data/x/function/f.mcfunction", "say hi");
-        write(
-            "off",
-            "pack.mcmeta",
-            r#"{"pack":{"min_format":121,"max_format":121}}"#,
-        );
+        write("off", "pack.mcmeta", r#"{"pack":{"pack_format":71}}"#);
         std::fs::create_dir_all(&dir).unwrap();
         let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("old.zip")).unwrap());
         zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())

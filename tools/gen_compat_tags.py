@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate crates/horizon-prepare/src/compat_tags.json: the block tags 26.x reads where 1.21.5
-hard-codes the same lists in its classes (supports_vegetation, blocks_fluid_flow, ...).
+hard-codes the same lists in its classes (supports_vegetation, supports_warped_fungus, ...).
 
 Horizon's Rust code was written against 26.3, which turned many of 1.21.5's `instanceof` and
 `state.is(Blocks.X)` checks into data-pack tags. horizon-prepare adds these definitions to a
@@ -19,6 +19,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "crates/horizon-prepare/src/compat_tags.json"
 
+# 26.x tags Horizon no longer adds: the 1.21.5 code they stood for now uses exact
+# 1.21.5 logic (FlowingFluid's blocksMotion()/canHoldAnyFluid and LiquidBlock wash-away;
+# StemBlock/AttachedStemBlock farmland and CropBlock crop survival).
+DROPPED = {
+    "minecraft:blocks_fluid_flow",
+    "minecraft:washed_away_by_fluids",
+    "minecraft:grows_crops",
+    "minecraft:supports_crops",
+    "minecraft:supports_stem_crops",
+    "minecraft:supports_melon_stem",
+    "minecraft:supports_melon_stem_fruit",
+    "minecraft:supports_pumpkin_stem",
+    "minecraft:supports_pumpkin_stem_fruit",
+    "minecraft:supports_stem_fruit",
+}
+
 # Tags whose 1.21.5 meaning is not 26.3's list: the values 1.21.5's code amounts to, each
 # checked against its classes.
 OVERRIDES = {
@@ -33,7 +49,7 @@ def main():
     old = json.loads((res / "block-tags.json").read_text(encoding="utf-8"))
     facts = json.loads((res / "facts.json").read_text(encoding="utf-8"))
     blocks = set(facts["defaults"])
-    missing = {name: text for name, text in new.items() if name not in old}
+    missing = {name: text for name, text in new.items() if name not in old and name not in DROPPED}
     known_tags = set(old) | set(missing)
     out = {}
     for name in sorted(missing):

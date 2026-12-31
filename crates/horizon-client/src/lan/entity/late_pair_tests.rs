@@ -81,6 +81,74 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
 }
 
 #[test]
+fn trident_pairing_sends_add_then_motion_even_at_rest() {
+    for velocity in [[0.25, 0.0, 0.0], [0.0; 3], [0.25, -0.5, 0.125]] {
+        let mut level = Entities::default();
+        let mut tracker = Tracker::default();
+        let mut out = Vec::new();
+        let chunks = [(0, 0)].into_iter().collect();
+        let mut viewers = [Viewer {
+            entity_id: 1,
+            spectator: false,
+            permission: 0,
+            moved: false,
+            position: [0.5, 64.0, 0.5],
+            view_distance: 10,
+            chunks: &chunks,
+            tracker: &mut tracker,
+            out: &mut out,
+            gone: None,
+        }];
+        let riding = Riding::default();
+        level.tick(&[], &riding, &mut viewers, |_| Some(0));
+        let mut e = trident();
+        e.velocity = velocity;
+        level.pair_after_tick(std::slice::from_ref(&e), &riding, &mut viewers, |_| Some(0));
+        let packets: Vec<_> = viewers[0].out.iter().map(|b| decode(b)).collect();
+        assert_eq!(packets.len(), 2, "{packets:?}");
+        let play::Clientbound::AddEntity(add) = &packets[0] else {
+            panic!("expected AddEntity first, got {:?}", packets[0]);
+        };
+        assert_eq!((add.id, add.velocity), (37, velocity));
+        let play::Clientbound::SetEntityMotion(motion) = &packets[1] else {
+            panic!("expected SetEntityMotion second, got {:?}", packets[1]);
+        };
+        assert_eq!((motion.id, motion.velocity), (37, velocity));
+    }
+}
+
+#[test]
+fn living_pairing_is_add_entity_only() {
+    let mut level = Entities::default();
+    let mut tracker = Tracker::default();
+    let mut out = Vec::new();
+    let chunks = [(0, 0)].into_iter().collect();
+    let mut viewers = [Viewer {
+        entity_id: 1,
+        spectator: false,
+        permission: 0,
+        moved: false,
+        position: [0.5, 64.0, 0.5],
+        view_distance: 10,
+        chunks: &chunks,
+        tracker: &mut tracker,
+        out: &mut out,
+        gone: None,
+    }];
+    let riding = Riding::default();
+    level.tick(&[], &riding, &mut viewers, |_| Some(0));
+    let mut e = trident();
+    e.kind = "minecraft:zombie".into();
+    e.living = true;
+    level.pair_after_tick(std::slice::from_ref(&e), &riding, &mut viewers, |_| Some(0));
+    let packets: Vec<_> = viewers[0].out.iter().map(|b| decode(b)).collect();
+    assert!(
+        matches!(&packets[..], [play::Clientbound::AddEntity(add)] if add.id == 37),
+        "{packets:?}"
+    );
+}
+
+#[test]
 fn late_pairing_keeps_chunk_range_and_own_entity_filters() {
     for (x, held, own, scale, expected) in [
         (0.5, true, 1, 100, true),

@@ -231,7 +231,8 @@ impl BlockEntities {
     fn add(&mut self, pos: Pos) {
         let token = self.next();
         self.pending.insert(pos, token);
-        self.added.push((pos, token, horizon_core::ticker_seq::next()));
+        self.added
+            .push((pos, token, horizon_core::ticker_seq::next()));
     }
     /// `removeBlockEntityTicker`: no slot, made or pending.
     fn cancel(&mut self, pos: &Pos) {

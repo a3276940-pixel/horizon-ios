@@ -112,7 +112,7 @@ struct Game {
     captured: bool, capture_mode: Option<CursorGrabMode>, regrab_on_refocus: bool, title: Option<()>, screen: Screen,
     remote: Option<Remote>,
     mining: bool, lan_acting: Option<u32>, renderer: Option<Renderer>, cursor: (f32, f32),
-    server_packs: ServerPacks, command_prompt: Option<()>, options: Options,
+    server_packs: ServerPacks, options: Options,
 }
 impl Default for Game {
     fn default() -> Self {
@@ -121,7 +121,7 @@ impl Default for Game {
             mouse: Mouse::default(), captured: false, capture_mode: None, regrab_on_refocus: false, title: None,
             screen: Screen::Playing, remote: None, mining: false, lan_acting: None,
             renderer: None, cursor: (0.0, 0.0), server_packs: ServerPacks::default(),
-            command_prompt: None, options: Options::default() }
+            options: Options::default() }
     }
 }
 HELPER
@@ -140,16 +140,6 @@ fn main() {
         game.capture(true);
         assert!(!game.captured);
         game.server_packs.prompt = None;
-        game.capture(true);
-        assert!(game.captured);
-    }
-    // So does a clicked command's confirmation.
-    {
-        let mut game = Game::default();
-        game.command_prompt = Some(());
-        game.capture(true);
-        assert!(!game.captured);
-        game.command_prompt = None;
         game.capture(true);
         assert!(game.captured);
     }
@@ -365,6 +355,8 @@ use std::time::Instant;
 #[path = "MOUSE_PATH"] mod mouse;
 use mouse::{MouseLook, LookOptions, Rotation};
 struct ActiveEventLoop;
+trait Host {}
+impl Host for ActiveEventLoop {}
 struct DeviceId;
 enum DeviceEvent { MouseMotion { delta: (f64, f64) }, Other }
 #[derive(PartialEq)] enum Screen { Playing, Paused }
@@ -381,7 +373,7 @@ impl Game {
     // The input trace records the motion; it does not change the turn.
     fn note_input(&mut self, _: input_trace::InputOrigin, _: input_trace::TraceKind) {}
     // Handing input back from the controller does not change the turn either.
-    fn pad_yield_input(&mut self, _: &ActiveEventLoop) {}
+    fn pad_yield_input(&mut self, _: &dyn Host) {}
 METHOD
 }
 fn main() {

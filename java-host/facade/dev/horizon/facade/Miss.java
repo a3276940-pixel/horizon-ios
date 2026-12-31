@@ -11,7 +11,13 @@ public final class Miss {
         int[] c = HITS.computeIfAbsent(member, k -> new int[1]);
         if (c[0]++ == 0 && print) System.out.println("[facade-miss] " + member);
     }
-    public static net.minecraft.world.level.block.state.BlockState blockState(net.minecraft.core.BlockPos p) { hit("Level.getBlockState (Horizon world query, not wired yet)"); return null; }
+    /** Kept for callers of the old placeholder: delegates to the world snapshot (no miss logged). */
+    public static net.minecraft.world.level.block.state.BlockState blockState(net.minecraft.core.BlockPos p) {
+        return HorizonWorld.getBlockState(p);
+    }
+    public static net.minecraft.world.level.material.FluidState fluidState(net.minecraft.core.BlockPos p) {
+        return HorizonWorld.getFluidState(p);
+    }
     public static String report() {
         StringBuilder sb = new StringBuilder();
         new TreeMap<>(HITS).forEach((k, v) -> sb.append(String.format("%6d  %s%n", v[0], k)));

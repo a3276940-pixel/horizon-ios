@@ -3,7 +3,7 @@
 //! the lead snapping past twelve, `PathfinderMob`'s walk toward the holder
 //! while the rope is slack).
 use super::{Mob, MobEvent, MobWorld, Species, Who};
-use horizon_core::geometry::Vec3;
+use horizon_core::geometry::{Vec3, trig};
 use horizon_world::nbt::Tag;
 
 /// `Leashable.LEASH_ELASTIC_DIST`.
@@ -122,9 +122,13 @@ pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
         }
     }
 }
-/// `Entity.yRot(angle)` on a vector (rotation about the Y axis).
-fn rot_y(v: [f64; 3], angle: f64) -> [f64; 3] {
-    let (s, c) = (angle.sin(), angle.cos());
+/// `Entity.yRot(angle)` on a vector: rotation about the Y axis by a float
+/// angle, through `Mth.cos`/`Mth.sin`'s table.
+fn rot_y(v: [f64; 3], angle: f32) -> [f64; 3] {
+    let (s, c) = (
+        f64::from(trig::sin(f64::from(angle))),
+        f64::from(trig::cos(f64::from(angle))),
+    );
     [v[0] * c + v[2] * s, v[1], v[2] * c - v[0] * s]
 }
 /// `Leashable.computeDampenedSpringInteraction` for the single attachment
@@ -138,7 +142,7 @@ pub fn spring(
     own_motion: Vec3,
 ) -> Option<([f64; 3], f64)> {
     let (w, h) = size;
-    let lever = rot_y([0.0, 0.5 * h, 0.5 * w], -f64::from(yaw.to_radians()));
+    let lever = rot_y([0.0, 0.5 * h, 0.5 * w], -(yaw * trig::DEG_TO_RAD));
     let object = [
         position.x + lever[0],
         position.y + lever[1],
@@ -146,7 +150,7 @@ pub fn spring(
     ];
     let arm = rot_y(
         [0.0, 0.5 * holder.height, 0.0],
-        -f64::from(holder.yaw.to_radians()),
+        -(holder.yaw * trig::DEG_TO_RAD),
     );
     let pivot = [
         holder.position.x + arm[0],
@@ -202,29 +206,20 @@ pub fn elastic_pull(
         (&OWN, &THEIRS)
     };
     // Vec3.yRot takes a float angle and widens Mth's float lookup results.
-    // Bound the repair to quad attachment physics; retain the single spring.
-    let rotate = |v: [f64; 3], angle: f64| {
-        if quad {
-            let v = Vec3::new(v[0], v[1], v[2]).rotate_y(angle as f32);
-            [v.x, v.y, v.z]
-        } else {
-            rot_y(v, angle)
-        }
-    };
     let (w, h) = size;
-    let own_yaw = f64::from(yaw.to_radians());
-    let holder_yaw = f64::from(holder.yaw.to_radians());
+    let own_yaw = yaw * trig::DEG_TO_RAD;
+    let holder_yaw = holder.yaw * trig::DEG_TO_RAD;
     let mut force = [0.0; 3];
     let mut torque = 0.0;
     let mut any = false;
     for (mine, other) in own.iter().zip(theirs) {
-        let lever = rotate([mine[0] * w, mine[1] * h, mine[2] * w], -own_yaw);
+        let lever = rot_y([mine[0] * w, mine[1] * h, mine[2] * w], -own_yaw);
         let object = [
             position.x + lever[0],
             position.y + lever[1],
             position.z + lever[2],
         ];
-        let arm = rotate(
+        let arm = rot_y(
             [
                 other[0] * holder.width,
                 other[1] * holder.height,
@@ -344,21 +339,67 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         }
         return;
     };
-    // PathfinderMob.whenLeashedTo: home is the holder's block, within the
-    // elastic distance less one.
-    let elastic = if m.species() == super::Species::HappyGhast {
-        10.0
-    } else {
-        ELASTIC
+    // Leashable.tickLeash calls handleLeashAtDistance first: a sitting tamed
+    // animal stays put (dropping the lead when pulled past ten blocks), an
+    // equine clears its eating pose past six and keeps no restriction, a
+    // camel stands up; only a PathfinderMob with the default behaviour is
+    // restricted to the holder's block, within the elastic distance less one.
+    let leash_distance = Vec3::new(
+        state.position.x - m.position.x,
+        state.position.y - m.position.y,
+        state.position.z - m.position.z,
+    )
+    .length() as f32;
+    let tamable_sitting = match m.species() {
+        Species::Wolf | Species::Parrot => m.extra.sitting,
+        Species::Cat => super::tame::cat_sitting(m),
+        _ => false,
     };
-    m.ai.home = Some((
-        [
-            state.position.x.floor() as i32,
-            state.position.y.floor() as i32,
-            state.position.z.floor() as i32,
-        ],
-        elastic as i32 - 1,
-    ));
+    let restrict = if tamable_sitting {
+        if leash_distance > 10.0 {
+            events.push(MobEvent::LeashBreak {
+                mob: m.id,
+                drop: true,
+                sound: false,
+            });
+        }
+        return;
+    } else if super::equine::is_equine(m.species()) && !super::camel::is_camel(m.species()) {
+        // AbstractHorse.handleLeashAtDistance: stop eating when tugged.
+        if leash_distance > 6.0 && m.extra.flag {
+            m.extra.flag = false;
+        }
+        false
+    } else if super::camel::is_camel(m.species()) {
+        // Camel.handleLeashAtDistance: stand up when tugged.
+        if leash_distance > 6.0
+            && super::camel::sitting(m)
+            && !super::camel::in_transition(m)
+            && super::camel::can_change_pose(m, w)
+        {
+            super::camel::stand_up(m, events);
+        }
+        false
+    } else {
+        true
+    };
+    if restrict {
+        // PathfinderMob.whenLeashedTo: home is the holder's block, within the
+        // elastic distance less one.
+        let elastic = if m.species() == Species::HappyGhast {
+            10.0
+        } else {
+            ELASTIC
+        };
+        m.ai.home = Some((
+            [
+                state.position.x.floor() as i32,
+                state.position.y.floor() as i32,
+                state.position.z.floor() as i32,
+            ],
+            elastic as i32 - 1,
+        ));
+    }
     // Leashable.whenLeashedTo: `leashHolder.notifyLeashHolder(this)`.
     if let Holder::Mob(id) = holder
         && supports_quad_leash(m.species())
@@ -458,7 +499,8 @@ pub fn remove(m: &mut Mob) -> Option<Holder> {
 /// `PathfinderMob.closeRangeLeashBehaviour`: walk to within two blocks of
 /// the holder unless panicking.
 fn close_range(m: &mut Mob, w: &MobWorld, holder: &HolderState) {
-    if m.ai.panicking {
+    // PathfinderMob.closeRangeLeashBehaviour: an allay does not stay close.
+    if m.ai.panicking || m.species() == Species::Allay {
         return;
     }
     let d = Vec3::new(
@@ -657,11 +699,12 @@ mod tests {
     #[test]
     fn mob_tick_selects_quad_only_when_both_live_ends_support_it() {
         let ran = crate::mobs::world::with_test_world(&[], |world, types| {
+            // 1.21.5 has ghasts but not 26.3's happy ghasts; both hold a quad
+            // lead (`quad_holder_offsets`).
             for (kind, holder_kind, quad) in [
-                ("horse", "happy_ghast", true),
                 ("horse", "ghast", true),
                 ("horse", "cow", false),
-                ("llama", "happy_ghast", false),
+                ("llama", "ghast", false),
             ] {
                 let new = |id, kind: &str, position, yaw| {
                     Mob::new(
@@ -771,15 +814,14 @@ mod tests {
             for (kind, factor, forwards) in [
                 ("minecraft:iron_golem", 0.875, 0.4),
                 ("minecraft:snow_golem", 0.75, 0.4),
+                // copper_golem is 26.3-only and absent from 1.21.5 data.
                 ("minecraft:copper_golem", 0.75, 0.0),
                 ("minecraft:fox", 0.55, 0.4),
             ] {
-                let m = Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types[kind].clone()),
-                    Vec3::ZERO,
-                    0.0,
-                );
+                let Some(mob_kind) = types.types.get(kind) else {
+                    continue;
+                };
+                let m = Mob::new(1, std::sync::Arc::new(mob_kind.clone()), Vec3::ZERO, 0.0);
                 let o = leash_offset(&m);
                 let h = f64::from(factor * m.eye_height() as f32);
                 let z = f64::from(m.width() * forwards as f32);
@@ -803,14 +845,13 @@ mod tests {
                 ("minecraft:parrot", 0.5),
                 ("minecraft:ocelot", 0.5),
                 // `Vec3.ZERO`: no eye-height part and no forward shift.
+                // happy_ghast is 26.3-only and absent from 1.21.5 data.
                 ("minecraft:happy_ghast", 0.0),
             ] {
-                let m = Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types[kind].clone()),
-                    Vec3::ZERO,
-                    0.0,
-                );
+                let Some(mob_kind) = types.types.get(kind) else {
+                    continue;
+                };
+                let m = Mob::new(1, std::sync::Arc::new(mob_kind.clone()), Vec3::ZERO, 0.0);
                 let o = leash_offset(&m);
                 let h = f64::from(factor * m.eye_height() as f32);
                 let z = f64::from(m.width() * 0.4);
@@ -828,6 +869,7 @@ mod tests {
     /// aggravated nautilus, one holding an `ANGRY_AT` or an `ATTACK_TARGET`
     /// memory, cannot be put on a lead.
     #[test]
+    #[ignore = "26.3-only: minecraft:nautilus is not in the 1.21.5 prepared entity-types data"]
     fn an_aggravated_nautilus_cannot_be_leashed() {
         let ran = crate::mobs::world::with_test_world(&[], |_, types| {
             let new = |kind: &str| {
@@ -875,7 +917,7 @@ mod tests {
     }
     #[test]
     fn rotating_about_y_matches_vanilla() {
-        let v = rot_y([0.0, 1.0, 1.0], std::f64::consts::FRAC_PI_2);
+        let v = rot_y([0.0, 1.0, 1.0], std::f32::consts::FRAC_PI_2);
         assert!((v[0] - 1.0).abs() < 1e-9 && v[2].abs() < 1e-9);
     }
     fn holder(x: f64) -> HolderState {
@@ -983,6 +1025,7 @@ mod tests {
     /// half of `getBbHeight`, on the cube's centre rather than the default
     /// `bbWidth / 2` in front.
     #[test]
+    #[ignore = "26.3-only: minecraft:sulfur_cube is not in the 1.21.5 prepared entity-types data"]
     fn a_sulfur_cube_is_leashed_by_its_block_and_hangs_at_its_middle() {
         // `with_test_world` answers false when the prepared data is absent, and
         // the edits are inside the closure, so a skip needs no early return.

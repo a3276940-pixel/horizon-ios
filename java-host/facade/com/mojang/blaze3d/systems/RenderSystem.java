@@ -25,7 +25,7 @@ public final class RenderSystem {
     private static final Vector3f modelOffset = new Vector3f();
     private static final Matrix4fStack modelViewStack = new Matrix4fStack(16);
     private static Matrix4f projectionMatrix = new Matrix4f();
-    private static FogParameters shaderFog;
+    private static FogParameters shaderFog = FogParameters.NO_FOG;
     private static final GpuTexture[] shaderTextures = new GpuTexture[12];
 
     private static final AutoStorageIndexBuffer sharedSequential = new AutoStorageIndexBuffer(1, 1, IntConsumer::accept);
@@ -44,10 +44,16 @@ public final class RenderSystem {
     public static float getShaderLineWidth() { return shaderLineWidth; }
     public static Matrix4fStack getModelViewStack() { return modelViewStack; }
     public static Matrix4f getModelViewMatrix() { return modelViewStack; }
+    /** Sets the current model-view (top of the stack) to m (identity when null); used by Bridge.renderWorld. */
+    public static void horizon$setModelView(Matrix4f m) {
+        modelViewStack.identity();
+        if (m != null) modelViewStack.set(m);
+    }
+    public static void horizon$resetModelView() { modelViewStack.identity(); }
     public static Matrix4f getProjectionMatrix() { return projectionMatrix; }
     public static void setProjectionMatrix(Matrix4f m) { projectionMatrix = m; }
-    public static FogParameters getShaderFog() { return shaderFog; }
-    public static void setShaderFog(FogParameters f) { shaderFog = f; }
+    public static FogParameters getShaderFog() { return shaderFog != null ? shaderFog : FogParameters.NO_FOG; }
+    public static void setShaderFog(FogParameters f) { shaderFog = f != null ? f : FogParameters.NO_FOG; }
     public static void setShaderTexture(int i, GpuTexture t) { if (i >= 0 && i < shaderTextures.length) shaderTextures[i] = t; }
     public static GpuTexture getShaderTexture(int i) { return i >= 0 && i < shaderTextures.length ? shaderTextures[i] : null; }
 
@@ -55,25 +61,35 @@ public final class RenderSystem {
         return switch (mode) { case QUADS -> sharedSequentialQuad; case LINES -> sharedSequentialLines; default -> sharedSequential; };
     }
 
-    /** Same contract as vanilla: an index buffer of the requested size for QUADS/LINES/sequential draws. */
+    /**
+     * Same contract as vanilla: an index buffer of the requested size for QUADS/LINES/sequential draws,
+     * growing geometrically, SHORT indices until the vertex count needs INT.
+     */
     public static final class AutoStorageIndexBuffer {
         private final int vertexStride, indexStride;
         private final IndexGenerator generator;
         private GpuBuffer buffer;
-        private VertexFormat.IndexType type = VertexFormat.IndexType.INT;
+        private VertexFormat.IndexType type = VertexFormat.IndexType.SHORT;
         private int indexCount;
 
         AutoStorageIndexBuffer(int vertexStride, int indexStride, IndexGenerator generator) { this.vertexStride = vertexStride; this.indexStride = indexStride; this.generator = generator; }
         public boolean hasStorage(int n) { return n <= this.indexCount; }
+        private static int roundToward(int value, int factor) { return ((value + factor - 1) / factor) * factor; }
         public GpuBuffer getBuffer(int n) {
             if (!this.hasStorage(n)) {
-                int count = Math.max(n, 1536);
-                ByteBuffer bb = ByteBuffer.allocate(count * 4).order(ByteOrder.nativeOrder());
-                IntConsumer out = bb::putInt;
-                for (int i = 0; i < count; i += this.indexStride) this.generator.accept(out, i * this.vertexStride / this.indexStride);
+                int wanted = roundToward(n * 2, this.indexStride);
+                int vertexCount = wanted / this.indexStride * this.vertexStride;
+                VertexFormat.IndexType newType = VertexFormat.IndexType.least(vertexCount);
+                int bytes = roundToward(wanted * newType.bytes, 4);
+                ByteBuffer bb = ByteBuffer.allocate(bytes).order(ByteOrder.LITTLE_ENDIAN);
+                IntConsumer out = newType == VertexFormat.IndexType.SHORT ? v -> bb.putShort((short) v) : bb::putInt;
+                for (int i = 0; i < wanted; i += this.indexStride) {
+                    this.generator.accept(out, i * this.vertexStride / this.indexStride);
+                }
                 bb.flip();
+                this.type = newType;
                 this.buffer = getDevice().createBuffer(() -> "Auto Storage index buffer", BufferType.INDICES, BufferUsage.DYNAMIC_WRITE, bb);
-                this.indexCount = count;
+                this.indexCount = wanted;
             }
             return this.buffer;
         }

@@ -1,5 +1,6 @@
 //! Prepare local worlds without blocking the window's event loop.
 use super::*;
+use horizon_world::datafix::world_upgrader::{self, WorldUpgrader};
 
 pub(super) struct WorldRequest {
     pub save_root: PathBuf,
@@ -138,6 +139,16 @@ impl WorldRequest {
             .into());
         }
         horizon_client::save::upgrade_older_world_with(&save_root, upgrade)?;
+        if let Some(args) = options.dedicated.as_deref()
+            && let Some((erase_cache, recreate_region_files)) = force_upgrade_flags(args)
+        {
+            force_upgrade_world(
+                &save_root,
+                erase_cache,
+                recreate_region_files,
+                options.region_compression,
+            );
+        }
         let session_lock = horizon_client::save::SessionLock::acquire(&save_root)?;
         // RandomSequences: the world's data/random_sequences.dat.
         let rand_sequences = horizon_client::save::read_saved(
@@ -240,7 +251,9 @@ impl WorldRequest {
         )?;
         drop(streaming_step);
         streaming.radius = settings.render_distance;
-        let mut world = World::new(res.facts().air, level.seed);
+        // Level.<init>: `Level.random = RandomSource.create()`, independent of
+        // `level.seed` (kept for `make_streaming`'s biome/noise seeds).
+        let mut world = World::unseeded(res.facts().air);
         world.attachments = save.load_attachments();
         world.shape = shape;
         world.fast_lava = dim == Dim::Nether;
@@ -665,10 +678,13 @@ pub(super) fn make_streaming(
     seed: i64,
     enabled_features: &[String],
 ) -> Result<(Streaming, Arc<SaveDir>, Option<Arc<VanillaTerrain>>)> {
-    let save = Arc::new(SaveDir::new(
-        horizon_client::save::dimension_dir(world_root, dim.id()),
-        shape,
-    ));
+    let save = Arc::new(
+        SaveDir::new(
+            horizon_client::save::dimension_dir(world_root, dim.id()),
+            shape,
+        )
+        .with_compression(options.region_compression),
+    );
     if dim == Dim::End {
         // Migrate before any chunk reader can cache the old block entities. A side file it
         // can't read stays where it is and costs only its old exits: the End still opens.
@@ -882,6 +898,73 @@ pub(super) fn make_streaming(
     Ok((streaming, save, locator))
 }
 
+/// `Main.forceUpgrade`'s dedicated-server flags: `--forceUpgrade` or
+/// `--recreateRegionFiles` starts the upgrader, and `--eraseCache` makes it
+/// drop heightmaps and light while it runs.
+fn force_upgrade_flags(args: &[String]) -> Option<(bool, bool)> {
+    let has = |flag: &str| {
+        args.iter()
+            .any(|arg| arg.starts_with('-') && arg.trim_start_matches('-') == flag)
+    };
+    (has("forceUpgrade") || has("recreateRegionFiles"))
+        .then(|| (has("eraseCache"), has("recreateRegionFiles")))
+}
+
+/// `Main.forceUpgrade`: run the WorldUpgrader over the world's dimensions to
+/// completion before opening it, logging status changes and chunk progress
+/// once a second; the dedicated server's continue check is always true.
+fn force_upgrade_world(
+    world: &std::path::Path,
+    erase_cache: bool,
+    recreate_region_files: bool,
+    compression: horizon_world::compression::Compression,
+) {
+    log::info!("Forcing world upgrade!");
+    let levels = world_upgrader::world_dimensions(world);
+    let upgrader = WorldUpgrader::new_with_compression(
+        world,
+        levels,
+        erase_cache,
+        recreate_region_files,
+        compression,
+    );
+    let mut last_status: Option<String> = None;
+    while !upgrader.is_finished() {
+        let status = upgrader.status_key();
+        if last_status.as_deref() != Some(status.as_str()) {
+            log::info!("{}", upgrade_status_text(&status));
+            last_status = Some(status);
+        }
+        let total = upgrader.total_chunks();
+        if total > 0 {
+            let done = upgrader.converted() + upgrader.skipped();
+            log::info!(
+                "{}% completed ({} / {} chunks)...",
+                (done as f32 / total as f32 * 100.0).floor() as i32,
+                done,
+                total
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// The English text of `UpgradeStatusTranslator`'s status keys, for the
+/// dedicated server's log.
+fn upgrade_status_text(key: &str) -> String {
+    let fallback = match key {
+        "optimizeWorld.stage.failed" => "Failed! :(",
+        "optimizeWorld.stage.upgrading.chunks" => "Upgrading all chunks...",
+        "optimizeWorld.stage.upgrading.entities" => "Upgrading all entities...",
+        "optimizeWorld.stage.upgrading.poi" => "Upgrading all points of interest...",
+        "optimizeWorld.stage.finished.chunks" => "Finishing up upgrading chunks...",
+        "optimizeWorld.stage.finished.entities" => "Finishing up upgrading entities...",
+        "optimizeWorld.stage.finished.poi" => "Finishing up upgrading points of interest...",
+        _ => "Counting chunks...",
+    };
+    horizon_client::lang::get_or(key, fallback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,5 +984,78 @@ mod tests {
     fn prepared_world_can_cross_threads() {
         fn send<T: Send>() {}
         send::<PreparedWorld>();
+    }
+
+    #[test]
+    fn dedicated_force_upgrade_flags_follow_main() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(force_upgrade_flags(&args(&[])), None);
+        assert_eq!(force_upgrade_flags(&args(&["--eraseCache"])), None);
+        assert_eq!(
+            force_upgrade_flags(&args(&["--world", "forceUpgrade"])),
+            None
+        );
+        assert_eq!(
+            force_upgrade_flags(&args(&["--forceUpgrade"])),
+            Some((false, false))
+        );
+        assert_eq!(
+            force_upgrade_flags(&args(&["--forceUpgrade", "--eraseCache"])),
+            Some((true, false))
+        );
+        assert_eq!(
+            force_upgrade_flags(&args(&["--recreateRegionFiles"])),
+            Some((false, true))
+        );
+        assert_eq!(
+            force_upgrade_flags(&args(&["--recreateRegionFiles", "--eraseCache"])),
+            Some((true, true))
+        );
+    }
+
+    #[test]
+    fn force_upgrade_world_converts_chunks_before_exit() {
+        use horizon_core::position::ChunkPos;
+        use horizon_world::compression::Compression;
+        use horizon_world::nbt::{Limits, NamedTag, Tag};
+        use horizon_world::region::{ChunkRecord, RegionFile};
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-force-upgrade-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("dimensions/minecraft/overworld/entities/r.0.0.mca");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let chunk = Tag::compound([
+            ("DataVersion", Tag::Int(4000)),
+            ("Position", Tag::IntArray(vec![0, 0])),
+            ("Entities", Tag::List(vec![])),
+        ]);
+        let root = NamedTag {
+            name: "".into(),
+            tag: chunk,
+        };
+        let record = ChunkRecord::from_nbt(&root, Compression::Zlib, 1, Limits::default()).unwrap();
+        RegionFile::open_writable(&file, true)
+            .unwrap()
+            .write(ChunkPos::new(0, 0), &record)
+            .unwrap();
+
+        force_upgrade_world(&dir, false, false, Compression::Zlib);
+
+        let stored = RegionFile::open(&file)
+            .unwrap()
+            .read(ChunkPos::new(0, 0))
+            .unwrap()
+            .unwrap();
+        let tag = stored.nbt(Limits::default()).unwrap().tag;
+        assert_eq!(
+            tag.get("DataVersion"),
+            Some(&Tag::Int(horizon_world::datafix::CURRENT))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

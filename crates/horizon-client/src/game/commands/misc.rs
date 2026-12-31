@@ -145,7 +145,11 @@ impl Game<'_> {
             }
             "tick.sprint.stop" => {
                 let Some(report) = self.clock.stop_sprint() else {
-                    return Err(err("commands.tick.sprint.stop.fail", &[]));
+                    self.command_failure(Text::translate(
+                        "commands.tick.sprint.stop.fail",
+                        &[],
+                    ));
+                    return Ok(0);
                 };
                 self.sprint_report(&report);
                 self.feedback(t("commands.tick.sprint.stop.success", &[]));
@@ -172,14 +176,17 @@ impl Game<'_> {
             }
             "tick.step" => {
                 if !self.clock.start_step(time as u32) {
-                    return Err(err("commands.tick.step.fail", &[]));
+                    self.command_failure(Text::translate("commands.tick.step.fail", &[]));
+                    // TickCommand.step returns 1 even when stepGameIfPaused fails.
+                    return Ok(1);
                 }
                 self.feedback(t("commands.tick.step.success", &[lit(time.to_string())]));
                 Ok(1)
             }
             _ => {
                 if !self.clock.stop_step() {
-                    return Err(err("commands.tick.step.stop.fail", &[]));
+                    self.command_failure(Text::translate("commands.tick.step.stop.fail", &[]));
+                    return Ok(0);
                 }
                 self.feedback(t("commands.tick.step.stop.success", &[]));
                 Ok(1)

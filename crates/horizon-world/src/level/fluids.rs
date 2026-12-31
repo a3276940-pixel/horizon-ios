@@ -331,8 +331,26 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         false
     }
-    fn can_hold_any_fluid(&self, state: BlockStateId) -> bool {
-        self.is_liquid_container(state) || self.b.in_set(state, &self.b.tags.washed_away_by_fluids)
+    /// `FlowingFluid.canHoldAnyFluid`: a liquid container, a state that blocks
+    /// motion, or any state not in the explicit non-motion exceptions.
+    pub(super) fn can_hold_any_fluid(&self, state: BlockStateId) -> bool {
+        let b = self.b;
+        if self.is_liquid_container(state) {
+            return true;
+        }
+        if b.blocks_motion(state) {
+            return true;
+        }
+        let data = b.data(state);
+        !(data.is(Class::Door)
+            || b.in_set(state, &b.tags.signs)
+            || b.is_block(state, b.named.ladder)
+            || b.is_block(state, b.named.sugar_cane)
+            || b.is_block(state, b.named.bubble_column)
+            || b.is_block(state, b.named.nether_portal)
+            || b.is_block(state, b.named.end_portal)
+            || b.is_block(state, b.named.end_gateway)
+            || b.is_block(state, b.named.structure_void))
     }
     fn can_hold_specific_fluid(&self, state: BlockStateId, fluid: FluidKind) -> bool {
         if self.is_liquid_container(state) {
@@ -341,7 +359,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             true
         }
     }
-    fn can_hold_fluid(&self, state: BlockStateId, fluid: FluidKind) -> bool {
+    /// `FlowingFluid.canHoldFluid`.
+    pub(super) fn can_hold_fluid(&self, state: BlockStateId, fluid: FluidKind) -> bool {
         self.can_hold_any_fluid(state) && self.can_hold_specific_fluid(state, fluid)
     }
 

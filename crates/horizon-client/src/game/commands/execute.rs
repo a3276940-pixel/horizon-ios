@@ -64,6 +64,10 @@ pub(in crate::game) struct ExecState {
     pub returned: Option<Option<i32>>,
     /// Depth of function calls.
     pub function_depth: u32,
+    /// System messages sent while a traced function line runs
+    /// (`/debug function`): `Tracer.sendSystemMessage` collects them for the
+    /// trace's `[M]` lines.
+    pub trace: Option<Vec<Text>>,
 }
 
 /// A modifier that brings the sources to `max_command_forks` ends the chain

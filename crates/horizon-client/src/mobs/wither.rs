@@ -117,11 +117,14 @@ fn shoot(m: &mut Mob, head: usize, at: [f64; 3], dangerous: bool, events: &mut V
     let h = head_pos(m, head);
     // Level event 1024: the shoot sound (the client's pitch).
     if !m.silent {
-        events.push(MobEvent::LevelEventSound {
-            sound: "entity.wither.shoot",
-            at: [m.position.x, m.position.y, m.position.z],
-            volume: 2.0,
-            spread: 0.2,
+        events.push(MobEvent::LevelEvent {
+            id: 1024,
+            pos: [
+                m.position.x.floor() as i32,
+                m.position.y.floor() as i32,
+                m.position.z.floor() as i32,
+            ],
+            data: 0,
         });
     }
     let dir = [at[0] - h[0], at[1] - h[1], at[2] - h[2]];
@@ -417,11 +420,14 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
             }
             if destroyed {
                 // Level event 1022.
-                events.push(MobEvent::LevelEventSound {
-                    sound: "entity.wither.break_block",
-                    at: [m.position.x, m.position.y, m.position.z],
-                    volume: 1.0,
-                    spread: 0.0,
+                events.push(MobEvent::LevelEvent {
+                    id: 1022,
+                    pos: [
+                        m.position.x.floor() as i32,
+                        m.position.y.floor() as i32,
+                        m.position.z.floor() as i32,
+                    ],
+                    data: 0,
                 });
             }
         }
@@ -459,8 +465,7 @@ pub fn armor_refuses(m: &Mob, direct: &ProjectileKind) -> bool {
 }
 /// `WitherBossModel.setupAnim`.
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
-    let body =
-        m.previous_body_yaw + super::living::wrap(m.body_yaw - m.previous_body_yaw) * s.partial;
+    let body = super::anim::body_yaw(m, s.partial);
     for (i, head) in ["right_head", "left_head"].into_iter().enumerate() {
         let y = m.anim.lerp(i, s.partial);
         let x = m.anim.lerp(2 + i, s.partial);

@@ -50,8 +50,12 @@ pub(super) struct Rocket {
     /// `Projectile.getOwner`: the player who launched it, credited with
     /// what its blast hurts.
     pub(super) owner: Option<Who>,
+    /// `Projectile.ownerUUID`: any owner, saved as `Owner`.
+    pub(super) owner_uuid: Option<[i32; 4]>,
     /// `Projectile.leftOwner`: until then it can't hit its owner.
-    left_owner: bool,
+    pub(super) left_owner: bool,
+    /// `Projectile.hasBeenShot`: true once it has flown.
+    pub(super) has_been_shot: bool,
     /// `DATA_ATTACHED_TO_TARGET`: the server entity the rocket follows;
     /// boosting happens when it is the local player.
     pub(super) attached_to: Option<u32>,
@@ -78,13 +82,16 @@ impl Rocket {
             attached: false,
             guest: None,
             owner: None,
+            owner_uuid: None,
             left_owner: false,
+            has_been_shot: false,
             attached_to: None,
             angled: false,
             item,
         }
     }
-    /// `FireworkRocketEntity.addAdditionalSaveData`; the owner only when it is `player`.
+    /// `FireworkRocketEntity.addAdditionalSaveData`: the stored owner UUID
+    /// for any owner, else the player's when this rocket belongs to the player.
     pub(super) fn to_nbt(
         &self,
         uuid: [i32; 4],
@@ -100,12 +107,15 @@ impl Rocket {
                 lifetime: self.lifetime,
                 item: &self.item,
                 angled: self.angled,
-                owner: if matches!(self.owner, Some(Who::Player)) {
-                    player
-                } else {
-                    None
-                },
+                owner: self.owner_uuid.or_else(|| {
+                    if matches!(self.owner, Some(Who::Player)) {
+                        player
+                    } else {
+                        None
+                    }
+                }),
                 left_owner: self.left_owner,
+                has_been_shot: self.has_been_shot,
             },
             uuid,
             raw,
@@ -118,7 +128,7 @@ impl Rocket {
             .unwrap_or_else(|| ItemStack::new("minecraft:firework_rocket", 1));
         let (_, explosions) = fireworks_of(&item);
         Self {
-            rotation: [0.0, 0.0],
+            rotation: r.rotation,
             join: Default::default(),
             id: 0,
             position: r.position,
@@ -130,11 +140,43 @@ impl Rocket {
             attached: false,
             guest: None,
             owner: r.owner,
+            owner_uuid: r.owner_uuid,
             left_owner: r.left_owner,
+            has_been_shot: r.has_been_shot,
             attached_to: None,
             angled: r.angled,
             item,
         }
+    }
+    /// `FireworkRocketEntity.readAdditionalSaveData` on a live rocket
+    /// (`/data merge entity`): the modeled fields are reloaded from `r`, while
+    /// the runtime state NBT does not save (`id`, `join`, `attached`,
+    /// `attached_to`) stays. The caller sets the live owner/guest from
+    /// `owner_uuid` (`persist::load_rocket`'s resolution).
+    pub(super) fn apply_nbt(&mut self, r: RocketNbt) {
+        let item = r
+            .item
+            .unwrap_or_else(|| ItemStack::new("minecraft:firework_rocket", 1));
+        let (_, explosions) = fireworks_of(&item);
+        let m = r.motion;
+        self.rotation = r.rotation;
+        self.position = r.position;
+        self.previous = r.position;
+        // Entity.load zeroes a Motion component whose magnitude exceeds 10.
+        self.velocity = Vec3::new(
+            if m.x.abs() > 10.0 { 0.0 } else { m.x },
+            if m.y.abs() > 10.0 { 0.0 } else { m.y },
+            if m.z.abs() > 10.0 { 0.0 } else { m.z },
+        );
+        self.life = r.life;
+        self.lifetime = r.lifetime;
+        self.explosions = explosions;
+        self.item = item;
+        self.angled = r.angled;
+        self.owner = r.owner;
+        self.owner_uuid = r.owner_uuid;
+        self.left_owner = r.left_owner;
+        self.has_been_shot = r.has_been_shot;
     }
     /// One tick of a server's client: the rocket flies on by itself between
     /// the server's updates (a rocket that follows an entity is placed by the
@@ -145,6 +187,7 @@ impl Rocket {
             self.free_flight(scene);
         }
         self.life += 1;
+        self.has_been_shot = true;
     }
     /// The move of a rocket attached to no entity: sped up and rising, or an
     /// angled one's own motion.
@@ -248,7 +291,9 @@ impl Game<'_> {
             attached,
             guest: None,
             owner: None,
+            owner_uuid: None,
             left_owner: false,
+            has_been_shot: false,
             attached_to: None,
             angled: false,
             item: stack.clone(),
@@ -268,6 +313,7 @@ impl Game<'_> {
         );
         let mut rocket = self.new_rocket(at, stack, false);
         rocket.owner = Some(Who::Player);
+        rocket.owner_uuid = Some(self.acting_player_uuid());
         rocket.guest = self.lan_acting;
         self.rockets.push(rocket);
         if !self.creative {
@@ -289,6 +335,11 @@ impl Game<'_> {
         rocket.velocity = velocity;
         rocket.angled = true;
         rocket.owner = owner;
+        rocket.owner_uuid = match owner {
+            Some(Who::Player) => Some(self.acting_player_uuid()),
+            Some(Who::Mob(id)) => Some(self.uuid_for(id)),
+            None => None,
+        };
         rocket.guest = self.lan_acting.filter(|_| owner == Some(Who::Player));
         self.rockets.push(rocket);
     }
@@ -356,6 +407,7 @@ impl Game<'_> {
         let at = self.player.as_ref().map_or(Vec3::ZERO, |p| p.position);
         let mut rocket = self.new_rocket(at, stack, true);
         rocket.owner = Some(Who::Player);
+        rocket.owner_uuid = Some(self.acting_player_uuid());
         rocket.guest = self.lan_acting;
         self.rockets.push(rocket);
         if !self.creative {
@@ -368,13 +420,70 @@ impl Game<'_> {
         true
     }
     pub(super) fn tick_rockets(&mut self) {
-        let targets = if self.rockets.is_empty() {
-            Vec::new()
-        } else {
-            self.rocket_targets()
-        };
+        if self.rockets.is_empty() {
+            return;
+        }
+        let mut deferred = Vec::new();
+        self.tick_rocket_pass(None, Some(&mut deferred));
+        self.ordered.deferred_rockets = deferred;
+    }
+    /// Rockets that waited for an earlier primed TNT that explodes this tick
+    /// (`tick_rockets`): ticked after the ordered entities have ticked.
+    pub(super) fn tick_deferred_rockets(&mut self) {
+        let joins = std::mem::take(&mut self.ordered.deferred_rockets);
+        if joins.is_empty() {
+            return;
+        }
+        let only: horizon_client::fast_hash::FxHashSet<horizon_client::join_seq::JoinSeq> =
+            joins.into_iter().collect();
+        self.tick_rocket_pass(Some(&only), None);
+    }
+    /// Whether an earlier primed TNT that explodes this tick reaches `r`.
+    fn rocket_waits_for_tnt(&self, r: &Rocket) -> bool {
+        for tnt in &self.tnts {
+            if tnt.fuse > 1 || !self.ordered.pending_before(tnt.join, r.join) {
+                continue;
+            }
+            let center = [
+                tnt.position.x,
+                tnt.position.y + super::tnt::PrimedTnt::SIZE * 0.0625,
+                tnt.position.z,
+            ];
+            let diameter = f64::from(tnt.power * 2.0);
+            if super::explosion::blast_reaches(
+                center,
+                diameter,
+                [r.position.x, r.position.y, r.position.z],
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+    fn tick_rocket_pass(
+        &mut self,
+        only: Option<&horizon_client::fast_hash::FxHashSet<horizon_client::join_seq::JoinSeq>>,
+        mut defer: Option<&mut Vec<horizon_client::join_seq::JoinSeq>>,
+    ) {
+        if self.rockets.is_empty() {
+            return;
+        }
+        let targets = self.rocket_targets();
         let mut i = 0;
         while i < self.rockets.len() {
+            let join = self.rockets[i].join;
+            if let Some(only) = only {
+                if !only.contains(&join) {
+                    i += 1;
+                    continue;
+                }
+            } else if let Some(deferred) = defer.as_deref_mut()
+                && self.rocket_waits_for_tnt(&self.rockets[i])
+            {
+                deferred.push(join);
+                i += 1;
+                continue;
+            }
             let mut r = self.rockets.remove(i);
             r.previous = r.position;
             // Projectile.tick: whether it has left its owner, before it moves.
@@ -453,6 +562,7 @@ impl Game<'_> {
                 );
             }
             r.life += 1;
+            r.has_been_shot = true;
             self.rocket_spark(&r);
             if r.life > r.lifetime {
                 self.explode_rocket(&r);
@@ -759,6 +869,93 @@ mod tests {
     fn use_on_passes_only_while_gliding() {
         assert!(super::use_on_passes(true));
         assert!(!super::use_on_passes(false));
+    }
+
+    /// 1.21.5's `Projectile.Owner` UUID round-trips for an owner that is not
+    /// this player (the loaded `owner` stays None); a player-owned rocket with
+    /// no stored UUID falls back to the player's, and a mob-owned one with no
+    /// UUID writes none.
+    #[test]
+    fn a_rocket_keeps_any_owner_uuid() {
+        use horizon_client::entity_nbt::{firework_rocket_from_nbt, RocketNbt};
+        use horizon_client::mobs::Who;
+        use horizon_core::geometry::Vec3;
+
+        let n = RocketNbt {
+            position: Vec3::ZERO,
+            motion: Vec3::ZERO,
+            rotation: [0.0, 0.0],
+            life: 0,
+            lifetime: 20,
+            item: None,
+            angled: false,
+            owner: None,
+            owner_uuid: Some([1, 2, 3, 4]),
+            left_owner: true,
+            has_been_shot: false,
+        };
+        let r = super::Rocket::from_nbt(n);
+        assert_eq!(r.owner_uuid, Some([1, 2, 3, 4]));
+        assert!(r.owner.is_none() && r.left_owner && !r.has_been_shot);
+        let tag = r.to_nbt([9, 9, 9, 9], Some([8, 8, 8, 8]), None);
+        let back = firework_rocket_from_nbt(&tag, Some([8, 8, 8, 8])).unwrap();
+        assert_eq!(back.owner, None);
+        assert_eq!(back.owner_uuid, Some([1, 2, 3, 4]));
+
+        let mut r = super::Rocket::remote(1, Vec3::ZERO, Vec3::ZERO);
+        r.owner = Some(Who::Player);
+        let tag = r.to_nbt([9, 9, 9, 9], Some([8, 8, 8, 8]), None);
+        let back = firework_rocket_from_nbt(&tag, Some([8, 8, 8, 8])).unwrap();
+        assert_eq!(back.owner, Some(Who::Player));
+        assert_eq!(back.owner_uuid, Some([8, 8, 8, 8]));
+
+        let mut r = super::Rocket::remote(2, Vec3::ZERO, Vec3::ZERO);
+        r.owner = Some(Who::Mob(5));
+        let tag = r.to_nbt([9, 9, 9, 9], Some([8, 8, 8, 8]), None);
+        let back = firework_rocket_from_nbt(&tag, Some([8, 8, 8, 8])).unwrap();
+        assert_eq!(back.owner_uuid, None);
+    }
+
+    /// `/data merge entity` on a live rocket reloads its modeled fields (with
+    /// Entity.load's Motion clamp and item-derived explosions) and leaves the
+    /// runtime attachment and identity alone.
+    #[test]
+    fn apply_nbt_reloads_a_live_rocket_and_keeps_its_attachment() {
+        use horizon_client::entity_nbt::RocketNbt;
+        use horizon_client::mobs::Who;
+        use horizon_core::geometry::Vec3;
+
+        let mut r = super::Rocket::remote(7, Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.1, 0.2, 0.3));
+        r.attached = true;
+        r.attached_to = Some(42);
+        r.guest = Some(3);
+        let n = RocketNbt {
+            position: Vec3::new(4.5, 70.0, -2.5),
+            motion: Vec3::new(0.5, 50.0, -0.25),
+            rotation: [30.0, -10.0],
+            life: 5,
+            lifetime: 40,
+            item: Some(super::ItemStack::new("minecraft:firework_rocket", 1)),
+            angled: true,
+            owner: Some(Who::Player),
+            owner_uuid: Some([1, 2, 3, 4]),
+            left_owner: true,
+            has_been_shot: true,
+        };
+        r.apply_nbt(n);
+        assert_eq!(r.position, Vec3::new(4.5, 70.0, -2.5));
+        assert_eq!(r.previous, r.position);
+        assert_eq!(r.velocity, Vec3::new(0.5, 0.0, -0.25));
+        assert_eq!(r.rotation, [30.0, -10.0]);
+        assert_eq!((r.life, r.lifetime), (5, 40));
+        assert!(r.angled && r.left_owner && r.has_been_shot);
+        assert_eq!(r.owner, Some(Who::Player));
+        assert_eq!(r.owner_uuid, Some([1, 2, 3, 4]));
+        // Runtime-only fields stay: identity, attachment and the old guest.
+        assert_eq!(r.id, 7);
+        assert!(r.attached);
+        assert_eq!(r.attached_to, Some(42));
+        assert_eq!(r.guest, Some(3));
     }
 
     /// `FireworkRocketItem.use` on the server, while fall-flying, in 1.21.5: no

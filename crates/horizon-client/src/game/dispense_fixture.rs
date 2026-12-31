@@ -931,7 +931,7 @@ impl Game<'_> {
         );
         let yaw = e["yaw"].as_f64().unwrap_or(0.0) as f32;
         self.next_entity += 1;
-        let id = self.next_entity;
+        let id = self.next_entity.get();
         if kind == "minecraft:armor_stand" {
             let mut stand = horizon_client::entities::ArmorStand::new(id, at, yaw);
             stand.marker = e["marker"].as_bool().unwrap_or(false);
@@ -1059,17 +1059,19 @@ impl Game<'_> {
                         let _ = write!(line, " {name}={item}x1");
                     }
                 }
-                let ready =
-                    match s {
-                        Species::Sheep => Some(!x.sheared && !m.is_baby()),
-                        Species::Mooshroom => Some(!m.is_baby()),
-                        Species::Bogged => Some(!x.sheared),
-                        Species::SnowGolem => Some(!x.sheared),
-                        Species::CopperGolem => Some(self.golem_shearable(
+                let live = !m.removed && m.alive();
+                let ready = match s {
+                    Species::Sheep => Some(live && !x.sheared && !m.is_baby()),
+                    Species::Mooshroom => Some(live && !m.is_baby()),
+                    Species::Bogged => Some(live && !x.sheared),
+                    Species::SnowGolem => Some(live && !x.sheared),
+                    Species::CopperGolem => Some(
+                        live && self.golem_shearable(
                             self.mobs.iter().position(|o| o.id == id).unwrap_or(0),
-                        )),
-                        _ => None,
-                    };
+                        ),
+                    ),
+                    _ => None,
+                };
                 if let Some(r) = ready {
                     line.push_str(if r { " ready" } else { " unready" });
                 }

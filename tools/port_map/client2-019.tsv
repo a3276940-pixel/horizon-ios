@@ -147,4 +147,4 @@ WorldOpenFlows.openWorldCheckWorldStemCompatibility	port	crates/horizon-client/s
 WorldOpenFlows.openWorldLoadBundledResourcePack	inline	crates/horizon-client/src/game/server_packs.rs::Game::server_packs_world_pack	the world's pack goes in as a local pack and the world connects (game/integrated.rs); a pack that fails to load has no prompt
 WorldOpenFlows.openWorldCheckDiskSpace	port	crates/horizon-client/src/title.rs::Title::after_prompt	little space left opens the LowDiskSpace ConfirmScreen instead of the world
 WorldOpenFlows.loadBundledResourcePack	port	crates/horizon-client/src/game/server_packs.rs::Game::server_packs_world_pack	saves/<world>/resourcepacks/resources.zip is pushed as the world pack before the connect
-WorldOpenFlows.promptBundledPackLoadFailure	missing		minor: prompt when the world's own pack fails to load; no such pack in Horizon
+WorldOpenFlows.promptBundledPackLoadFailure	skip:other		1.21.5 only bundled pack failure; Horizon has no bundled world-pack path; datapack failure is handled by title::datapack_failure

@@ -113,6 +113,19 @@ impl SystemToast {
     pub fn display_time(&self) -> f64 {
         self.display_time
     }
+    /// `SystemToast.height`: 20 pixels plus 12 per message line, counting at least one line.
+    /// Horizon's system toasts carry one message line, so 32.
+    pub fn height(&self) -> f32 {
+        let lines = usize::from(self.message.is_some());
+        20.0 + lines.max(1) as f32 * 12.0
+    }
+    /// `SystemToast.onFileDropFailure`: the `FILE_DROP_FAILURE` toast for rejected dropped files.
+    pub fn on_file_drop_failure(rejected: usize) -> Self {
+        Self::new(
+            crate::lang::tr("gui.fileDropFailure.title", &[]),
+            Some(crate::lang::tr("gui.fileDropFailure.detail", &[&rejected])),
+        )
+    }
     /// `addOrUpdate` on a toast that is still shown: `reset` to `other`'s text.
     pub fn reset_from(&mut self, other: SystemToast) {
         self.title_color = other.title_color;
@@ -354,4 +367,41 @@ pub fn draw_now_playing(atlas: &HudAtlas, batch: &mut HudBatch, x: f32, song: &s
     }
     // DyeColor.LIGHT_GRAY.getTextColor, at 15 - 9 / 2.
     batch.text(atlas, song, x + 30.0, 11.0, 0xFFD3_D3D3, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_toast_height_matches_the_message_line_count() {
+        assert_eq!(SystemToast::new("title".into(), None).height(), 32.0);
+        assert_eq!(
+            SystemToast::new("title".into(), Some("message".into())).height(),
+            32.0
+        );
+    }
+
+    #[test]
+    fn file_drop_failure_toast_uses_the_rejected_file_count() {
+        use crate::lang::{self, Language, ResourceSource};
+        struct Vanilla;
+        impl ResourceSource for Vanilla {
+            fn read(&self, path: &str) -> Option<Vec<u8>> {
+                (path == "assets/minecraft/lang/en_us.json").then(|| {
+                    br#"{
+                        "gui.fileDropFailure.title": "Failed to add files",
+                        "gui.fileDropFailure.detail": "Rejected %s files"
+                    }"#
+                    .to_vec()
+                })
+            }
+        }
+        let (toast, missed) = lang::scoped(Language::load(&[&Vanilla], "en_us"), || {
+            SystemToast::on_file_drop_failure(3)
+        });
+        assert!(missed.is_empty(), "{missed:?}");
+        assert_eq!(toast.title, "Failed to add files");
+        assert_eq!(toast.message.as_deref(), Some("Rejected 3 files"));
+    }
 }

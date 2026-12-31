@@ -542,21 +542,19 @@ fn distance_gain(linear: Option<f32>, distance: f32) -> f32 {
 // Only the output stream mixes; a build without one (no `audio` feature) never does.
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
 fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
+    use horizon_core::geometry::trig::DEG_TO_RAD;
     data.fill(0.0);
     // The camera's forward and up vectors (`Camera.forwardVector`/`upVector`)
     // and OpenAL's right = forward x up.
     let basis = |yaw: f32, pitch: f32| {
-        let (yaw, pitch) = (f64::from(yaw.to_radians()), f64::from(pitch.to_radians()));
-        let forward = [
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        ];
-        let up = [
-            -yaw.sin() * pitch.sin(),
-            pitch.cos(),
-            yaw.cos() * pitch.sin(),
-        ];
+        // `Camera.setRotation`'s quaternion, `rotationYXZ(PI - yaw, -pitch, 0)`, in JOML.
+        let q = crate::camera::joml::Quat::rotation_yxz(
+            std::f32::consts::PI - yaw * DEG_TO_RAD,
+            -pitch * DEG_TO_RAD,
+            0.0,
+        );
+        let forward = q.transform([0.0, 0.0, -1.0]).map(f64::from);
+        let up = q.transform([0.0, 1.0, 0.0]).map(f64::from);
         let right = [
             forward[1] * up[2] - forward[2] * up[1],
             forward[2] * up[0] - forward[0] * up[2],
@@ -1153,11 +1151,11 @@ impl Audio {
     /// Sync the volume options, refreshing the categories that changed
     /// (the option sliders' `refreshCategoryVolume`).
     fn sync_volumes(&mut self) {
-        let mut volumes = [self.master; 11];
+        let mut volumes = [self.master; 10];
         for (i, v) in volumes.iter_mut().enumerate().skip(1) {
             *v = crate::settings::source_volume(i);
         }
-        for source in 0..11 {
+        for source in 0..10 {
             if self.engine.source_volumes[source] != volumes[source] {
                 self.engine.source_volumes[source] = volumes[source];
                 self.engine
@@ -1253,12 +1251,9 @@ impl Audio {
             0
         };
     }
-    /// `SoundManager.pauseAllExcept(MUSIC, UI)`.
+    /// `SoundEngine.pause()`: every channel, music included.
     pub fn pause(&mut self) {
-        self.engine.pause_all_except(
-            &[crate::sound_engine::MUSIC, crate::sound_engine::UI],
-            &mut self.backend,
-        );
+        self.engine.pause_all_except(&[], &mut self.backend);
     }
     /// `SoundManager.resume`.
     pub fn resume(&mut self) {
@@ -1488,6 +1483,22 @@ impl Audio {
         self.play(event, at, volume, pitch);
         self.source_override = None;
     }
+    /// `ClientPacketListener.handleSoundEvent`'s `playSeededSound`: the
+    /// source comes from the packet and the seed is the packet's, so every
+    /// listener resolves the same variant.
+    pub fn play_seeded_on(
+        &mut self,
+        source: usize,
+        event: &str,
+        at: Option<[f64; 3]>,
+        volume: f32,
+        pitch: f32,
+        seed: i64,
+    ) {
+        self.source_override = Some(source);
+        self.play_seeded(event, at, volume, pitch, seed);
+        self.source_override = None;
+    }
     /// `SimpleSoundInstance.forJukeboxSong` at a jukebox; the handle stays
     /// until `release`.
     pub fn play_jukebox_song(&mut self, event: &str, pos: [i32; 3]) -> InstanceId {
@@ -1663,6 +1674,36 @@ mod tests {
     }
 
     #[test]
+    fn seeded_sound_packets_keep_their_source_and_seed() {
+        let mut audio = Audio::silent(Path::new("/nonexistent/horizon-test-assets"));
+        audio.engine.registry.add_file(
+            "minecraft",
+            br#"{"fixture":{"sounds":[{"name":"a","weight":1},{"name":"b","weight":1}]}}"#,
+            &|_, _| true,
+        );
+        audio.engine.loaded = true;
+        audio.backend.live = true;
+        let expected = audio
+            .engine
+            .registry
+            .sound(
+                "minecraft:fixture",
+                &mut horizon_core::random::LegacyRandom::new(42),
+            )
+            .unwrap();
+        let mut audio_seed = audio.random.clone();
+        audio.play_seeded_on(7, "minecraft:fixture", Some([1.0, 2.0, 3.0]), 1.0, 1.0, 42);
+        let instance = audio.engine.instance(1).expect("sound reached the engine");
+        assert_eq!(instance.source, 7);
+        assert_eq!(
+            instance.sound.as_ref().map(|s| &s.location),
+            Some(&expected.location)
+        );
+        // Playing a seeded packet draws no new local seed.
+        assert_eq!(audio.random.next_long(), audio_seed.next_long());
+        audio.stop_all();
+    }
+    #[test]
     fn button_click_uses_vanilla_ui_parameters_without_advancing_world_random() {
         let mut audio = Audio::silent(Path::new("/nonexistent/horizon-test-assets"));
         audio.engine.registry.add_file(
@@ -1678,7 +1719,7 @@ mod tests {
         audio.play_button_click();
         let instance = audio.engine.instance(1).expect("click reached the engine");
         assert_eq!(instance.identifier, "minecraft:ui.button.click");
-        assert_eq!(instance.source, crate::sound_engine::UI);
+        assert_eq!(instance.source, crate::sound_engine::MASTER);
         assert_eq!(instance.volume, 0.25);
         assert_eq!(instance.pitch, 1.0);
         assert_eq!(instance.attenuation, Attenuation::None);

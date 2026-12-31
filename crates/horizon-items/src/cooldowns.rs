@@ -118,6 +118,17 @@ impl Cooldowns {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    /// The tick counter and every running entry as `(group, start tick, end tick)`, for the
+    /// Java host's snapshot.
+    pub fn snapshot(&self) -> (i32, Vec<(Arc<str>, i32, i32)>) {
+        (
+            self.tick_count,
+            self.entries
+                .iter()
+                .map(|(group, &(start, end))| (Arc::clone(group), start, end))
+                .collect(),
+        )
+    }
 }
 
 #[cfg(test)]

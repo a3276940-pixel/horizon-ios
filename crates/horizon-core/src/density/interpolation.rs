@@ -1,12 +1,13 @@
 use super::*;
 
-/// Interpolation over a coarse density grid. Scalar queries and volume queries
-/// retain vanilla's distinct floating-point paths and child bulk calls.
+/// Interpolation over a coarse density grid, mirroring 1.21.5
+/// `NoiseChunk.NoiseInterpolator`: cell corners are sampled in bulk, and each
+/// block is `Mth.lerp3(inCellX / cellWidth, inCellY / cellHeight,
+/// inCellZ / cellWidth, v000..v111)` in double precision.
 #[derive(Clone, Debug)]
 pub struct InterpolatedSampler {
     input: Arc<dyn DensitySampler>,
     cell_size: [i32; 3],
-    inverse: [f32; 3],
 }
 impl InterpolatedSampler {
     pub fn new(
@@ -18,17 +19,13 @@ impl InterpolatedSampler {
             return Err(DensityError::NonpositiveSteps.into());
         }
         let cell_size = [cell_size_xz, cell_size_y, cell_size_xz];
-        Ok(Self {
-            input,
-            cell_size,
-            inverse: cell_size.map(|size| 1.0 / size as f32),
-        })
+        Ok(Self { input, cell_size })
     }
 
     fn sample_block_volume(
         &self,
         context: &mut SamplerContext,
-        output: &mut [f32],
+        output: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         let minimum = volume.minimum();
@@ -58,7 +55,7 @@ impl InterpolatedSampler {
                 let zs = [z, next(z, size_z)];
                 for x in 0..count_x {
                     let xs = [x, next(x, size_x)];
-                    // Corner bit 0 selects X, bit 2 Z (bit 1, Y, is added per cell).
+                    // Corner bit 0 selects X, bit 1 Y, bit 2 Z.
                     let columns: [usize; 4] =
                         std::array::from_fn(|i| (xs[i & 1] + zs[i >> 1] * size_x) * size_y);
                     for y in 0..count_y {
@@ -77,11 +74,11 @@ impl InterpolatedSampler {
 
     fn fill_cell(
         &self,
-        output: &mut [f32],
+        output: &mut [f64],
         volume: DensityVolume,
         coarse: DensityVolume,
         cell: [usize; 3],
-        corners: [f32; 8],
+        corners: [f64; 8],
     ) -> Result<(), SampleError> {
         let offset: [i32; 3] = std::array::from_fn(|i| {
             coarse.minimum()[i]
@@ -97,97 +94,38 @@ impl InterpolatedSampler {
         if end[1] < start[1] {
             return Ok(());
         }
-        let length = (end[1] - start[1] + 1) as usize;
         let output_len = output.len();
         for z in start[2]..=end[2] {
-            let alpha_z = z as f32 * self.inverse[2];
-            let z00 = lerp(alpha_z, corners[0], corners[4]);
-            let z01 = lerp(alpha_z, corners[2], corners[6]);
-            let z10 = lerp(alpha_z, corners[1], corners[5]);
-            let z11 = lerp(alpha_z, corners[3], corners[7]);
-            let column = |x: i32| {
-                let alpha_x = x as f32 * self.inverse[0];
-                let low = lerp(alpha_x, z00, z10);
-                let high = lerp(alpha_x, z01, z11);
-                let increment = (high - low) * self.inverse[1];
-                let value = low + increment * start[1] as f32;
-                let index = volume
-                    .index([
-                        offset[0].wrapping_add(x) as usize,
-                        offset[1].wrapping_add(start[1]) as usize,
-                        offset[2].wrapping_add(z) as usize,
-                    ])
-                    .filter(|index| {
-                        index
-                            .checked_add(length)
-                            .is_some_and(|end| end <= output_len)
-                    });
-                (index, value, increment)
-            };
-            // A row four columns wide (a whole cell) runs its columns' independent
-            // repeated-addition chains side by side, so their additions overlap.
-            if end[0] - start[0] == 3 {
-                let columns: [_; 4] = std::array::from_fn(|i| column(start[0] + i as i32));
-                if let Some(rows) = four_columns(output, columns.map(|(index, ..)| index), length) {
-                    let mut values = columns.map(|(_, value, _)| value);
-                    let increments = columns.map(|(.., increment)| increment);
-                    let [a, b, c, d] = rows;
-                    for y in 0..length {
-                        [a[y], b[y], c[y], d[y]] = values;
-                        for (value, increment) in values.iter_mut().zip(increments) {
-                            *value += increment;
-                        }
-                    }
-                    continue;
-                }
-            }
+            let alpha_z = f64::from(z) / f64::from(self.cell_size[2]);
             for x in start[0]..=end[0] {
-                let (index, mut value, increment) = column(x);
-                let index = index.ok_or(DensityError::VolumeTooLarge)?;
-                for output in &mut output[index..index + length] {
-                    *output = value;
-                    // Repeated addition is observable: multiplication by the
-                    // current Y offset does not have the same rounding.
-                    value += increment;
+                let alpha_x = f64::from(x) / f64::from(self.cell_size[0]);
+                for y in start[1]..=end[1] {
+                    let alpha_y = f64::from(y) / f64::from(self.cell_size[1]);
+                    let value = crate::noise::v1215::lerp3(
+                        alpha_x, alpha_y, alpha_z, corners[0], corners[1], corners[2],
+                        corners[3], corners[4], corners[5], corners[6], corners[7],
+                    );
+                    let index = volume.index([
+                        offset[0].wrapping_add(x) as usize,
+                        offset[1].wrapping_add(y) as usize,
+                        offset[2].wrapping_add(z) as usize,
+                    ]);
+                    let index = index
+                        .filter(|index| index.checked_add(1).is_some_and(|end| end <= output_len))
+                        .ok_or(DensityError::VolumeTooLarge)?;
+                    output[index] = value;
                 }
             }
         }
         Ok(())
     }
 }
-
-/// Four disjoint `length`-long column slices of `output` at ascending `starts`, if
-/// every start was valid and the columns do not overlap.
-fn four_columns(
-    output: &mut [f32],
-    starts: [Option<usize>; 4],
-    length: usize,
-) -> Option<[&mut [f32]; 4]> {
-    let [a, b, c, d] = starts;
-    let [a, b, c, d] = [a?, b?, c?, d?];
-    if b.checked_sub(a)? < length || c.checked_sub(b)? < length || d.checked_sub(c)? < length {
-        return None;
-    }
-    let (first, rest) = output.get_mut(a..)?.split_at_mut(b - a);
-    let (second, rest) = rest.split_at_mut(c - b);
-    let (third, fourth) = rest.split_at_mut(d - c);
-    Some([
-        &mut first[..length],
-        &mut second[..length],
-        &mut third[..length],
-        fourth.get_mut(..length)?,
-    ])
-}
-
-fn lerp(alpha: f32, first: f32, second: f32) -> f32 {
-    first + alpha * (second - first)
-}
 impl DensitySampler for InterpolatedSampler {
     fn sample_value(
         &self,
         context: &mut SamplerContext,
         position: [i32; 3],
-    ) -> Result<f32, SampleError> {
+    ) -> Result<f64, SampleError> {
         let remainder: [i32; 3] =
             std::array::from_fn(|i| position[i].rem_euclid(self.cell_size[i]));
         if remainder == [0; 3] {
@@ -200,26 +138,22 @@ impl DensitySampler for InterpolatedSampler {
         )?;
         context.with_buffer(8, |context, corners| {
             self.input.sample_volume(context, corners, volume)?;
-            let alpha: [f32; 3] =
-                std::array::from_fn(|i| remainder[i] as f32 / self.cell_size[i] as f32);
-            // Samples use Y-innermost storage; interpolation blends X, Y, Z.
-            let xy0 = lerp(
-                alpha[1],
-                lerp(alpha[0], corners[0], corners[2]),
-                lerp(alpha[0], corners[1], corners[3]),
-            );
-            let xy1 = lerp(
-                alpha[1],
-                lerp(alpha[0], corners[4], corners[6]),
-                lerp(alpha[0], corners[5], corners[7]),
-            );
-            Ok(lerp(alpha[2], xy0, xy1))
+            let alpha: [f64; 3] = std::array::from_fn(|i| {
+                f64::from(remainder[i]) / f64::from(self.cell_size[i])
+            });
+            // DensityVolume stores Z, X, Y (Y innermost): index = y + 2*x + 4*z.
+            // Reorder into Mth.lerp3's (v000, v100, v010, v110, v001, v101,
+            // v011, v111) argument order (X bit 0, Y bit 1, Z bit 2).
+            Ok(crate::noise::v1215::lerp3(
+                alpha[0], alpha[1], alpha[2], corners[0], corners[2], corners[1], corners[3],
+                corners[4], corners[6], corners[5], corners[7],
+            ))
         })
     }
     fn sample_volume(
         &self,
         context: &mut SamplerContext,
-        output: &mut [f32],
+        output: &mut [f64],
         volume: DensityVolume,
     ) -> Result<(), SampleError> {
         check_buffer(output, volume)?;

@@ -131,6 +131,16 @@ impl<'r> StateProviderBindings<'r> {
             .decode(json, full)
             .map_err(|e| DecodeError::Registry(e.to_string()))
     }
+    pub(crate) fn state_1215(&self, json: &str) -> Result<BlockStateId, DecodeError> {
+        let raw: Object = serde_json::from_str(json)
+            .map_err(|_| DecodeError::Field("block state object"))?;
+        let name = raw
+            .get("Name")
+            .ok_or(DecodeError::Field("block state Name"))?;
+        let _: String = serde_json::from_str(name.get())
+            .map_err(|_| DecodeError::Field("block state Name"))?;
+        self.state(json, true)
+    }
     fn rotations(&self) -> Result<Rotations, DecodeError> {
         self.rotations
             .get_or_init(|| rotation_table(self.registry))
@@ -181,6 +191,9 @@ impl<'r> StateProviderBindings<'r> {
 impl PredicateBlockResolver for StateProviderBindings<'_> {
     fn predicate_state(&self, json: &str) -> Result<BlockStateId, DecodeError> {
         self.state(json, false)
+    }
+    fn predicate_state_1215(&self, json: &str) -> Result<BlockStateId, DecodeError> {
+        self.state_1215(json)
     }
     fn predicate_property(
         &self,
@@ -447,6 +460,228 @@ impl BlockStateProvider {
             _ => return Err(DecodeError::Field("block state provider type")),
         }))
     }
+    fn raw_state_1215(
+        value: &serde_json::Value,
+        bindings: &StateProviderBindings<'_>,
+    ) -> Result<BlockStateId, DecodeError> {
+        let object = value
+            .as_object()
+            .ok_or(DecodeError::Field("block state object"))?;
+        if !object.get("Name").is_some_and(serde_json::Value::is_string) {
+            return Err(DecodeError::Field("block state Name"));
+        }
+        bindings
+            .codec
+            .decode(&value.to_string(), true)
+            .map_err(|e| DecodeError::Registry(e.to_string()))
+    }
+    fn raw_int_1215(value: &serde_json::Value) -> Result<i32, DecodeError> {
+        let raw: Box<RawValue> = RawValue::from_string(value.to_string())?;
+        super::integer(&raw)
+    }
+    fn validate_raw_states(
+        field: Option<&serde_json::Value>,
+        bindings: &StateProviderBindings<'_>,
+    ) -> Result<(), DecodeError> {
+        let Some(value) = field else {
+            return Ok(());
+        };
+        let Some(values) = value.as_array() else {
+            return Ok(());
+        };
+        for value in values {
+            Self::raw_state_1215(value, bindings)?;
+        }
+        Ok(())
+    }
+    fn validate_raw_state(
+        field: Option<&serde_json::Value>,
+        bindings: &StateProviderBindings<'_>,
+    ) -> Result<(), DecodeError> {
+        if let Some(value) = field {
+            Self::raw_state_1215(value, bindings)?;
+        }
+        Ok(())
+    }
+    /// Strict 1.21.5 `BlockStateProvider.CODEC` (built-in dispatch on `type`,
+    /// only the seven registered `*_state_provider` types, `Name` states).
+    pub fn from_1215_json(
+        json: &str,
+        bindings: &StateProviderBindings<'_>,
+    ) -> Result<Self, DecodeError> {
+        let value: serde_json::Value = serde_json::from_str(json)?;
+        let object = value
+            .as_object()
+            .ok_or(DecodeError::Field("state provider object"))?;
+        let raw_object: Object = serde_json::from_str(json)?;
+        let kind_raw = object
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(DecodeError::Field("state provider type"))?;
+        let kind = identifier(kind_raw)?;
+        Ok(Self(match kind.as_str() {
+            "minecraft:simple_state_provider" => {
+                let state = object
+                    .get("state")
+                    .ok_or(DecodeError::Field("simple state"))?;
+                Node::Simple(Self::raw_state_1215(state, bindings)?)
+            }
+            "minecraft:weighted_state_provider" => {
+                let entries_value = object
+                    .get("entries")
+                    .ok_or(DecodeError::Field("weighted entries"))?;
+                let entries_array = entries_value
+                    .as_array()
+                    .ok_or(DecodeError::Field("weighted entries"))?;
+                if entries_array.is_empty() {
+                    return Err(DecodeError::Field("weighted entries"));
+                }
+                if entries_array.len() > 8192 {
+                    return Err(DecodeError::Field("weighted list size"));
+                }
+                let mut entries = Vec::with_capacity(entries_array.len());
+                for entry in entries_array {
+                    let entry = entry
+                        .as_object()
+                        .ok_or(DecodeError::Field("weighted entry"))?;
+                    let data = Self::raw_state_1215(
+                        entry.get("data").ok_or(DecodeError::Field("weighted data"))?,
+                        bindings,
+                    )?;
+                    let weight = Self::raw_int_1215(
+                        entry
+                            .get("weight")
+                            .ok_or(DecodeError::Field("weight"))?,
+                    )?;
+                    if weight < 0 {
+                        return Err(DecodeError::Field("weight"));
+                    }
+                    entries.push((data, weight));
+                }
+                Node::Weighted(WeightedList::new(entries)?)
+            }
+            "minecraft:noise_provider"
+            | "minecraft:noise_threshold_provider"
+            | "minecraft:dual_noise_provider" => {
+                let prepared = match kind.as_str() {
+                    "minecraft:noise_provider" => "minecraft:noise",
+                    "minecraft:noise_threshold_provider" => "minecraft:noise_threshold",
+                    _ => "minecraft:dual_noise",
+                };
+                match kind.as_str() {
+                    "minecraft:noise_provider" => {
+                        Self::validate_raw_states(object.get("states"), bindings)?;
+                    }
+                    "minecraft:noise_threshold_provider" => {
+                        Self::validate_raw_state(object.get("default_state"), bindings)?;
+                        Self::validate_raw_states(object.get("low_states"), bindings)?;
+                        Self::validate_raw_states(object.get("high_states"), bindings)?;
+                    }
+                    _ => {
+                        Self::validate_raw_states(object.get("states"), bindings)?;
+                    }
+                }
+                // 1.21.5's NoiseParameters codec is firstOctave/amplitudes; the
+                // shared decoder also accepts the legacy prepared 26.3 shape.
+                for field in ["noise", "slow_noise"] {
+                    if let Some(raw) = raw_object.get(field) {
+                        let noise_object: Object = serde_json::from_str(raw.get())
+                            .map_err(|_| DecodeError::Field("noise parameters"))?;
+                        if !noise_object.contains_key("firstOctave")
+                            || !noise_object.contains_key("amplitudes")
+                        {
+                            return Err(DecodeError::Field("noise parameters"));
+                        }
+                    }
+                }
+                Node::Noise(Box::new(NoiseProvider::decode(
+                    &raw_object,
+                    bindings,
+                    prepared,
+                )?))
+            }
+            "minecraft:rotated_block_provider" => {
+                let state = Self::raw_state_1215(
+                    object
+                        .get("state")
+                        .ok_or(DecodeError::Field("rotated state"))?,
+                    bindings,
+                )?;
+                let name = bindings
+                    .registry()
+                    .state(state)
+                    .ok_or(DecodeError::Field("rotated state"))?
+                    .name
+                    .clone();
+                let default = bindings
+                    .registry()
+                    .default_state(&name)
+                    .ok_or(DecodeError::Field("rotated block"))?;
+                Node::Rotated {
+                    source: Box::new(Self(Node::Simple(default))),
+                    direction: None,
+                    rotations: bindings.rotations()?,
+                }
+            }
+            "minecraft:randomized_int_state_provider" => {
+                let source_value = raw_object
+                    .get("source")
+                    .ok_or(DecodeError::Field("randomized source"))?;
+                let source = Self::from_1215_json(source_value.get(), bindings)?;
+                let property = object
+                    .get("property")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(DecodeError::Field("property"))?
+                    .to_owned();
+                let values_raw = raw_object
+                    .get("values")
+                    .ok_or(DecodeError::Field("values"))?;
+                let values = IntProvider::decode(values_raw, 1, &mut 65536)?;
+                Node::RandomizedInt {
+                    source: Box::new(source),
+                    property,
+                    values,
+                    properties: bindings.properties()?,
+                }
+            }
+            _ => return Err(DecodeError::Field("1.21.5 block state provider type")),
+        }))
+    }
+    /// Strict 1.21.5 `RuleBasedBlockStateProvider.CODEC`: a fallback provider
+    /// and ordered rules, with no `type` field. Not a BlockStateProvider itself.
+    pub fn rule_based_1215_json(
+        json: &str,
+        bindings: &StateProviderBindings<'_>,
+    ) -> Result<Self, DecodeError> {
+        let raw_object: Object = serde_json::from_str(json)?;
+        let fallback = Self::from_1215_json(
+            required(&raw_object, "fallback")?.get(),
+            bindings,
+        )?;
+        let rules_raw = required(&raw_object, "rules")?;
+        let rules_array: Vec<Box<RawValue>> = serde_json::from_str(rules_raw.get())?;
+        if rules_array.len() > 8192 {
+            return Err(DecodeError::Field("provider rule count"));
+        }
+        let mut rules = Vec::with_capacity(rules_array.len());
+        let mut remaining = 65536usize;
+        for rule_raw in rules_array {
+            let rule: Object = serde_json::from_str(rule_raw.get())?;
+            let predicate = BlockPredicate::decode_1215_with_blocks(
+                required(&rule, "if_true")?.get(),
+                0,
+                &mut remaining,
+                Some(bindings),
+            )?;
+            let provider =
+                Self::from_1215_json(required(&rule, "then")?.get(), bindings)?;
+            rules.push((predicate, provider));
+        }
+        Ok(Self(Node::RuleBased {
+            fallback: Some(Box::new(fallback)),
+            rules,
+        }))
+    }
     pub fn get_optional_state<W: FeatureWorld + PlacementContext>(
         &self,
         world: &mut W,
@@ -553,53 +788,37 @@ pub(crate) const MAX_TAG_BLOCKS: usize = 1 << 20;
 /// families. A five-way facing or two-axis property is a different property and
 /// is intentionally left unchanged. Unrelated properties retain their values.
 fn rotation_table(registry: &BlockRegistry) -> Result<Rotations, String> {
-    let mut values = BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
+    // 1.21.5 RotatedBlockProvider samples Direction.Axis (X, Y, Z) and tries
+    // to set RotatedPillarBlock.AXIS on the block default state; it does not
+    // rotate facing or horizontal-facing properties.
+    let mut values = BTreeMap::<&str, BTreeSet<&str>>::new();
     for index in 0..registry.len() {
         let state = registry.state(BlockStateId(index as u32)).unwrap();
-        for name in ["axis", "facing"] {
-            if let Some(value) = state.properties.get(name) {
-                values
-                    .entry((state.name.as_str(), name))
-                    .or_default()
-                    .insert(value.as_str());
-            }
+        if let Some(value) = state.properties.get("axis") {
+            values
+                .entry(state.name.as_str())
+                .or_default()
+                .insert(value.as_str());
         }
     }
     let axis: BTreeSet<&str> = ["x", "y", "z"].into_iter().collect();
-    let facing: BTreeSet<&str> = DIRECTIONS.into_iter().collect();
-    let horizontal: BTreeSet<&str> = DIRECTIONS[2..].iter().copied().collect();
     let mut result = Vec::with_capacity(registry.len());
     for index in 0..registry.len() {
         let id = BlockStateId(index as u32);
         let state = registry.state(id).unwrap();
-        let full_axis = values.get(&(state.name.as_str(), "axis")) == Some(&axis);
-        let directions = values.get(&(state.name.as_str(), "facing"));
+        let full_axis = values.get(state.name.as_str()) == Some(&axis);
         let mut rotated = [id; 6];
-        // Most states have neither family: every rotation is the state itself.
-        if !full_axis && directions != Some(&facing) && directions != Some(&horizontal) {
+        if !full_axis {
             result.push(rotated);
             continue;
         }
-        for (direction, name) in DIRECTIONS.iter().enumerate() {
-            let axis_value = full_axis.then_some(["y", "y", "z", "z", "x", "x"][direction]);
-            let facing_value = (directions == Some(&facing)
-                || (direction >= 2 && directions == Some(&horizontal)))
-            .then_some(*name);
-            // A rotation that sets what the state already has is the state.
-            let unchanged = axis_value
-                .is_none_or(|v| state.properties.get("axis").map(String::as_str) == Some(v))
-                && facing_value
-                    .is_none_or(|v| state.properties.get("facing").map(String::as_str) == Some(v));
-            if unchanged {
+        for (direction, _) in DIRECTIONS.iter().enumerate() {
+            let axis_value = ["y", "y", "z", "z", "x", "x"][direction];
+            if state.properties.get("axis").map(String::as_str) == Some(axis_value) {
                 continue;
             }
             let mut value = state.clone();
-            if let Some(v) = axis_value {
-                value.properties.insert("axis".into(), v.into());
-            }
-            if let Some(v) = facing_value {
-                value.properties.insert("facing".into(), v.into());
-            }
+            value.properties.insert("axis".into(), axis_value.into());
             rotated[direction] = registry
                 .id(&value)
                 .ok_or_else(|| "incomplete rotation state registry".to_owned())?;
@@ -681,17 +900,9 @@ mod tests {
         assert_eq!(ids(1), [1; 6], "stone");
         assert_eq!(ids(3), [3, 3, 4, 4, 2, 2], "oak_log axis=y");
         assert_eq!(ids(2), [3, 3, 4, 4, 2, 2], "oak_log axis=x");
-        assert_eq!(ids(6), [6, 6, 5, 6, 7, 8], "furnace facing=south");
-        assert_eq!(
-            ids(16),
-            [15, 16, 17, 18, 19, 20],
-            "observer powered=true facing=up"
-        );
-        assert_eq!(
-            ids(9),
-            [9, 10, 11, 12, 13, 14],
-            "observer powered=false facing=down"
-        );
+        assert_eq!(ids(6), [6; 6], "furnace keeps its default facing");
+        assert_eq!(ids(16), [16; 6], "observer keeps its default facing");
+        assert_eq!(ids(9), [9; 6], "observer keeps its default facing");
         assert_eq!(ids(22), [22; 6], "hopper facing=north");
     }
 }

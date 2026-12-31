@@ -386,12 +386,7 @@ impl MaterialCondition {
                     .iter()
                     .map(|name| identifier(name))
                     .collect::<Result<Vec<_>, _>>()?;
-                let value = if names.len() == 1 {
-                    Value::String(names[0].clone())
-                } else {
-                    serde_json::to_value(names)?
-                };
-                serde_json::json!({"type":"minecraft:biome","biome_is":value})
+                serde_json::json!({"type":"minecraft:biome","biome_is":names})
             }
             Self::Hole => serde_json::json!({"type":"minecraft:hole"}),
             Self::Steep => serde_json::json!({"type":"minecraft:steep"}),
